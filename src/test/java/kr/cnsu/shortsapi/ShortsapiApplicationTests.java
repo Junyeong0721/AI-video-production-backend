@@ -21,21 +21,21 @@ class ShortsapiApplicationTests {
 
     private static final List<String> EXPECTED_TABLES = List.of(
             "users",
-            "password_reset_requests",
+            "system_policies",
+            "admission_schedules",
+            "auto_triggers",
             "content_requests",
             "request_documents",
-            "request_photos",
+            "request_assets",
             "request_proposals",
             "proposal_scenes",
+            "pipeline_jobs",
+            "job_steps",
+            "job_cut_tasks",
             "video_versions",
-            "video_subtitle_cues",
-            "pipeline_steps",
-            "review_entries",
+            "reviews",
             "publications",
-            "admission_schedules",
-            "system_policies",
             "notifications",
-            "notification_target_roles",
             "audit_logs"
     );
 
