@@ -3,12 +3,14 @@
 - **최종 개정일**: 2026-12-03 (`Gemini Omni 1.2 Flash` 5초×N컷 병렬 파이프라인 반영)
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/admission-shorts-studio` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
-- **바로 복붙 가능한 실전 파일**:
-  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) (`src/main/resources/db/migration/V1__init.sql`에 그대로 배치)
-  - **Java 21 Enum · Record DTO 전체 명세**: [`docs/09_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md`](./09_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
-- **백엔드 현재 세팅 확인 결과**:
+- **바로 복붙·참조 가능한 연계 문서**:
+  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) (`src/main/resources/db/migration/V1__init.sql`에 반영 완료)
+  - **Java 21 Enum · Record DTO 전체 명세**: [`docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md`](./02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
+  - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
+- **백엔드 현재 세팅 확인 결과 (`AI-video-production-backend` `main` 기준)**:
   - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`)
-  - 이미 추가된 의존성: `webmvc`, `data-jpa`, `flyway` + `flyway-database-postgresql`, `postgresql`, `security`, `validation`, `lombok`, `devtools`
+  - 반영 완료된 기본 골격: `webmvc`, `data-jpa`, `flyway` + `flyway-database-postgresql`, `postgresql`, `security`, `validation`, `lombok`, `devtools`, **`com.google.genai:google-genai:2.6.0`**
+  - 선반영 완료된 코드·CI: Flyway `V1__init.sql`(17개 테이블 + 초기 정책/일정 시드), 공통 Enum 19종, Java 21 Record DTO 46종, `SecurityConfig`·`CorsProperties`, `GET /api/v1/health`, `.env.example`, GitHub Actions `Backend CI`(PostgreSQL 16 실 DB Flyway 검증 통과)
 
 > **결론 요약**: 프론트엔드(Next.js)는 표준 HTTP REST JSON(`/api/v1/**`)으로만 통신하며, **Google 공식 Java SDK(`com.google.genai:google-genai:2.6.0`) 기반 `Gemini 3.5 Flash-Lite`(기획·컷 분할) + `Gemini Omni 1.2 Flash`(5초 단위 병렬 영상 생성)** 아키텍처에 맞춰 모든 요청·응답 DTO가 준비되어 있습니다. 아래 공통 규약과 엔드포인트 명세만 맞춰주시면 프론트엔드에서 하드코딩 0건으로 즉시 실서버 연동됩니다.
 
@@ -17,7 +19,7 @@
 ## 1. 백엔드 세팅 시 먼저 추가/확인 부탁드리는 항목
 
 ### 1.1 `build.gradle` 추가 권장 의존성 및 런타임 도구
-현재 기본 스타터(JPA, Flyway, Security, Validation, WebMVC, PostgreSQL)는 깔끔하게 세팅되어 있습니다. 아래 항목만 추가해 주세요.
+현재 기본 스타터(JPA, Flyway, Security, Validation, WebMVC, PostgreSQL)와 `google-genai:2.6.0`은 반영 완료되어 있습니다. 아래 나머지 항목(Swagger, JWT, S3, PDF/DOCX 파싱)을 구현 단계에 맞춰 추가해 주세요.
 
 ```groovy
 dependencies {
@@ -70,7 +72,7 @@ dependencies {
 
 ## 2. 반드시 일치해야 하는 공통 Enum 코드값
 
-프론트엔드 [`src/types/domain.ts`](../src/types/domain.ts)와 문자열이 정확히 같아야 합니다.
+프론트엔드 [`src/types/domain.ts`](https://github.com/tjgksmf1012/admission-shorts-studio/blob/main/src/types/domain.ts)와 문자열이 정확히 같아야 합니다.
 
 - **`UserRole`**: `REQUESTER` (요청자) | `REVIEWER` (검수자) | `ADMIN` (관리자)
 - **`UserStatus`**: `ACTIVE` | `INACTIVE` | `LOCKED`
@@ -150,7 +152,7 @@ dependencies {
 ### 3.6 검수실 · 5초 컷 단위 부분 재생성 (S06)
 | Method | Endpoint | 권한 | 설명 |
 | --- | --- | --- | --- |
-| `PATCH` | `/requests/{id}/versions/{version}/subtitles` | REVIEWER, ADMIN | 자막 오타 수정 후 `$0` FFmpeg 경량 재합성 (`cues: SubtitleCue[]`) |
+| `PATCH` | `/requests/{id}/versions/{version}/subtitles` | REVIEWER, ADMIN | 자막 오타 수정 후 `$0` FFmpeg 경량 재합성 (`cues: SubtitleCue[]`, 공백 자막 차단 · 컷당 최대 60자 · 2줄 줄바꿈 지원) |
 | `POST` | `/requests/{id}/review` | REVIEWER, ADMIN | Req: `{ decision: "APPROVED" \| "REJECTED", reasonCode?, comment? }` → 승인 시 `PUBLISH_PENDING`, 반려 시 `REJECTED` |
 | `POST` | `/requests/{id}/regenerate` | REVIEWER, ADMIN | Req: `{ target: "SCRIPT" \| "TTS" \| "CLIPS" \| "SUBTITLE", comment?, sceneNos?: number[], resolution?: "720p" \| "1080p" }` → **`target="CLIPS"` + `sceneNos`(예: `[4]`) 전달 시 해당 5초 컷만 Omni로 다시 뽑고 나머지 정상 컷은 재사용하여 FFmpeg 재조립!** (`sceneNos` 미지정 시 전체 컷 재생성) |
 | `GET` | `/requests/{id}/versions/{version}/download` | 본인 / REVIEWER / ADMIN | Res: `{ downloadUrl: string, filename?: string }` — 최종 MP4 Presigned Download URL |
@@ -159,19 +161,19 @@ dependencies {
 | Method | Endpoint | 권한 | 설명 |
 | --- | --- | --- | --- |
 | `GET` | `/publications` | ADMIN | 배포 이력 (`q`, `page`, `size`) |
-| `POST` | `/publications` | ADMIN | Req: `{ requestId, mode: "IMMEDIATE" \| "SCHEDULED", scheduledAt? }` → 즉시 시 `PUBLISHED` + 게시용 `externalUrl` 발급, 예약 시 `PUBLISH_SCHEDULED` |
+| `POST` | `/publications` | ADMIN | Req: `{ requestId, mode: "IMMEDIATE" \| "SCHEDULED", scheduledAt? }` → 즉시 시 `PUBLISHED` + 게시용 `externalUrl`(`https://ipsi.cnsu.ac.kr/shorts/v/{id}`) 발급, 예약 시 `PUBLISH_SCHEDULED` |
 | `POST` | `/publications/{id}/cancel` | ADMIN | 예약 배포 취소 → 요청 상태를 `PUBLISH_PENDING`으로 복귀 |
 
 ### 3.8 시스템 설정 (S08)
 | Method | Endpoint | 권한 | 설명 |
 | --- | --- | --- | --- |
-| `GET` / `POST` / `PATCH` | `/admin/users`, `/admin/users/{id}` | ADMIN | 사용자 목록·등록·정보 수정 |
+| `GET` / `POST` / `PATCH` | `/admin/users`, `/admin/users/{id}` | ADMIN | 사용자 목록·등록(`@cnsu.ac.kr` 교내 도메인 검증)·정보 수정 |
 | `PATCH` | `/admin/users/{id}/status` | ADMIN | Req: `{ status: "ACTIVE" \| "INACTIVE" }` — 계정 활성/비활성 전환 |
 | `POST` | `/admin/users/{id}/unlock` | ADMIN | 5회 실패 잠금 해제 |
 | `POST` | `/admin/users/{id}/reset-password` | ADMIN | 1회용 임시 비밀번호 발급 (응답에 1회만 반환 + `mustChangePassword=true`) |
-| `GET` / `POST` / `PUT` / `DELETE` | `/admin/schedules`, `/admin/schedules/{id}` | ADMIN | 입시 일정 마스터 CRUD (연결된 자동 트리거가 있으면 삭제 차단) |
+| `GET` / `POST` / `PUT` / `DELETE` | `/admin/schedules`, `/admin/schedules/{id}` | ADMIN | 입시 일정 마스터 CRUD (과거 날짜 차단 · 연결된 자동 트리거가 있으면 삭제 차단) |
 | `GET` / `PUT` | `/admin/policy` | ADMIN | `costLimitUsd`, `monthlyBudgetUsd`, `aiWatermarkEnabled`, `enforceAiWatermark`, `aiWatermarkText` |
-| `GET` / `admin/audit-logs` | ADMIN | 감사 로그 조회 (`q`, `page`, `size`) |
+| `GET` | `/admin/audit-logs` | ADMIN | 감사 로그 조회 (`q`, `page`, `size`) |
 
 ---
 
@@ -230,6 +232,6 @@ dependencies {
 | **3단계 (배포 & 운영)** | `/publications` (즉시/예약) + `/triggers` 스케줄러 + `/admin/*` + 감사 로그 | 홈페이지 URL 발행, 예산 경고, 계정 잠금 해제 등 전 기능 완성 |
 
 > **프론트엔드 실서버 연동 방법 (하드코딩 0건 전환)**  
-> 프론트엔드 저장소의 [`src/lib/api/`](../src/lib/api/) 모듈(`client.ts`, `types.ts`, `auth.ts`, `requests.ts`, `publications.ts`, `admin.ts`)에 위 모든 엔드포인트 호출 코드가 이미 구현되어 있습니다.  
+> 프론트엔드 저장소의 [`src/lib/api/`](https://github.com/tjgksmf1012/admission-shorts-studio/tree/main/src/lib/api) 모듈(`client.ts`, `types.ts`, `auth.ts`, `requests.ts`, `publications.ts`, `admin.ts`)에 위 모든 엔드포인트 호출 코드가 이미 구현되어 있습니다.  
 > - 기본값(`NEXT_PUBLIC_USE_MOCK=true`): Vercel 미리보기·시연용 단독 모드  
 > - 실서버 연동(`NEXT_PUBLIC_USE_MOCK=false` + `NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api/v1` 또는 운영 API 주소): 하드코딩 더미 데이터 없이 100% 실제 Spring Boot API 요청/응답으로 즉시 작동합니다.

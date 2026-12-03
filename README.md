@@ -36,7 +36,17 @@
    curl http://localhost:8080/api/v1/health
    ```
 
-## 협업 참고 문서
+## 문서 목록
 
-- [07. Spring Boot 4.2.0 백엔드 연동 요청서 (API 명세 · Gemini Omni 1.2 Flash 구현 주의사항)](./docs/07_SpringBoot_백엔드_연동_요청서.md)
-- [09. PostgreSQL Flyway DDL 및 Java 21 DTO 가이드](./docs/09_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
+### 공식 프로젝트 산출물 (원본 6종 최신화 · 2026-12-03)
+- [3주 개발계획서 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_시스템_3주_개발계획서.docx) · [3주 개발계획서 (PDF)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템__3주_개발계획서.pdf)
+- [개발 일정표 WBS (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_개발%20일정표(WBS)_20251202.xlsx)
+- [화면설계서 상세문서 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_상세문서_20261202.docx)
+- [화면설계서 화면목록 · 항목정의 (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_화면목록_항목정의_20261202.xlsx)
+- [화면설계서 와이어프레임 (PPTX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_와이어프레임_20261202.pptx)
+
+### 개발 · 연동 기술 문서
+- [01. Spring Boot 4.2.0 백엔드 연동 요청서 (API 명세 · Gemini Omni 1.2 Flash 구현 주의사항)](./docs/01_SpringBoot_백엔드_연동_요청서.md)
+- [02. PostgreSQL Flyway DDL 및 Java 21 DTO 가이드](./docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
+- [03. AI 영상생성 모델 비교 및 파이프라인 가이드](./docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
+- [PostgreSQL Flyway 초기 DDL (`V1__init.sql`, 17개 테이블)](./docs/sql/V1__init.sql) *(실행용 원본: [`src/main/resources/db/migration/V1__init.sql`](./src/main/resources/db/migration/V1__init.sql))*
