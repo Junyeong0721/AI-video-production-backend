@@ -1,0 +1,761 @@
+# PostgreSQL Flyway DDL(`V1__init.sql`) 및 Spring Boot 4.2 Java 21 DTO 가이드
+
+- **작성일**: 2026-12-03
+- **전달 대상**: 백엔드 개발 담당 (`https://github.com/Junyeong0721/AI-video-production-backend`, `kr.cnsu.shortsapi`)
+- **기준 버전**: Java 21 · Spring Boot 4.2.0 · PostgreSQL 16+ · Flyway · Jackson 3 / Spring WebMVC
+- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(그대로 복사해 `src/main/resources/db/migration/V1__init.sql`에 배치)*
+- **연계 문서**: [07. Spring Boot 4.2.0 백엔드 연동 요청서](./07_SpringBoot_백엔드_연동_요청서.md)
+
+> **프론트엔드 1:1 정합성 보장**: 아래 모든 `enum` 코드값과 Java `record` 필드명은 프론트엔드 [`src/types/domain.ts`](../src/types/domain.ts) 및 [`src/lib/api/types.ts`](../src/lib/api/types.ts)와 **단 한 글자도 틀리지 않게 대조 완료**되었습니다.
+
+---
+
+## 1. 팀 공용 PostgreSQL · Flyway · 파일 저장소 빠른 세팅
+
+### 1.1 팀원 3명이 같은 DB를 편하게 쓰는 방법 (권장)
+카톡 회의에서 논의된 **로컬 SQL 공유 vs 공용 DB 배포** 중, 초기 개발 속도와 충돌 방지를 위해 아래 구성을 추천합니다.
+1. **`Neon` (https://neon.tech) 또는 `Supabase` (https://supabase.com)** 무료 티어에 공용 PostgreSQL DB 1개 생성
+2. 생성된 JDBC URL·계정을 팀 환경변수(`.env` / IntelliJ Run Configuration)로 공유 *(Git 커밋 금지)*
+3. 백엔드 레포에 이미 추가된 **`flyway-database-postgresql`** 이 앱 시작 시 `src/main/resources/db/migration/V1__init.sql`을 자동 실행하므로, 수동으로 `CREATE TABLE`을 복붙하지 않아도 **모든 팀원·배포 환경에 17개 테이블이 똑같이 생성**됩니다.
+
+### 1.2 영상·사진 파일 저장소 원칙 (DB 용량 보호)
+- 생성된 MP4 영상, 참조 사진, PDF 문서는 **PostgreSQL(`BYTEA`)에 직접 저장하지 않습니다.**
+- 파일 원본은 **Cloudflare R2(월 10GB·다운로드 트래픽 무료)** 또는 **Supabase Storage**(로컬 개발 시 `MinIO`)에 저장하고, DB 테이블(`request_assets`, `request_documents`, `job_cut_tasks`, `video_versions`)에는 **`storage_key`와 `url` 문자열만 저장**합니다.
+
+### 1.3 `application.yml` 권장 핵심 설정
+```yaml
+server:
+  port: 8080
+
+spring:
+  application:
+    name: shortsapi
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/shortsapi}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate # 스키마 변경은 Flyway(V1__init.sql 등)로만 관리
+    properties:
+      hibernate:
+        jdbc.time_zone: Asia/Seoul
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+  jackson:
+    time-zone: Asia/Seoul
+
+app:
+  cors:
+    allowed-origins:
+      - http://localhost:3000
+      - https://admission-shorts-studio.vercel.app
+  gemini:
+    api-key: ${GEMINI_API_KEY:}
+```
+
+---
+
+## 2. DB 테이블 요약 (`docs/sql/V1__init.sql` 총 17개 테이블)
+
+| # | 테이블명 | 역할 | 핵심 특징 |
+| :-: | :--- | :--- | :--- |
+| 1 | `users` | 교내 사용자 계정 | `failed_login_count`(5회 잠금), `must_change_password` |
+| 2 | `system_policies` | 전역 비용·AI 표기 정책 | `id = 1` 싱글톤 행, 기본값 자동 INSERT |
+| 3 | `admission_schedules` | 2027 입시 일정 마스터 | 4개 기본 일정 자동 INSERT |
+| 4 | `auto_triggers` | D-n 자동 생성 규칙 | `schedule_id` `ON DELETE RESTRICT` (연결 일정 삭제 차단) |
+| 5 | `content_requests` | 영상 제작 요청 본체 | `duration_sec`, `resolution`, `aspect_ratio`, `bgm_preset` 포함 |
+| 6 | `request_documents` | 첨부 참고 문서 | `facts_json(JSONB)` + 오브젝트 스토리지 `storage_key` |
+| 7 | `request_assets` | 첨부 캠퍼스 사진 (최대 6장) | `sort_order`, `role(I2V_REF\|ENDING_CARD)` |
+| 8 | `request_proposals` | AI 3안 시안 (A/B/C) | `(request_id, code)` 유니크 |
+| 9 | `proposal_scenes` | 5초 단위 컷 (3·4·6컷) | 한글 `narration_ko` + 영문 `visual_prompt_en` 분리 |
+| 10 | `pipeline_jobs` | 비동기 렌더링 잡 큐 | `SELECT ... FOR UPDATE SKIP LOCKED` 폴링 대상 |
+| 11 | `job_steps` | 5단계 파이프라인 상태 | `SCRIPT·TTS·CLIPS·SUBTITLE·COMPOSE` 진행/비용 |
+| 12 | `job_cut_tasks` | **Gemini Omni 5초 컷 추적** | **`interaction_id` 영속화 + 특정 컷 부분 재생성 재사용** |
+| 13 | `video_versions` | 버전별 최종 MP4·자막 | `cues_json(JSONB)`으로 v1↔v2 Diff 및 무료 자막 재합성 |
+| 14 | `reviews` | 검수 승인·반려·재생성 이력 | `decision`, `reason_code`, `comment` |
+| 15 | `publications` | 홈페이지 URL 발행·예약 배포 | `mode(IMMEDIATE\|SCHEDULED)`, `external_url` |
+| 16 | `notifications` | 포털 알림 | `target_user_id` 및 `audience_roles_json` 스코핑 |
+| 17 | `audit_logs` | 관리자 감사 로그 | 주요 보안·운영 이력 기록 |
+
+> **JPA Enum 매핑 팁**: `V1__init.sql`은 PostgreSQL 전용 `CREATE TYPE ... AS ENUM` 대신 `VARCHAR + CHECK`를 사용하므로, JPA 엔티티에서 `@Enumerated(EnumType.STRING)`만 붙이면 별도 커스텀 컨버터 없이 바로 동작합니다.
+
+---
+
+## 3. 추천 패키지 구조 (`kr.cnsu.shortsapi`)
+
+```text
+src/main/java/kr/cnsu/shortsapi/
+├── common/
+│   ├── enums/          # 공통 Enum (UserRole, RequestStatus, VideoResolution 등)
+│   └── dto/            # ErrorResponse, PageResponse 등 공통 응답
+├── auth/dto/           # S01 인증 DTO
+├── request/dto/        # S02 대시보드 · S03 제작 · S04 요청/자동규칙 · S05 진행 · S06 검수 DTO
+├── publication/dto/    # S07 배포 관리 DTO
+└── admin/dto/          # 알림 & S08 관리자 설정 DTO
+```
+
+---
+
+## 4. 공통 Enum 코드 (`common/enums`)
+
+> **중요 주의사항**: 프론트엔드 JSON에서는 `720p`, `16:9`, `clean_white`, `campus_bright`, `single`처럼 **소문자나 특수문자(`:`)가 포함된 코드값**을 사용합니다. 아래 `@JsonValue`와 `@JsonCreator`를 그대로 넣어야 Jackson 직렬화/역직렬화가 오류 없이 동작합니다.
+
+```java
+package kr.cnsu.shortsapi.common.enums;
+
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonValue;
+import java.util.Arrays;
+
+// 1) UPPER_SNAKE_CASE 그대로 JSON 송수신하는 Enum들
+public enum UserRole { REQUESTER, REVIEWER, ADMIN }
+public enum UserStatus { ACTIVE, INACTIVE, LOCKED }
+
+public enum RequestStatus {
+    DRAFT, PROPOSAL_READY, QUEUED, GENERATING,
+    REVIEW_PENDING, REJECTED, FAILED,
+    PUBLISH_PENDING, PUBLISH_SCHEDULED, PUBLISHED, CANCELED
+}
+
+public enum PipelineStep { SCRIPT, TTS, CLIPS, SUBTITLE, COMPOSE }
+public enum StepStatus { PENDING, RUNNING, DONE, FAILED }
+public enum ScriptMode { AI, MANUAL }
+public enum PhotoRole { I2V_REF, ENDING_CARD }
+public enum ProposalCode { A, B, C }
+public enum ReviewDecision { APPROVED, REJECTED, PARTIAL_REGEN }
+public enum RejectReasonCode { SCRIPT_ERROR, VOICE_UNNATURAL, SUBTITLE_SYNC, VIDEO_QUALITY, OTHER }
+public enum RegenTarget { SCRIPT, TTS, CLIPS, SUBTITLE }
+public enum PublicationChannel { HOMEPAGE, YOUTUBE, INSTAGRAM }
+public enum PublicationMode { IMMEDIATE, SCHEDULED }
+public enum PublicationStatus { SCHEDULED, PUBLISHED, FAILED, CANCELED }
+
+// 2) 소문자·기호 문자열로 JSON 송수신하는 Enum들 (@JsonValue / @JsonCreator 필수)
+public enum VideoResolution {
+    P720("720p"),
+    P1080("1080p");
+
+    private final String code;
+    VideoResolution(String code) { this.code = code; }
+
+    @JsonValue
+    public String getCode() { return code; }
+
+    @JsonCreator
+    public static VideoResolution from(String value) {
+        return Arrays.stream(values())
+                .filter(v -> v.code.equalsIgnoreCase(value))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unsupported resolution: " + value));
+    }
+}
+
+public enum AspectRatioCode {
+    LANDSCAPE_16_9("16:9"),
+    PORTRAIT_9_16("9:16");
+
+    private final String code;
+    AspectRatioCode(String code) { this.code = code; }
+
+    @JsonValue
+    public String getCode() { return code; }
+
+    @JsonCreator
+    public static AspectRatioCode from(String value) {
+        return Arrays.stream(values())
+                .filter(v -> v.code.equals(value))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unsupported aspectRatio: " + value));
+    }
+}
+
+public enum BgmPresetCode {
+    CAMPUS_BRIGHT("campus_bright"),
+    ACOUSTIC_CALM("acoustic_calm"),
+    TRENDY_BEAT("trendy_beat"),
+    NONE("none");
+
+    private final String code;
+    BgmPresetCode(String code) { this.code = code; }
+
+    @JsonValue
+    public String getCode() { return code; }
+
+    @JsonCreator
+    public static BgmPresetCode from(String value) {
+        return Arrays.stream(values())
+                .filter(v -> v.code.equalsIgnoreCase(value))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unsupported bgmPreset: " + value));
+    }
+}
+
+public enum SubtitleStyleCode {
+    CLEAN_WHITE("clean_white"),
+    HIGHLIGHT_YELLOW("highlight_yellow"),
+    NAVY_BAR("navy_bar");
+
+    private final String code;
+    SubtitleStyleCode(String code) { this.code = code; }
+
+    @JsonValue
+    public String getCode() { return code; }
+
+    @JsonCreator
+    public static SubtitleStyleCode from(String value) {
+        return Arrays.stream(values())
+                .filter(v -> v.code.equalsIgnoreCase(value))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unsupported subtitleStyle: " + value));
+    }
+}
+
+public enum ClarifyMode {
+    SINGLE("single"),
+    MULTI("multi");
+
+    private final String code;
+    ClarifyMode(String code) { this.code = code; }
+
+    @JsonValue
+    public String getCode() { return code; }
+
+    @JsonCreator
+    public static ClarifyMode from(String value) {
+        return Arrays.stream(values())
+                .filter(v -> v.code.equalsIgnoreCase(value))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unsupported clarifyMode: " + value));
+    }
+}
+```
+*(실제 Java 파일로 작성할 때는 public enum마다 별도 `.java` 파일로 분리하세요.)*
+
+---
+
+## 5. 도메인별 Java 21 `record` DTO 전체 명세
+
+### 5.1 공통 에러 응답 (`common/dto`)
+```java
+package kr.cnsu.shortsapi.common.dto;
+
+import java.util.Map;
+
+public record ErrorResponse(
+        String code,                     // 예: "BUDGET_EXCEEDED", "ACCOUNT_LOCKED", "VALIDATION_ERROR"
+        String message,                  // 사용자에게 토스트/배너로 바로 노출할 한글 메시지
+        Map<String, String> fieldErrors  // 선택: 필드별 검증 실패 사유
+) {
+    public static ErrorResponse of(String code, String message) {
+        return new ErrorResponse(code, message, null);
+    }
+}
+```
+
+### 5.2 인증 DTO (`auth/dto` — S01)
+```java
+package kr.cnsu.shortsapi.auth.dto;
+
+import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+import kr.cnsu.shortsapi.common.enums.UserRole;
+import kr.cnsu.shortsapi.common.enums.UserStatus;
+
+// POST /api/v1/auth/login
+public record LoginRequest(
+        @NotBlank @Email String email,
+        @NotBlank String password,
+        Boolean remember
+) {}
+
+// GET /api/v1/auth/me, User 목록·단건 공통 응답
+public record UserSummaryResponse(
+        Long id,
+        String name,
+        String dept,
+        String email,
+        UserRole role,
+        UserStatus status,
+        int failedLoginCount,
+        String lastLoginAt,          // "YYYY-MM-DD HH:mm" 또는 "-"
+        boolean mustChangePassword
+) {}
+
+// POST /api/v1/auth/login 응답 (HttpOnly 쿠키를 쓰면 accessToken은 null 가능)
+public record LoginResponse(
+        UserSummaryResponse user,
+        String accessToken
+) {}
+
+// POST /api/v1/auth/change-password
+public record ChangePasswordRequest(
+        @NotBlank String currentPassword,
+        @NotBlank @Size(min = 8, max = 100) String newPassword
+) {}
+
+// POST /api/v1/auth/password-reset-request
+public record PasswordResetRequest(
+        @NotBlank @Email String email
+) {}
+```
+
+### 5.3 대시보드 · 영상 제작 요청 · 3단계 스튜디오 DTO (`request/dto` — S02~S06)
+
+#### ① 하위 중첩 DTO (`ContentRequestResponse` 구성요소)
+```java
+package kr.cnsu.shortsapi.request.dto;
+
+import java.math.BigDecimal;
+import java.util.List;
+import kr.cnsu.shortsapi.common.enums.*;
+
+public record RequestDocumentDto(
+        String id,
+        String name,
+        String sizeLabel,
+        List<String> facts
+) {}
+
+public record RequestPhotoDto(
+        String id,
+        String name,
+        String color,
+        String imageUrl,
+        PhotoRole role
+) {}
+
+public record ProposalSceneDto(
+        int sceneNo,
+        Integer durationSec,      // 기본 5
+        String timeRangeLabel,    // 예: "00:00~00:05"
+        String label,
+        String bg,
+        String imageUrl,
+        String narrationKo,
+        String visualPromptEn,    // Gemini Omni 영문 프롬프트 ("no music, no text" 포함)
+        String photoId            // nullable
+) {}
+
+public record ProposalVariantDto(
+        String id,
+        ProposalCode code,        // A | B | C
+        String name,
+        String tone,
+        List<ProposalSceneDto> scenes
+) {}
+
+public record SubtitleCueDto(
+        int index,
+        int startSec,
+        int endSec,
+        String sceneLabel,
+        String text
+) {}
+
+public record VideoVersionDto(
+        int version,
+        String createdAt,
+        String videoUrl,          // nullable (Presigned URL 또는 CDN URL)
+        VideoResolution resolution,
+        List<SubtitleCueDto> cues,
+        String note
+) {}
+
+public record ReviewEntryDto(
+        String id,
+        int version,
+        String reviewerName,
+        ReviewDecision decision,
+        RejectReasonCode reasonCode,
+        String comment,
+        String createdAt
+) {}
+
+public record StepStateDto(
+        PipelineStep step,
+        StepStatus status,
+        int attempts,
+        BigDecimal costUsd,
+        Integer durationSec,
+        String log,
+        String previewText,
+        String audioPreviewUrl,
+        String error
+) {}
+```
+
+#### ② 요청 본체 · 대시보드 · 일괄삭제 · Presigned 업로드
+```java
+// GET /api/v1/requests, GET /api/v1/requests/{id}, POST/PUT 응답 본체
+public record ContentRequestResponse(
+        Long id,
+        String title,
+        String dept,
+        String requesterName,
+        Long requesterId,
+        String purpose,
+        int durationSec,                 // 15 | 20 | 30
+        VideoResolution resolution,      // "720p" | "1080p"
+        AspectRatioCode aspectRatio,     // "16:9" | "9:16"
+        BgmPresetCode bgmPreset,         // "campus_bright" | ...
+        ScriptMode scriptMode,
+        String scriptText,
+        String ttsVoice,
+        SubtitleStyleCode subtitleStyle,
+        boolean showAiWatermark,
+        String desiredPublishDate,       // "YYYY-MM-DD"
+        RequestStatus status,
+        int currentVersion,
+        BigDecimal totalCostUsd,
+        String thumbColor,
+        String thumbImageUrl,
+        String createdAt,                // "YYYY-MM-DD HH:mm"
+        String updatedAt,                // "YYYY-MM-DD HH:mm"
+        List<RequestDocumentDto> documents,
+        List<RequestPhotoDto> photos,
+        List<ProposalVariantDto> proposals,
+        String selectedProposalId,
+        List<StepStateDto> steps,
+        List<VideoVersionDto> versions,
+        List<ReviewEntryDto> reviews
+) {}
+
+// POST /api/v1/requests, PUT /api/v1/requests/{id}
+public record RequestUpsertRequest(
+        @NotBlank @Size(max = 160) String title,
+        @NotBlank @Size(max = 80) String dept,
+        String purpose,
+        @NotNull Integer durationSec,           // 15, 20, 30 검증
+        VideoResolution resolution,             // null이면 기본 720p
+        AspectRatioCode aspectRatio,            // null이면 기본 16:9
+        BgmPresetCode bgmPreset,                // null이면 기본 campus_bright
+        @NotNull ScriptMode scriptMode,
+        String scriptText,
+        @NotBlank String ttsVoice,
+        @NotNull SubtitleStyleCode subtitleStyle,
+        boolean showAiWatermark,
+        @NotBlank String desiredPublishDate,    // "YYYY-MM-DD"
+        List<RequestDocumentDto> documents,
+        List<RequestPhotoDto> photos,
+        List<ProposalVariantDto> proposals,
+        String selectedProposalId,
+        RequestStatus status                    // DRAFT | PROPOSAL_READY | GENERATING(서버에서 QUEUED 처리)
+) {}
+
+// GET /api/v1/dashboard/summary
+public record DashboardSummaryResponse(
+        long generating,
+        long reviewPending,
+        long publishPending,
+        long published,
+        long failed,
+        BigDecimal monthlySpentUsd,
+        BigDecimal monthlyBudgetUsd,
+        List<ContentRequestResponse> recentRequests
+) {}
+
+// DELETE /api/v1/requests/bulk
+public record BulkDeleteRequest(
+        @NotEmpty List<Long> ids
+) {}
+
+// POST /api/v1/uploads/presign
+public record PresignUploadRequest(
+        @NotBlank String fileName,
+        @NotBlank String contentType,
+        @Min(1) @Max(15 * 1024 * 1024) long sizeBytes
+) {}
+
+public record PresignUploadResponse(
+        String uploadUrl,
+        String publicUrl,
+        String fileKey,
+        Map<String, String> headers
+) {}
+```
+
+#### ③ AI 기획 질문 · 3안 시안 · 컷 편집 · 시안 확정 (S03 Step 2~3)
+```java
+// POST /api/v1/requests/{id}/clarify
+public record ClarifyRequest(
+        @NotBlank String title,
+        @NotBlank String dept,
+        String purpose,
+        @NotNull Integer durationSec,
+        List<String> documentIds
+) {}
+
+public record ClarifyQuestionDto(
+        String id,
+        String question,
+        ClarifyMode mode,        // "single" | "multi"
+        int maxSelect,
+        String hint,
+        List<String> chips
+) {}
+
+public record ClarifyResponse(
+        String extractedSummary,
+        List<String> extractedFacts,
+        List<ClarifyQuestionDto> questions
+) {}
+
+// POST /api/v1/requests/{id}/proposals
+public record GenerateProposalsRequest(
+        @NotBlank String title,
+        @NotBlank String dept,
+        String purpose,
+        @NotNull Integer durationSec,
+        VideoResolution resolution,
+        AspectRatioCode aspectRatio,
+        BgmPresetCode bgmPreset,
+        @NotNull ScriptMode scriptMode,
+        String scriptText,
+        List<String> selectedFacts,
+        Map<String, List<String>> clarifyAnswers
+) {}
+
+public record GenerateProposalsResponse(
+        RequestStatus status,                  // PROPOSAL_READY
+        List<ProposalVariantDto> proposals,    // 3안 × (durationSec / 5)컷
+        BigDecimal generationCostUsd
+) {}
+
+// PATCH /api/v1/requests/{id}/proposals/{proposalId}
+public record UpdateProposalSceneItem(
+        @Min(1) int sceneNo,
+        @NotBlank String narrationKo,
+        String visualPromptEn,
+        String photoId
+) {}
+
+public record UpdateProposalRequest(
+        @NotEmpty List<@Valid UpdateProposalSceneItem> scenes
+) {}
+
+// POST /api/v1/requests/{id}/proposals/{proposalId}/select
+public record SelectProposalRequest(
+        VideoResolution resolution,
+        AspectRatioCode aspectRatio,
+        BgmPresetCode bgmPreset
+) {}
+```
+
+#### ④ 진행 폴링 · 검수 · 5초 컷 부분 재생성 · 다운로드 (S05~S06)
+```java
+// GET /api/v1/requests/{id}/progress (5초 폴링)
+public record RequestProgressResponse(
+        Long id,
+        RequestStatus status,
+        BigDecimal totalCostUsd,
+        Integer currentVersion,
+        String updatedAt,
+        List<StepStateDto> steps
+) {}
+
+// PATCH /api/v1/requests/{id}/versions/{version}/subtitles
+public record UpdateSubtitlesRequest(
+        @NotEmpty List<@Valid SubtitleCueDto> cues
+) {}
+
+// POST /api/v1/requests/{id}/review
+public record SubmitReviewRequest(
+        @NotNull ReviewDecision decision,   // APPROVED | REJECTED
+        RejectReasonCode reasonCode,        // REJECTED 시 필수
+        String comment
+) {}
+
+// POST /api/v1/requests/{id}/regenerate (특정 5초 컷만 재생성 가능!)
+public record PartialRegenRequest(
+        @NotNull RegenTarget target,        // SCRIPT | TTS | CLIPS | SUBTITLE
+        List<Integer> sceneNos,             // 예: [4] → 4번 5초 컷만 Omni 단독 재생성
+        VideoResolution resolution,
+        String comment
+) {}
+
+// GET /api/v1/requests/{id}/versions/{version}/download
+public record DownloadUrlResponse(
+        String downloadUrl,
+        String filename
+) {}
+```
+
+#### ⑤ 자동 생성 규칙 (S04 Tab 2)
+```java
+// POST /api/v1/triggers, PUT /api/v1/triggers/{id}
+public record AutoTriggerRequest(
+        @NotBlank @Size(max = 120) String name,
+        @NotNull Long scheduleId,
+        @Min(0) @Max(90) int offsetDays,
+        @NotNull Integer durationSec,       // 15 | 20 | 30
+        @NotBlank String ttsVoice,
+        boolean active
+) {}
+
+public record AutoTriggerResponse(
+        Long id,
+        String name,
+        Long scheduleId,
+        int offsetDays,
+        int durationSec,
+        String ttsVoice,
+        boolean active,
+        String lastTriggeredAt
+) {}
+
+// PATCH /api/v1/triggers/{id}/toggle
+public record ToggleTriggerRequest(boolean active) {}
+```
+
+### 5.4 배포 관리 DTO (`publication/dto` — S07)
+```java
+package kr.cnsu.shortsapi.publication.dto;
+
+import jakarta.validation.constraints.NotNull;
+import kr.cnsu.shortsapi.common.enums.*;
+
+// POST /api/v1/publications
+public record CreatePublicationRequest(
+        @NotNull Long requestId,
+        @NotNull PublicationMode mode,      // IMMEDIATE | SCHEDULED
+        String scheduledAt                  // SCHEDULED 시 "YYYY-MM-DD HH:mm"
+) {}
+
+// GET /api/v1/publications, POST 응답
+public record PublicationResponse(
+        Long id,
+        Long requestId,
+        String requestTitle,
+        String dept,
+        PublicationChannel channel,         // HOMEPAGE
+        PublicationMode mode,
+        String scheduledAt,
+        String publishedAt,
+        PublicationStatus status,
+        String externalUrl
+) {}
+```
+
+### 5.5 알림 & 시스템 설정 DTO (`admin/dto` — S08)
+```java
+package kr.cnsu.shortsapi.admin.dto;
+
+import jakarta.validation.constraints.*;
+import java.math.BigDecimal;
+import java.util.List;
+import kr.cnsu.shortsapi.common.enums.*;
+
+// GET /api/v1/notifications
+public record NotificationResponse(
+        Long id,
+        String message,
+        String targetUrl,
+        String createdAt,
+        boolean read,                       // 주의: DB 컬럼은 is_read, JSON 키는 반드시 "read"
+        List<UserRole> audienceRoles,
+        Long targetUserId
+) {}
+
+// POST /api/v1/admin/users
+public record CreateUserRequest(
+        @NotBlank @Size(max = 60) String name,
+        @NotBlank @Size(max = 80) String dept,
+        @NotBlank @Email String email,
+        @NotNull UserRole role
+) {}
+
+// PATCH /api/v1/admin/users/{id}
+public record UpdateUserRequest(
+        @NotBlank @Size(max = 60) String name,
+        @NotBlank @Size(max = 80) String dept,
+        @NotNull UserRole role
+) {}
+
+// PATCH /api/v1/admin/users/{id}/status
+public record UpdateUserStatusRequest(
+        @NotNull UserStatus status          // ACTIVE | INACTIVE
+) {}
+
+// POST /api/v1/admin/users/{id}/reset-password
+public record TempPasswordResponse(
+        String tempPassword,
+        String name,
+        String email
+) {}
+
+// POST /api/v1/admin/schedules, PUT /api/v1/admin/schedules/{id}
+public record AdmissionScheduleRequest(
+        @NotBlank @Size(max = 120) String name,
+        @NotBlank String baseDate           // "YYYY-MM-DD"
+) {}
+
+public record AdmissionScheduleResponse(
+        Long id,
+        String name,
+        String baseDate
+) {}
+
+// GET / PUT /api/v1/admin/policy
+public record SystemPolicyDto(
+        @NotNull @DecimalMin("2.0") @DecimalMax("50.0") BigDecimal costLimitUsd,
+        @NotNull @DecimalMin("20.0") @DecimalMax("2000.0") BigDecimal monthlyBudgetUsd,
+        boolean aiWatermarkEnabled,
+        boolean enforceAiWatermark,
+        @NotBlank @Size(max = 120) String aiWatermarkText
+) {}
+
+// GET /api/v1/admin/audit-logs
+public record AuditLogResponse(
+        Long id,
+        String actor,
+        String action,
+        String target,
+        String createdAt
+) {}
+```
+
+---
+
+## 6. 초기 개발 계정 시더 (`CommandLineRunner` 예시)
+
+`V1__init.sql`에는 평문 비밀번호를 넣지 않고, 개발 프로필(`@Profile("local")` 등)에서 앱 기동 시 BCrypt로 기본 계정 3개를 자동 생성해 두면 프론트엔드 연동 테스트가 즉시 가능합니다.
+
+```java
+@Component
+@Profile({"local", "dev"})
+@RequiredArgsConstructor
+public class LocalUserSeeder implements CommandLineRunner {
+
+    private final UserRepository userRepository;
+    private final PasswordEncoder passwordEncoder;
+
+    @Override
+    public void run(String... args) {
+        seedIfAbsent("김진욱", "입학홍보처", "admin@cnsu.ac.kr", UserRole.ADMIN);
+        seedIfAbsent("박서윤", "입학홍보처", "requester@cnsu.ac.kr", UserRole.REQUESTER);
+        seedIfAbsent("이민호", "홍보전략팀", "reviewer@cnsu.ac.kr", UserRole.REVIEWER);
+    }
+
+    private void seedIfAbsent(String name, String dept, String email, UserRole role) {
+        if (userRepository.existsByEmail(email)) return;
+        userRepository.save(User.createActive(name, dept, email, passwordEncoder.encode("cnsu2027!"), role));
+    }
+}
+```
+
+---
+
+## 7. 프론트엔드 ↔ 백엔드 연동 전 최종 체크리스트
+
+1. **JSON 키 `read` 주의**: `NotificationResponse`의 `boolean read` 필드는 Java `record`를 쓰면 자동으로 JSON 키가 `"read"`로 직렬화됩니다(일반 class + `isRead()` getter를 쓸 경우 Jackson이 `"read"`로 뽑는지 꼭 확인).
+2. **목록 API 반환 타입 자유도**: `List<T>`를 그대로 반환해도 되고, Spring Data JPA `Page<T>`를 그대로 반환해도 프론트엔드 `unwrapListResponse`가 자동으로 파싱합니다.
+3. **CORS 설정**: `allowCredentials(true)` + 허용 Origin(`http://localhost:3000`, `https://admission-shorts-studio.vercel.app`) 필수.
+4. **프론트 실서버 전환 테스트 방법**: 프론트엔드 `.env.local`에 아래 두 줄만 넣고 `npm run dev` 실행 시 하드코딩 0건으로 백엔드에 즉시 붙습니다.
+   ```env
+   NEXT_PUBLIC_USE_MOCK=false
+   NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api/v1
+   ```

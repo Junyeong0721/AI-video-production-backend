@@ -1,0 +1,5 @@
+package kr.cnsu.shortsapi.common.enums;
+
+public enum RequestStatus {
+    DRAFT, PROPOSAL_READY, QUEUED, GENERATING, REVIEW_PENDING, REJECTED, FAILED, PUBLISH_PENDING, PUBLISH_SCHEDULED, PUBLISHED, CANCELED
+}
