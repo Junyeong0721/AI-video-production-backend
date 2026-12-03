@@ -167,8 +167,8 @@ dependencies {
 ### 3.8 시스템 설정 (S08)
 | Method | Endpoint | 권한 | 설명 |
 | --- | --- | --- | --- |
-| `GET` / `POST` / `PATCH` | `/admin/users`, `/admin/users/{id}` | ADMIN | 사용자 목록·등록(`@cnsu.ac.kr` 교내 도메인 검증)·정보 수정 |
-| `PATCH` | `/admin/users/{id}/status` | ADMIN | Req: `{ status: "ACTIVE" \| "INACTIVE" }` — 계정 활성/비활성 전환 |
+| `GET` / `POST` / `PATCH` | `/admin/users`, `/admin/users/{id}` | ADMIN | 사용자 목록·등록(`@cnsu.ac.kr` 교내 도메인 검증)·정보 수정 (**본인 역할 변경 및 마지막 활성 `ADMIN` 강등 400/409 차단 필수**) |
+| `PATCH` | `/admin/users/{id}/status` | ADMIN | Req: `{ status: "ACTIVE" \| "INACTIVE" }` — 계정 활성/비활성 전환 (**본인 및 마지막 활성 `ADMIN` 비활성화 차단 필수**) |
 | `POST` | `/admin/users/{id}/unlock` | ADMIN | 5회 실패 잠금 해제 |
 | `POST` | `/admin/users/{id}/reset-password` | ADMIN | 1회용 임시 비밀번호 발급 (응답에 1회만 반환 + `mustChangePassword=true`) |
 | `GET` / `POST` / `PUT` / `DELETE` | `/admin/schedules`, `/admin/schedules/{id}` | ADMIN | 입시 일정 마스터 CRUD (과거 날짜 차단 · 연결된 자동 트리거가 있으면 삭제 차단) |
