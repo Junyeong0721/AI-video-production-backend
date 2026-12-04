@@ -7,6 +7,7 @@ import kr.cnsu.shortsapi.auth.dto.ChangePasswordRequestDto;
 import kr.cnsu.shortsapi.auth.dto.LoginRequestDto;
 import kr.cnsu.shortsapi.auth.dto.LoginResponseDto;
 import kr.cnsu.shortsapi.auth.dto.UserSummaryResponseDto;
+import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.UserStatus;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.user.entity.User;
@@ -35,6 +36,7 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenService jwtTokenService;
     private final JdbcTemplate jdbcTemplate;
+    private final AuditLogService auditLogService;
     /** 없는 이메일로 로그인할 때도 비밀번호 비교 시간을 똑같이 쓰기 위한 더미 해시 */
     private final String dummyPasswordHash;
 
@@ -42,12 +44,14 @@ public class AuthService {
             UserRepository userRepository,
             PasswordEncoder passwordEncoder,
             JwtTokenService jwtTokenService,
-            JdbcTemplate jdbcTemplate
+            JdbcTemplate jdbcTemplate,
+            AuditLogService auditLogService
     ) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtTokenService = jwtTokenService;
         this.jdbcTemplate = jdbcTemplate;
+        this.auditLogService = auditLogService;
         this.dummyPasswordHash = passwordEncoder.encode("timing-equalizer-not-a-real-password");
     }
 
@@ -72,8 +76,8 @@ public class AuthService {
         if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
             boolean lockedNow = user.recordLoginFailure(MAX_FAILED_ATTEMPTS);
             if (lockedNow) {
-                writeAuditLog("계정 자동 잠금", user.getName() + " (" + user.getEmail() + ")",
-                        "로그인 " + MAX_FAILED_ATTEMPTS + "회 연속 실패");
+                auditLogService.recordSystem("계정 자동 잠금 (로그인 " + MAX_FAILED_ATTEMPTS + "회 실패)",
+                        user.getName() + " (" + user.getEmail() + ")");
                 throw new ApiException(HttpStatus.LOCKED, "ACCOUNT_LOCKED",
                         "로그인에 5회 연속 실패하여 계정이 잠겼습니다. 관리자에게 잠금 해제를 요청해 주세요.");
             }
@@ -135,16 +139,6 @@ public class AuthService {
                 .filter(User::isActive)
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
                         "로그인이 필요합니다."));
-    }
-
-    private void writeAuditLog(String action, String target, String detail) {
-        jdbcTemplate.update(
-                "INSERT INTO audit_logs (actor_id, actor, action, target, detail_json) VALUES (NULL, ?, ?, ?, ?::jsonb)",
-                "SYSTEM",
-                action,
-                target,
-                "{\"reason\":\"" + detail + "\"}"
-        );
     }
 
     private static ApiException invalidCredentials() {
