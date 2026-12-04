@@ -4,11 +4,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.math.BigDecimal;
 import java.util.List;
-import kr.cnsu.shortsapi.admin.dto.NotificationResponse;
+import kr.cnsu.shortsapi.admin.dto.NotificationResponseDto;
 import kr.cnsu.shortsapi.common.enums.*;
-import kr.cnsu.shortsapi.request.dto.PartialRegenRequest;
+import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
-import kr.cnsu.shortsapi.request.dto.RequestUpsertRequest;
+import kr.cnsu.shortsapi.request.dto.RequestUpsertRequestDto;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -38,7 +38,7 @@ class DtoSerializationTests {
 
     @Test
     void keyDtosMatchFrontendJsonFieldNames() {
-        NotificationResponse notif = new NotificationResponse(
+        NotificationResponseDto notif = new NotificationResponseDto(
                 1L, "검수 대기 1건", "/requests/124/review", "2026-12-03 10:00",
                 false, List.of(UserRole.REVIEWER, UserRole.ADMIN), null
         );
@@ -46,7 +46,7 @@ class DtoSerializationTests {
         assertThat(notifJson).contains("\"read\":false");
         assertThat(notifJson).contains("\"targetUrl\":\"/requests/124/review\"");
 
-        PartialRegenRequest regen = new PartialRegenRequest(
+        PartialRegenRequestDto regen = new PartialRegenRequestDto(
                 RegenTarget.CLIPS, List.of(2, 4), VideoResolution.P720, "4컷 화면 교체"
         );
         String regenJson = jsonMapper.writeValueAsString(regen);
@@ -62,7 +62,7 @@ class DtoSerializationTests {
         assertThat(sceneJson).contains("\"visualPromptEn\":\"Aerial drone shot, no music, no text.\"");
         assertThat(sceneJson).contains("\"narrationKo\":\"충남도립대학교 안내입니다.\"");
 
-        RequestUpsertRequest upsert = jsonMapper.readValue("""
+        RequestUpsertRequestDto upsert = jsonMapper.readValue("""
                 {
                   "title": "2027 수시 안내",
                   "dept": "입학홍보처",
@@ -83,7 +83,7 @@ class DtoSerializationTests {
                   "selectedProposalId": null,
                   "status": "DRAFT"
                 }
-                """, RequestUpsertRequest.class);
+                """, RequestUpsertRequestDto.class);
         assertThat(upsert.aspectRatio()).isEqualTo(AspectRatioCode.PORTRAIT_9_16);
         assertThat(upsert.resolution()).isEqualTo(VideoResolution.P720);
         assertThat(upsert.bgmPreset()).isEqualTo(BgmPresetCode.CAMPUS_BRIGHT);

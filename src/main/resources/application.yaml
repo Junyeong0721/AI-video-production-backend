@@ -4,6 +4,10 @@ server:
 spring:
   application:
     name: shortsapi
+  # 프로젝트 폴더의 .env 파일(DB_PASSWORD=..., JWT_SECRET=...)을 읽습니다. 파일이 없으면 기본값 사용.
+  # .env는 .gitignore에 들어 있어 Git에 올라가지 않습니다. 형식은 .env.example 참고.
+  config:
+    import: optional:file:.env[.properties]
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/shortsapi}
     username: ${DB_USERNAME:postgres}
@@ -30,3 +34,13 @@ app:
       - https://admission-shorts-studio.vercel.app
   gemini:
     api-key: ${GEMINI_API_KEY:}
+  jwt:
+    # 비워두면 서버를 켤 때마다 임의 키가 생성되어 재시작 시 모든 로그인이 풀립니다.
+    secret: ${JWT_SECRET:}
+    issuer: shortsapi
+    session-ttl: 12h   # '로그인 유지' 해제 시
+    remember-ttl: 7d   # '로그인 유지' 선택 시
+  seed:
+    # 사용자 테이블이 비어 있을 때만 개발용 계정 4개를 만듭니다. 운영 서버에서는 false로 두세요.
+    enabled: ${APP_SEED_ENABLED:true}
+    password: ${APP_SEED_PASSWORD:cnsu2027!}

@@ -1,0 +1,158 @@
+package kr.cnsu.shortsapi.auth.service;
+
+import java.time.Instant;
+import java.util.Locale;
+import java.util.regex.Pattern;
+import kr.cnsu.shortsapi.auth.dto.ChangePasswordRequestDto;
+import kr.cnsu.shortsapi.auth.dto.LoginRequestDto;
+import kr.cnsu.shortsapi.auth.dto.LoginResponseDto;
+import kr.cnsu.shortsapi.auth.dto.UserSummaryResponseDto;
+import kr.cnsu.shortsapi.common.enums.UserStatus;
+import kr.cnsu.shortsapi.common.exception.ApiException;
+import kr.cnsu.shortsapi.user.entity.User;
+import kr.cnsu.shortsapi.user.repository.UserRepository;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * S01 로그인 화면 업무 규칙.
+ * - 5회 연속 실패 시 계정 잠금 (423 ACCOUNT_LOCKED)
+ * - 없는 계정과 틀린 비밀번호는 같은 문구로 응답 (계정 존재 여부 노출 방지)
+ * - 비밀번호 변경 규칙은 프론트 검사와 같음 (8자 이상, 영문 + 숫자/특수문자, 기존과 다름)
+ */
+@Service
+public class AuthService {
+
+    public static final int MAX_FAILED_ATTEMPTS = 5;
+
+    private static final Pattern HAS_LETTER = Pattern.compile("[A-Za-z]");
+    private static final Pattern HAS_DIGIT_OR_SPECIAL = Pattern.compile("[0-9!@#$%^&*]");
+
+    private final UserRepository userRepository;
+    private final PasswordEncoder passwordEncoder;
+    private final JwtTokenService jwtTokenService;
+    private final JdbcTemplate jdbcTemplate;
+    /** 없는 이메일로 로그인할 때도 비밀번호 비교 시간을 똑같이 쓰기 위한 더미 해시 */
+    private final String dummyPasswordHash;
+
+    public AuthService(
+            UserRepository userRepository,
+            PasswordEncoder passwordEncoder,
+            JwtTokenService jwtTokenService,
+            JdbcTemplate jdbcTemplate
+    ) {
+        this.userRepository = userRepository;
+        this.passwordEncoder = passwordEncoder;
+        this.jwtTokenService = jwtTokenService;
+        this.jdbcTemplate = jdbcTemplate;
+        this.dummyPasswordHash = passwordEncoder.encode("timing-equalizer-not-a-real-password");
+    }
+
+    /** 실패 횟수·잠금 상태는 예외를 던져도 저장되어야 하므로 ApiException에서 롤백하지 않습니다. */
+    @Transactional(noRollbackFor = ApiException.class)
+    public LoginResponseDto login(LoginRequestDto request) {
+        String email = normalizeEmail(request.email());
+        User user = userRepository.findByEmailIgnoreCase(email).orElse(null);
+
+        if (user == null) {
+            passwordEncoder.matches(request.password(), dummyPasswordHash);
+            throw invalidCredentials();
+        }
+        if (user.getStatus() == UserStatus.LOCKED) {
+            throw new ApiException(HttpStatus.LOCKED, "ACCOUNT_LOCKED",
+                    "5회 실패로 잠긴 계정입니다. 입학홍보처 관리자에게 잠금 해제를 요청해 주세요.");
+        }
+        if (user.getStatus() == UserStatus.INACTIVE) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "ACCOUNT_INACTIVE",
+                    "사용이 중지된 계정입니다. 입학홍보처 관리자에게 문의해 주세요.");
+        }
+        if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+            boolean lockedNow = user.recordLoginFailure(MAX_FAILED_ATTEMPTS);
+            if (lockedNow) {
+                writeAuditLog("계정 자동 잠금", user.getName() + " (" + user.getEmail() + ")",
+                        "로그인 " + MAX_FAILED_ATTEMPTS + "회 연속 실패");
+                throw new ApiException(HttpStatus.LOCKED, "ACCOUNT_LOCKED",
+                        "로그인에 5회 연속 실패하여 계정이 잠겼습니다. 관리자에게 잠금 해제를 요청해 주세요.");
+            }
+            throw invalidCredentials();
+        }
+
+        user.recordLoginSuccess(Instant.now());
+        boolean remember = request.remember() == null || request.remember();
+        String accessToken = jwtTokenService.issue(user, remember);
+        return new LoginResponseDto(UserSummaryResponseDto.from(user), accessToken);
+    }
+
+    @Transactional(readOnly = true)
+    public UserSummaryResponseDto me(Long userId) {
+        return UserSummaryResponseDto.from(loadActiveUser(userId));
+    }
+
+    @Transactional
+    public void changePassword(Long userId, ChangePasswordRequestDto request) {
+        User user = loadActiveUser(userId);
+
+        if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CURRENT_PASSWORD",
+                    "현재 비밀번호가 올바르지 않습니다.");
+        }
+        String newPassword = request.newPassword();
+        if (newPassword.length() < 8) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "WEAK_PASSWORD",
+                    "새 비밀번호는 8자 이상으로 입력해 주세요.");
+        }
+        if (!HAS_LETTER.matcher(newPassword).find() || !HAS_DIGIT_OR_SPECIAL.matcher(newPassword).find()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "WEAK_PASSWORD",
+                    "영문과 숫자 또는 특수문자를 함께 포함해 주세요.");
+        }
+        if (newPassword.equals(request.currentPassword())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "SAME_AS_CURRENT_PASSWORD",
+                    "기존 비밀번호와 다른 새 비밀번호를 입력해 주세요.");
+        }
+
+        user.changePassword(passwordEncoder.encode(newPassword));
+    }
+
+    /**
+     * 비밀번호 초기화 요청: 관리자 알림만 남기고, 계정이 있든 없든 똑같이 성공 응답합니다.
+     */
+    @Transactional
+    public void requestPasswordReset(String rawEmail) {
+        String email = normalizeEmail(rawEmail);
+        userRepository.findByEmailIgnoreCase(email).ifPresent(user -> jdbcTemplate.update(
+                "INSERT INTO notifications (message, target_url, audience_roles_json) VALUES (?, ?, ?::jsonb)",
+                "[비밀번호 초기화 요청] " + user.getName() + " (" + user.getDept() + ", " + user.getEmail() + ")",
+                "/admin/settings",
+                "[\"ADMIN\"]"
+        ));
+    }
+
+    private User loadActiveUser(Long userId) {
+        return userRepository.findById(userId)
+                .filter(User::isActive)
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
+                        "로그인이 필요합니다."));
+    }
+
+    private void writeAuditLog(String action, String target, String detail) {
+        jdbcTemplate.update(
+                "INSERT INTO audit_logs (actor_id, actor, action, target, detail_json) VALUES (NULL, ?, ?, ?, ?::jsonb)",
+                "SYSTEM",
+                action,
+                target,
+                "{\"reason\":\"" + detail + "\"}"
+        );
+    }
+
+    private static ApiException invalidCredentials() {
+        return new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS",
+                "교내 이메일 또는 비밀번호가 올바르지 않습니다. (5회 연속 실패 시 보안상 자동 잠금됩니다)");
+    }
+
+    private static String normalizeEmail(String email) {
+        return email == null ? "" : email.trim().toLowerCase(Locale.ROOT);
+    }
+}

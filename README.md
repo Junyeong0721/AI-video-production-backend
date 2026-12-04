@@ -36,6 +36,22 @@
    curl http://localhost:8080/api/v1/health
    ```
 
+## 로그인 (S01) API
+
+| 메서드 | 주소 | 설명 |
+| --- | --- | --- |
+| `POST` | `/api/v1/auth/login` | `{ email, password, remember }` → `{ user, accessToken }` (JWT, 로그인 유지 7일 / 해제 12시간) |
+| `GET` | `/api/v1/auth/me` | `Authorization: Bearer <accessToken>` → 현재 사용자 |
+| `POST` | `/api/v1/auth/change-password` | `{ currentPassword, newPassword }` → `204`, `mustChangePassword=false` |
+| `POST` | `/api/v1/auth/password-reset-request` | `{ email }` → `204` (실제 계정일 때만 관리자 알림 생성) |
+| `POST` | `/api/v1/auth/logout` | `204` (토큰은 프론트가 삭제) |
+
+- 비밀번호 5회 연속 실패 시 계정 잠금 → `423 { code: "ACCOUNT_LOCKED" }`, 감사 로그 기록
+- 없는 계정·틀린 비밀번호는 같은 응답 `401 { code: "INVALID_CREDENTIALS" }`
+- **개발용 시드 계정**: users 테이블이 비어 있으면 `admin@cnsu.ac.kr`, `requester@cnsu.ac.kr`, `reviewer@cnsu.ac.kr`, `daeun@cnsu.ac.kr`(잠김)을 비밀번호 `APP_SEED_PASSWORD`(기본 `cnsu2027!`)로 만듭니다. **운영 서버는 `APP_SEED_ENABLED=false`**
+- `JWT_SECRET`을 비워두면 서버를 켤 때마다 임의 키가 생겨 재시작 시 로그인이 풀립니다. 팀 공용 서버는 같은 값을 넣으세요.
+- 프론트엔드에서 실제 백엔드로 붙이려면 `NEXT_PUBLIC_USE_MOCK=false`, `NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api/v1`
+
 ## 문서 목록
 
 ### 공식 프로젝트 산출물 (원본 6종 최신화 · 2026-12-03)

@@ -1,34 +1,58 @@
 package kr.cnsu.shortsapi.common.config;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import kr.cnsu.shortsapi.common.dto.ErrorResponse;
+import java.util.Set;
+import kr.cnsu.shortsapi.auth.service.JwtTokenService;
+import kr.cnsu.shortsapi.common.dto.ErrorResponseDto;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
 import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
+import org.springframework.security.oauth2.server.resource.web.BearerTokenResolver;
+import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
+import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 기본 보안 및 CORS 설정 (프론트엔드 Next.js ↔ Spring Boot 연동 기반)
- * - 향후 JWT 인증 필터 추가 시 addFilterBefore(...) 위치에 연결하시면 됩니다.
+ * 보안 및 CORS 설정 (프론트엔드 Next.js ↔ Spring Boot 연동)
+ * - 인증: Authorization: Bearer &lt;JWT&gt; (로그인 응답의 accessToken)
+ * - 권한: JWT role 클레임 → ROLE_REQUESTER / ROLE_REVIEWER / ROLE_ADMIN
+ * - 미인증·토큰 만료: 401 { code: "UNAUTHORIZED" }, 권한 없음: 403 { code: "FORBIDDEN" }
  */
 @Configuration
 @EnableWebSecurity
+@EnableMethodSecurity
 @EnableConfigurationProperties(CorsProperties.class)
 public class SecurityConfig {
+
+    /** 로그인 없이 부르는 주소. 만료된 토큰이 붙어 와도 무시합니다. */
+    private static final Set<String> PUBLIC_PATHS = Set.of(
+            "/api/v1/health",
+            "/api/v1/auth/login",
+            "/api/v1/auth/logout",
+            "/api/v1/auth/password-reset-request",
+            "/error"
+    );
 
     @Bean
     public PasswordEncoder passwordEncoder() {
@@ -50,7 +74,18 @@ public class SecurityConfig {
     }
 
     @Bean
-    public SecurityFilterChain securityFilterChain(HttpSecurity http, ObjectMapper objectMapper) throws Exception {
+    public SecurityFilterChain securityFilterChain(
+            HttpSecurity http,
+            ObjectMapper objectMapper,
+            JwtDecoder jwtDecoder
+    ) throws Exception {
+        AuthenticationEntryPoint unauthorized = (request, response, authException) ->
+                writeError(response, objectMapper, HttpServletResponse.SC_UNAUTHORIZED,
+                        "UNAUTHORIZED", "로그인이 필요합니다.");
+        AccessDeniedHandler forbidden = (request, response, accessDeniedException) ->
+                writeError(response, objectMapper, HttpServletResponse.SC_FORBIDDEN,
+                        "FORBIDDEN", "접근 권한이 없습니다.");
+
         return http
                 .csrf(AbstractHttpConfigurer::disable)
                 .cors(Customizer.withDefaults())
@@ -58,36 +93,57 @@ public class SecurityConfig {
                 .formLogin(AbstractHttpConfigurer::disable)
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(
-                                "/api/v1/health",
-                                "/api/v1/auth/login",
-                                "/api/v1/auth/password-reset-request",
-                                "/error"
-                        ).permitAll()
+                        .requestMatchers(PUBLIC_PATHS.toArray(String[]::new)).permitAll()
                         .anyRequest().authenticated()
                 )
+                .oauth2ResourceServer(oauth -> oauth
+                        .bearerTokenResolver(publicPathAwareTokenResolver())
+                        .jwt(jwt -> jwt
+                                .decoder(jwtDecoder)
+                                .jwtAuthenticationConverter(jwtAuthenticationConverter()))
+                        .authenticationEntryPoint(unauthorized)
+                        .accessDeniedHandler(forbidden)
+                )
                 .exceptionHandling(ex -> ex
-                        .authenticationEntryPoint((request, response, authException) -> {
-                            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-                            response.setCharacterEncoding(StandardCharsets.UTF_8.name());
-                            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-                            response.getWriter().write(
-                                    objectMapper.writeValueAsString(
-                                            ErrorResponse.of("UNAUTHORIZED", "로그인이 필요합니다.")
-                                    )
-                            );
-                        })
-                        .accessDeniedHandler((request, response, accessDeniedException) -> {
-                            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
-                            response.setCharacterEncoding(StandardCharsets.UTF_8.name());
-                            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-                            response.getWriter().write(
-                                    objectMapper.writeValueAsString(
-                                            ErrorResponse.of("FORBIDDEN", "접근 권한이 없습니다.")
-                                    )
-                            );
-                        })
+                        .authenticationEntryPoint(unauthorized)
+                        .accessDeniedHandler(forbidden)
                 )
                 .build();
+    }
+
+    /** JWT의 role 클레임(ADMIN 등)을 ROLE_ADMIN 권한으로 바꿉니다. */
+    private static JwtAuthenticationConverter jwtAuthenticationConverter() {
+        JwtGrantedAuthoritiesConverter authorities = new JwtGrantedAuthoritiesConverter();
+        authorities.setAuthoritiesClaimName(JwtTokenService.ROLE_CLAIM);
+        authorities.setAuthorityPrefix("ROLE_");
+
+        JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
+        converter.setJwtGrantedAuthoritiesConverter(authorities);
+        return converter;
+    }
+
+    /**
+     * 프론트 apiFetch는 저장된 토큰을 모든 요청에 붙입니다.
+     * 만료된 토큰이 남아 있어도 로그인·로그아웃·초기화 요청은 막히지 않도록 공개 주소에서는 토큰을 읽지 않습니다.
+     */
+    private static BearerTokenResolver publicPathAwareTokenResolver() {
+        DefaultBearerTokenResolver delegate = new DefaultBearerTokenResolver();
+        return (HttpServletRequest request) -> {
+            String path = request.getRequestURI().substring(request.getContextPath().length());
+            return PUBLIC_PATHS.contains(path) ? null : delegate.resolve(request);
+        };
+    }
+
+    private static void writeError(
+            HttpServletResponse response,
+            ObjectMapper objectMapper,
+            int status,
+            String code,
+            String message
+    ) throws IOException {
+        response.setStatus(status);
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        response.getWriter().write(objectMapper.writeValueAsString(ErrorResponseDto.of(code, message)));
     }
 }
