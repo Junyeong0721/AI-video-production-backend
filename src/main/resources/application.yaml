@@ -40,6 +40,9 @@ app:
     issuer: shortsapi
     session-ttl: 12h   # '로그인 유지' 해제 시
     remember-ttl: 7d   # '로그인 유지' 선택 시
+  user:
+    # 관리자가 S08에서 새 사용자를 등록할 때의 초기 비밀번호 (첫 로그인 시 변경 강제)
+    initial-password: ${APP_INITIAL_PASSWORD:cnsu2027!}
   seed:
     # 사용자 테이블이 비어 있을 때만 개발용 계정 4개를 만듭니다. 운영 서버에서는 false로 두세요.
     enabled: ${APP_SEED_ENABLED:true}

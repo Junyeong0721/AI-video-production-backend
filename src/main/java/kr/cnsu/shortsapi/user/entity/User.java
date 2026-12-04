@@ -117,6 +117,36 @@ public class User {
         this.mustChangePassword = false;
     }
 
+    /** 관리자가 이름·소속·역할을 수정 */
+    public void updateProfile(String name, String dept, UserRole role) {
+        this.name = name;
+        this.dept = dept;
+        this.role = role;
+    }
+
+    /** 관리자가 활성/비활성 전환. 잠긴 계정을 활성화하면 실패 횟수도 초기화합니다. */
+    public void changeStatus(UserStatus newStatus) {
+        if (newStatus == UserStatus.ACTIVE) {
+            this.failedLoginCount = 0;
+        }
+        this.status = newStatus;
+    }
+
+    /** 관리자가 5회 실패 잠금을 해제 */
+    public void unlock() {
+        this.failedLoginCount = 0;
+        if (this.status == UserStatus.LOCKED) {
+            this.status = UserStatus.ACTIVE;
+        }
+    }
+
+    /** 관리자가 임시 비밀번호 발급: 다음 로그인 때 비밀번호 변경을 강제하고 잠금도 풉니다. */
+    public void resetPassword(String temporaryPasswordHash) {
+        this.passwordHash = temporaryPasswordHash;
+        this.mustChangePassword = true;
+        unlock();
+    }
+
     @PrePersist
     void onCreate() {
         Instant now = Instant.now();
