@@ -99,10 +99,9 @@ app:
 ```text
 src/main/java/kr/cnsu/shortsapi/
 ├── common/
-│   ├── config/         # SecurityConfig (JWT · CORS · AccountEnforcementFilter), CorsProperties
+│   ├── config/         # SecurityConfig (JWT · CORS), AccountEnforcementFilter, CorsProperties ✅
 │   ├── controller/     # HealthController (/api/v1/health)
 │   ├── enums/          # 공통 Enum 19종 + converter/ (JPA @Converter(autoApply=true) 5종) ✅
-│   ├── security/       # AccountEnforcementFilter (비활성·잠금·mustChangePassword 강제) ✅
 │   ├── dto/            # ErrorResponseDto
 │   └── exception/      # ApiException, GlobalExceptionHandler (400/404/405/409/413/500) ✅
 ├── auth/               # S01 인증 (AuthController, AuthService, JwtTokenService, JwtConfig, *Dto) ✅
