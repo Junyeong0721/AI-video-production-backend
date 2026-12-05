@@ -37,6 +37,7 @@ public class AdminUserService {
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final AuditLogService auditLogService;
+    private final AdminGuard adminGuard;
     private final String initialPassword;
     private final SecureRandom random = new SecureRandom();
 
@@ -44,17 +45,19 @@ public class AdminUserService {
             UserRepository userRepository,
             PasswordEncoder passwordEncoder,
             AuditLogService auditLogService,
+            AdminGuard adminGuard,
             @Value("${app.user.initial-password:cnsu2027!}") String initialPassword
     ) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.auditLogService = auditLogService;
+        this.adminGuard = adminGuard;
         this.initialPassword = initialPassword;
     }
 
     @Transactional(readOnly = true)
     public List<UserSummaryResponseDto> listUsers(Long actorId) {
-        loadActiveAdmin(actorId);
+        adminGuard.requireActiveAdmin(actorId);
         return userRepository.findAllByOrderByIdAsc().stream()
                 .map(UserSummaryResponseDto::from)
                 .toList();
@@ -63,7 +66,7 @@ public class AdminUserService {
     /** 새 사용자는 초기 비밀번호(app.user.initial-password)로 만들고, 첫 로그인 때 변경을 강제합니다. */
     @Transactional
     public UserSummaryResponseDto createUser(Long actorId, CreateUserRequestDto request) {
-        User actor = loadActiveAdmin(actorId);
+        User actor = adminGuard.requireActiveAdmin(actorId);
         String email = request.email().trim().toLowerCase(Locale.ROOT);
 
         if (!CNSU_EMAIL.matcher(email).matches()) {
@@ -90,7 +93,7 @@ public class AdminUserService {
 
     @Transactional
     public UserSummaryResponseDto updateUser(Long actorId, Long userId, UpdateUserRequestDto request) {
-        User actor = loadActiveAdmin(actorId);
+        User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUser(userId);
         boolean roleChanged = target.getRole() != request.role();
 
@@ -110,7 +113,7 @@ public class AdminUserService {
     /** 프론트 토글 버튼: ACTIVE ↔ INACTIVE. 잠금(LOCKED)은 잠금 해제 API로만 풉니다. */
     @Transactional
     public UserSummaryResponseDto changeStatus(Long actorId, Long userId, UserStatus newStatus) {
-        User actor = loadActiveAdmin(actorId);
+        User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUser(userId);
 
         if (newStatus == UserStatus.LOCKED) {
@@ -134,7 +137,7 @@ public class AdminUserService {
 
     @Transactional
     public UserSummaryResponseDto unlock(Long actorId, Long userId) {
-        User actor = loadActiveAdmin(actorId);
+        User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUser(userId);
 
         target.unlock();
@@ -145,22 +148,13 @@ public class AdminUserService {
     /** 임시 비밀번호는 응답으로 딱 한 번만 돌려주고, 서버에는 해시만 남깁니다. 감사 로그에도 남기지 않습니다. */
     @Transactional
     public TempPasswordResponseDto resetPassword(Long actorId, Long userId) {
-        User actor = loadActiveAdmin(actorId);
+        User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUser(userId);
 
         String tempPassword = generateTempPassword();
         target.resetPassword(passwordEncoder.encode(tempPassword));
         audit(actor, "임시 비밀번호 발급", target);
         return new TempPasswordResponseDto(tempPassword, target.getName(), target.getEmail());
-    }
-
-    /** 토큰이 아직 유효해도, 그새 비활성화·강등된 관리자는 막습니다. */
-    private User loadActiveAdmin(Long actorId) {
-        return userRepository.findById(actorId)
-                .filter(User::isActive)
-                .filter(user -> user.getRole() == UserRole.ADMIN)
-                .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
-                        "접근 권한이 없습니다."));
     }
 
     private User loadUser(Long userId) {
