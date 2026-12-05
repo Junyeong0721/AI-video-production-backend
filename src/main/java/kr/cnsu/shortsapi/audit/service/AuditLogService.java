@@ -1,18 +1,27 @@
 package kr.cnsu.shortsapi.audit.service;
 
+import java.sql.Timestamp;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import kr.cnsu.shortsapi.admin.dto.AuditLogResponseDto;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 /**
- * 감사 로그(audit_logs) 기록. S08 감사 로그 화면에 그대로 보입니다.
- * 호출한 쪽의 트랜잭션 안에서 함께 저장됩니다.
+ * 감사 로그(audit_logs) 기록·조회. S08 감사 로그 화면에 그대로 보입니다.
+ * 기록은 호출한 쪽의 트랜잭션 안에서 함께 저장됩니다.
  */
 @Service
 @RequiredArgsConstructor
 public class AuditLogService {
 
     public static final String SYSTEM_ACTOR = "시스템";
+    private static final int MAX_PAGE_SIZE = 500;
+    private static final DateTimeFormatter KST_MINUTE =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.of("Asia/Seoul"));
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -31,5 +40,37 @@ public class AuditLogService {
 
     public void recordSystem(String action, String target) {
         record(null, SYSTEM_ACTOR, action, target);
+    }
+
+    /**
+     * 최신순 조회. q가 있으면 작업자·작업·대상에서 찾습니다. page는 0부터 시작합니다.
+     */
+    public List<AuditLogResponseDto> search(String q, Integer page, Integer size) {
+        int pageSize = size == null || size < 1 ? 100 : Math.min(size, MAX_PAGE_SIZE);
+        int pageNo = page == null || page < 0 ? 0 : page;
+
+        StringBuilder sql = new StringBuilder("SELECT id, actor, action, target, created_at FROM audit_logs");
+        List<Object> args = new ArrayList<>();
+        if (q != null && !q.isBlank()) {
+            sql.append(" WHERE actor ILIKE ? OR action ILIKE ? OR target ILIKE ?");
+            String like = "%" + q.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
+            args.add(like);
+            args.add(like);
+            args.add(like);
+        }
+        sql.append(" ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
+        args.add(pageSize);
+        args.add((long) pageNo * pageSize);
+
+        return jdbcTemplate.query(sql.toString(), (rs, rowNum) -> {
+            Timestamp createdAt = rs.getTimestamp("created_at");
+            return new AuditLogResponseDto(
+                    rs.getLong("id"),
+                    rs.getString("actor"),
+                    rs.getString("action"),
+                    rs.getString("target"),
+                    createdAt == null ? "-" : KST_MINUTE.format(createdAt.toInstant())
+            );
+        }, args.toArray());
     }
 }

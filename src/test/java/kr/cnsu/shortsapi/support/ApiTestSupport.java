@@ -1,0 +1,61 @@
+package kr.cnsu.shortsapi.support;
+
+import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
+
+import java.util.UUID;
+import kr.cnsu.shortsapi.auth.service.JwtTokenService;
+import kr.cnsu.shortsapi.common.enums.UserRole;
+import kr.cnsu.shortsapi.common.enums.UserStatus;
+import kr.cnsu.shortsapi.user.entity.User;
+import kr.cnsu.shortsapi.user.repository.UserRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.context.WebApplicationContext;
+
+/**
+ * API 통합 테스트 공통 준비: 실제 PostgreSQL + MockMvc, 테스트마다 롤백.
+ */
+@SpringBootTest
+@Transactional
+public abstract class ApiTestSupport {
+
+    @Autowired
+    protected WebApplicationContext webApplicationContext;
+
+    @Autowired
+    protected UserRepository userRepository;
+
+    @Autowired
+    protected PasswordEncoder passwordEncoder;
+
+    @Autowired
+    protected JwtTokenService jwtTokenService;
+
+    @Autowired
+    protected JdbcTemplate jdbcTemplate;
+
+    protected MockMvc mockMvc;
+
+    @BeforeEach
+    void setUpMockMvc() {
+        this.mockMvc = MockMvcBuilders.webAppContextSetup(webApplicationContext)
+                .apply(springSecurity())
+                .build();
+    }
+
+    protected User createUser(UserRole role) {
+        return userRepository.saveAndFlush(User.create(
+                "테스트", "입학홍보처", "test-" + UUID.randomUUID() + "@cnsu.ac.kr",
+                passwordEncoder.encode("Passw0rd!"), role, UserStatus.ACTIVE, false));
+    }
+
+    protected String bearer(User user) {
+        return "Bearer " + jwtTokenService.issue(user, false);
+    }
+}
