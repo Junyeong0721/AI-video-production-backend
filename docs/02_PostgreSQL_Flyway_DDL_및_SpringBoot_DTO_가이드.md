@@ -1,37 +1,41 @@
 # PostgreSQL Flyway DDL(`V1__init.sql`) 및 Spring Boot 4.2 Java 21 DTO 가이드
 
-- **작성일**: 2026-12-03
+- **최종 개정일**: 2026-12-05 *(12/4 백엔드 PR #1 패키지·`*Dto` 명명 통일, PostgreSQL `16.16` 통일, 영상 AI `Kling(울트라+)` 확정 반영)*
 - **전달 대상**: 백엔드 개발 담당 (`https://github.com/Junyeong0721/AI-video-production-backend`, `kr.cnsu.shortsapi`)
-- **기준 버전**: Java 21 · Spring Boot 4.2.0 · PostgreSQL 16+ · Flyway · Jackson 3 / Spring WebMVC
-- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` 및 공통 Enum 19종 · Record DTO 46종 · PostgreSQL 16 Flyway CI 반영 완료)*
+- **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway · Jackson 3 / Spring WebMVC
+- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql`, 공통 Enum 19종, Record `*Dto` 37종, S01 인증/S08 사용자 관리 API, PostgreSQL 16 CI 테스트 26개 반영 완료)*
 - **연계 문서**:
+  - [00. 문서 변경 이력 (패치노트)](./00_문서_변경이력_패치노트.md)
   - [01. Spring Boot 4.2.0 백엔드 연동 요청서](./01_SpringBoot_백엔드_연동_요청서.md)
   - [03. AI 영상생성 모델 비교 및 파이프라인 가이드](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
 
-> **프론트엔드 1:1 정합성 보장**: 아래 모든 `enum` 코드값과 Java `record` 필드명은 프론트엔드 [`src/types/domain.ts`](https://github.com/tjgksmf1012/admission-shorts-studio/blob/main/src/types/domain.ts) 및 [`src/lib/api/types.ts`](https://github.com/tjgksmf1012/admission-shorts-studio/blob/main/src/lib/api/types.ts)와 **단 한 글자도 틀리지 않게 대조 완료**되었습니다.
+> **프론트엔드 1:1 정합성 보장**: 아래 모든 `enum` 코드값과 Java `record` 필드명은 프론트엔드 [`src/types/domain.ts`](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/types/domain.ts) 및 [`src/lib/api/types.ts`](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/lib/api/types.ts)와 **단 한 글자도 틀리지 않게 대조 완료**되었습니다.
 
 ---
 
 ## 1. 팀 공용 PostgreSQL · Flyway · 파일 저장소 빠른 세팅
 
-### 1.1 팀원 3명이 같은 DB를 편하게 쓰는 방법 (권장)
-카톡 회의에서 논의된 **로컬 SQL 공유 vs 공용 DB 배포** 중, 초기 개발 속도와 충돌 방지를 위해 아래 구성을 추천합니다.
-1. **`Neon` (https://neon.tech) 또는 `Supabase` (https://supabase.com)** 무료 티어에 공용 PostgreSQL DB 1개 생성
-2. 생성된 JDBC URL·계정을 팀 환경변수(`.env` / IntelliJ Run Configuration)로 공유 *(Git 커밋 금지)*
-3. 백엔드 레포에 이미 추가된 **`flyway-database-postgresql`** 이 앱 시작 시 `src/main/resources/db/migration/V1__init.sql`을 자동 실행하므로, 수동으로 `CREATE TABLE`을 복붙하지 않아도 **모든 팀원·배포 환경에 17개 테이블이 똑같이 생성**됩니다.
+### 1.1 팀원 3명이 같은 DB를 편하게 쓰는 방법 (PostgreSQL `16.16` 통일)
+로컬 환경은 **PostgreSQL `16.16`**으로 버전을 통일하며, 공용 개발 DB가 필요할 경우 아래 구성을 사용할 수 있습니다.
+1. 로컬 PostgreSQL `16.16`에서 `CREATE DATABASE shortsapi;` 생성 *(또는 `Neon` / `Supabase` 무료 PostgreSQL 인스턴스 공유)*
+2. 프로젝트 폴더에 `.env.example`을 복사해 `.env` 파일 작성 (`DB_PASSWORD`, `JWT_SECRET` 등 — `spring.config.import`로 자동 로드, Git 커밋 금지)
+3. 백엔드 레포에 이미 추가된 **`flyway-database-postgresql`** 이 앱 시작 시 `src/main/resources/db/migration/V1__init.sql`을 자동 실행하므로 **모든 팀원·배포 환경에 17개 테이블이 똑같이 생성**됩니다.
 
-### 1.2 영상·사진 파일 저장소 원칙 (DB 용량 보호)
-- 생성된 MP4 영상, 참조 사진, PDF 문서는 **PostgreSQL(`BYTEA`)에 직접 저장하지 않습니다.**
-- 파일 원본은 **Cloudflare R2(월 10GB·다운로드 트래픽 무료)** 또는 **Supabase Storage**(로컬 개발 시 `MinIO`)에 저장하고, DB 테이블(`request_assets`, `request_documents`, `job_cut_tasks`, `video_versions`)에는 **`storage_key`와 `url` 문자열만 저장**합니다.
+### 1.2 영상·사진 파일 저장소 원칙 (DB 용량 보호 · 12/9 회의 규칙 확정)
+- 생성된 MP4 영상, 썸네일, 참조 사진, PDF 문서는 **PostgreSQL(`BYTEA`)에 직접 저장하지 않습니다.**
+- 파일 원본은 **지정 파일 저장소(초기 백엔드 로컬 파일시스템 또는 Cloudflare R2 / Supabase Storage / MinIO 등 S3 호환 스토리지)**에 저장하고, DB 테이블(`request_assets`, `request_documents`, `job_cut_tasks`, `video_versions`)에는 **`storage_key`와 `url` 문자열만 저장**합니다.
+- 자막은 기본으로 `video_versions.cues_json`에 보관하며, `.srt` 파일 병행 여부는 12/9 회의에서 최종 확정합니다.
 
-### 1.3 `application.yml` 권장 핵심 설정
+### 1.3 `application.yaml` 권장 핵심 설정
 ```yaml
 server:
-  port: 8080
+  port: ${PORT:8080}
 
 spring:
   application:
     name: shortsapi
+  config:
+    import: optional:file:.env[.properties]
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/shortsapi}
     username: ${DB_USERNAME:postgres}
@@ -55,8 +59,8 @@ app:
     allowed-origins:
       - http://localhost:3000
       - https://admission-shorts-studio.vercel.app
-  gemini:
-    api-key: ${GEMINI_API_KEY:}
+  ai:
+    kling-api-key: ${KLING_API_KEY:}
 ```
 
 ---
@@ -76,29 +80,36 @@ app:
 | 9 | `proposal_scenes` | 5초 단위 컷 (3·4·6컷) | 한글 `narration_ko` + 영문 `visual_prompt_en` 분리 |
 | 10 | `pipeline_jobs` | 비동기 렌더링 잡 큐 | `SELECT ... FOR UPDATE SKIP LOCKED` 폴링 대상 |
 | 11 | `job_steps` | 5단계 파이프라인 상태 | `SCRIPT·TTS·CLIPS·SUBTITLE·COMPOSE` 진행/비용 |
-| 12 | `job_cut_tasks` | **Gemini Omni 5초 컷 추적** | **`interaction_id` 영속화 + 특정 컷 부분 재생성 재사용** |
+| 12 | `job_cut_tasks` | **AI 영상 컷·작업 추적** | **외부 작업 ID(`interaction_id` / `task_id`) 영속화 + 특정 컷 부분 재생성 재사용** |
 | 13 | `video_versions` | 버전별 최종 MP4·자막 | `cues_json(JSONB)`으로 v1↔v2 Diff 및 무료 자막 재합성 |
 | 14 | `reviews` | 검수 승인·반려·재생성 이력 | `decision`, `reason_code`, `comment` |
 | 15 | `publications` | 홈페이지 URL 발행·예약 배포 | `mode(IMMEDIATE\|SCHEDULED)`, `external_url` |
 | 16 | `notifications` | 포털 알림 | `target_user_id` 및 `audience_roles_json` 스코핑 |
-| 17 | `audit_logs` | 관리자 감사 로그 | 주요 보안·운영 이력 기록 |
+| 17 | `audit_logs` | 관리자 감사 로그 | 주요 보안·운영 이력 기록 (`AuditLogService` 구현 완료) |
 
 > **JPA Enum 매핑 팁**: `V1__init.sql`은 PostgreSQL 전용 `CREATE TYPE ... AS ENUM` 대신 `VARCHAR + CHECK`를 사용하므로, JPA 엔티티에서 `@Enumerated(EnumType.STRING)`만 붙이면 별도 커스텀 컨버터 없이 바로 동작합니다.
 
 ---
 
-## 3. 추천 패키지 구조 (`kr.cnsu.shortsapi`)
+## 3. 실제 백엔드 패키지 구조 (`kr.cnsu.shortsapi` · 2026-12-04 기준)
 
 ```text
 src/main/java/kr/cnsu/shortsapi/
 ├── common/
-│   ├── enums/          # 공통 Enum (UserRole, RequestStatus, VideoResolution 등)
-│   └── dto/            # ErrorResponse, PageResponse 등 공통 응답
-├── auth/dto/           # S01 인증 DTO
-├── request/dto/        # S02 대시보드 · S03 제작 · S04 요청/자동규칙 · S05 진행 · S06 검수 DTO
-├── publication/dto/    # S07 배포 관리 DTO
-└── admin/dto/          # 알림 & S08 관리자 설정 DTO
+│   ├── config/         # SecurityConfig (JWT · CORS), CorsProperties
+│   ├── controller/     # HealthController (/api/v1/health)
+│   ├── enums/          # 공통 Enum 19종
+│   ├── dto/            # ErrorResponseDto
+│   └── exception/      # ApiException, GlobalExceptionHandler
+├── auth/               # S01 인증 (AuthController, AuthService, JwtTokenService, JwtConfig, *Dto) ✅
+├── admin/              # S08 관리자 (AdminUserController, AdminUserService, *Dto) ✅
+├── user/               # User 엔티티, UserRepository, DevSeedUsersInitializer ✅
+├── audit/              # AuditLogService (감사 로그 기록) ✅
+├── request/dto/        # S02~S06 대시보드 · 요청 · 기획 · 진행 · 검수 · 자동규칙 *Dto
+└── publication/dto/    # S07 배포 관리 *Dto
 ```
+
+> **DTO 클래스 명명 규칙 (12/4 반영 완료)**: 백엔드 저장소의 모든 DTO 클래스는 끝에 `Dto`를 붙이는 규칙(`LoginRequestDto`, `UserSummaryResponseDto`, `ErrorResponseDto` 등 37종)으로 통일되었습니다. 아래 명세의 JSON 필드명·타입은 백엔드 `*Dto` 클래스와 100% 동일합니다.
 
 ---
 
@@ -338,7 +349,7 @@ public record ProposalSceneDto(
         String bg,
         String imageUrl,
         String narrationKo,
-        String visualPromptEn,    // Gemini Omni 영문 프롬프트 ("no music, no text" 포함)
+        String visualPromptEn,    // Kling 등 영상 AI 영문 프롬프트 ("no school uniforms, no text" 포함)
         String photoId            // nullable
 ) {}
 
@@ -574,7 +585,7 @@ public record SubmitReviewRequest(
 // POST /api/v1/requests/{id}/regenerate (특정 5초 컷만 재생성 가능!)
 public record PartialRegenRequest(
         @NotNull RegenTarget target,        // SCRIPT | TTS | CLIPS | SUBTITLE
-        List<Integer> sceneNos,             // 예: [4] → 4번 5초 컷만 Omni 단독 재생성
+        List<Integer> sceneNos,             // 예: [4] → 4번 컷만 Kling으로 단독 재생성
         VideoResolution resolution,
         String comment
 ) {}
