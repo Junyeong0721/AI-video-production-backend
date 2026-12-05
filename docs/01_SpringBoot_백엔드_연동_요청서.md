@@ -1,9 +1,10 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
 - **최종 개정일**: 2026-12-05 *(12/4 회의 확정: 영상 AI `Kling(울트라+)` 영상·립싱크 단일 통합, S01/S08 백엔드 구현 완료 및 1단계 핵심 E2E 집중 반영)*
-- **프론트엔드 저장소**: `https://github.com/tjgksmf1012/admission-shorts-studio` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
+- **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
+  - **문서 변경 이력 (패치노트)**: [`docs/00_문서_변경이력_패치노트.md`](./00_문서_변경이력_패치노트.md)
   - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) (`src/main/resources/db/migration/V1__init.sql` 반영 완료)
   - **Java 21 Enum · Record DTO 전체 명세**: [`docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md`](./02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
@@ -65,7 +66,7 @@ dependencies {
 
 ## 2. 반드시 일치해야 하는 공통 Enum 코드값
 
-프론트엔드 [`src/types/domain.ts`](https://github.com/tjgksmf1012/admission-shorts-studio/blob/main/src/types/domain.ts)와 문자열이 정확히 같아야 합니다.
+프론트엔드 [`src/types/domain.ts`](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/types/domain.ts)와 문자열이 정확히 같아야 합니다.
 
 - **`UserRole`**: `REQUESTER` (요청자) | `REVIEWER` (검수자) | `ADMIN` (관리자)
 - **`UserStatus`**: `ACTIVE` | `INACTIVE` | `LOCKED`
@@ -210,6 +211,6 @@ dependencies {
 | **3단계 (배포 · 운영 완성)** | `/dashboard/summary` + `/notifications` + `/publications` + `/triggers` + `/admin/schedules` · `/policy` · `/audit-logs` 조회 | 대시보드 통계, 홈페이지 배포, 예산 경고, 감사 로그 등 포털 전 기능 완성 |
 
 > **프론트엔드 실서버 연동 방법 (하드코딩 0건 전환)**  
-> 프론트엔드 저장소의 [`src/lib/api/`](https://github.com/tjgksmf1012/admission-shorts-studio/tree/main/src/lib/api) 모듈(`client.ts`, `types.ts`, `auth.ts`, `requests.ts`, `publications.ts`, `admin.ts`)에 위 모든 엔드포인트 호출 코드가 이미 구현되어 있습니다.  
+> 프론트엔드 저장소의 [`src/lib/api/`](https://github.com/tjgksmf1012/AI-video-production-frontend/tree/main/src/lib/api) 모듈(`client.ts`, `types.ts`, `auth.ts`, `requests.ts`, `publications.ts`, `admin.ts`)에 위 모든 엔드포인트 호출 코드가 이미 구현되어 있습니다.  
 > - 기본값(`NEXT_PUBLIC_USE_MOCK=true`): Vercel 미리보기·시연용 단독 모드  
 > - 실서버 연동(`NEXT_PUBLIC_USE_MOCK=false` + `NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api/v1`): 실제 Spring Boot API와 즉시 통신합니다.

@@ -5,10 +5,11 @@
 - **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway · Jackson 3 / Spring WebMVC
 - **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql`, 공통 Enum 19종, Record `*Dto` 37종, S01 인증/S08 사용자 관리 API, PostgreSQL 16 CI 테스트 26개 반영 완료)*
 - **연계 문서**:
+  - [00. 문서 변경 이력 (패치노트)](./00_문서_변경이력_패치노트.md)
   - [01. Spring Boot 4.2.0 백엔드 연동 요청서](./01_SpringBoot_백엔드_연동_요청서.md)
   - [03. AI 영상생성 모델 비교 및 파이프라인 가이드](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
 
-> **프론트엔드 1:1 정합성 보장**: 아래 모든 `enum` 코드값과 Java `record` 필드명은 프론트엔드 [`src/types/domain.ts`](https://github.com/tjgksmf1012/admission-shorts-studio/blob/main/src/types/domain.ts) 및 [`src/lib/api/types.ts`](https://github.com/tjgksmf1012/admission-shorts-studio/blob/main/src/lib/api/types.ts)와 **단 한 글자도 틀리지 않게 대조 완료**되었습니다.
+> **프론트엔드 1:1 정합성 보장**: 아래 모든 `enum` 코드값과 Java `record` 필드명은 프론트엔드 [`src/types/domain.ts`](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/types/domain.ts) 및 [`src/lib/api/types.ts`](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/lib/api/types.ts)와 **단 한 글자도 틀리지 않게 대조 완료**되었습니다.
 
 ---
 
