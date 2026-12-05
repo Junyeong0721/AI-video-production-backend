@@ -96,8 +96,8 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(PUBLIC_PATHS.toArray(String[]::new)).permitAll()
                         // 홈 화면이 모든 역할에게 보여주는 조회 API
-                        .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules").authenticated()
-                        .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
+                        .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules", "/api/v1/admin/policy").authenticated()
+                        .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**").hasRole("ADMIN")
                         .anyRequest().authenticated()
                 )
                 .oauth2ResourceServer(oauth -> oauth
