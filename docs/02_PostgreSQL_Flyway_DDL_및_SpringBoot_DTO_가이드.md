@@ -87,25 +87,31 @@ app:
 | 16 | `notifications` | 포털 알림 | `target_user_id` 및 `audience_roles_json` 스코핑 |
 | 17 | `audit_logs` | 관리자 감사 로그 | 주요 보안·운영 이력 기록 (`AuditLogService` 구현 완료) |
 
-> **JPA Enum 매핑 팁**: `V1__init.sql`은 PostgreSQL 전용 `CREATE TYPE ... AS ENUM` 대신 `VARCHAR + CHECK`를 사용하므로, JPA 엔티티에서 `@Enumerated(EnumType.STRING)`만 붙이면 별도 커스텀 컨버터 없이 바로 동작합니다.
+> **JPA Enum 매핑 주의사항 (필독 — `be79f9a` 반영 완료)**:  
+> - `V1__init.sql`은 `VARCHAR + CHECK`를 사용합니다.  
+> - **UPPER_SNAKE_CASE Enum 14종**(`UserRole`, `UserStatus`, `RequestStatus`, `PipelineStep`, `StepStatus`, `ScriptMode` 등)은 `@Enumerated(EnumType.STRING)`을 사용합니다.  
+> - **소문자·특수기호 코드 Enum 5종**(`VideoResolution("720p"|"1080p")`, `AspectRatioCode("16:9"|"9:16")`, `BgmPresetCode`, `SubtitleStyleCode`, `ClarifyMode`)은 **`@Enumerated(EnumType.STRING)`을 절대 사용하면 안 됩니다**(DB `CHECK` 제약이 `P720`·`LANDSCAPE_16_9`를 거부). 대신 백엔드 `common/enums/converter/`에 구현된 **`@Converter(autoApply = true)` JPA `AttributeConverter` 5종**이 `getCode()` ↔ Enum 변환을 자동 처리합니다.
 
 ---
 
-## 3. 실제 백엔드 패키지 구조 (`kr.cnsu.shortsapi` · 2026-12-04 기준)
+## 3. 실제 백엔드 패키지 구조 (`kr.cnsu.shortsapi` · 2026-12-05 기준)
 
 ```text
 src/main/java/kr/cnsu/shortsapi/
 ├── common/
-│   ├── config/         # SecurityConfig (JWT · CORS), CorsProperties
+│   ├── config/         # SecurityConfig (JWT · CORS · AccountEnforcementFilter), CorsProperties
 │   ├── controller/     # HealthController (/api/v1/health)
-│   ├── enums/          # 공통 Enum 19종
+│   ├── enums/          # 공통 Enum 19종 + converter/ (JPA @Converter(autoApply=true) 5종) ✅
+│   ├── security/       # AccountEnforcementFilter (비활성·잠금·mustChangePassword 강제) ✅
 │   ├── dto/            # ErrorResponseDto
-│   └── exception/      # ApiException, GlobalExceptionHandler
+│   └── exception/      # ApiException, GlobalExceptionHandler (400/404/405/409/413/500) ✅
 ├── auth/               # S01 인증 (AuthController, AuthService, JwtTokenService, JwtConfig, *Dto) ✅
-├── admin/              # S08 관리자 (AdminUserController, AdminUserService, *Dto) ✅
+├── admin/              # S08 관리자 (사용자 · 입시 일정 · 시스템 정책 · 감사 로그 API) ✅
+├── notification/       # S02 알림 API (DB 실시간 역할 기준 필터링) ✅
+├── trigger/            # S04 자동 생성 규칙 API ✅
 ├── user/               # User 엔티티, UserRepository, DevSeedUsersInitializer ✅
-├── audit/              # AuditLogService (감사 로그 기록) ✅
-├── request/dto/        # S02~S06 대시보드 · 요청 · 기획 · 진행 · 검수 · 자동규칙 *Dto
+├── audit/              # AuditLogService (감사 로그 기록/조회) ✅
+├── request/dto/        # S02~S06 대시보드 · 요청 · 기획 · 진행 · 검수 *Dto
 └── publication/dto/    # S07 배포 관리 *Dto
 ```
 
@@ -362,7 +368,7 @@ public record ProposalVariantDto(
 ) {}
 
 public record SubtitleCueDto(
-        int index,
+        @Min(1) int index,        // 1-based 순번 (1, 2, 3...)
         int startSec,
         int endSec,
         String sceneLabel,
