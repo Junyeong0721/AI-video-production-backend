@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Set;
 import kr.cnsu.shortsapi.auth.service.JwtTokenService;
 import kr.cnsu.shortsapi.common.dto.ErrorResponseDto;
+import kr.cnsu.shortsapi.user.repository.UserRepository;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -26,6 +27,7 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtAut
 import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
 import org.springframework.security.oauth2.server.resource.web.BearerTokenResolver;
 import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.AccessDeniedHandler;
@@ -65,7 +67,7 @@ public class SecurityConfig {
         CorsConfiguration config = new CorsConfiguration();
         config.setAllowedOriginPatterns(corsProperties.resolvedOriginPatterns());
         config.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
-        config.setAllowedHeaders(List.of("Authorization", "Content-Type", "X-Requested-With"));
+        config.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "X-Requested-With", "Idempotency-Key"));
         config.setAllowCredentials(true);
         config.setMaxAge(3600L);
 
@@ -78,7 +80,8 @@ public class SecurityConfig {
     public SecurityFilterChain securityFilterChain(
             HttpSecurity http,
             ObjectMapper objectMapper,
-            JwtDecoder jwtDecoder
+            JwtDecoder jwtDecoder,
+            UserRepository userRepository
     ) throws Exception {
         AuthenticationEntryPoint unauthorized = (request, response, authException) ->
                 writeError(response, objectMapper, HttpServletResponse.SC_UNAUTHORIZED,
@@ -112,6 +115,8 @@ public class SecurityConfig {
                         .authenticationEntryPoint(unauthorized)
                         .accessDeniedHandler(forbidden)
                 )
+                .addFilterAfter(new AccountEnforcementFilter(userRepository, objectMapper),
+                        BearerTokenAuthenticationFilter.class)
                 .build();
     }
 

@@ -12,6 +12,8 @@ import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.admin.dto.NotificationResponseDto;
 import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.common.exception.ApiException;
+import kr.cnsu.shortsapi.user.entity.User;
+import kr.cnsu.shortsapi.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -21,7 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 상단 알림함. 프론트 목업과 같은 범위 규칙으로 "내가 볼 수 있는 알림"만 돌려줍니다.
  * - target_user_id가 있으면 그 사용자에게만
- * - 없으면 audience_roles_json에 내 역할이 있을 때 (빈 배열이면 모두에게)
+ * - 없으면 audience_roles_json에 내 현재 DB 역할이 있을 때 (빈 배열이면 모두에게)
  *
  * 참고: 읽음 표시(is_read)는 알림 한 건에 하나라서, 역할 전체에게 보낸 알림은
  * 같은 역할의 누군가 읽으면 모두에게 읽음으로 보입니다. (V1 스키마 구조)
@@ -41,22 +43,25 @@ public class NotificationService {
                     + "(audience_roles_json = '[]'::jsonb OR audience_roles_json @> ?::jsonb)))";
 
     private final JdbcTemplate jdbcTemplate;
+    private final UserRepository userRepository;
 
     @Transactional(readOnly = true)
-    public List<NotificationResponseDto> listMine(Long userId, UserRole role) {
+    public List<NotificationResponseDto> listMine(Long userId) {
+        User user = loadActiveUser(userId);
         return jdbcTemplate.query(
                 "SELECT id, message, target_url, is_read, audience_roles_json::text AS roles, target_user_id, created_at "
                         + "FROM notifications WHERE " + VISIBLE_TO_ME
                         + " ORDER BY created_at DESC, id DESC LIMIT " + LIST_LIMIT,
                 (rs, rowNum) -> toDto(rs),
-                userId, roleJson(role));
+                user.getId(), roleJson(user.getRole()));
     }
 
     @Transactional
-    public void markRead(Long userId, UserRole role, Long notificationId) {
+    public void markRead(Long userId, Long notificationId) {
+        User user = loadActiveUser(userId);
         int updated = jdbcTemplate.update(
                 "UPDATE notifications SET is_read = TRUE WHERE id = ? AND " + VISIBLE_TO_ME,
-                notificationId, userId, roleJson(role));
+                notificationId, user.getId(), roleJson(user.getRole()));
         if (updated == 0) {
             throw new ApiException(HttpStatus.NOT_FOUND, "NOTIFICATION_NOT_FOUND",
                     "알림을 찾을 수 없습니다.");
@@ -64,10 +69,18 @@ public class NotificationService {
     }
 
     @Transactional
-    public void markAllRead(Long userId, UserRole role) {
+    public void markAllRead(Long userId) {
+        User user = loadActiveUser(userId);
         jdbcTemplate.update(
                 "UPDATE notifications SET is_read = TRUE WHERE is_read = FALSE AND " + VISIBLE_TO_ME,
-                userId, roleJson(role));
+                user.getId(), roleJson(user.getRole()));
+    }
+
+    private User loadActiveUser(Long userId) {
+        return userRepository.findById(userId)
+                .filter(User::isActive)
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
+                        "로그인이 필요합니다."));
     }
 
     private static String roleJson(UserRole role) {

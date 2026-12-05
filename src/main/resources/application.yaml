@@ -26,12 +26,18 @@ spring:
     baseline-on-migrate: true
   jackson:
     time-zone: Asia/Seoul
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 25MB
 
 app:
   cors:
     allowed-origins:
       - http://localhost:3000
+      - http://127.0.0.1:3000
       - https://admission-shorts-studio.vercel.app
+      - https://*.vercel.app
   gemini:
     api-key: ${GEMINI_API_KEY:}
   jwt:

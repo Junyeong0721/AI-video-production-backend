@@ -6,6 +6,7 @@ import java.math.BigDecimal;
 import java.util.List;
 import kr.cnsu.shortsapi.admin.dto.NotificationResponseDto;
 import kr.cnsu.shortsapi.common.enums.*;
+import kr.cnsu.shortsapi.common.enums.converter.*;
 import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.RequestUpsertRequestDto;
@@ -88,5 +89,30 @@ class DtoSerializationTests {
         assertThat(upsert.resolution()).isEqualTo(VideoResolution.P720);
         assertThat(upsert.bgmPreset()).isEqualTo(BgmPresetCode.CAMPUS_BRIGHT);
         assertThat(BigDecimal.valueOf(1.40)).isPositive();
+    }
+
+    @Test
+    void jpaAttributeConvertersMatchDatabaseCheckConstraintCodes() {
+        var resConv = new VideoResolutionConverter();
+        assertThat(resConv.convertToDatabaseColumn(VideoResolution.P720)).isEqualTo("720p");
+        assertThat(resConv.convertToEntityAttribute("1080p")).isEqualTo(VideoResolution.P1080);
+        assertThat(resConv.convertToDatabaseColumn(null)).isNull();
+        assertThat(resConv.convertToEntityAttribute(null)).isNull();
+
+        var ratioConv = new AspectRatioCodeConverter();
+        assertThat(ratioConv.convertToDatabaseColumn(AspectRatioCode.LANDSCAPE_16_9)).isEqualTo("16:9");
+        assertThat(ratioConv.convertToEntityAttribute("9:16")).isEqualTo(AspectRatioCode.PORTRAIT_9_16);
+
+        var bgmConv = new BgmPresetCodeConverter();
+        assertThat(bgmConv.convertToDatabaseColumn(BgmPresetCode.CAMPUS_BRIGHT)).isEqualTo("campus_bright");
+        assertThat(bgmConv.convertToEntityAttribute("none")).isEqualTo(BgmPresetCode.NONE);
+
+        var subConv = new SubtitleStyleCodeConverter();
+        assertThat(subConv.convertToDatabaseColumn(SubtitleStyleCode.CLEAN_WHITE)).isEqualTo("clean_white");
+        assertThat(subConv.convertToEntityAttribute("highlight_yellow")).isEqualTo(SubtitleStyleCode.HIGHLIGHT_YELLOW);
+
+        var clarifyConv = new ClarifyModeConverter();
+        assertThat(clarifyConv.convertToDatabaseColumn(ClarifyMode.SINGLE)).isEqualTo("single");
+        assertThat(clarifyConv.convertToEntityAttribute("multi")).isEqualTo(ClarifyMode.MULTI);
     }
 }

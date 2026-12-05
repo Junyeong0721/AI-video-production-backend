@@ -223,6 +223,25 @@ class AdminUserApiTests {
                 .andExpect(jsonPath("$.code").value("USER_NOT_FOUND"));
     }
 
+    @Test
+    void cannotResetOwnPassword() throws Exception {
+        mockMvc.perform(post("/api/v1/admin/users/" + admin.getId() + "/reset-password")
+                        .header("Authorization", adminToken))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("CANNOT_RESET_OWN_PASSWORD"));
+    }
+
+    @Test
+    void invalidPathParamAndUnknownPathReturnJsonErrors() throws Exception {
+        mockMvc.perform(post("/api/v1/admin/users/not-a-number/unlock").header("Authorization", adminToken))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("BAD_REQUEST"));
+
+        mockMvc.perform(get("/api/v1/non-existent-endpoint").header("Authorization", adminToken))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("NOT_FOUND"));
+    }
+
     private User createUser(UserRole role, UserStatus status) {
         return userRepository.saveAndFlush(User.create(
                 "테스트", "입학홍보처", "admin-test-" + UUID.randomUUID() + "@cnsu.ac.kr",

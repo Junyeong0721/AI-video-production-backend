@@ -66,6 +66,23 @@ class NotificationApiTests extends ApiTestSupport {
         assertThat(isRead(adminOnly)).isFalse();
     }
 
+    @Test
+    void demotedAdminStopsSeeingAdminNotificationsImmediately() throws Exception {
+        String tag = UUID.randomUUID().toString().substring(0, 8);
+        User admin = createUser(UserRole.ADMIN);
+        String oldAdminToken = bearer(admin);
+        insert("관리자 전용 " + tag, "[\"ADMIN\"]", null);
+
+        // 강등 이후에도 이전 JWT로 관리자 알림이 보이지 않아야 함
+        admin.updateProfile(admin.getName(), admin.getDept(), UserRole.REQUESTER);
+        userRepository.saveAndFlush(admin);
+
+        String body = mockMvc.perform(get("/api/v1/notifications").header("Authorization", oldAdminToken))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(body).doesNotContain("관리자 전용 " + tag);
+    }
+
     private Long insert(String message, String rolesJson, Long targetUserId) {
         return jdbcTemplate.queryForObject(
                 "INSERT INTO notifications (message, audience_roles_json, target_user_id) VALUES (?, ?::jsonb, ?) RETURNING id",

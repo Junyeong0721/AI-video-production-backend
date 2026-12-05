@@ -180,17 +180,33 @@ class AuthApiTests {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("WEAK_PASSWORD"));
 
+        // mustChangePassword=true 상태에서는 일반 API 호출이 차단되고 /me·/change-password만 허용
+        mockMvc.perform(get("/api/v1/notifications").header("Authorization", "Bearer " + token))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("PASSWORD_CHANGE_REQUIRED"));
+
+        // 공백 포함 비밀번호는 거절, 언더스코어(_) 등 일반 특수문자는 허용
         mockMvc.perform(post("/api/v1/auth/change-password")
                         .header("Authorization", "Bearer " + token)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"currentPassword\":\"" + PASSWORD + "\",\"newPassword\":\"NewPassw0rd!\"}"))
+                        .content("{\"currentPassword\":\"" + PASSWORD + "\",\"newPassword\":\"Bad Pass1!\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("WEAK_PASSWORD"));
+
+        mockMvc.perform(post("/api/v1/auth/change-password")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"" + PASSWORD + "\",\"newPassword\":\"NewPass_word\"}"))
                 .andExpect(status().isNoContent());
 
         mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.mustChangePassword").value(false));
 
-        login(user.getEmail(), "NewPassw0rd!").andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/notifications").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk());
+
+        login(user.getEmail(), "NewPass_word").andExpect(status().isOk());
     }
 
     @Test

@@ -30,7 +30,8 @@ public class AuthService {
     public static final int MAX_FAILED_ATTEMPTS = 5;
 
     private static final Pattern HAS_LETTER = Pattern.compile("[A-Za-z]");
-    private static final Pattern HAS_DIGIT_OR_SPECIAL = Pattern.compile("[0-9!@#$%^&*]");
+    private static final Pattern HAS_DIGIT_OR_SPECIAL = Pattern.compile("[0-9]|[^A-Za-z0-9\\s]");
+    private static final Pattern HAS_WHITESPACE = Pattern.compile("\\s");
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
@@ -107,6 +108,10 @@ public class AuthService {
         if (newPassword.length() < 8) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "WEAK_PASSWORD",
                     "새 비밀번호는 8자 이상으로 입력해 주세요.");
+        }
+        if (HAS_WHITESPACE.matcher(newPassword).find()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "WEAK_PASSWORD",
+                    "비밀번호에는 공백을 포함할 수 없습니다.");
         }
         if (!HAS_LETTER.matcher(newPassword).find() || !HAS_DIGIT_OR_SPECIAL.matcher(newPassword).find()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "WEAK_PASSWORD",

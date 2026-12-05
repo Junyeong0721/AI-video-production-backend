@@ -150,6 +150,10 @@ public class AdminUserService {
     public TempPasswordResponseDto resetPassword(Long actorId, Long userId) {
         User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUser(userId);
+        if (target.getId().equals(actor.getId())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "CANNOT_RESET_OWN_PASSWORD",
+                    "본인 계정은 상단 '비밀번호 변경' 메뉴를 이용해 주세요.");
+        }
 
         String tempPassword = generateTempPassword();
         target.resetPassword(passwordEncoder.encode(tempPassword));
