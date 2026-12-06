@@ -4,6 +4,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import java.util.List;
+import java.util.Map;
 import kr.cnsu.shortsapi.common.enums.*;
 
 public record RequestUpsertRequestDto(
@@ -24,5 +25,7 @@ public record RequestUpsertRequestDto(
         List<RequestPhotoDto> photos,
         List<ProposalVariantDto> proposals,
         String selectedProposalId,
+        Map<String, List<String>> clarifyAnswers,
+        List<String> selectedFacts,
         RequestStatus status
 ) {}

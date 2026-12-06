@@ -120,8 +120,8 @@ dependencies {
 ### 3.3 새 영상 만들기 · 3단계 스마트 제작 (S03) — 🔥 1단계 핵심 연동
 | Method | Endpoint | 권한 | 설명 / 핵심 Payload |
 | --- | --- | --- | --- |
-| `POST` | `/requests` | REQUESTER, ADMIN | 요청 생성(`DRAFT` / `PROPOSAL_READY` / `QUEUED`). `title`, `dept`, `purpose`, `durationSec(15\|20\|30)`, `resolution("720p"\|"1080p")`, `aspectRatio("16:9"\|"9:16")`, `bgmPreset`, `scriptMode`, `scriptText`, `ttsVoice`, `subtitleStyle`, `showAiWatermark`, `desiredPublishDate` |
-| `PUT` | `/requests/{id}` | 본인(DRAFT/PROPOSAL_READY/REJECTED), ADMIN | 요청 수정 및 반려 건 재제출 |
+| `POST` | `/requests` | REQUESTER, ADMIN | 요청 생성(`DRAFT` / `PROPOSAL_READY` / `QUEUED`). `title`, `dept`, `purpose`, `durationSec(15\|20\|30)`, `resolution("720p"\|"1080p")`, `aspectRatio("16:9"\|"9:16")`, `bgmPreset`, `scriptMode`, `scriptText`(직접 입력 시 공백 제외 `15s≤72자`, `20s≤96자`, `30s≤144자`), `ttsVoice`, `subtitleStyle`, `showAiWatermark`, `desiredPublishDate`, `clarifyAnswers?`, `selectedFacts?` |
+| `PUT` | `/requests/{id}` | 본인(DRAFT/PROPOSAL_READY/REJECTED), ADMIN | 요청 수정 및 반려 건 재제출 (`clarifyAnswers?`/`selectedFacts?` 생략 시 기존 값 유지, `proposals` 영문 프롬프트 서버측 화면비율·교복/문자 금지 안전 정규화) |
 | `POST` | `/requests/{id}/duplicate` | REQUESTER, ADMIN | 기존 요청을 복제해 새 `DRAFT` 생성 후 반환 |
 | `POST` | `/requests/{id}/documents` | 본인, ADMIN | `multipart/form-data` (필드명 **`file`**, `PDF/DOCX/HWP/HWPX/TXT`, ≤15MB) → `{ id, name, sizeLabel, facts: string[] }` |
 | `DELETE` | `/requests/{id}/documents/{docId}` | 본인, ADMIN | 첨부 문서 삭제 (`204`) |

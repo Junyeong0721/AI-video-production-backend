@@ -2,6 +2,7 @@ package kr.cnsu.shortsapi.request.dto;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Map;
 import kr.cnsu.shortsapi.common.enums.*;
 
 public record ContentRequestResponseDto(
@@ -32,6 +33,8 @@ public record ContentRequestResponseDto(
         List<RequestPhotoDto> photos,
         List<ProposalVariantDto> proposals,
         String selectedProposalId,
+        Map<String, List<String>> clarifyAnswers,
+        List<String> selectedFacts,
         List<StepStateDto> steps,
         List<VideoVersionDto> versions,
         List<ReviewEntryDto> reviews

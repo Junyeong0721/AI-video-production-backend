@@ -324,6 +324,123 @@ class ContentRequestApiTests extends ApiTestSupport {
         assertThat(publishPending.longValue()).isGreaterThanOrEqualTo(1L);
     }
 
+    @Test
+    void clarifyFactsPersistencePromptSafetyAndScriptLimitEnforcement() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+
+        String payload = """
+                {
+                  "title": "세로형 프롬프트 안전 테스트",
+                  "dept": "컴퓨터공학과",
+                  "purpose": "실무 프로젝트 안내",
+                  "durationSec": 15,
+                  "resolution": "720p",
+                  "aspectRatio": "9:16",
+                  "bgmPreset": "trendy_beat",
+                  "scriptMode": "AI",
+                  "scriptText": "",
+                  "ttsVoice": "ko_male_trust",
+                  "subtitleStyle": "clean_white",
+                  "showAiWatermark": true,
+                  "desiredPublishDate": "2026-12-20",
+                  "clarifyAnswers": {
+                    "q1": ["등록금 0원 (전액장학금)", "최신 실습실·기숙사", "면접 중심 선발"],
+                    "q4": ["예 · 주인공이 직접 말하는 영상"],
+                    "q5": ["대학생(남)"]
+                  },
+                  "selectedFacts": ["2027 수시 1차 9월 8일 개시", "등록금 전액장학금"],
+                  "proposals": [
+                    {
+                      "id": "prop-a",
+                      "code": "A",
+                      "name": "공식형",
+                      "tone": "차분한 안내",
+                      "scenes": [
+                        {
+                          "sceneNo": 1,
+                          "durationSec": 5,
+                          "timeRangeLabel": "00:00~00:05",
+                          "label": "오프닝",
+                          "bg": "#1B365D",
+                          "narrationKo": "충남 공립대 컴퓨터공학과입니다.",
+                          "visualPromptEn": "Aerial drone over campus, widescreen 16:9 cinematic shot"
+                        }
+                      ]
+                    }
+                  ],
+                  "status": "PROPOSAL_READY"
+                }
+                """;
+
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.clarifyAnswers.q1.length()").value(3))
+                .andExpect(jsonPath("$.clarifyAnswers.q5[0]").value("대학생(남)"))
+                .andExpect(jsonPath("$.selectedFacts[0]").value("2027 수시 1차 9월 8일 개시"))
+                .andReturn();
+
+        String body = created.getResponse().getContentAsString();
+        Long reqId = ((Number) JsonPath.read(body, "$.id")).longValue();
+        String propId = JsonPath.read(body, "$.proposals[0].id");
+        String normalizedPrompt = JsonPath.read(body, "$.proposals[0].scenes[0].visualPromptEn");
+        assertThat(normalizedPrompt).contains("vertical 9:16");
+        assertThat(normalizedPrompt).doesNotContain("16:9");
+        assertThat(normalizedPrompt).contains("no high school uniforms");
+        assertThat(normalizedPrompt).contains("no text on screen");
+        assertThat(normalizedPrompt).contains("no watermark");
+
+        // Duplicate preserves clarifyAnswers and selectedFacts
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/duplicate")
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.clarifyAnswers.q5[0]").value("대학생(남)"))
+                .andExpect(jsonPath("$.selectedFacts.length()").value(2));
+
+        // PATCH proposal scene also normalizes conflicting 16:9 & missing guards
+        MvcResult patched = mockMvc.perform(patch("/api/v1/requests/" + reqId + "/proposals/" + propId)
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"scenes":[{"sceneNo":1,"narrationKo":"수정된 컷 대본","visualPromptEn":"Campus lab 16:9 shot","photoId":null}]}
+                                """))
+                .andExpect(status().isOk())
+                .andReturn();
+        String patchedPrompt = JsonPath.read(patched.getResponse().getContentAsString(), "$.scenes[0].visualPromptEn");
+        assertThat(patchedPrompt).contains("9:16");
+        assertThat(patchedPrompt).doesNotContain("16:9");
+        assertThat(patchedPrompt).contains("no high school uniforms");
+
+        // MANUAL script exceeding 15s hard limit (72 non-whitespace chars) is rejected with SCRIPT_TOO_LONG
+        String over72 = "가".repeat(73);
+        String overLimitPayload = """
+                {
+                  "title": "글자수 초과 테스트",
+                  "dept": "입학홍보처",
+                  "purpose": "테스트",
+                  "durationSec": 15,
+                  "resolution": "720p",
+                  "aspectRatio": "16:9",
+                  "bgmPreset": "campus_bright",
+                  "scriptMode": "MANUAL",
+                  "scriptText": "%s",
+                  "ttsVoice": "ko_female_bright",
+                  "subtitleStyle": "clean_white",
+                  "showAiWatermark": true,
+                  "desiredPublishDate": "2026-12-20",
+                  "status": "DRAFT"
+                }
+                """.formatted(over72);
+        mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(overLimitPayload))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("SCRIPT_TOO_LONG"));
+    }
+
     private Long createDraft(User actor, String title) throws Exception {
         MvcResult res = mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(actor))

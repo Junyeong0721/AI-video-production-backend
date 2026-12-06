@@ -40,6 +40,12 @@ app:
       - https://*.vercel.app
   gemini:
     api-key: ${GEMINI_API_KEY:}
+  ai:
+    kling:
+      # Kling 모델명은 프롬프트/코드에 하드코딩하지 않고 환경변수·설정으로 주입합니다 (v2.6).
+      api-key: ${KLING_API_KEY:}
+      base-url: ${KLING_BASE_URL:https://api.klingai.com}
+      model: ${KLING_MODEL:}
   jwt:
     # 비워두면 서버를 켤 때마다 임의 키가 생성되어 재시작 시 모든 로그인이 풀립니다.
     secret: ${JWT_SECRET:}

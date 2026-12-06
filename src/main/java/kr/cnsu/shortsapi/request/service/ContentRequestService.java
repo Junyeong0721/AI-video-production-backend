@@ -251,6 +251,8 @@ public class ContentRequestService {
         }
 
         String thumbImageUrl = resolveThumbImageUrl(dto.photos(), null);
+        String clarifyJson = toJson(dto.clarifyAnswers() == null ? Map.of() : dto.clarifyAnswers());
+        String factsJson = toJson(dto.selectedFacts() == null ? List.of() : dto.selectedFacts());
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(con -> {
             PreparedStatement ps = con.prepareStatement(
@@ -259,8 +261,8 @@ public class ContentRequestService {
                             + "resolution, aspect_ratio, bgm_preset, script_mode, script_text, "
                             + "tts_voice, subtitle_style, show_ai_watermark, desired_publish_date, "
                             + "status, current_version, total_cost_usd, thumb_color, thumb_image_url, "
-                            + "selected_proposal_id"
-                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0.0000, ?, ?, ?)",
+                            + "selected_proposal_id, clarify_answers_json, selected_facts_json"
+                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0.0000, ?, ?, ?, ?::jsonb, ?::jsonb)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, valid.title());
             ps.setString(2, valid.dept());
@@ -281,12 +283,15 @@ public class ContentRequestService {
             ps.setString(17, "#1B365D");
             ps.setString(18, thumbImageUrl);
             ps.setString(19, null);
+            ps.setString(20, clarifyJson);
+            ps.setString(21, factsJson);
             return ps;
         }, keyHolder);
 
         Long requestId = extractGeneratedId(keyHolder);
         Map<String, String> photoIdMap = syncPhotos(requestId, dto.photos());
-        String mappedSelectedProposalId = syncProposals(requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap);
+        String mappedSelectedProposalId = syncProposals(
+                requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio());
         if (mappedSelectedProposalId != null) {
             jdbcTemplate.update(
                     "UPDATE content_requests SET selected_proposal_id = ? WHERE id = ?",
@@ -335,23 +340,31 @@ public class ContentRequestService {
         String mappedSelectedProposalId = row.selectedProposalId();
         if (dto.proposals() != null) {
             mappedSelectedProposalId = syncProposals(
-                    requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap);
+                    requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio());
         } else if (dto.selectedProposalId() != null) {
             mappedSelectedProposalId = dto.selectedProposalId();
         }
+
+        String clarifyJson = dto.clarifyAnswers() != null
+                ? toJson(dto.clarifyAnswers())
+                : (row.clarifyAnswersJson() == null || row.clarifyAnswersJson().isBlank() ? "{}" : row.clarifyAnswersJson());
+        String factsJson = dto.selectedFacts() != null
+                ? toJson(dto.selectedFacts())
+                : (row.selectedFactsJson() == null || row.selectedFactsJson().isBlank() ? "[]" : row.selectedFactsJson());
 
         jdbcTemplate.update(
                 "UPDATE content_requests SET title = ?, dept = ?, purpose = ?, duration_sec = ?, "
                         + "resolution = ?, aspect_ratio = ?, bgm_preset = ?, script_mode = ?, "
                         + "script_text = ?, tts_voice = ?, subtitle_style = ?, show_ai_watermark = ?, "
                         + "desired_publish_date = ?, status = ?, thumb_image_url = ?, "
-                        + "selected_proposal_id = ?, updated_at = NOW() WHERE id = ?",
+                        + "selected_proposal_id = ?, clarify_answers_json = ?::jsonb, "
+                        + "selected_facts_json = ?::jsonb, updated_at = NOW() WHERE id = ?",
                 valid.title(), valid.dept(), valid.purpose(), (short) valid.durationSec(),
                 valid.resolution().getCode(), valid.aspectRatio().getCode(), valid.bgmPreset().getCode(),
                 valid.scriptMode().name(), valid.scriptText(), valid.ttsVoice(),
                 valid.subtitleStyle().getCode(), effectiveWatermark,
                 Date.valueOf(valid.desiredPublishDate()), nextStatus.name(), thumbImageUrl,
-                mappedSelectedProposalId, requestId);
+                mappedSelectedProposalId, clarifyJson, factsJson, requestId);
 
         if (nextStatus == RequestStatus.QUEUED && row.status() != RequestStatus.QUEUED) {
             initializeSteps(requestId, RequestStatus.QUEUED);
@@ -378,6 +391,11 @@ public class ContentRequestService {
                 : src.desiredPublishDate();
         String copyTitle = truncate(src.title() + " (복사본)", 160);
 
+        String srcClarifyJson = src.clarifyAnswersJson() == null || src.clarifyAnswersJson().isBlank()
+                ? "{}" : src.clarifyAnswersJson();
+        String srcFactsJson = src.selectedFactsJson() == null || src.selectedFactsJson().isBlank()
+                ? "[]" : src.selectedFactsJson();
+
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(con -> {
             PreparedStatement ps = con.prepareStatement(
@@ -385,8 +403,9 @@ public class ContentRequestService {
                             + "title, dept, requester_id, requester_name, purpose, duration_sec, "
                             + "resolution, aspect_ratio, bgm_preset, script_mode, script_text, "
                             + "tts_voice, subtitle_style, show_ai_watermark, desired_publish_date, "
-                            + "status, current_version, total_cost_usd, thumb_color, thumb_image_url"
-                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 1, 0.0000, ?, ?)",
+                            + "status, current_version, total_cost_usd, thumb_color, thumb_image_url, "
+                            + "clarify_answers_json, selected_facts_json"
+                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 1, 0.0000, ?, ?, ?::jsonb, ?::jsonb)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, copyTitle);
             ps.setString(2, src.dept());
@@ -405,6 +424,8 @@ public class ContentRequestService {
             ps.setDate(15, Date.valueOf(safeDate));
             ps.setString(16, src.thumbColor());
             ps.setString(17, src.thumbImageUrl());
+            ps.setString(18, srcClarifyJson);
+            ps.setString(19, srcFactsJson);
             return ps;
         }, keyHolder);
 
@@ -432,14 +453,18 @@ public class ContentRequestService {
                     sort++);
         }
 
-        // 첨부 문서 메타데이터 복제
-        List<RequestDocumentDto> srcDocs = loadDocuments(src.id());
-        for (RequestDocumentDto d : srcDocs) {
+        // 첨부 문서 메타데이터·추출 텍스트 복제 (원본 파일 삭제 영향 방지를 위해 storage_key는 비워둠)
+        List<Map<String, Object>> srcDocs = jdbcTemplate.queryForList(
+                "SELECT name, size_label, extracted_text, facts_json::text AS facts FROM request_documents "
+                        + "WHERE request_id = ? ORDER BY created_at ASC, id ASC",
+                src.id());
+        for (Map<String, Object> d : srcDocs) {
             String newDocId = "doc-" + newId + "-" + UUID.randomUUID().toString().substring(0, 8);
+            String docFacts = d.get("facts") == null ? "[]" : d.get("facts").toString();
             jdbcTemplate.update(
-                    "INSERT INTO request_documents (id, request_id, name, size_label, facts_json) "
-                            + "VALUES (?, ?, ?, ?, ?::jsonb)",
-                    newDocId, newId, d.name(), d.sizeLabel(), toJson(d.facts()));
+                    "INSERT INTO request_documents (id, request_id, name, size_label, extracted_text, facts_json) "
+                            + "VALUES (?, ?, ?, ?, ?, ?::jsonb)",
+                    newDocId, newId, d.get("name"), d.get("size_label"), d.get("extracted_text"), docFacts);
         }
 
         initializeSteps(newId, RequestStatus.DRAFT);
@@ -587,10 +612,13 @@ public class ContentRequestService {
             String safePhotoId = scene.photoId() != null && validPhotoIds.contains(scene.photoId())
                     ? scene.photoId()
                     : null;
+            String safeVisualPrompt = scene.visualPromptEn() == null
+                    ? null
+                    : enforceVisualPromptSafety(scene.visualPromptEn(), row.aspectRatio());
             int updated = jdbcTemplate.update(
                     "UPDATE proposal_scenes SET narration_ko = ?, visual_prompt_en = COALESCE(?, visual_prompt_en), "
                             + "photo_id = ? WHERE proposal_id = ? AND scene_no = ?",
-                    scene.narrationKo().trim(), scene.visualPromptEn(), safePhotoId,
+                    scene.narrationKo().trim(), safeVisualPrompt, safePhotoId,
                     proposalId, scene.sceneNo());
             if (updated == 0) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "SCENE_NOT_FOUND",
@@ -911,6 +939,14 @@ public class ContentRequestService {
         BgmPresetCode bgmPreset = dto.bgmPreset() == null ? BgmPresetCode.CAMPUS_BRIGHT : dto.bgmPreset();
         ScriptMode scriptMode = dto.scriptMode() == null ? ScriptMode.AI : dto.scriptMode();
         String scriptText = dto.scriptText() == null ? "" : dto.scriptText().trim();
+        if (scriptMode == ScriptMode.MANUAL && !scriptText.isEmpty()) {
+            int speechChars = countSpeechChars(scriptText);
+            int hardMax = scriptHardMaxForDuration(durationSec);
+            if (speechChars > hardMax) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "SCRIPT_TOO_LONG",
+                        durationSec + "초 영상 기준 공백 제외 최대 " + hardMax + "자까지 입력할 수 있습니다. (현재 " + speechChars + "자)");
+            }
+        }
         String ttsVoice = dto.ttsVoice() == null || dto.ttsVoice().isBlank()
                 ? "ko_female_bright" : dto.ttsVoice().trim();
         SubtitleStyleCode subtitleStyle = dto.subtitleStyle() == null
@@ -1058,7 +1094,8 @@ public class ContentRequestService {
             Long requestId,
             List<ProposalVariantDto> proposals,
             String selectedProposalId,
-            Map<String, String> photoIdMap
+            Map<String, String> photoIdMap,
+            AspectRatioCode aspectRatio
     ) {
         if (proposals == null) {
             return selectedProposalId;
@@ -1091,6 +1128,9 @@ public class ContentRequestService {
                     if (mappedPhotoId != null && !validPhotoIds.contains(mappedPhotoId)) {
                         mappedPhotoId = null;
                     }
+                    String safePrompt = sc.visualPromptEn() == null
+                            ? ""
+                            : enforceVisualPromptSafety(sc.visualPromptEn(), aspectRatio);
                     jdbcTemplate.update(
                             "INSERT INTO proposal_scenes ("
                                     + "proposal_id, scene_no, duration_sec, time_range_label, label, bg, "
@@ -1104,7 +1144,7 @@ public class ContentRequestService {
                             safeColor(sc.bg()),
                             sc.imageUrl(),
                             sc.narrationKo() == null ? "" : sc.narrationKo(),
-                            sc.visualPromptEn() == null ? "" : sc.visualPromptEn(),
+                            safePrompt,
                             mappedPhotoId);
                 }
             }
@@ -1198,6 +1238,8 @@ public class ContentRequestService {
                 loadPhotos(row.id()),
                 loadProposals(row.id()),
                 row.selectedProposalId(),
+                parseClarifyAnswers(row.clarifyAnswersJson()),
+                parseStringList(row.selectedFactsJson()),
                 loadSteps(row.id()),
                 loadVersions(row.id()),
                 loadReviews(row.id())
@@ -1372,6 +1414,8 @@ public class ContentRequestService {
                 rs.getString("thumb_color"),
                 rs.getString("thumb_image_url"),
                 rs.getString("selected_proposal_id"),
+                rs.getString("clarify_answers_json"),
+                rs.getString("selected_facts_json"),
                 rs.getTimestamp("created_at").toInstant(),
                 rs.getTimestamp("updated_at").toInstant()
         );
@@ -1379,6 +1423,17 @@ public class ContentRequestService {
 
     private String toJson(Object value) {
         return objectMapper.writeValueAsString(value);
+    }
+
+    private Map<String, List<String>> parseClarifyAnswers(String json) {
+        if (json == null || json.isBlank()) {
+            return Map.of();
+        }
+        try {
+            return objectMapper.readValue(json, new TypeReference<Map<String, List<String>>>() {});
+        } catch (Exception e) {
+            return Map.of();
+        }
     }
 
     private List<String> parseStringList(String json) {
@@ -1459,6 +1514,58 @@ public class ContentRequestService {
         return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 
+    private static int countSpeechChars(String text) {
+        String compact = text.replaceAll("\\s+", "");
+        return compact.codePointCount(0, compact.length());
+    }
+
+    private static int scriptHardMaxForDuration(int durationSec) {
+        return switch (durationSec) {
+            case 15 -> 72;
+            case 20 -> 96;
+            default -> 144;
+        };
+    }
+
+    /**
+     * 영문 영상 프롬프트 서버측 안전 정규화 (v2.6):
+     * - 선택된 화면비율(16:9 / 9:16)과 충돌하는 비율 리터럴 자동 치환
+     * - 고교 교복 오출력·화면 내 문자 깨짐·워터마크 생성 방지 제약 보장
+     */
+    private static String enforceVisualPromptSafety(String prompt, AspectRatioCode aspectRatio) {
+        if (prompt == null) {
+            return null;
+        }
+        String normalized = prompt.trim();
+        if (normalized.isEmpty()) {
+            return "";
+        }
+        if (aspectRatio == AspectRatioCode.PORTRAIT_9_16) {
+            normalized = normalized
+                    .replaceAll("(?i)\\bwidescreen\\s+16:9\\b", "vertical 9:16")
+                    .replaceAll("\\b16:9\\b", "9:16");
+        } else {
+            normalized = normalized
+                    .replaceAll("(?i)\\bvertical\\s+9:16\\b", "widescreen 16:9")
+                    .replaceAll("\\b9:16\\b", "16:9");
+        }
+        String lower = normalized.toLowerCase();
+        List<String> missing = new ArrayList<>();
+        if (!lower.contains("no high school uniforms") && !lower.contains("no school uniforms")) {
+            missing.add("no high school uniforms");
+        }
+        if (!lower.contains("no text on screen") && !lower.contains("no text")) {
+            missing.add("no text on screen, no letters, no logos");
+        }
+        if (!lower.contains("no watermark")) {
+            missing.add("no watermark");
+        }
+        if (missing.isEmpty()) {
+            return normalized;
+        }
+        return normalized.replaceAll("[.\\s]+$", "") + ". " + String.join(", ", missing) + ".";
+    }
+
     private static String truncate(String s, int max) {
         return s.length() <= max ? s : s.substring(0, max);
     }
@@ -1510,6 +1617,8 @@ public class ContentRequestService {
             String thumbColor,
             String thumbImageUrl,
             String selectedProposalId,
+            String clarifyAnswersJson,
+            String selectedFactsJson,
             Instant createdAt,
             Instant updatedAt
     ) {}
