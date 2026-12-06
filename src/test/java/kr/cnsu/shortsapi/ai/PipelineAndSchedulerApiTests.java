@@ -106,8 +106,8 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.facts[0]").value("CNSU 2027 Full Scholarship Admission Guide"));
 
-        // 4) POST /clarify → 5개 노션 정렬 질문 + DOCX/PDF 추출 팩트 반환
-        mockMvc.perform(post("/api/v1/requests/" + reqId + "/clarify")
+        // 4) POST /clarify → 5개 노션 정렬 질문 + DOCX/PDF 추출 팩트 모두 포함 확인
+        MvcResult clarifyRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/clarify")
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
@@ -116,7 +116,13 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.questions.length()").value(5))
                 .andExpect(jsonPath("$.questions[0].maxSelect").value(3))
-                .andExpect(jsonPath("$.extractedFacts[0]").value("2027 수시 1차 전액장학금 전원 지원"));
+                .andReturn();
+        java.util.List<String> extractedFacts = JsonPath.read(
+                clarifyRes.getResponse().getContentAsString(), "$.extractedFacts");
+        assertThat(extractedFacts).contains(
+                "2027 수시 1차 전액장학금 전원 지원",
+                "CNSU 2027 Full Scholarship Admission Guide"
+        );
 
         // 5) POST /proposals → 3안(A/B/C) 생성 + 남학생 동적 화자(He) + 1번 드론 컷 레퍼런스 제외 + 9:16 반영 확인
         MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
