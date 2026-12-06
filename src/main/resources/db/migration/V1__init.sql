@@ -177,25 +177,16 @@ CREATE TABLE request_assets (
     id          VARCHAR(64)  PRIMARY KEY,
     request_id  BIGINT       NOT NULL
                 REFERENCES content_requests(id) ON DELETE CASCADE,
-
     name        VARCHAR(255) NOT NULL,
     color       VARCHAR(16)  NOT NULL DEFAULT '#1B365D',
     storage_key VARCHAR(512),
-
-    -- 기존 NOT NULL 조건 해제
     image_url   TEXT,
-
-    -- 추가한 컬럼
-    location    TEXT,
     mime_type   VARCHAR(100),
     size_bytes  BIGINT,
-
     role        VARCHAR(20)  NOT NULL DEFAULT 'I2V_REF'
                 CHECK (role IN ('I2V_REF', 'ENDING_CARD')),
     sort_order  INTEGER      NOT NULL DEFAULT 0,
     created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-
-    -- 파일 용량은 음수 입력 금지
     CONSTRAINT request_assets_size_bytes_nonnegative
         CHECK (size_bytes IS NULL OR size_bytes >= 0)
 );
