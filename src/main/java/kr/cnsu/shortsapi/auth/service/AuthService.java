@@ -32,6 +32,10 @@ public class AuthService {
     private static final Pattern HAS_LETTER = Pattern.compile("[A-Za-z]");
     private static final Pattern HAS_DIGIT_OR_SPECIAL = Pattern.compile("[0-9]|[^A-Za-z0-9\\s]");
     private static final Pattern HAS_WHITESPACE = Pattern.compile("\\s");
+    private static final long RESET_COOLDOWN_SECONDS = 900L;
+    private static final int MAX_COOLDOWN_ENTRIES = 2_000;
+
+    private final java.util.Map<Long, Instant> resetRequestCooldowns = new java.util.concurrent.ConcurrentHashMap<>();
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
@@ -131,12 +135,23 @@ public class AuthService {
     @Transactional
     public void requestPasswordReset(String rawEmail) {
         String email = normalizeEmail(rawEmail);
-        userRepository.findByEmailIgnoreCase(email).ifPresent(user -> jdbcTemplate.update(
-                "INSERT INTO notifications (message, target_url, audience_roles_json) VALUES (?, ?, ?::jsonb)",
-                "[비밀번호 초기화 요청] " + user.getName() + " (" + user.getDept() + ", " + user.getEmail() + ")",
-                "/admin/settings",
-                "[\"ADMIN\"]"
-        ));
+        Instant now = Instant.now();
+        if (resetRequestCooldowns.size() >= MAX_COOLDOWN_ENTRIES) {
+            resetRequestCooldowns.entrySet().removeIf(e -> now.isAfter(e.getValue()));
+        }
+        userRepository.findByEmailIgnoreCase(email).ifPresent(user -> {
+            Instant blockedUntil = resetRequestCooldowns.get(user.getId());
+            if (blockedUntil != null && now.isBefore(blockedUntil)) {
+                return;
+            }
+            resetRequestCooldowns.put(user.getId(), now.plusSeconds(RESET_COOLDOWN_SECONDS));
+            jdbcTemplate.update(
+                    "INSERT INTO notifications (message, target_url, audience_roles_json) VALUES (?, ?, ?::jsonb)",
+                    "[비밀번호 초기화 요청] " + user.getName() + " (" + user.getDept() + ", " + user.getEmail() + ")",
+                    "/admin/settings",
+                    "[\"ADMIN\"]"
+            );
+        });
     }
 
     private User loadActiveUser(Long userId) {

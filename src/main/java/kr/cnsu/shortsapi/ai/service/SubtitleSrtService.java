@@ -68,14 +68,20 @@ public class SubtitleSrtService {
     }
 
     static String formatSrtTimestamp(int totalSeconds) {
-        int hours = totalSeconds / 3600;
-        int minutes = (totalSeconds % 3600) / 60;
-        int seconds = totalSeconds % 60;
+        int clamped = Math.max(0, Math.min(totalSeconds, 359_999));
+        int hours = clamped / 3600;
+        int minutes = (clamped % 3600) / 60;
+        int seconds = clamped % 60;
         return String.format("%02d:%02d:%02d,000", hours, minutes, seconds);
     }
 
     static String wrapTwoLines(String text) {
-        String normalized = text.replaceAll("\\s+", " ").trim();
+        // libass/SRT 오버라이드 태그({...}, <...>, \) 제거로 자막 렌더링 인젝션 차단
+        String sanitized = text
+                .replaceAll("\\{[^}]*\\}", "")
+                .replaceAll("<[^>]*>", "")
+                .replace("\\", "");
+        String normalized = sanitized.replaceAll("\\s+", " ").trim();
         if (normalized.length() <= MAX_LINE_CHARS) {
             return normalized;
         }

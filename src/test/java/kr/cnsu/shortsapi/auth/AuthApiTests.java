@@ -218,6 +218,11 @@ class AuthApiTests {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"email\":\"" + user.getEmail() + "\"}"))
                 .andExpect(status().isNoContent());
+        // 동일 이메일 연속 요청은 15분 쿨다운으로 관리자 알림 중복 발송 차단
+        mockMvc.perform(post("/api/v1/auth/password-reset-request")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"" + user.getEmail() + "\"}"))
+                .andExpect(status().isNoContent());
         mockMvc.perform(post("/api/v1/auth/password-reset-request")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"email\":\"nobody-" + UUID.randomUUID() + "@cnsu.ac.kr\"}"))
@@ -227,9 +232,22 @@ class AuthApiTests {
     }
 
     @Test
-    void logoutIsAlwaysNoContent() throws Exception {
+    void logoutIsAlwaysNoContentAndRevokesIssuedToken() throws Exception {
         mockMvc.perform(post("/api/v1/auth/logout").header("Authorization", "Bearer expired-token"))
                 .andExpect(status().isNoContent());
+
+        User user = createUser(UserRole.REQUESTER, UserStatus.ACTIVE);
+        String token = tokenFor(user.getEmail(), PASSWORD);
+
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/auth/logout").header("Authorization", "Bearer " + token))
+                .andExpect(status().isNoContent());
+
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + token))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
     }
 
     private ResultActions login(String email, String password) throws Exception {

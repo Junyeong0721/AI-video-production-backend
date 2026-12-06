@@ -51,7 +51,9 @@ public class AdminPolicyService {
         }
         boolean enforce = request.enforceAiWatermark();
         boolean enabled = enforce || request.aiWatermarkEnabled();
-        String text = request.aiWatermarkText().trim();
+        String text = request.aiWatermarkText()
+                .replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ")
+                .trim();
         if (enabled && text.isEmpty()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "WATERMARK_TEXT_REQUIRED",
                     "AI 기본법 표기가 켜져 있을 때는 표기 문구를 반드시 입력해 주세요.");

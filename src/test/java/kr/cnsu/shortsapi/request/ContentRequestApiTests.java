@@ -441,6 +441,141 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("SCRIPT_TOO_LONG"));
     }
 
+    @Test
+    void securityGuardsBlockPublicDocsSpoofedMagicIdorSubtitleOverlapsAndPersistCopiedDocs() throws Exception {
+        User requesterA = createUser(UserRole.REQUESTER);
+        User requesterB = createUser(UserRole.REQUESTER);
+        User reviewer = createUser(UserRole.REVIEWER);
+
+        // 1) 비인증 docs/ 및 .srt 파일 직접 접근 404 차단
+        mockMvc.perform(get("/api/v1/files/docs/any.pdf"))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/api/v1/files/videos/req-1-v1.srt"))
+                .andExpect(status().isNotFound());
+
+        // 2) 복제 문서 메타데이터(documents) 포함 생성 시 영속화 확인 (/requests/new?duplicate= 대응)
+        MvcResult dupCreate = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requesterA))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "복제 문서 보존 테스트",
+                                  "dept": "입학홍보처",
+                                  "purpose": "복제 문서 테스트",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2026-12-20",
+                                  "documents": [
+                                    {"id": "old-doc-1", "name": "2027_모집요강.pdf", "sizeLabel": "1.2 MB", "facts": ["전액장학금 지원"]}
+                                  ],
+                                  "proposals": [
+                                    {
+                                      "id": "prop-a",
+                                      "code": "A",
+                                      "name": "공식형",
+                                      "tone": "차분함",
+                                      "scenes": [
+                                        {"sceneNo": 1, "durationSec": 5, "timeRangeLabel": "00:00~00:05", "label": "1컷", "bg": "#1B365D", "narrationKo": "비공개 시안", "visualPromptEn": "campus"}
+                                      ]
+                                    }
+                                  ],
+                                  "status": "PROPOSAL_READY"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.documents.length()").value(1))
+                .andExpect(jsonPath("$.documents[0].name").value("2027_모집요강.pdf"))
+                .andReturn();
+        Long reqAId = ((Number) JsonPath.read(dupCreate.getResponse().getContentAsString(), "$.id")).longValue();
+        String propAId = JsonPath.read(dupCreate.getResponse().getContentAsString(), "$.proposals[0].id");
+
+        // 3) 위조된 PDF 매직바이트 차단
+        MockMultipartFile spoofedPdf = new MockMultipartFile(
+                "file", "fake.pdf", "application/pdf",
+                "NOT_A_REAL_PDF_HEADER".getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(multipart("/api/v1/requests/" + reqAId + "/documents")
+                        .file(spoofedPdf)
+                        .header("Authorization", bearer(requesterA)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_DOCUMENT_CONTENT"));
+
+        // 4) 타 요청의 selectedProposalId 주입 IDOR 차단
+        Long reqBId = createDraft(requesterB, "타인 시안 탈취 시도");
+        String idorPayload = """
+                {
+                  "title": "타인 시안 탈취 시도",
+                  "dept": "입학홍보처",
+                  "purpose": "IDOR 검증",
+                  "durationSec": 15,
+                  "resolution": "720p",
+                  "aspectRatio": "16:9",
+                  "bgmPreset": "campus_bright",
+                  "scriptMode": "AI",
+                  "scriptText": "",
+                  "ttsVoice": "ko_female_bright",
+                  "subtitleStyle": "clean_white",
+                  "showAiWatermark": true,
+                  "desiredPublishDate": "2026-12-20",
+                  "selectedProposalId": "%s",
+                  "status": "DRAFT"
+                }
+                """.formatted(propAId);
+        mockMvc.perform(put("/api/v1/requests/" + reqBId)
+                        .header("Authorization", bearer(requesterB))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(idorPayload))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("PROPOSAL_NOT_FOUND"));
+
+        // 5) REVIEW_PENDING 요청에 대한 REQUESTER 삭제 차단 + 겹치는/길이 초과 자막 타임코드 차단
+        jdbcTemplate.update("UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = 1 WHERE id = ?", reqAId);
+        jdbcTemplate.update(
+                "INSERT INTO video_versions (request_id, version, resolution, video_url, cues_json) "
+                        + "VALUES (?, 1, '720p', '/api/v1/files/videos/demo.mp4', '[]'::jsonb)",
+                reqAId);
+
+        mockMvc.perform(delete("/api/v1/requests/bulk")
+                        .header("Authorization", bearer(requesterA))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"ids\":[" + reqAId + "]}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("REQUEST_NOT_DELETABLE"));
+
+        mockMvc.perform(patch("/api/v1/requests/" + reqAId + "/versions/1/subtitles")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "cues": [
+                                    {"index":1,"startSec":0,"endSec":6,"sceneLabel":"1컷","text":"첫 컷"},
+                                    {"index":2,"startSec":5,"endSec":10,"sceneLabel":"2컷","text":"겹치는 컷"}
+                                  ]
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_SUBTITLE_TIMECODE"));
+
+        mockMvc.perform(patch("/api/v1/requests/" + reqAId + "/versions/1/subtitles")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "cues": [
+                                    {"index":1,"startSec":0,"endSec":20,"sceneLabel":"1컷","text":"15초 영상 길이 초과"}
+                                  ]
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_SUBTITLE_TIMECODE"));
+    }
+
     private Long createDraft(User actor, String title) throws Exception {
         MvcResult res = mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(actor))

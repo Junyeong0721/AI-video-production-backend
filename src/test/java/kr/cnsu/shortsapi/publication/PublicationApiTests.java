@@ -102,4 +102,44 @@ class PublicationApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].requestId").value(reqId));
     }
+
+    @Test
+    void scheduledAtWithUtcOffsetConvertsToKstAccurately() throws Exception {
+        User admin = createUser(UserRole.ADMIN);
+        User requester = createUser(UserRole.REQUESTER);
+
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "UTC 타임존 예약 검증",
+                                  "dept": "입학홍보처",
+                                  "purpose": "ISO 오프셋 파싱 검증",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2029-01-10",
+                                  "status": "DRAFT"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        Long reqId = ((Number) JsonPath.read(created.getResponse().getContentAsString(), "$.id")).longValue();
+        jdbcTemplate.update("UPDATE content_requests SET status = 'PUBLISH_PENDING' WHERE id = ?", reqId);
+
+        // 2029-01-10T01:00:00Z -> KST(+9h) 2029-01-10 10:00 으로 정확히 변환되어야 함
+        mockMvc.perform(post("/api/v1/publications")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"requestId\":" + reqId + ",\"mode\":\"SCHEDULED\",\"scheduledAt\":\"2029-01-10T01:00:00Z\"}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.scheduledAt").value("2029-01-10 10:00"));
+    }
 }

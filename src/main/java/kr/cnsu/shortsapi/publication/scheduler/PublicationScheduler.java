@@ -6,22 +6,21 @@ import java.util.List;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.notification.service.NotificationService;
-import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * S07 예약 배포 자동 게시 스케줄러 (WBS A5 / S07 완성).
- * - 예약 시각(scheduled_at <= now)에 도달한 SCHEDULED 배포 건을 자동으로 PUBLISHED 상태로 전환하고
- *   홈페이지 공유 URL 발급, 요청 상태(PUBLISHED) 동기화, 알림·감사로그 기록을 수행합니다.
+ * - QA Round 7 보강: TransactionTemplate으로 SKIP LOCKED 트랜잭션 유지 및
+ *   조건부 UPDATE(AND status = 'SCHEDULED' / 'PUBLISH_SCHEDULED')로 cancel() 경합 시 부활 차단.
  */
 @Service
-@RequiredArgsConstructor
 public class PublicationScheduler {
 
     private static final Logger log = LoggerFactory.getLogger(PublicationScheduler.class);
@@ -29,9 +28,22 @@ public class PublicationScheduler {
     private final JdbcTemplate jdbcTemplate;
     private final AuditLogService auditLogService;
     private final NotificationService notificationService;
+    private final TransactionTemplate txTemplate;
 
     @Value("${app.publication.base-url:https://ipsi.cnsu.ac.kr/shorts}")
     private String publicationBaseUrl;
+
+    public PublicationScheduler(
+            JdbcTemplate jdbcTemplate,
+            AuditLogService auditLogService,
+            NotificationService notificationService,
+            PlatformTransactionManager transactionManager
+    ) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.auditLogService = auditLogService;
+        this.notificationService = notificationService;
+        this.txTemplate = new TransactionTemplate(transactionManager);
+    }
 
     @Scheduled(fixedDelayString = "${app.scheduler.publication-poll-ms:60000}")
     public void pollScheduledPublications() {
@@ -45,8 +57,12 @@ public class PublicationScheduler {
         }
     }
 
-    @Transactional
     public int publishDueScheduled(Instant now) {
+        Integer count = txTemplate.execute(status -> doPublishDueScheduled(now));
+        return count == null ? 0 : count;
+    }
+
+    private int doPublishDueScheduled(Instant now) {
         List<DuePublication> due = jdbcTemplate.query(
                 "SELECT p.id, p.request_id, p.request_title, r.requester_id "
                         + "FROM publications p "
@@ -68,12 +84,16 @@ public class PublicationScheduler {
         int count = 0;
         for (DuePublication item : due) {
             String externalUrl = normalizedBase + "/" + item.requestId();
-            jdbcTemplate.update(
+            int updatedPub = jdbcTemplate.update(
                     "UPDATE publications SET status = 'PUBLISHED', published_at = ?, external_url = ?, updated_at = NOW() "
-                            + "WHERE id = ?",
+                            + "WHERE id = ? AND status = 'SCHEDULED'",
                     Timestamp.from(now), externalUrl, item.id());
+            if (updatedPub == 0) {
+                continue;
+            }
             jdbcTemplate.update(
-                    "UPDATE content_requests SET status = 'PUBLISHED', updated_at = NOW() WHERE id = ?",
+                    "UPDATE content_requests SET status = 'PUBLISHED', updated_at = NOW() "
+                            + "WHERE id = ? AND status = 'PUBLISH_SCHEDULED'",
                     item.requestId());
 
             auditLogService.record(null, "배포 스케줄러", "예약 배포 자동 게시",

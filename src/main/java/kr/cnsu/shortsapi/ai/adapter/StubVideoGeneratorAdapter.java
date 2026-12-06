@@ -22,10 +22,10 @@ public class StubVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 : new BigDecimal("0.084");
         BigDecimal cost = ratePerSec.multiply(BigDecimal.valueOf(command.durationSec()))
                 .setScale(4, RoundingMode.HALF_UP);
+        String token = UUID.randomUUID().toString().replace("-", "");
         String interactionId = "stub-kling-" + command.requestId() + "-v" + command.version()
-                + "-c" + command.sceneNo() + "-" + UUID.randomUUID().toString().substring(0, 8);
-        String clipKey = "videos/req-" + command.requestId() + "-v" + command.version()
-                + "-cut" + command.sceneNo() + ".mp4";
+                + "-c" + command.sceneNo() + "-" + token.substring(0, 8);
+        String clipKey = "videos/" + token + ".mp4";
         return new CutGenerationResult(
                 interactionId,
                 clipKey,

@@ -7,10 +7,12 @@ import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.regex.Pattern;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +49,10 @@ public class PublicationService {
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(KST);
     private static final DateTimeFormatter LOCAL_MINUTE =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    private static final DateTimeFormatter LOCAL_SECOND =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private static final Pattern NAIVE_KST_PATTERN =
+            Pattern.compile("^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}(:\\d{2})?$");
     private static final int MAX_PAGE_SIZE = 200;
 
     private final JdbcTemplate jdbcTemplate;
@@ -85,7 +91,7 @@ public class PublicationService {
         User admin = adminGuard.requireActiveAdmin(actorId);
 
         List<RequestTarget> targets = jdbcTemplate.query(
-                "SELECT id, title, dept, requester_id, status FROM content_requests WHERE id = ?",
+                "SELECT id, title, dept, requester_id, status FROM content_requests WHERE id = ? FOR UPDATE",
                 (rs, rowNum) -> new RequestTarget(
                         rs.getLong("id"),
                         rs.getString("title"),
@@ -101,6 +107,13 @@ public class PublicationService {
         if (target.status() != RequestStatus.PUBLISH_PENDING) {
             throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_PUBLISHABLE",
                     "배포 대기(PUBLISH_PENDING) 상태의 승인된 영상만 배포할 수 있습니다.");
+        }
+        Integer activePubs = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM publications WHERE request_id = ? AND status IN ('SCHEDULED', 'PUBLISHED')",
+                Integer.class, target.id());
+        if (activePubs != null && activePubs > 0) {
+            throw new ApiException(HttpStatus.CONFLICT, "ALREADY_PUBLISHED",
+                    "이미 배포 예약 또는 배포 완료된 요청입니다.");
         }
 
         Instant now = Instant.now();
@@ -173,15 +186,28 @@ public class PublicationService {
     @Transactional
     public PublicationResponseDto cancel(Long actorId, Long publicationId) {
         User admin = adminGuard.requireActiveAdmin(actorId);
-        PublicationResponseDto existing = findById(publicationId);
+        List<PublicationResponseDto> locked = jdbcTemplate.query(
+                "SELECT id, request_id, request_title, dept, channel, mode, scheduled_at, published_at, status, external_url "
+                        + "FROM publications WHERE id = ? FOR UPDATE",
+                (rs, rowNum) -> toDto(rs),
+                publicationId);
+        if (locked.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "PUBLICATION_NOT_FOUND",
+                    "배포 이력을 찾을 수 없습니다.");
+        }
+        PublicationResponseDto existing = locked.get(0);
         if (existing.status() != PublicationStatus.SCHEDULED) {
             throw new ApiException(HttpStatus.CONFLICT, "PUBLICATION_NOT_CANCELABLE",
                     "예약(SCHEDULED) 상태의 배포만 취소할 수 있습니다.");
         }
 
-        jdbcTemplate.update(
-                "UPDATE publications SET status = 'CANCELED', updated_at = NOW() WHERE id = ?",
+        int updated = jdbcTemplate.update(
+                "UPDATE publications SET status = 'CANCELED', updated_at = NOW() WHERE id = ? AND status = 'SCHEDULED'",
                 publicationId);
+        if (updated == 0) {
+            throw new ApiException(HttpStatus.CONFLICT, "PUBLICATION_NOT_CANCELABLE",
+                    "이미 게시 완료되었거나 취소된 배포입니다.");
+        }
         jdbcTemplate.update(
                 "UPDATE content_requests SET status = 'PUBLISH_PENDING', updated_at = NOW() "
                         + "WHERE id = ? AND status = 'PUBLISH_SCHEDULED'",
@@ -210,22 +236,30 @@ public class PublicationService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "SCHEDULED_AT_REQUIRED",
                     "예약 배포 일시(YYYY-MM-DD HH:mm)를 입력해 주세요.");
         }
-        String normalized = raw.trim().replace('T', ' ');
-        if (normalized.length() > 16) {
-            normalized = normalized.substring(0, 16);
-        }
+        String trimmed = raw.trim();
+        Instant target;
         try {
-            LocalDateTime ldt = LocalDateTime.parse(normalized, LOCAL_MINUTE);
-            Instant target = ZonedDateTime.of(ldt, KST).toInstant();
-            if (!target.isAfter(Instant.now())) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, "SCHEDULED_AT_IN_PAST",
-                        "예약 배포 일시는 현재 시각 이후로 지정해 주세요.");
+            if (trimmed.endsWith("Z") || trimmed.matches(".*[+-]\\d{2}:?\\d{2}$")) {
+                target = OffsetDateTime.parse(trimmed).toInstant();
+            } else if (NAIVE_KST_PATTERN.matcher(trimmed).matches()) {
+                String normalized = trimmed.replace('T', ' ');
+                LocalDateTime ldt = normalized.length() == 19
+                        ? LocalDateTime.parse(normalized, LOCAL_SECOND)
+                        : LocalDateTime.parse(normalized, LOCAL_MINUTE);
+                target = ZonedDateTime.of(ldt, KST).toInstant();
+            } else {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCHEDULED_AT",
+                        "예약 배포 일시는 YYYY-MM-DD HH:mm 또는 ISO-8601 형식으로 입력해 주세요.");
             }
-            return target;
         } catch (DateTimeParseException e) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCHEDULED_AT",
-                    "예약 배포 일시는 YYYY-MM-DD HH:mm 형식으로 입력해 주세요.");
+                    "예약 배포 일시는 YYYY-MM-DD HH:mm 또는 ISO-8601 형식으로 입력해 주세요.");
         }
+        if (!target.isAfter(Instant.now())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "SCHEDULED_AT_IN_PAST",
+                    "예약 배포 일시는 현재 시각 이후로 지정해 주세요.");
+        }
+        return target;
     }
 
     private static PublicationResponseDto toDto(ResultSet rs) throws SQLException {

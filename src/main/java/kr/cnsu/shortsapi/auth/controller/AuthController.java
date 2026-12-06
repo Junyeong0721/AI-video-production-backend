@@ -1,5 +1,6 @@
 package kr.cnsu.shortsapi.auth.controller;
 
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import kr.cnsu.shortsapi.auth.dto.ChangePasswordRequestDto;
 import kr.cnsu.shortsapi.auth.dto.LoginRequestDto;
@@ -7,10 +8,13 @@ import kr.cnsu.shortsapi.auth.dto.LoginResponseDto;
 import kr.cnsu.shortsapi.auth.dto.PasswordResetRequestDto;
 import kr.cnsu.shortsapi.auth.dto.UserSummaryResponseDto;
 import kr.cnsu.shortsapi.auth.service.AuthService;
+import kr.cnsu.shortsapi.auth.service.TokenRevocationService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -26,15 +30,29 @@ import org.springframework.web.bind.annotation.RestController;
 public class AuthController {
 
     private final AuthService authService;
+    private final TokenRevocationService tokenRevocationService;
+    private final JwtDecoder jwtDecoder;
 
     @PostMapping("/login")
     public LoginResponseDto login(@Valid @RequestBody LoginRequestDto request) {
         return authService.login(request);
     }
 
-    /** 토큰은 프론트가 지웁니다. 서버는 상태를 들고 있지 않으므로 항상 204입니다. */
+    /** 유효한 Bearer 토큰이 동봉된 경우 즉시 폐기 목록에 등록하고 항상 204를 반환합니다. */
     @PostMapping("/logout")
-    public ResponseEntity<Void> logout() {
+    public ResponseEntity<Void> logout(HttpServletRequest request) {
+        String authHeader = request.getHeader(HttpHeaders.AUTHORIZATION);
+        if (authHeader != null && authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            String rawToken = authHeader.substring(7).trim();
+            if (!rawToken.isEmpty()) {
+                try {
+                    Jwt decoded = jwtDecoder.decode(rawToken);
+                    tokenRevocationService.revoke(rawToken, decoded.getExpiresAt());
+                } catch (Exception ignored) {
+                    // 만료·무효 토큰도 로그아웃 자체는 항상 204
+                }
+            }
+        }
         return ResponseEntity.noContent().build();
     }
 

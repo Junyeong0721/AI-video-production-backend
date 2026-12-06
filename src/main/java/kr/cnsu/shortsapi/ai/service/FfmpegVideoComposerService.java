@@ -1,10 +1,12 @@
 package kr.cnsu.shortsapi.ai.service;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
@@ -44,24 +46,34 @@ public class FfmpegVideoComposerService {
     private final LocalFileStorageService storageService;
 
     public ComposeResult compose(ComposeRequest req) throws IOException {
+        String token = UUID.randomUUID().toString().replace("-", "");
         String srtKey = "videos/req-" + req.requestId() + "-v" + req.version() + ".srt";
-        String outKey = "videos/req-" + req.requestId() + "-v" + req.version() + ".mp4";
+        String wmKey = "videos/" + token + ".wm.txt";
+        // 예측 불가능한 UUID 파일명 사용으로 미배포 영상 순차 열거 차단 (QA Round 7 P0-1)
+        String outKey = "videos/" + token + ".mp4";
         Path srtPath = storageService.resolveManagedPath(srtKey);
+        Path wmPath = storageService.resolveManagedPath(wmKey);
         Path outPath = storageService.resolveManagedPath(outKey);
         subtitleSrtService.writeSrtFile(srtPath, req.cues());
         Files.createDirectories(outPath.getParent());
+        if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank()) {
+            String safeWatermark = req.aiWatermarkText().replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
+            Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
+        }
 
-        List<String> command = buildComposeCommand(req, srtPath, outPath);
+        List<String> command = buildComposeCommand(req, srtPath, wmPath, outPath);
         boolean allClipsExist = req.clips() != null && !req.clips().isEmpty()
                 && req.clips().stream().allMatch(c -> c.clipPath() != null && Files.isRegularFile(c.clipPath()));
 
         if (allClipsExist && isFfmpegAvailable()) {
             boolean ok = executeFfmpeg(command);
             if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
+                storageService.deleteQuietly(wmKey);
                 return new ComposeResult(outKey, "/api/v1/files/" + outKey, srtKey, false,
                         "FFmpeg 실합성 완료 (" + req.resolution().getCode() + ", " + req.aspectRatio().getCode() + ")");
             }
         }
+        storageService.deleteQuietly(wmKey);
 
         // Stub 모드 또는 로컬 개발 PC에 ffmpeg/실클립이 없는 경우 최소 유효 MP4 컨테이너를 생성해 다운로드·서빙 계약을 완결
         Files.write(outPath, MINIMAL_MP4_PLACEHOLDER);
@@ -76,10 +88,16 @@ public class FfmpegVideoComposerService {
         );
     }
 
-    /**
-     * 클립 concat(0.3s xfade) + 대사/무음 씬 오디오 분리 + BGM 덕킹 + 자막 3종 + AI 워터마크 FFmpeg CLI 명령을 생성합니다.
-     */
+    /** 하위 호환 오버로드: 워터마크 텍스트 파일 경로를 출력 파일 옆 .wm.txt로 자동 지정합니다. */
     public List<String> buildComposeCommand(ComposeRequest req, Path srtPath, Path outputPath) {
+        Path wmPath = outputPath.resolveSibling(outputPath.getFileName().toString() + ".wm.txt");
+        return buildComposeCommand(req, srtPath, wmPath, outputPath);
+    }
+
+    /**
+     * 클립 concat(0.3s xfade) + 대사/무음 씬 오디오 분리 + BGM 덕킹 + 자막 3종 + AI 워터마크(textfile+expansion=none) FFmpeg CLI 명령을 생성합니다.
+     */
+    public List<String> buildComposeCommand(ComposeRequest req, Path srtPath, Path watermarkFilePath, Path outputPath) {
         List<String> cmd = new ArrayList<>();
         cmd.add(ffmpegBinary());
         cmd.add("-y");
@@ -128,19 +146,18 @@ public class FfmpegVideoComposerService {
             }
         }
 
-        // 자막 burn-in (3가지 스타일) + AI 기본법 워터마크 우측 상단 표기
+        // 자막 burn-in (3가지 스타일) + AI 기본법 워터마크(textfile + expansion=none으로 필터 인젝션 원천 차단)
         String escapedSrt = escapeFilterPath(srtPath);
         String subtitleFilter = "subtitles='" + escapedSrt + "':force_style='"
                 + forceStyleFor(req.subtitleStyle()) + "'";
         String videoChain = "[vbase]" + subtitleFilter;
-        if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank()) {
-            String escapedText = escapeDrawtext(req.aiWatermarkText().trim());
+        if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank() && watermarkFilePath != null) {
             String fontArg = aiProperties.getFfmpeg().getFontPath() != null
                     && !aiProperties.getFfmpeg().getFontPath().isBlank()
                     ? "fontfile='" + escapeFilterPath(Path.of(aiProperties.getFfmpeg().getFontPath())) + "':"
                     : "";
-            videoChain += ",drawtext=" + fontArg + "text='" + escapedText
-                    + "':x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
+            videoChain += ",drawtext=" + fontArg + "textfile='" + escapeFilterPath(watermarkFilePath)
+                    + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
         }
         filter.append(videoChain).append("[vout];");
 
@@ -194,10 +211,23 @@ public class FfmpegVideoComposerService {
             String watermarkText,
             Path outputPath
     ) {
+        Path wmPath = outputPath.resolveSibling(outputPath.getFileName().toString() + ".wm.txt");
+        return buildSubtitleOnlyRecomposeCommand(sourceVideo, srtPath, style, showWatermark, watermarkText, wmPath, outputPath);
+    }
+
+    public List<String> buildSubtitleOnlyRecomposeCommand(
+            Path sourceVideo,
+            Path srtPath,
+            SubtitleStyleCode style,
+            boolean showWatermark,
+            String watermarkText,
+            Path watermarkFilePath,
+            Path outputPath
+    ) {
         String vf = "subtitles='" + escapeFilterPath(srtPath) + "':force_style='" + forceStyleFor(style) + "'";
-        if (showWatermark && watermarkText != null && !watermarkText.isBlank()) {
-            vf += ",drawtext=text='" + escapeDrawtext(watermarkText.trim())
-                    + "':x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
+        if (showWatermark && watermarkText != null && !watermarkText.isBlank() && watermarkFilePath != null) {
+            vf += ",drawtext=textfile='" + escapeFilterPath(watermarkFilePath)
+                    + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
         }
         return List.of(
                 ffmpegBinary(), "-y",
@@ -219,6 +249,7 @@ public class FfmpegVideoComposerService {
         try {
             Process p = new ProcessBuilder(ffmpegBinary(), "-version")
                     .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .start();
             return p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0;
         } catch (Exception e) {
@@ -228,8 +259,10 @@ public class FfmpegVideoComposerService {
 
     private boolean executeFfmpeg(List<String> command) {
         try {
+            // 64KB 파이프 버퍼 데드락 방지: stderr 통합 스트림을 반드시 DISCARD(또는 비동기 드레인) 처리
             Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .start();
             boolean finished = p.waitFor(FFMPEG_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!finished) {
@@ -260,13 +293,9 @@ public class FfmpegVideoComposerService {
         return path.toAbsolutePath().toString()
                 .replace("\\", "/")
                 .replace(":", "\\:")
-                .replace("'", "\\'");
-    }
-
-    private static String escapeDrawtext(String text) {
-        return text.replace("\\", "\\\\")
-                .replace(":", "\\:")
-                .replace("'", "\\'");
+                .replace("'", "")
+                .replace(",", "\\,")
+                .replace(";", "\\;");
     }
 
     public record ClipInput(Path clipPath, int durationSec, boolean talkingScene) {}

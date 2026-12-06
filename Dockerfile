@@ -4,7 +4,7 @@
 # =============================================================================
 
 # Stage 1: Gradle 빌드
-FROM eclipse-temurin:21-jdk AS builder
+FROM eclipse-temurin:21-jdk-jammy AS builder
 WORKDIR /workspace
 
 COPY gradlew settings.gradle build.gradle ./
@@ -15,7 +15,7 @@ COPY src ./src
 RUN ./gradlew bootJar --no-daemon -x test
 
 # Stage 2: 경량 런타임 (JRE 21 + FFmpeg + 한글 자막/워터마크 폰트 Noto CJK)
-FROM eclipse-temurin:21-jre
+FROM eclipse-temurin:21-jre-jammy
 WORKDIR /app
 
 RUN apt-get update \
@@ -23,11 +23,12 @@ RUN apt-get update \
     && ln -snf /usr/share/zoneinfo/Asia/Seoul /etc/localtime \
     && echo "Asia/Seoul" > /etc/timezone \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system appuser && useradd --system --gid appuser appuser \
-    && mkdir -p /app/uploads && chown -R appuser:appuser /app
+    && groupadd --gid 1000 appuser && useradd --uid 1000 --gid 1000 --create-home appuser \
+    && mkdir -p /app/uploads && chown -R appuser:appuser /app/uploads
 
+# 실행 JAR은 root 읽기전용(0444)으로 배치해 런타임 권한으로 변조 불가
 COPY --from=builder /workspace/build/libs/*.jar /app/app.jar
-RUN chown appuser:appuser /app/app.jar
+RUN chmod 0444 /app/app.jar
 
 USER appuser
 

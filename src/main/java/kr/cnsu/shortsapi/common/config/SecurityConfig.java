@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
 import kr.cnsu.shortsapi.auth.service.JwtTokenService;
+import kr.cnsu.shortsapi.auth.service.TokenRevocationService;
 import kr.cnsu.shortsapi.common.dto.ErrorResponseDto;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -81,7 +82,8 @@ public class SecurityConfig {
             HttpSecurity http,
             ObjectMapper objectMapper,
             JwtDecoder jwtDecoder,
-            UserRepository userRepository
+            UserRepository userRepository,
+            TokenRevocationService tokenRevocationService
     ) throws Exception {
         AuthenticationEntryPoint unauthorized = (request, response, authException) ->
                 writeError(response, objectMapper, HttpServletResponse.SC_UNAUTHORIZED,
@@ -118,7 +120,7 @@ public class SecurityConfig {
                         .authenticationEntryPoint(unauthorized)
                         .accessDeniedHandler(forbidden)
                 )
-                .addFilterAfter(new AccountEnforcementFilter(userRepository, objectMapper),
+                .addFilterAfter(new AccountEnforcementFilter(userRepository, tokenRevocationService, objectMapper),
                         BearerTokenAuthenticationFilter.class)
                 .build();
     }

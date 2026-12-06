@@ -1,5 +1,7 @@
 server:
   port: ${PORT:8080}
+  # Cloudflare Tunnel / Nginx 등 HTTPS 리버스 프록시 뒤에서 X-Forwarded-Proto/Host 반영
+  forward-headers-strategy: framework
 
 spring:
   application:
@@ -37,7 +39,8 @@ app:
       - http://localhost:3000
       - http://127.0.0.1:3000
       - https://admission-shorts-studio.vercel.app
-      - https://*.vercel.app
+    # 추가 허용 Origin(학교 커스텀 도메인 등)은 쉼표로 구분해 환경변수로 주입합니다.
+    extra-origins: ${APP_CORS_ALLOWED_ORIGINS:}
   gemini:
     api-key: ${GEMINI_API_KEY:}
   ai:
@@ -57,7 +60,7 @@ app:
     enabled: ${APP_SCHEDULER_ENABLED:true}
     pipeline-poll-ms: ${APP_PIPELINE_POLL_MS:3000}
     publication-poll-ms: ${APP_PUBLICATION_POLL_MS:60000}
-    auto-trigger-cron: ${APP_AUTO_TRIGGER_CRON:0 0 9 * * *}
+    auto-trigger-cron: ${APP_AUTO_TRIGGER_CRON:0 0 * * * *}
   jwt:
     # 비워두면 서버를 켤 때마다 임의 키가 생성되어 재시작 시 모든 로그인이 풀립니다.
     secret: ${JWT_SECRET:}
@@ -74,6 +77,8 @@ app:
   storage:
     # 로컬 파일 저장 디렉터리 (운영 전환 시 S3/R2 어댑터로 교체)
     local-dir: ${APP_STORAGE_LOCAL_DIR:./uploads}
+    # 선택: 프록시 뒤에서 presign 업로드 URL의 공개 Origin을 고정할 때 사용 (예: https://api.cnsu-shorts.kr)
+    public-origin: ${APP_PUBLIC_API_ORIGIN:}
   publication:
     # 대학 홈페이지 배포 URL 접두사
     base-url: ${APP_PUBLICATION_BASE_URL:https://ipsi.cnsu.ac.kr/shorts}

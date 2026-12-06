@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
+import kr.cnsu.shortsapi.auth.service.TokenRevocationService;
 import kr.cnsu.shortsapi.common.dto.ErrorResponseDto;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
@@ -35,10 +36,16 @@ public class AccountEnforcementFilter extends OncePerRequestFilter {
     );
 
     private final UserRepository userRepository;
+    private final TokenRevocationService tokenRevocationService;
     private final ObjectMapper objectMapper;
 
-    public AccountEnforcementFilter(UserRepository userRepository, ObjectMapper objectMapper) {
+    public AccountEnforcementFilter(
+            UserRepository userRepository,
+            TokenRevocationService tokenRevocationService,
+            ObjectMapper objectMapper
+    ) {
         this.userRepository = userRepository;
+        this.tokenRevocationService = tokenRevocationService;
         this.objectMapper = objectMapper;
     }
 
@@ -51,6 +58,12 @@ public class AccountEnforcementFilter extends OncePerRequestFilter {
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
         if (!(authentication instanceof JwtAuthenticationToken jwtAuth)) {
             filterChain.doFilter(request, response);
+            return;
+        }
+
+        if (tokenRevocationService.isRevoked(jwtAuth.getToken().getTokenValue())) {
+            SecurityContextHolder.clearContext();
+            writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHORIZED", "로그인이 필요합니다.");
             return;
         }
 
@@ -93,7 +106,7 @@ public class AccountEnforcementFilter extends OncePerRequestFilter {
     }
 
     private static boolean isAdminOnlyPath(String method, String path) {
-        if (path.startsWith("/api/v1/triggers")) {
+        if (path.startsWith("/api/v1/triggers") || path.startsWith("/api/v1/publications")) {
             return true;
         }
         if (!path.startsWith("/api/v1/admin/")) {

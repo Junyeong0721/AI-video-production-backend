@@ -34,8 +34,18 @@ public class AuditLogService {
     public void record(Long actorId, String actor, String action, String target) {
         jdbcTemplate.update(
                 "INSERT INTO audit_logs (actor_id, actor, action, target) VALUES (?, ?, ?, ?)",
-                actorId, actor, action, target
+                actorId,
+                truncate(actor, 60),
+                truncate(action, 100),
+                truncate(target, 200)
         );
+    }
+
+    private static String truncate(String value, int max) {
+        if (value == null) {
+            return "";
+        }
+        return value.length() <= max ? value : value.substring(0, max);
     }
 
     public void recordSystem(String action, String target) {

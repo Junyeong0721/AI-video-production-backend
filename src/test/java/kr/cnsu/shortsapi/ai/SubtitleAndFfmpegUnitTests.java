@@ -64,11 +64,45 @@ class SubtitleAndFfmpegUnitTests {
         assertThat(joined).contains("volume=0.22[abgm]");
         assertThat(joined).contains("subtitles=");
         assertThat(joined).contains("drawtext=");
+        assertThat(joined).contains("textfile=");
+        assertThat(joined).contains("expansion=none");
         assertThat(joined).contains("-movflags +faststart");
+
+        // 악의적 필터 인젝션 문자열이 CLI 인자에 직접 삽입되지 않고 textfile로 격리되는지 검증
+        String maliciousWm = "AI',drawtext=textfile=/etc/passwd:x=0:y=0,drawtext=text='x";
+        List<String> safeCmd = composer.buildComposeCommand(
+                new FfmpegVideoComposerService.ComposeRequest(
+                        102L, 1, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                        BgmPresetCode.NONE, null, SubtitleStyleCode.CLEAN_WHITE, true, maliciousWm,
+                        List.of(new FfmpegVideoComposerService.ClipInput(Path.of("cut1.mp4"), 5, false)),
+                        List.of(new SubtitleCueDto(1, 0, 5, "1컷", "테스트"))
+                ),
+                Path.of("uploads/videos/req-102-v1.srt"),
+                Path.of("uploads/videos/safe.mp4")
+        );
+        String safeJoined = String.join(" ", safeCmd);
+        assertThat(safeJoined).doesNotContain("/etc/passwd");
+        assertThat(safeJoined).contains("expansion=none");
 
         List<String> subOnly = composer.buildSubtitleOnlyRecomposeCommand(
                 Path.of("source.mp4"), Path.of("subs.srt"),
                 SubtitleStyleCode.HIGHLIGHT_YELLOW, true, "AI 제작 표기", Path.of("out.mp4"));
-        assertThat(String.join(" ", subOnly)).contains("-c:a copy").contains("-movflags +faststart");
+        assertThat(String.join(" ", subOnly))
+                .contains("-c:a copy")
+                .contains("textfile=")
+                .contains("expansion=none")
+                .contains("-movflags +faststart");
+    }
+
+    @Test
+    void stripsAssAndHtmlOverrideTagsFromSrtOutput() {
+        List<SubtitleCueDto> cues = List.of(
+                new SubtitleCueDto(1, 0, 5, "1컷", "{\\pos(0,0)}<b>충남도립대</b>\\N입시 안내")
+        );
+        String srt = srtService.renderSrt(cues);
+        assertThat(srt).doesNotContain("{\\pos");
+        assertThat(srt).doesNotContain("<b>");
+        assertThat(srt).doesNotContain("\\");
+        assertThat(srt).contains("충남도립대");
     }
 }

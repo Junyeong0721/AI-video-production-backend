@@ -5,6 +5,7 @@ import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import kr.cnsu.shortsapi.admin.dto.SystemPolicyDto;
@@ -16,7 +17,6 @@ import kr.cnsu.shortsapi.common.enums.UserStatus;
 import kr.cnsu.shortsapi.notification.service.NotificationService;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
-import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -24,15 +24,17 @@ import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 입시 일정 기반 D-n 자동 영상 요청 생성 스케줄러 (WBS A5).
- * - 매일 KST 오전 9시(설정 가능)에 (admission_schedules.base_date - offset_days == today)인
- *   활성 자동 규칙을 찾아 당일 중복 실행을 방지하며 DRAFT 영상 요청을 자동 생성합니다.
+ * - QA Round 7 보강:
+ *   1. TransactionTemplate으로 감싸 AOP 자기호출 @Transactional 우회(FOR UPDATE SKIP LOCKED 조기 해제) 차단
+ *   2. 매시 정각(KST) 멱등 폴링으로 09:00 순간 재시작 시 당일 트리거 누락 방지
+ *   3. 소유자 선택 시 ADMIN/REQUESTER만 허용 (REVIEWER 제외, id 오름차순 결정적 선택)
  */
 @Service
-@RequiredArgsConstructor
 public class AutoTriggerScheduler {
 
     private static final Logger log = LoggerFactory.getLogger(AutoTriggerScheduler.class);
@@ -46,9 +48,26 @@ public class AutoTriggerScheduler {
     private final AdminPolicyService policyService;
     private final AuditLogService auditLogService;
     private final NotificationService notificationService;
+    private final TransactionTemplate txTemplate;
 
-    @Scheduled(cron = "${app.scheduler.auto-trigger-cron:0 0 9 * * *}", zone = "Asia/Seoul")
-    public void runDaily() {
+    public AutoTriggerScheduler(
+            JdbcTemplate jdbcTemplate,
+            UserRepository userRepository,
+            AdminPolicyService policyService,
+            AuditLogService auditLogService,
+            NotificationService notificationService,
+            PlatformTransactionManager transactionManager
+    ) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.userRepository = userRepository;
+        this.policyService = policyService;
+        this.auditLogService = auditLogService;
+        this.notificationService = notificationService;
+        this.txTemplate = new TransactionTemplate(transactionManager);
+    }
+
+    @Scheduled(cron = "${app.scheduler.auto-trigger-cron:0 0 * * * *}", zone = "Asia/Seoul")
+    public void runHourly() {
         try {
             int created = triggerDueRules(LocalDate.now(KST));
             if (created > 0) {
@@ -59,8 +78,12 @@ public class AutoTriggerScheduler {
         }
     }
 
-    @Transactional
     public int triggerDueRules(LocalDate todayKst) {
+        Integer created = txTemplate.execute(status -> doTriggerDueRules(todayKst));
+        return created == null ? 0 : created;
+    }
+
+    private int doTriggerDueRules(LocalDate todayKst) {
         List<DueTrigger> due = jdbcTemplate.query(
                 "SELECT t.id, t.name, t.offset_days, t.duration_sec, t.tts_voice, "
                         + "s.name AS schedule_name, s.base_date "
@@ -92,6 +115,7 @@ public class AutoTriggerScheduler {
         }
 
         SystemPolicyDto policy = policyService.get();
+        java.sql.Timestamp triggeredAt = java.sql.Timestamp.from(todayKst.atStartOfDay(KST).plusHours(9).toInstant());
         int count = 0;
         for (DueTrigger trigger : due) {
             String title = truncate("[자동생성] " + trigger.name() + " (D-" + trigger.offsetDays() + ")", 160);
@@ -132,8 +156,8 @@ public class AutoTriggerScheduler {
             }
 
             jdbcTemplate.update(
-                    "UPDATE auto_triggers SET last_triggered_at = NOW(), updated_at = NOW() WHERE id = ?",
-                    trigger.id());
+                    "UPDATE auto_triggers SET last_triggered_at = ?, updated_at = NOW() WHERE id = ?",
+                    triggeredAt, trigger.id());
 
             auditLogService.record(owner.getId(), "자동 스케줄러", "D-n 자동 요청 생성",
                     "#" + requestId + " " + title);
@@ -147,16 +171,14 @@ public class AutoTriggerScheduler {
     }
 
     private User resolveSystemOwner() {
-        List<User> admins = userRepository.findAll().stream()
-                .filter(u -> u.getStatus() == UserStatus.ACTIVE && u.getRole() == UserRole.ADMIN)
+        List<User> eligible = userRepository.findAll().stream()
+                .filter(u -> u.getStatus() == UserStatus.ACTIVE
+                        && (u.getRole() == UserRole.ADMIN || u.getRole() == UserRole.REQUESTER))
+                .sorted(Comparator
+                        .comparing((User u) -> u.getRole() == UserRole.ADMIN ? 0 : 1)
+                        .thenComparing(User::getId))
                 .toList();
-        if (!admins.isEmpty()) {
-            return admins.get(0);
-        }
-        return userRepository.findAll().stream()
-                .filter(u -> u.getStatus() == UserStatus.ACTIVE)
-                .findFirst()
-                .orElse(null);
+        return eligible.isEmpty() ? null : eligible.get(0);
     }
 
     private static Long extractId(KeyHolder kh) {

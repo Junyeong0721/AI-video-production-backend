@@ -22,6 +22,7 @@ import kr.cnsu.shortsapi.request.dto.PresignUploadResponseDto;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
+import org.apache.poi.openxml4j.util.ZipSecureFile;
 import org.apache.poi.xwpf.extractor.XWPFWordExtractor;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.slf4j.Logger;
@@ -37,7 +38,7 @@ import org.springframework.web.multipart.MultipartFile;
 /**
  * 로컬 파일 저장소 및 Presigned 호환 업로드 어댑터.
  * - S3/Cloudflare R2로 전환할 때 이 서비스 구현만 교체하면 컨트롤러·프론트는 무변경으로 동작합니다.
- * - 경로 역참조(../), 0바이트·허용 외 확장자·이미지 매직바이트 위조를 차단합니다.
+ * - 경로 역참조(../), 0바이트·허용 외 확장자·이미지/문서 매직바이트 위조·ZipBomb·docs 비인증 노출을 차단합니다.
  */
 @Service
 public class LocalFileStorageService {
@@ -46,6 +47,15 @@ public class LocalFileStorageService {
     private static final long MAX_PHOTO_BYTES = 10L * 1024 * 1024;
     private static final long MAX_DOC_BYTES = 15L * 1024 * 1024;
     private static final long PRESIGN_TTL_SECONDS = 600L;
+    private static final int MAX_PENDING_UPLOADS = 500;
+
+    static {
+        // Apache POI ZipBomb / OOM 방어 한도 강화 (QA Round 7 P1-10)
+        ZipSecureFile.setMinInflateRatio(0.05d);
+        ZipSecureFile.setMaxEntrySize(20L * 1024 * 1024);
+        ZipSecureFile.setMaxTextSize(1_000_000L);
+        ZipSecureFile.setMaxFileCount(200L);
+    }
 
     private static final Map<String, String> PHOTO_MIME_TO_EXT = Map.of(
             "image/jpeg", ".jpg",
@@ -56,8 +66,12 @@ public class LocalFileStorageService {
     private static final Set<String> ALLOWED_DOC_EXTS = Set.of(
             ".pdf", ".docx", ".hwp", ".hwpx", ".txt", ".md"
     );
-    private static final Set<String> ALLOWED_CATEGORIES = Set.of("photos", "docs", "videos");
+    /** 공개 미디어 엔드포인트(/api/v1/files/**)는 사진·영상만 허용 (docs 및 .srt/.txt 비인증 노출 차단) */
+    private static final Set<String> ALLOWED_PUBLIC_CATEGORIES = Set.of("photos", "videos");
+    private static final Set<String> ALLOWED_PUBLIC_PHOTO_EXTS = Set.of(".jpg", ".jpeg", ".png", ".webp");
+    private static final Set<String> ALLOWED_PUBLIC_VIDEO_EXTS = Set.of(".mp4", ".webm");
     private static final Pattern SAFE_FILENAME_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,120}$");
+    private static final Pattern LINE_BULLET_PREFIX = Pattern.compile("^[#*\\->•▪▫\\s]+");
 
     private final Path rootDir;
     private final Map<String, PendingUpload> pendingUploads = new ConcurrentHashMap<>();
@@ -70,6 +84,10 @@ public class LocalFileStorageService {
 
     public PresignUploadResponseDto createPhotoPresign(PresignUploadRequestDto req, String baseOrigin) {
         purgeExpiredTokens();
+        if (pendingUploads.size() >= MAX_PENDING_UPLOADS) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "TOO_MANY_UPLOADS",
+                    "동시 업로드 대기 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.");
+        }
         String mime = req.contentType() == null ? "" : req.contentType().trim().toLowerCase(Locale.ROOT);
         String ext = PHOTO_MIME_TO_EXT.get(mime);
         if (ext == null) {
@@ -105,41 +123,64 @@ public class LocalFileStorageService {
     }
 
     public void receiveDirectUpload(String token, InputStream body, String contentType) {
-        purgeExpiredTokens();
+        if (token == null || token.isBlank() || token.length() > 64) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_UPLOAD_TOKEN",
+                    "업로드 링크가 만료되었거나 유효하지 않습니다. 다시 시도해 주세요.");
+        }
         PendingUpload pending = pendingUploads.remove(token);
         if (pending == null || Instant.now().isAfter(pending.expiresAt())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_UPLOAD_TOKEN",
                     "업로드 링크가 만료되었거나 유효하지 않습니다. 다시 시도해 주세요.");
         }
 
-        byte[] bytes;
-        try {
-            bytes = body.readNBytes((int) (pending.maxBytes() + 1));
-        } catch (IOException e) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "UPLOAD_READ_FAILED",
-                    "업로드 데이터를 읽는 중 오류가 발생했습니다.");
-        }
-
-        if (bytes.length == 0) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "EMPTY_FILE",
-                    "빈 파일(0바이트)은 업로드할 수 없습니다.");
-        }
-        if (bytes.length > pending.maxBytes()) {
-            throw new ApiException(HttpStatus.CONTENT_TOO_LARGE, "FILE_TOO_LARGE",
-                    "업로드 가능한 최대 파일 크기를 초과했습니다.");
-        }
-        if (!matchesImageMagic(bytes, pending.contentType())) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE_CONTENT",
-                    "유효한 JPG · PNG · WebP 이미지 파일이 아닙니다.");
-        }
-
         Path target = resolveSafePath(pending.fileKey());
+        Path tempFile = null;
         try {
             Files.createDirectories(target.getParent());
-            Files.write(target, bytes);
+            tempFile = Files.createTempFile(target.getParent(), "upload-", ".tmp");
+            byte[] header = new byte[12];
+            int headerLen = 0;
+            long totalRead = 0;
+            byte[] buf = new byte[8192];
+            try (var out = Files.newOutputStream(tempFile)) {
+                int n;
+                while ((n = body.read(buf)) != -1) {
+                    totalRead += n;
+                    if (totalRead > pending.maxBytes()) {
+                        throw new ApiException(HttpStatus.CONTENT_TOO_LARGE, "FILE_TOO_LARGE",
+                                "업로드 가능한 최대 파일 크기를 초과했습니다.");
+                    }
+                    if (headerLen < header.length) {
+                        int copy = Math.min(n, header.length - headerLen);
+                        System.arraycopy(buf, 0, header, headerLen, copy);
+                        headerLen += copy;
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            if (totalRead == 0) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "EMPTY_FILE",
+                        "빈 파일(0바이트)은 업로드할 수 없습니다.");
+            }
+            byte[] magicSample = java.util.Arrays.copyOf(header, headerLen);
+            if (!matchesImageMagic(magicSample, pending.contentType())) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE_CONTENT",
+                        "유효한 JPG · PNG · WebP 이미지 파일이 아닙니다.");
+            }
+            Files.move(tempFile, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            tempFile = null;
+        } catch (ApiException e) {
+            throw e;
         } catch (IOException e) {
             throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "STORAGE_WRITE_FAILED",
                     "파일 저장에 실패했습니다.");
+        } finally {
+            if (tempFile != null) {
+                try {
+                    Files.deleteIfExists(tempFile);
+                } catch (IOException ignored) {
+                }
+            }
         }
     }
 
@@ -167,6 +208,10 @@ public class LocalFileStorageService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "UPLOAD_READ_FAILED",
                     "문서 파일을 읽는 중 오류가 발생했습니다.");
         }
+        if (!matchesDocumentMagic(bytes, ext)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DOCUMENT_CONTENT",
+                    "파일 확장자와 실제 내용이 일치하지 않는 문서입니다. 정상적인 PDF·DOCX·HWP·TXT 파일을 올려 주세요.");
+        }
 
         String storedName = UUID.randomUUID().toString().replace("-", "") + ext;
         String storageKey = "docs/" + storedName;
@@ -184,8 +229,9 @@ public class LocalFileStorageService {
         List<String> facts = new ArrayList<>();
         if (rawText != null && !rawText.isBlank()) {
             extractedText = rawText.length() > 8000 ? rawText.substring(0, 8000) : rawText;
-            for (String line : rawText.split("\\R")) {
-                String cleaned = line.replaceAll("^[#*\\->•▪▫\\s]+", "").trim();
+            // 15MB 전체가 아닌 8,000자 제한 extractedText에서만 팩트 라인을 추출해 CPU/힙 DoS 차단
+            for (String line : extractedText.split("\\R")) {
+                String cleaned = LINE_BULLET_PREFIX.matcher(line).replaceFirst("").trim();
                 if (cleaned.length() >= 4 && cleaned.length() <= 80 && !facts.contains(cleaned)) {
                     facts.add(cleaned);
                     if (facts.size() >= 5) {
@@ -201,7 +247,7 @@ public class LocalFileStorageService {
         }
 
         return new StoredDocument(
-                "doc-" + UUID.randomUUID().toString().substring(0, 8),
+                "doc-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16),
                 originalName,
                 formatSizeLabel(bytes.length),
                 storageKey,
@@ -211,10 +257,18 @@ public class LocalFileStorageService {
     }
 
     public LoadedFile loadFile(String category, String fileName) {
-        if (category == null || !ALLOWED_CATEGORIES.contains(category)) {
+        if (category == null || !ALLOWED_PUBLIC_CATEGORIES.contains(category)) {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
         if (fileName == null || !SAFE_FILENAME_PATTERN.matcher(fileName).matches() || fileName.contains("..")) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
+        }
+
+        String ext = extractExt(fileName);
+        if ("photos".equals(category) && !ALLOWED_PUBLIC_PHOTO_EXTS.contains(ext)) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
+        }
+        if ("videos".equals(category) && !ALLOWED_PUBLIC_VIDEO_EXTS.contains(ext)) {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
 
@@ -223,19 +277,15 @@ public class LocalFileStorageService {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
 
-        String ext = extractExt(fileName);
         MediaType mediaType = switch (ext) {
             case ".jpg", ".jpeg" -> MediaType.IMAGE_JPEG;
             case ".png" -> MediaType.IMAGE_PNG;
             case ".webp" -> MediaType.parseMediaType("image/webp");
             case ".mp4" -> MediaType.parseMediaType("video/mp4");
             case ".webm" -> MediaType.parseMediaType("video/webm");
-            case ".pdf" -> MediaType.APPLICATION_PDF;
-            case ".txt", ".md" -> MediaType.TEXT_PLAIN;
             default -> MediaType.APPLICATION_OCTET_STREAM;
         };
-        boolean inline = "photos".equals(category) || "videos".equals(category);
-        return new LoadedFile(new FileSystemResource(target), mediaType, fileName, inline);
+        return new LoadedFile(new FileSystemResource(target), mediaType, fileName, true);
     }
 
     public void deleteQuietly(String storageKey) {
@@ -262,9 +312,10 @@ public class LocalFileStorageService {
         String storageKey = null;
         int filesIdx = trimmed.indexOf("/api/v1/files/");
         if (filesIdx >= 0) {
-            storageKey = trimmed.substring(filesIdx + "/api/v1/files/".length()).replaceFirst("^/+", "");
-        } else if (trimmed.startsWith("photos/") || trimmed.startsWith("videos/") || trimmed.startsWith("docs/")) {
-            storageKey = trimmed;
+            String candidate = trimmed.substring(filesIdx + "/api/v1/files/".length()).replaceFirst("^/+", "");
+            storageKey = normalizeSafePhotoKey(candidate);
+        } else if (trimmed.startsWith("photos/")) {
+            storageKey = normalizeSafePhotoKey(trimmed);
         }
 
         String pathForExt = storageKey != null ? storageKey : trimmed.split("\\?", 2)[0];
@@ -277,7 +328,7 @@ public class LocalFileStorageService {
         };
 
         Long sizeBytes = null;
-        if (storageKey != null && !storageKey.contains("..")) {
+        if (storageKey != null) {
             try {
                 Path target = resolveSafePath(storageKey);
                 if (Files.exists(target) && Files.isRegularFile(target)) {
@@ -288,6 +339,18 @@ public class LocalFileStorageService {
             }
         }
         return new StoredFileMeta(storageKey, mimeType, sizeBytes);
+    }
+
+    private static String normalizeSafePhotoKey(String candidate) {
+        if (candidate == null || !candidate.startsWith("photos/") || candidate.contains("..")) {
+            return null;
+        }
+        String fileName = candidate.substring("photos/".length());
+        if (!SAFE_FILENAME_PATTERN.matcher(fileName).matches()) {
+            return null;
+        }
+        String ext = extractExt(fileName);
+        return ALLOWED_PUBLIC_PHOTO_EXTS.contains(ext) ? "photos/" + fileName : null;
     }
 
     /** 내부 파이프라인(SRT·FFmpeg 합성기 등)이 안전하게 관리 디렉터리 내 경로를 해석할 때 사용합니다. */
@@ -361,6 +424,32 @@ public class LocalFileStorageService {
         return fileName.substring(idx).toLowerCase(Locale.ROOT);
     }
 
+    private static boolean matchesDocumentMagic(byte[] bytes, String ext) {
+        if (bytes == null || bytes.length == 0) {
+            return false;
+        }
+        return switch (ext) {
+            case ".pdf" -> bytes.length >= 5
+                    && bytes[0] == '%' && bytes[1] == 'P' && bytes[2] == 'D' && bytes[3] == 'F' && bytes[4] == '-';
+            case ".docx", ".hwpx" -> bytes.length >= 4
+                    && bytes[0] == 'P' && bytes[1] == 'K'
+                    && ((bytes[2] == 0x03 && bytes[3] == 0x04) || (bytes[2] == 0x05 && bytes[3] == 0x06));
+            case ".hwp" -> bytes.length >= 4
+                    && (bytes[0] & 0xFF) == 0xD0 && (bytes[1] & 0xFF) == 0xCF
+                    && (bytes[2] & 0xFF) == 0x11 && (bytes[3] & 0xFF) == 0xE0;
+            case ".txt", ".md" -> {
+                int checkLen = Math.min(bytes.length, 4096);
+                for (int i = 0; i < checkLen; i++) {
+                    if (bytes[i] == 0x00) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            default -> false;
+        };
+    }
+
     private static String sanitizeDisplayName(String raw, String fallback) {
         if (raw == null) {
             return fallback;
@@ -369,7 +458,15 @@ public class LocalFileStorageService {
                 .replaceAll("[\\u0000-\\u001F\\u007F\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]", "")
                 .replaceAll("[\\\\/:*?\"<>|]+", "_")
                 .trim();
-        return cleaned.isEmpty() ? fallback : cleaned;
+        if (cleaned.isEmpty()) {
+            return fallback;
+        }
+        if (cleaned.length() <= 255) {
+            return cleaned;
+        }
+        String ext = extractExt(cleaned);
+        int maxBase = Math.max(1, 255 - ext.length());
+        return cleaned.substring(0, maxBase) + ext;
     }
 
     public static String formatSizeLabel(long bytes) {

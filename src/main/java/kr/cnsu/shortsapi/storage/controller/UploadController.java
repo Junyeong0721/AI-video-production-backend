@@ -12,6 +12,7 @@ import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
@@ -43,6 +44,9 @@ public class UploadController {
     private final LocalFileStorageService storageService;
     private final UserRepository userRepository;
 
+    @Value("${app.storage.public-origin:}")
+    private String configuredPublicOrigin;
+
     @PostMapping("/uploads/presign")
     public PresignUploadResponseDto presign(
             @AuthenticationPrincipal Jwt jwt,
@@ -55,7 +59,9 @@ public class UploadController {
         if (actor.getRole() == UserRole.REVIEWER) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "검수자 계정은 파일을 업로드할 수 없습니다.");
         }
-        String baseOrigin = ServletUriComponentsBuilder.fromCurrentContextPath().build().toUriString();
+        String baseOrigin = (configuredPublicOrigin != null && !configuredPublicOrigin.isBlank())
+                ? configuredPublicOrigin.trim()
+                : ServletUriComponentsBuilder.fromCurrentContextPath().build().toUriString();
         return storageService.createPhotoPresign(request, baseOrigin);
     }
 

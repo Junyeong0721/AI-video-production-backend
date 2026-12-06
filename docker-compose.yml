@@ -1,7 +1,8 @@
 # =============================================================================
 # Admission Shorts Studio — 학교 상시 가동 PC 배포용 Docker Compose
 # - PostgreSQL 16.16 (팀 통일 버전) + Spring Boot API (FFmpeg/한글 폰트 내장)
-# - 선택: Cloudflare Tunnel(--profile tunnel)로 학교 방화벽 포트포워딩 없이 HTTPS 공개
+# - Named volume(uploads)로 Linux 비루트(appuser UID 1000) 권한 오류 차단
+# - 선택: Cloudflare Tunnel(--profile tunnel)로 포트포워딩 없이 HTTPS 공개
 # =============================================================================
 
 services:
@@ -9,6 +10,9 @@ services:
     image: postgres:16.16-alpine
     container_name: cnsu-shorts-postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
     environment:
       POSTGRES_DB: shortsapi
       POSTGRES_USER: ${DB_USERNAME:-postgres}
@@ -30,6 +34,11 @@ services:
       dockerfile: Dockerfile
     container_name: cnsu-shorts-api
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 2g
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,21 +52,30 @@ services:
       APP_STORAGE_LOCAL_DIR: /app/uploads
       APP_SEED_ENABLED: ${APP_SEED_ENABLED:-false}
     ports:
-      - "${PORT:-8080}:8080"
+      # 기본값 127.0.0.1 바인딩(터널/리버스프록시 전용). 교내 LAN 직접 노출 시에만 API_BIND_HOST=0.0.0.0 지정
+      - "${API_BIND_HOST:-127.0.0.1}:${PORT:-8080}:8080"
     volumes:
-      - ./uploads:/app/uploads
+      - uploads:/app/uploads
 
   # 학교 네트워크에서 포트포워딩 없이 HTTPS 도메인을 연결할 때 사용:
   # docker compose --profile tunnel up -d
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2025.4.0
     container_name: cnsu-shorts-tunnel
     profiles: ["tunnel"]
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
     depends_on:
       api:
         condition: service_healthy
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate run
 
 volumes:
   pgdata:
+  uploads:

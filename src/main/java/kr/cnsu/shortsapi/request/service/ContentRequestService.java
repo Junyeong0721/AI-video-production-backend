@@ -2,6 +2,7 @@ package kr.cnsu.shortsapi.request.service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.file.Path;
 import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -18,7 +19,9 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,6 +32,7 @@ import kr.cnsu.shortsapi.admin.service.AdminGuard;
 import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
 import kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
+import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
@@ -73,12 +77,16 @@ import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
@@ -92,6 +100,7 @@ import tools.jackson.databind.ObjectMapper;
 @RequiredArgsConstructor
 public class ContentRequestService {
 
+    private static final Logger log = LoggerFactory.getLogger(ContentRequestService.class);
     private static final ZoneId KST = ZoneId.of("Asia/Seoul");
     private static final DateTimeFormatter KST_MINUTE =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(KST);
@@ -99,12 +108,17 @@ public class ContentRequestService {
     private static final Set<RequestStatus> EDITABLE_STATUSES = EnumSet.of(
             RequestStatus.DRAFT, RequestStatus.PROPOSAL_READY, RequestStatus.REJECTED);
     private static final Set<RequestStatus> NON_DELETABLE_STATUSES = EnumSet.of(
-            RequestStatus.GENERATING, RequestStatus.PUBLISH_SCHEDULED, RequestStatus.PUBLISHED);
+            RequestStatus.QUEUED, RequestStatus.GENERATING, RequestStatus.PUBLISH_SCHEDULED, RequestStatus.PUBLISHED);
+    private static final Set<RequestStatus> REQUESTER_DELETABLE_STATUSES = EnumSet.of(
+            RequestStatus.DRAFT, RequestStatus.PROPOSAL_READY, RequestStatus.CANCELED);
     private static final List<PipelineStep> ORDERED_STEPS = List.of(
             PipelineStep.SCRIPT, PipelineStep.TTS, PipelineStep.CLIPS,
             PipelineStep.SUBTITLE, PipelineStep.COMPOSE);
     private static final int MAX_PAGE_SIZE = 200;
     private static final long IDEMPOTENCY_TTL_SECONDS = 300L;
+    private static final int MAX_IDEMPOTENCY_ENTRIES = 1000;
+    private static final int MAX_IDEMPOTENCY_KEY_LEN = 128;
+    private static final BigDecimal PROPOSAL_GENERATION_EST_COST = new BigDecimal("0.01");
 
     private final JdbcTemplate jdbcTemplate;
     private final UserRepository userRepository;
@@ -114,6 +128,7 @@ public class ContentRequestService {
     private final NotificationService notificationService;
     private final LocalFileStorageService storageService;
     private final ScriptPlannerAdapter scriptPlannerAdapter;
+    private final SubtitleSrtService subtitleSrtService;
     private final AiPipelineProperties aiProperties;
     private final ObjectMapper objectMapper;
 
@@ -128,26 +143,30 @@ public class ContentRequestService {
         User actor = loadActiveUser(actorId);
         SystemPolicyDto policy = policyService.get();
 
-        List<ContentRequestResponseDto> visible = list(actorId, null, null, null, "latest", 0, 200);
-        long generating = visible.stream()
-                .filter(r -> r.status() == RequestStatus.QUEUED || r.status() == RequestStatus.GENERATING)
-                .count();
-        long reviewPending = visible.stream()
-                .filter(r -> r.status() == RequestStatus.REVIEW_PENDING)
-                .count();
-        long publishPending = visible.stream()
-                .filter(r -> r.status() == RequestStatus.PUBLISH_PENDING
-                        || r.status() == RequestStatus.PUBLISH_SCHEDULED)
-                .count();
-        long published = visible.stream()
-                .filter(r -> r.status() == RequestStatus.PUBLISHED)
-                .count();
-        long failed = visible.stream()
-                .filter(r -> r.status() == RequestStatus.FAILED)
-                .count();
+        Map<String, Long> countsByStatus = new HashMap<>();
+        String countSql = actor.getRole() == UserRole.REQUESTER
+                ? "SELECT status, COUNT(*) AS cnt FROM content_requests WHERE requester_id = ? GROUP BY status"
+                : "SELECT status, COUNT(*) AS cnt FROM content_requests GROUP BY status";
+        if (actor.getRole() == UserRole.REQUESTER) {
+            jdbcTemplate.query(countSql, rs -> {
+                countsByStatus.put(rs.getString("status"), rs.getLong("cnt"));
+            }, actor.getId());
+        } else {
+            jdbcTemplate.query(countSql, rs -> {
+                countsByStatus.put(rs.getString("status"), rs.getLong("cnt"));
+            });
+        }
 
-        BigDecimal monthlySpent = calculateCurrentMonthSpentUsd();
-        List<ContentRequestResponseDto> recent = visible.stream().limit(12).toList();
+        long generating = countsByStatus.getOrDefault(RequestStatus.QUEUED.name(), 0L)
+                + countsByStatus.getOrDefault(RequestStatus.GENERATING.name(), 0L);
+        long reviewPending = countsByStatus.getOrDefault(RequestStatus.REVIEW_PENDING.name(), 0L);
+        long publishPending = countsByStatus.getOrDefault(RequestStatus.PUBLISH_PENDING.name(), 0L)
+                + countsByStatus.getOrDefault(RequestStatus.PUBLISH_SCHEDULED.name(), 0L);
+        long published = countsByStatus.getOrDefault(RequestStatus.PUBLISHED.name(), 0L);
+        long failed = countsByStatus.getOrDefault(RequestStatus.FAILED.name(), 0L);
+
+        BigDecimal monthlySpent = calculateCurrentMonthSpentUsd().setScale(2, RoundingMode.HALF_UP);
+        List<ContentRequestResponseDto> recent = list(actorId, null, null, null, "latest", 0, 12);
 
         return new DashboardSummaryResponseDto(
                 generating,
@@ -239,13 +258,19 @@ public class ContentRequestService {
 
         String cacheKey = null;
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
-            purgeExpiredIdempotency();
-            cacheKey = actor.getId() + ":" + idempotencyKey.trim();
-            IdempotentEntry existing = idempotencyCache.get(cacheKey);
-            if (existing != null && Instant.now().isBefore(existing.expiresAt())) {
-                RequestRow cachedRow = findRequestRow(existing.requestId());
-                if (cachedRow != null) {
-                    return hydrateOne(cachedRow);
+            String trimmedKey = idempotencyKey.trim();
+            if (trimmedKey.length() <= MAX_IDEMPOTENCY_KEY_LEN) {
+                cacheKey = actor.getId() + ":" + trimmedKey;
+                IdempotentEntry existing = idempotencyCache.get(cacheKey);
+                if (existing != null) {
+                    if (Instant.now().isBefore(existing.expiresAt())) {
+                        RequestRow cachedRow = findRequestRow(existing.requestId());
+                        if (cachedRow != null) {
+                            return hydrateOne(cachedRow);
+                        }
+                    } else {
+                        idempotencyCache.remove(cacheKey, existing);
+                    }
                 }
             }
         }
@@ -298,9 +323,10 @@ public class ContentRequestService {
         }, keyHolder);
 
         Long requestId = extractGeneratedId(keyHolder);
+        syncInitialDocuments(requestId, dto.documents());
         Map<String, String> photoIdMap = syncPhotos(requestId, dto.photos());
         String mappedSelectedProposalId = syncProposals(
-                requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio());
+                requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio(), valid.durationSec());
         if (mappedSelectedProposalId != null) {
             jdbcTemplate.update(
                     "UPDATE content_requests SET selected_proposal_id = ? WHERE id = ?",
@@ -316,8 +342,7 @@ public class ContentRequestService {
         }
 
         if (cacheKey != null) {
-            idempotencyCache.put(cacheKey, new IdempotentEntry(
-                    requestId, Instant.now().plusSeconds(IDEMPOTENCY_TTL_SECONDS)));
+            recordIdempotencyEntry(cacheKey, requestId);
         }
 
         return hydrateOne(loadRequestRow(requestId));
@@ -327,7 +352,7 @@ public class ContentRequestService {
     public ContentRequestResponseDto update(Long actorId, Long requestId, RequestUpsertRequestDto dto) {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         enforceCanEdit(actor, row);
 
         ValidatedUpsert valid = validateUpsert(dto, false);
@@ -335,23 +360,42 @@ public class ContentRequestService {
         boolean effectiveWatermark = policy.enforceAiWatermark() || dto.showAiWatermark();
 
         RequestStatus nextStatus = resolveUpdateStatus(row.status(), dto.status());
-        if (nextStatus == RequestStatus.QUEUED && row.status() != RequestStatus.QUEUED) {
+        boolean transitioningToQueued = nextStatus == RequestStatus.QUEUED && row.status() != RequestStatus.QUEUED;
+        if (transitioningToQueued) {
+            ensureNoActivePipelineJob(requestId);
             enforceBudgetBeforeEnqueue(row.totalCostUsd(), valid.resolution(), valid.durationSec(), policy);
         }
 
         Map<String, String> photoIdMap = dto.photos() != null
                 ? syncPhotos(requestId, dto.photos())
                 : Map.of();
-        String thumbImageUrl = dto.photos() != null
-                ? resolveThumbImageUrl(dto.photos(), row.thumbImageUrl())
-                : row.thumbImageUrl();
+        String thumbImageUrl;
+        if (dto.photos() == null) {
+            thumbImageUrl = row.thumbImageUrl();
+        } else if (dto.photos().isEmpty()) {
+            thumbImageUrl = null;
+        } else {
+            thumbImageUrl = resolveThumbImageUrl(dto.photos(), null);
+        }
 
         String mappedSelectedProposalId = row.selectedProposalId();
         if (dto.proposals() != null) {
             mappedSelectedProposalId = syncProposals(
-                    requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio());
+                    requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio(), valid.durationSec());
         } else if (dto.selectedProposalId() != null) {
-            mappedSelectedProposalId = dto.selectedProposalId();
+            String candidate = dto.selectedProposalId().trim();
+            if (candidate.isEmpty()) {
+                mappedSelectedProposalId = null;
+            } else {
+                Integer ownedProposal = jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM request_proposals WHERE id = ? AND request_id = ?",
+                        Integer.class, candidate, requestId);
+                if (ownedProposal == null || ownedProposal == 0) {
+                    throw new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
+                            "선택한 시안을 찾을 수 없습니다.");
+                }
+                mappedSelectedProposalId = candidate;
+            }
         }
 
         String clarifyJson = dto.clarifyAnswers() != null
@@ -361,24 +405,31 @@ public class ContentRequestService {
                 ? toJson(dto.selectedFacts())
                 : (row.selectedFactsJson() == null || row.selectedFactsJson().isBlank() ? "[]" : row.selectedFactsJson());
 
+        int targetVersion = row.currentVersion();
+        if (transitioningToQueued
+                && (row.status() == RequestStatus.REJECTED || hasExistingVideoVersion(requestId, row.currentVersion()))) {
+            targetVersion = row.currentVersion() + 1;
+        }
+
         jdbcTemplate.update(
                 "UPDATE content_requests SET title = ?, dept = ?, purpose = ?, duration_sec = ?, "
                         + "resolution = ?, aspect_ratio = ?, bgm_preset = ?, script_mode = ?, "
                         + "script_text = ?, tts_voice = ?, subtitle_style = ?, show_ai_watermark = ?, "
-                        + "desired_publish_date = ?, status = ?, thumb_image_url = ?, "
+                        + "desired_publish_date = ?, status = ?, current_version = ?, thumb_image_url = ?, "
                         + "selected_proposal_id = ?, clarify_answers_json = ?::jsonb, "
                         + "selected_facts_json = ?::jsonb, updated_at = NOW() WHERE id = ?",
                 valid.title(), valid.dept(), valid.purpose(), (short) valid.durationSec(),
                 valid.resolution().getCode(), valid.aspectRatio().getCode(), valid.bgmPreset().getCode(),
                 valid.scriptMode().name(), valid.scriptText(), valid.ttsVoice(),
                 valid.subtitleStyle().getCode(), effectiveWatermark,
-                Date.valueOf(valid.desiredPublishDate()), nextStatus.name(), thumbImageUrl,
+                Date.valueOf(valid.desiredPublishDate()), nextStatus.name(), targetVersion, thumbImageUrl,
                 mappedSelectedProposalId, clarifyJson, factsJson, requestId);
 
-        if (nextStatus == RequestStatus.QUEUED && row.status() != RequestStatus.QUEUED) {
+        if (transitioningToQueued) {
             initializeSteps(requestId, RequestStatus.QUEUED);
-            enqueuePipelineJob(requestId, row.currentVersion(), "FULL", null, List.of(), valid.resolution());
-            auditLogService.record(actor.getId(), actor.getName(), "영상 제작 재요청", "#" + requestId + " " + valid.title());
+            enqueuePipelineJob(requestId, targetVersion, "FULL", null, List.of(), valid.resolution());
+            auditLogService.record(actor.getId(), actor.getName(), "영상 제작 재요청",
+                    "#" + requestId + " v" + targetVersion + " " + valid.title());
         } else {
             auditLogService.record(actor.getId(), actor.getName(), "영상 요청 수정", "#" + requestId + " " + valid.title());
         }
@@ -487,26 +538,47 @@ public class ContentRequestService {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
 
-        List<Long> uniqueIds = dto.ids().stream().distinct().toList();
+        List<Long> uniqueIds = dto.ids().stream().distinct().sorted().toList();
         for (Long id : uniqueIds) {
-            RequestRow row = loadRequestRow(id);
+            RequestRow row = loadRequestRowForUpdate(id);
             if (actor.getRole() != UserRole.ADMIN && !actor.getId().equals(row.requesterId())) {
                 throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
                         "본인이 작성한 요청만 삭제할 수 있습니다.");
             }
             if (NON_DELETABLE_STATUSES.contains(row.status())) {
                 throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_DELETABLE",
-                        "제작 중이거나 배포 예약·완료된 요청(#" + id + ")은 삭제할 수 없습니다.");
+                        "제작 대기·진행 중이거나 배포 예약·완료된 요청(#" + id + ")은 삭제할 수 없습니다.");
+            }
+            if (actor.getRole() == UserRole.REQUESTER && !REQUESTER_DELETABLE_STATUSES.contains(row.status())) {
+                throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_DELETABLE",
+                        "요청자는 임시저장·시안준비·취소 상태의 요청만 삭제할 수 있습니다. (#" + id + ")");
             }
         }
 
+        Set<String> candidateFiles = new LinkedHashSet<>();
         for (Long id : uniqueIds) {
-            List<String> docKeys = jdbcTemplate.queryForList(
+            candidateFiles.addAll(jdbcTemplate.queryForList(
                     "SELECT storage_key FROM request_documents WHERE request_id = ? AND storage_key IS NOT NULL",
-                    String.class, id);
+                    String.class, id));
+            candidateFiles.addAll(jdbcTemplate.queryForList(
+                    "SELECT storage_key FROM request_assets WHERE request_id = ? AND storage_key IS NOT NULL",
+                    String.class, id));
+            candidateFiles.addAll(jdbcTemplate.queryForList(
+                    "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND video_s3_key IS NOT NULL",
+                    String.class, id));
+            candidateFiles.addAll(jdbcTemplate.queryForList(
+                    "SELECT clip_s3_key FROM job_cut_tasks WHERE request_id = ? AND clip_s3_key IS NOT NULL",
+                    String.class, id));
+            List<Integer> versions = jdbcTemplate.queryForList(
+                    "SELECT version FROM video_versions WHERE request_id = ?", Integer.class, id);
+            for (Integer ver : versions) {
+                candidateFiles.add("videos/req-" + id + "-v" + ver + ".srt");
+            }
             jdbcTemplate.update("DELETE FROM content_requests WHERE id = ?", id);
-            docKeys.forEach(storageService::deleteQuietly);
         }
+
+        Set<String> unreferencedFiles = filterUnreferencedStorageKeys(candidateFiles);
+        scheduleDeleteAfterCommit(unreferencedFiles);
 
         auditLogService.record(actor.getId(), actor.getName(), "영상 요청 삭제",
                 uniqueIds.size() + "건 (" + uniqueIds + ")");
@@ -516,7 +588,7 @@ public class ContentRequestService {
     public ContentRequestResponseDto cancel(Long actorId, Long requestId) {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         if (actor.getRole() != UserRole.ADMIN && !actor.getId().equals(row.requesterId())) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
                     "본인이 작성한 요청만 취소할 수 있습니다.");
@@ -526,14 +598,29 @@ public class ContentRequestService {
                     "대기열(QUEUED) 상태의 요청만 취소할 수 있습니다.");
         }
 
-        jdbcTemplate.update(
+        int canceledJobs = jdbcTemplate.update(
                 "UPDATE pipeline_jobs SET status = 'CANCELED', finished_at = NOW(), updated_at = NOW() "
                         + "WHERE request_id = ? AND status = 'QUEUED'",
                 requestId);
-        jdbcTemplate.update(
-                "UPDATE content_requests SET status = 'CANCELED', total_cost_usd = 0.0000, updated_at = NOW() "
-                        + "WHERE id = ?",
-                requestId);
+        if (canceledJobs == 0) {
+            throw new ApiException(HttpStatus.CONFLICT, "CANNOT_CANCEL_REQUEST",
+                    "이미 제작 워커가 작업을 시작해 취소할 수 없습니다.");
+        }
+
+        // 기존 완료 버전(v1 등)이 존재하면 v2+ 부분 재생성 취소 시 직전 완료 버전 검수 대기 상태로 복귀 (누적 비용은 보존)
+        Integer latestCompletedVer = jdbcTemplate.queryForObject(
+                "SELECT MAX(version) FROM video_versions WHERE request_id = ?",
+                Integer.class, requestId);
+        if (row.currentVersion() > 1 && latestCompletedVer != null) {
+            jdbcTemplate.update(
+                    "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, updated_at = NOW() "
+                            + "WHERE id = ?",
+                    latestCompletedVer, requestId);
+        } else {
+            jdbcTemplate.update(
+                    "UPDATE content_requests SET status = 'CANCELED', updated_at = NOW() WHERE id = ?",
+                    requestId);
+        }
 
         auditLogService.record(actor.getId(), actor.getName(), "제작 대기 취소",
                 "#" + requestId + " " + row.title());
@@ -548,7 +635,7 @@ public class ContentRequestService {
     public RequestDocumentDto uploadDocument(Long actorId, Long requestId, MultipartFile file) {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         enforceCanEdit(actor, row);
 
         Integer existingCount = jdbcTemplate.queryForObject(
@@ -573,11 +660,11 @@ public class ContentRequestService {
     public void deleteDocument(Long actorId, Long requestId, String docId) {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         enforceCanEdit(actor, row);
 
         List<String> keys = jdbcTemplate.queryForList(
-                "SELECT storage_key FROM request_documents WHERE id = ? AND request_id = ?",
+                "SELECT storage_key FROM request_documents WHERE id = ? AND request_id = ? AND storage_key IS NOT NULL",
                 String.class, docId, requestId);
         int deleted = jdbcTemplate.update(
                 "DELETE FROM request_documents WHERE id = ? AND request_id = ?",
@@ -586,7 +673,8 @@ public class ContentRequestService {
             throw new ApiException(HttpStatus.NOT_FOUND, "DOCUMENT_NOT_FOUND",
                     "첨부 문서를 찾을 수 없습니다.");
         }
-        keys.forEach(storageService::deleteQuietly);
+        Set<String> unreferenced = filterUnreferencedStorageKeys(new LinkedHashSet<>(keys));
+        scheduleDeleteAfterCommit(unreferenced);
         jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
     }
 
@@ -654,7 +742,7 @@ public class ContentRequestService {
     ) {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         enforceCanEdit(actor, row);
 
         int durationSec = dto.durationSec() == null ? row.durationSec() : dto.durationSec();
@@ -671,6 +759,9 @@ public class ContentRequestService {
                         durationSec + "초 영상 기준 공백 제외 최대 " + hardMax + "자까지 입력할 수 있습니다. (현재 " + speechChars + "자)");
             }
         }
+
+        SystemPolicyDto policy = policyService.get();
+        enforceBudgetDelta(row.totalCostUsd(), PROPOSAL_GENERATION_EST_COST, policy);
 
         VideoResolution resolution = dto.resolution() != null ? dto.resolution() : row.resolution();
         AspectRatioCode aspectRatio = dto.aspectRatio() != null ? dto.aspectRatio() : row.aspectRatio();
@@ -696,13 +787,14 @@ public class ContentRequestService {
                 )
         );
 
-        syncProposals(requestId, plan.proposals(), null, Map.of(), aspectRatio);
+        syncProposals(requestId, plan.proposals(), null, Map.of(), aspectRatio, durationSec);
         BigDecimal planCost = plan.generationCostUsd() == null ? BigDecimal.ZERO : plan.generationCostUsd();
         jdbcTemplate.update(
                 "UPDATE content_requests SET title = ?, dept = ?, purpose = ?, duration_sec = ?, "
                         + "resolution = ?, aspect_ratio = ?, bgm_preset = ?, script_mode = ?, script_text = ?, "
                         + "clarify_answers_json = ?::jsonb, selected_facts_json = ?::jsonb, "
-                        + "status = 'PROPOSAL_READY', total_cost_usd = total_cost_usd + ?, updated_at = NOW() "
+                        + "selected_proposal_id = NULL, status = 'PROPOSAL_READY', "
+                        + "total_cost_usd = total_cost_usd + ?, updated_at = NOW() "
                         + "WHERE id = ?",
                 truncate(dto.title().trim(), 160),
                 truncate(dto.dept().trim(), 80),
@@ -741,7 +833,7 @@ public class ContentRequestService {
     ) {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         enforceCanEdit(actor, row);
 
         Integer exists = jdbcTemplate.queryForObject(
@@ -790,8 +882,9 @@ public class ContentRequestService {
     ) {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         enforceCanEdit(actor, row);
+        ensureNoActivePipelineJob(requestId);
 
         Integer exists = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM request_proposals WHERE id = ? AND request_id = ?",
@@ -808,16 +901,20 @@ public class ContentRequestService {
         SystemPolicyDto policy = policyService.get();
         enforceBudgetBeforeEnqueue(row.totalCostUsd(), resolution, row.durationSec(), policy);
 
+        int targetVersion = (row.status() == RequestStatus.REJECTED || hasExistingVideoVersion(requestId, row.currentVersion()))
+                ? row.currentVersion() + 1
+                : row.currentVersion();
+
         jdbcTemplate.update(
                 "UPDATE content_requests SET selected_proposal_id = ?, resolution = ?, aspect_ratio = ?, "
-                        + "bgm_preset = ?, status = 'QUEUED', updated_at = NOW() WHERE id = ?",
-                proposalId, resolution.getCode(), aspectRatio.getCode(), bgmPreset.getCode(), requestId);
+                        + "bgm_preset = ?, status = 'QUEUED', current_version = ?, updated_at = NOW() WHERE id = ?",
+                proposalId, resolution.getCode(), aspectRatio.getCode(), bgmPreset.getCode(), targetVersion, requestId);
 
         initializeSteps(requestId, RequestStatus.QUEUED);
-        enqueuePipelineJob(requestId, row.currentVersion(), "FULL", null, List.of(), resolution);
+        enqueuePipelineJob(requestId, targetVersion, "FULL", null, List.of(), resolution);
 
         auditLogService.record(actor.getId(), actor.getName(), "시안 확정 · 제작 대기 등록",
-                "#" + requestId + " " + row.title() + " (" + resolution.getCode() + ")");
+                "#" + requestId + " v" + targetVersion + " " + row.title() + " (" + resolution.getCode() + ")");
         return hydrateOne(loadRequestRow(requestId));
     }
 
@@ -833,7 +930,7 @@ public class ContentRequestService {
         return new RequestProgressResponseDto(
                 row.id(),
                 row.status(),
-                row.totalCostUsd(),
+                row.totalCostUsd().setScale(2, RoundingMode.HALF_UP),
                 row.currentVersion(),
                 formatInstant(row.updatedAt()),
                 loadSteps(requestId)
@@ -843,17 +940,19 @@ public class ContentRequestService {
     @Transactional
     public ContentRequestResponseDto retryFailed(Long actorId, Long requestId) {
         User admin = adminGuard.requireActiveAdmin(actorId);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         if (row.status() != RequestStatus.FAILED) {
             throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_FAILED",
                     "실패(FAILED) 상태의 요청만 재시도할 수 있습니다.");
         }
 
-        SystemPolicyDto policy = policyService.get();
-        if (row.totalCostUsd().compareTo(policy.costLimitUsd()) >= 0) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
-                    "요청당 비용 상한($" + policy.costLimitUsd() + ")에 도달해 재시도할 수 없습니다.");
-        }
+        // 이전 실패 상태에서 미정리된 QUEUED/RUNNING 잡이 남아 있다면 FAILED로 정리
+        jdbcTemplate.update(
+                "UPDATE pipeline_jobs SET status = 'FAILED', "
+                        + "error_message = COALESCE(error_message, '관리자 재시도로 대체됨'), "
+                        + "finished_at = COALESCE(finished_at, NOW()), updated_at = NOW() "
+                        + "WHERE request_id = ? AND status IN ('QUEUED', 'RUNNING')",
+                requestId);
 
         List<StepStateDto> steps = loadSteps(requestId);
         PipelineStep failedStep = steps.stream()
@@ -862,11 +961,27 @@ public class ContentRequestService {
                 .findFirst()
                 .orElse(PipelineStep.CLIPS);
 
-        jdbcTemplate.update(
-                "UPDATE job_steps SET status = 'PENDING', attempts = attempts + 1, "
-                        + "log = '관리자 재시도 대기 중', error_message = NULL, updated_at = NOW() "
-                        + "WHERE request_id = ? AND step = ?",
-                requestId, failedStep.name());
+        SystemPolicyDto policy = policyService.get();
+        if (row.totalCostUsd().compareTo(policy.costLimitUsd()) >= 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
+                    "요청당 비용 상한($" + policy.costLimitUsd() + ")에 도달해 재시도할 수 없습니다.");
+        }
+        BigDecimal projectedRetryCost = calculatePartialRegenCost(
+                failedStep, row.durationSec(), List.of(), row.resolution());
+        if (projectedRetryCost.compareTo(BigDecimal.ZERO) > 0) {
+            enforceBudgetDelta(row.totalCostUsd(), projectedRetryCost, policy);
+        }
+
+        int failedIdx = ORDERED_STEPS.indexOf(failedStep);
+        for (int i = Math.max(0, failedIdx); i < ORDERED_STEPS.size(); i++) {
+            PipelineStep s = ORDERED_STEPS.get(i);
+            jdbcTemplate.update(
+                    "UPDATE job_steps SET status = 'PENDING', cost_usd = 0.0000, duration_sec = NULL, "
+                            + "preview_text = NULL, audio_preview_url = NULL, "
+                            + "log = '관리자 재시도 대기 중', error_message = NULL, updated_at = NOW() "
+                            + "WHERE request_id = ? AND step = ?",
+                    requestId, s.name());
+        }
         jdbcTemplate.update(
                 "UPDATE content_requests SET status = 'QUEUED', updated_at = NOW() WHERE id = ?",
                 requestId);
@@ -890,7 +1005,7 @@ public class ContentRequestService {
     ) {
         User actor = loadActiveUser(actorId);
         requireReviewerOrAdmin(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         if (row.status() != RequestStatus.REVIEW_PENDING) {
             throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
                     "검수 대기 상태의 영상만 자막을 수정할 수 있습니다.");
@@ -901,6 +1016,7 @@ public class ContentRequestService {
         }
 
         List<SubtitleCueDto> normalized = new ArrayList<>();
+        int prevEndSec = 0;
         for (int i = 0; i < dto.cues().size(); i++) {
             SubtitleCueDto cue = dto.cues().get(i);
             String text = cue.text() == null ? "" : cue.text().trim();
@@ -908,10 +1024,19 @@ public class ContentRequestService {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
                         (i + 1) + "컷 자막은 1~60자 사이로 입력해 주세요.");
             }
-            if (cue.endSec() <= cue.startSec()) {
+            if (cue.startSec() < 0 || cue.endSec() <= cue.startSec()) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
                         (i + 1) + "컷 종료 시점은 시작 시점보다 커야 합니다.");
             }
+            if (cue.startSec() < prevEndSec) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
+                        (i + 1) + "컷 시작 시점(" + cue.startSec() + "초)이 이전 컷 종료 시점(" + prevEndSec + "초)과 겹칩니다.");
+            }
+            if (cue.endSec() > row.durationSec()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
+                        (i + 1) + "컷 종료 시점(" + cue.endSec() + "초)이 영상 길이(" + row.durationSec() + "초)를 초과합니다.");
+            }
+            prevEndSec = cue.endSec();
             normalized.add(new SubtitleCueDto(
                     i + 1,
                     cue.startSec(),
@@ -931,6 +1056,13 @@ public class ContentRequestService {
         }
         jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
 
+        try {
+            Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + version + ".srt");
+            subtitleSrtService.writeSrtFile(srtPath, normalized);
+        } catch (Exception e) {
+            log.warn("Failed to rewrite SRT file for request #{} v{}: {}", requestId, version, e.getMessage());
+        }
+
         auditLogService.record(actor.getId(), actor.getName(), "자막 오타 수정 ($0)",
                 "#" + requestId + " v" + version + " " + row.title());
         return hydrateOne(loadRequestRow(requestId));
@@ -944,7 +1076,7 @@ public class ContentRequestService {
     ) {
         User actor = loadActiveUser(actorId);
         requireReviewerOrAdmin(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         if (row.status() != RequestStatus.REVIEW_PENDING) {
             throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
                     "검수 대기 상태의 영상만 승인 또는 반려할 수 있습니다.");
@@ -969,7 +1101,7 @@ public class ContentRequestService {
         RequestStatus nextStatus = dto.decision() == ReviewDecision.APPROVED
                 ? RequestStatus.PUBLISH_PENDING
                 : RequestStatus.REJECTED;
-        String reviewId = "rv-" + UUID.randomUUID().toString().substring(0, 8);
+        String reviewId = "rv-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
 
         jdbcTemplate.update(
                 "INSERT INTO reviews (id, request_id, version, reviewer_id, reviewer_name, decision, reason_code, comment) "
@@ -1013,15 +1145,16 @@ public class ContentRequestService {
     ) {
         User actor = loadActiveUser(actorId);
         requireReviewerOrAdmin(actor);
-        RequestRow row = loadRequestRow(requestId);
+        RequestRow row = loadRequestRowForUpdate(requestId);
         if (row.status() != RequestStatus.REVIEW_PENDING && row.status() != RequestStatus.REJECTED) {
             throw new ApiException(HttpStatus.CONFLICT, "NOT_REGENERATABLE",
                     "검수 대기(REVIEW_PENDING) 또는 반려(REJECTED) 상태에서만 부분 재생성을 요청할 수 있습니다.");
         }
+        ensureNoActivePipelineJob(requestId);
 
         VideoResolution targetRes = dto.resolution() != null ? dto.resolution() : row.resolution();
         PipelineStep targetStep = PipelineStep.valueOf(dto.target().name());
-        int cutCount = row.durationSec() == 15 ? 3 : (row.durationSec() == 20 ? 4 : 6);
+        int cutCount = resolveActiveCutCount(requestId, row.selectedProposalId(), row.durationSec());
 
         List<Integer> targetScenes = List.of();
         if (targetStep == PipelineStep.CLIPS && dto.sceneNos() != null && !dto.sceneNos().isEmpty()) {
@@ -1037,16 +1170,7 @@ public class ContentRequestService {
         SystemPolicyDto policy = policyService.get();
         BigDecimal projectedAddCost = calculatePartialRegenCost(targetStep, row.durationSec(), targetScenes, targetRes);
         if (projectedAddCost.compareTo(BigDecimal.ZERO) > 0) {
-            BigDecimal projectedTotal = row.totalCostUsd().add(projectedAddCost);
-            if (projectedTotal.compareTo(policy.costLimitUsd()) > 0) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
-                        "부분 재생성 예상 비용($" + projectedTotal + ")이 요청당 상한($" + policy.costLimitUsd() + ")을 초과합니다.");
-            }
-            BigDecimal monthlySpent = calculateCurrentMonthSpentUsd();
-            if (monthlySpent.add(projectedAddCost).compareTo(policy.monthlyBudgetUsd()) > 0) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, "MONTHLY_BUDGET_EXCEEDED",
-                        "이번 달 누적 AI 비용이 월 예산($" + policy.monthlyBudgetUsd() + ")을 초과합니다.");
-            }
+            enforceBudgetDelta(row.totalCostUsd(), projectedAddCost, policy);
         }
 
         int nextVersion = row.currentVersion() + 1;
@@ -1054,7 +1178,7 @@ public class ContentRequestService {
                 ? targetStep.name() + (targetScenes.isEmpty() ? "" : " " + targetScenes + "컷") + " 부분 재생성 요청"
                 : dto.comment().trim();
 
-        String reviewId = "rv-" + UUID.randomUUID().toString().substring(0, 8);
+        String reviewId = "rv-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         jdbcTemplate.update(
                 "INSERT INTO reviews (id, request_id, version, reviewer_id, reviewer_name, decision, reason_code, comment) "
                         + "VALUES (?, ?, ?, ?, ?, 'PARTIAL_REGEN', NULL, ?)",
@@ -1068,7 +1192,9 @@ public class ContentRequestService {
                         "INSERT INTO job_steps (request_id, step, status, attempts, cost_usd, log) "
                                 + "VALUES (?, ?, 'PENDING', 0, 0.0000, '부분 재생성 대기 중') "
                                 + "ON CONFLICT (request_id, step) DO UPDATE SET "
-                                + "status = 'PENDING', error_message = NULL, log = '부분 재생성 대기 중', updated_at = NOW()",
+                                + "status = 'PENDING', cost_usd = 0.0000, duration_sec = NULL, "
+                                + "preview_text = NULL, audio_preview_url = NULL, error_message = NULL, "
+                                + "log = '부분 재생성 대기 중', updated_at = NOW()",
                         requestId, s.name());
             }
         }
@@ -1251,25 +1377,101 @@ public class ContentRequestService {
                 ? new BigDecimal("0.118") : new BigDecimal("0.084");
         BigDecimal estClipCost = ratePerSec.multiply(BigDecimal.valueOf(durationSec))
                 .setScale(2, RoundingMode.HALF_UP);
-        BigDecimal projectedReqCost = currentRequestCost.add(estClipCost);
+        enforceBudgetDelta(currentRequestCost, estClipCost, policy);
+    }
+
+    private void enforceBudgetDelta(
+            BigDecimal currentRequestCost,
+            BigDecimal projectedAddCost,
+            SystemPolicyDto policy
+    ) {
+        if (projectedAddCost == null || projectedAddCost.compareTo(BigDecimal.ZERO) <= 0) {
+            return;
+        }
+        // 동시 요청의 월 예산 초과 레이스를 차단하기 위해 정책 행을 트랜잭션 내 직렬화 락
+        jdbcTemplate.queryForList("SELECT id FROM system_policies WHERE id = 1 FOR UPDATE");
+
+        BigDecimal projectedReqCost = currentRequestCost.add(projectedAddCost);
         if (projectedReqCost.compareTo(policy.costLimitUsd()) > 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
-                    "예상 비용($" + projectedReqCost + ")이 요청당 상한($" + policy.costLimitUsd() + ")을 초과합니다.");
+                    "예상 비용($" + projectedReqCost.setScale(2, RoundingMode.HALF_UP)
+                            + ")이 요청당 상한($" + policy.costLimitUsd() + ")을 초과합니다.");
         }
         BigDecimal monthlySpent = calculateCurrentMonthSpentUsd();
-        if (monthlySpent.add(estClipCost).compareTo(policy.monthlyBudgetUsd()) > 0) {
+        BigDecimal reservedActive = calculateReservedActiveJobsCostUsd();
+        if (monthlySpent.add(reservedActive).add(projectedAddCost).compareTo(policy.monthlyBudgetUsd()) > 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "MONTHLY_BUDGET_EXCEEDED",
-                    "이번 달 누적 AI 비용이 월 예산($" + policy.monthlyBudgetUsd() + ")을 초과합니다.");
+                    "이번 달 누적·진행 예정 AI 비용이 월 예산($" + policy.monthlyBudgetUsd() + ")을 초과합니다.");
         }
     }
 
     private BigDecimal calculateCurrentMonthSpentUsd() {
         ZonedDateTime startOfMonth = ZonedDateTime.now(KST).withDayOfMonth(1).toLocalDate().atStartOfDay(KST);
+        // 취소(CANCELED)된 요청이라도 실제 발생한 기획·이전 버전 비용은 월 누적 예산에 합산
         BigDecimal sum = jdbcTemplate.queryForObject(
-                "SELECT COALESCE(SUM(total_cost_usd), 0) FROM content_requests "
-                        + "WHERE status <> 'CANCELED' AND created_at >= ?",
+                "SELECT COALESCE(SUM(total_cost_usd), 0) FROM content_requests WHERE created_at >= ?",
                 BigDecimal.class, Timestamp.from(startOfMonth.toInstant()));
-        return sum == null ? BigDecimal.ZERO : sum.setScale(2, RoundingMode.HALF_UP);
+        return sum == null ? BigDecimal.ZERO : sum;
+    }
+
+    private BigDecimal calculateReservedActiveJobsCostUsd() {
+        ZonedDateTime startOfMonth = ZonedDateTime.now(KST).withDayOfMonth(1).toLocalDate().atStartOfDay(KST);
+        List<Map<String, Object>> activeJobs = jdbcTemplate.queryForList(
+                "SELECT j.job_type, j.target_step, j.target_scene_nos_json::text AS scene_nos, "
+                        + "j.resolution, r.duration_sec "
+                        + "FROM pipeline_jobs j "
+                        + "JOIN content_requests r ON r.id = j.request_id "
+                        + "WHERE j.status IN ('QUEUED', 'RUNNING') AND j.created_at >= ?",
+                Timestamp.from(startOfMonth.toInstant()));
+        BigDecimal total = BigDecimal.ZERO;
+        for (Map<String, Object> job : activeJobs) {
+            String jobType = String.valueOf(job.get("job_type"));
+            String targetStepRaw = (String) job.get("target_step");
+            int durationSec = ((Number) job.get("duration_sec")).intValue();
+            VideoResolution res = VideoResolution.from(String.valueOf(job.get("resolution")));
+            List<Integer> sceneNos = parseIntList((String) job.get("scene_nos"));
+            if ("SUBTITLE_ONLY".equals(jobType)) {
+                continue;
+            }
+            if ("PARTIAL_REGEN".equals(jobType) && targetStepRaw != null) {
+                PipelineStep step = PipelineStep.valueOf(targetStepRaw);
+                total = total.add(calculatePartialRegenCost(step, durationSec, sceneNos, res));
+            } else {
+                BigDecimal rate = res == VideoResolution.P1080
+                        ? new BigDecimal("0.118") : new BigDecimal("0.084");
+                total = total.add(rate.multiply(BigDecimal.valueOf(durationSec)).setScale(2, RoundingMode.HALF_UP));
+            }
+        }
+        return total;
+    }
+
+    private void syncInitialDocuments(Long requestId, List<RequestDocumentDto> documents) {
+        if (documents == null || documents.isEmpty()) {
+            return;
+        }
+        int inserted = 0;
+        for (RequestDocumentDto doc : documents) {
+            if (doc == null || inserted >= 3) {
+                break;
+            }
+            String name = doc.name() == null || doc.name().isBlank() ? "참고문서" : truncate(doc.name().trim(), 255);
+            String sizeLabel = doc.sizeLabel() == null || doc.sizeLabel().isBlank()
+                    ? "-" : truncate(doc.sizeLabel().trim(), 32);
+            List<String> safeFacts = new ArrayList<>();
+            if (doc.facts() != null) {
+                for (String fact : doc.facts()) {
+                    if (fact != null && !fact.isBlank() && safeFacts.size() < 10) {
+                        safeFacts.add(truncate(fact.trim(), 200));
+                    }
+                }
+            }
+            String newDocId = "doc-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+            jdbcTemplate.update(
+                    "INSERT INTO request_documents (id, request_id, name, size_label, storage_key, extracted_text, facts_json) "
+                            + "VALUES (?, ?, ?, ?, NULL, NULL, ?::jsonb)",
+                    newDocId, requestId, name, sizeLabel, toJson(safeFacts));
+            inserted++;
+        }
     }
 
     private Map<String, String> syncPhotos(Long requestId, List<RequestPhotoDto> photos) {
@@ -1277,23 +1479,39 @@ public class ContentRequestService {
         if (photos == null) {
             return idMap;
         }
-        Set<String> ownedIds = new HashSet<>(jdbcTemplate.queryForList(
-                "SELECT id FROM request_assets WHERE request_id = ?", String.class, requestId));
-        List<String> keptIds = new ArrayList<>();
+        Map<String, String> ownedStorageKeys = new HashMap<>();
+        jdbcTemplate.query(
+                "SELECT id, storage_key FROM request_assets WHERE request_id = ?",
+                rs -> {
+                    ownedStorageKeys.put(rs.getString("id"), rs.getString("storage_key"));
+                },
+                requestId);
+        Set<String> keptIds = new HashSet<>();
+        Set<String> seenIncomingIds = new HashSet<>();
 
         int sortOrder = 0;
         for (RequestPhotoDto photo : photos) {
             if (sortOrder >= 6) {
                 break;
             }
+            if (photo == null) {
+                continue;
+            }
             String imageUrl = photo.imageUrl() == null ? "" : photo.imageUrl().trim();
             if (imageUrl.isEmpty() || imageUrl.startsWith("blob:")) {
                 continue;
             }
+            if (!isSafeImageUrl(imageUrl)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE_URL",
+                        "허용되지 않은 사진 URL 형식입니다.");
+            }
             LocalFileStorageService.StoredFileMeta meta = storageService.resolvePhotoMetadata(imageUrl);
             String incomingId = photo.id() == null ? "" : photo.id().trim();
+            if (!incomingId.isEmpty() && !seenIncomingIds.add(incomingId)) {
+                continue;
+            }
             String finalId;
-            if (!incomingId.isEmpty() && ownedIds.contains(incomingId)) {
+            if (!incomingId.isEmpty() && ownedStorageKeys.containsKey(incomingId)) {
                 finalId = incomingId;
                 jdbcTemplate.update(
                         "UPDATE request_assets SET name = ?, color = ?, storage_key = COALESCE(?, storage_key), "
@@ -1311,7 +1529,7 @@ public class ContentRequestService {
                         finalId,
                         requestId);
             } else {
-                finalId = "ph-" + requestId + "-" + UUID.randomUUID().toString().substring(0, 8);
+                finalId = "ph-" + requestId + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
                 jdbcTemplate.update(
                         "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, sort_order) "
                                 + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1333,10 +1551,18 @@ public class ContentRequestService {
             sortOrder++;
         }
 
-        for (String oldId : ownedIds) {
-            if (!keptIds.contains(oldId)) {
-                jdbcTemplate.update("DELETE FROM request_assets WHERE id = ? AND request_id = ?", oldId, requestId);
+        Set<String> removedKeys = new LinkedHashSet<>();
+        for (Map.Entry<String, String> entry : ownedStorageKeys.entrySet()) {
+            if (!keptIds.contains(entry.getKey())) {
+                jdbcTemplate.update("DELETE FROM request_assets WHERE id = ? AND request_id = ?",
+                        entry.getKey(), requestId);
+                if (entry.getValue() != null && !entry.getValue().isBlank()) {
+                    removedKeys.add(entry.getValue());
+                }
             }
+        }
+        if (!removedKeys.isEmpty()) {
+            scheduleDeleteAfterCommit(filterUnreferencedStorageKeys(removedKeys));
         }
         return idMap;
     }
@@ -1346,11 +1572,39 @@ public class ContentRequestService {
             List<ProposalVariantDto> proposals,
             String selectedProposalId,
             Map<String, String> photoIdMap,
-            AspectRatioCode aspectRatio
+            AspectRatioCode aspectRatio,
+            int durationSec
     ) {
         if (proposals == null) {
             return selectedProposalId;
         }
+        int maxCuts = cutCountForDuration(durationSec);
+        Set<ProposalCode> seenCodes = EnumSet.noneOf(ProposalCode.class);
+        for (ProposalVariantDto variant : proposals) {
+            ProposalCode code = variant.code() == null ? ProposalCode.A : variant.code();
+            if (!seenCodes.add(code)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "DUPLICATE_PROPOSAL_CODE",
+                        "동일한 시안 코드(" + code.name() + ")가 중복되었습니다.");
+            }
+            if (variant.scenes() != null) {
+                if (variant.scenes().size() > maxCuts) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "TOO_MANY_SCENES",
+                            durationSec + "초 영상은 최대 " + maxCuts + "컷까지만 구성할 수 있습니다.");
+                }
+                Set<Integer> seenScenes = new HashSet<>();
+                for (ProposalSceneDto sc : variant.scenes()) {
+                    if (sc.sceneNo() < 1 || sc.sceneNo() > maxCuts) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCENE_NO",
+                                "장면 번호는 1~" + maxCuts + " 범위여야 합니다.");
+                    }
+                    if (!seenScenes.add(sc.sceneNo())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, "DUPLICATE_SCENE_NO",
+                                "동일한 장면 번호(" + sc.sceneNo() + "컷)가 중복되었습니다.");
+                    }
+                }
+            }
+        }
+
         Set<String> validPhotoIds = new HashSet<>(jdbcTemplate.queryForList(
                 "SELECT id FROM request_assets WHERE request_id = ?", String.class, requestId));
         jdbcTemplate.update("DELETE FROM request_proposals WHERE request_id = ?", requestId);
@@ -1373,12 +1627,16 @@ public class ContentRequestService {
 
             if (variant.scenes() != null) {
                 for (ProposalSceneDto sc : variant.scenes()) {
-                    int dur = sc.durationSec() == null ? 5 : Math.max(3, Math.min(15, sc.durationSec()));
+                    // 컷당 최대 5초 상한 강제 (12컷×15초 예산 우회 차단)
+                    int dur = sc.durationSec() == null ? 5 : Math.max(3, Math.min(5, sc.durationSec()));
                     String rawPhotoId = sc.photoId();
                     String mappedPhotoId = rawPhotoId == null ? null : photoIdMap.getOrDefault(rawPhotoId, rawPhotoId);
                     if (mappedPhotoId != null && !validPhotoIds.contains(mappedPhotoId)) {
                         mappedPhotoId = null;
                     }
+                    String safeSceneImg = (sc.imageUrl() != null && isSafeImageUrl(sc.imageUrl().trim()))
+                            ? sc.imageUrl().trim()
+                            : null;
                     String safePrompt = sc.visualPromptEn() == null
                             ? ""
                             : enforceVisualPromptSafety(sc.visualPromptEn(), aspectRatio);
@@ -1393,7 +1651,7 @@ public class ContentRequestService {
                             truncate(sc.timeRangeLabel() == null ? "00:00~00:05" : sc.timeRangeLabel(), 32),
                             truncate(sc.label() == null ? "장면 " + sc.sceneNo() : sc.label(), 120),
                             safeColor(sc.bg()),
-                            sc.imageUrl(),
+                            safeSceneImg,
                             sc.narrationKo() == null ? "" : sc.narrationKo(),
                             safePrompt,
                             mappedPhotoId);
@@ -1410,8 +1668,127 @@ public class ContentRequestService {
                     "INSERT INTO job_steps (request_id, step, status, attempts, cost_usd, log) "
                             + "VALUES (?, ?, 'PENDING', 0, 0.0000, ?) "
                             + "ON CONFLICT (request_id, step) DO UPDATE SET "
-                            + "status = 'PENDING', error_message = NULL, log = EXCLUDED.log, updated_at = NOW()",
+                            + "status = 'PENDING', cost_usd = 0.0000, duration_sec = NULL, "
+                            + "preview_text = NULL, audio_preview_url = NULL, error_message = NULL, "
+                            + "log = EXCLUDED.log, updated_at = NOW()",
                     requestId, step.name(), logText);
+        }
+    }
+
+    private void ensureNoActivePipelineJob(Long requestId) {
+        Integer activeCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM pipeline_jobs WHERE request_id = ? AND status IN ('QUEUED', 'RUNNING')",
+                Integer.class, requestId);
+        if (activeCount != null && activeCount > 0) {
+            throw new ApiException(HttpStatus.CONFLICT, "JOB_ALREADY_ACTIVE",
+                    "이미 대기 중이거나 실행 중인 제작 작업이 있습니다.");
+        }
+    }
+
+    private boolean hasExistingVideoVersion(Long requestId, int version) {
+        Integer count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM video_versions WHERE request_id = ? AND version = ?",
+                Integer.class, requestId, version);
+        return count != null && count > 0;
+    }
+
+    private int resolveActiveCutCount(Long requestId, String selectedProposalId, int durationSec) {
+        if (selectedProposalId != null && !selectedProposalId.isBlank()) {
+            Integer sceneCount = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM proposal_scenes ps "
+                            + "JOIN request_proposals rp ON rp.id = ps.proposal_id "
+                            + "WHERE ps.proposal_id = ? AND rp.request_id = ?",
+                    Integer.class, selectedProposalId, requestId);
+            if (sceneCount != null && sceneCount > 0) {
+                return sceneCount;
+            }
+        }
+        return cutCountForDuration(durationSec);
+    }
+
+    private static int cutCountForDuration(int durationSec) {
+        return durationSec == 15 ? 3 : (durationSec == 20 ? 4 : 6);
+    }
+
+    private Set<String> filterUnreferencedStorageKeys(Set<String> candidateKeys) {
+        Set<String> unreferenced = new LinkedHashSet<>();
+        for (String key : candidateKeys) {
+            if (key == null || key.isBlank()) {
+                continue;
+            }
+            Integer refs = jdbcTemplate.queryForObject(
+                    "SELECT "
+                            + "(SELECT COUNT(*) FROM request_documents WHERE storage_key = ?) + "
+                            + "(SELECT COUNT(*) FROM request_assets WHERE storage_key = ?) + "
+                            + "(SELECT COUNT(*) FROM video_versions WHERE video_s3_key = ?) + "
+                            + "(SELECT COUNT(*) FROM job_cut_tasks WHERE clip_s3_key = ?)",
+                    Integer.class, key, key, key, key);
+            if (refs == null || refs == 0) {
+                unreferenced.add(key);
+            }
+        }
+        return unreferenced;
+    }
+
+    private void scheduleDeleteAfterCommit(Set<String> storageKeys) {
+        if (storageKeys == null || storageKeys.isEmpty()) {
+            return;
+        }
+        List<String> keysCopy = List.copyOf(storageKeys);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    keysCopy.forEach(storageService::deleteQuietly);
+                }
+            });
+        } else {
+            keysCopy.forEach(storageService::deleteQuietly);
+        }
+    }
+
+    private void recordIdempotencyEntry(String cacheKey, Long requestId) {
+        purgeExpiredIdempotency();
+        if (idempotencyCache.size() >= MAX_IDEMPOTENCY_ENTRIES) {
+            Iterator<String> it = idempotencyCache.keySet().iterator();
+            if (it.hasNext()) {
+                idempotencyCache.remove(it.next());
+            }
+        }
+        IdempotentEntry entry = new IdempotentEntry(
+                requestId, Instant.now().plusSeconds(IDEMPOTENCY_TTL_SECONDS));
+        idempotencyCache.put(cacheKey, entry);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        idempotencyCache.remove(cacheKey, entry);
+                    }
+                }
+            });
+        }
+    }
+
+    private static boolean isSafeImageUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        String lower = url.toLowerCase();
+        if (lower.startsWith("/api/v1/files/photos/") || lower.startsWith("/samples/")) {
+            return !url.contains("..");
+        }
+        return (lower.startsWith("https://") || lower.startsWith("http://")) && !url.contains("..");
+    }
+
+    private List<Integer> parseIntList(String json) {
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+        try {
+            return objectMapper.readValue(json, new TypeReference<List<Integer>>() {});
+        } catch (Exception e) {
+            return List.of();
         }
     }
 
@@ -1452,6 +1829,18 @@ public class ContentRequestService {
         return row;
     }
 
+    private RequestRow loadRequestRowForUpdate(Long requestId) {
+        List<RequestRow> list = jdbcTemplate.query(
+                "SELECT * FROM content_requests WHERE id = ? FOR UPDATE",
+                (rs, rowNum) -> mapRequestRow(rs),
+                requestId);
+        if (list.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "REQUEST_NOT_FOUND",
+                    "영상 요청을 찾을 수 없습니다.");
+        }
+        return list.get(0);
+    }
+
     private List<ContentRequestResponseDto> hydrateAll(List<RequestRow> rows) {
         List<ContentRequestResponseDto> result = new ArrayList<>(rows.size());
         for (RequestRow row : rows) {
@@ -1480,7 +1869,7 @@ public class ContentRequestService {
                 row.desiredPublishDate().toString(),
                 row.status(),
                 row.currentVersion(),
-                row.totalCostUsd(),
+                row.totalCostUsd().setScale(2, RoundingMode.HALF_UP),
                 row.thumbColor(),
                 row.thumbImageUrl(),
                 formatInstant(row.createdAt()),
@@ -1661,7 +2050,7 @@ public class ContentRequestService {
                 rs.getDate("desired_publish_date").toLocalDate(),
                 RequestStatus.valueOf(rs.getString("status")),
                 rs.getInt("current_version"),
-                rs.getBigDecimal("total_cost_usd").setScale(2, RoundingMode.HALF_UP),
+                rs.getBigDecimal("total_cost_usd"),
                 rs.getString("thumb_color"),
                 rs.getString("thumb_image_url"),
                 rs.getString("selected_proposal_id"),
@@ -1738,8 +2127,11 @@ public class ContentRequestService {
     private static String resolveThumbImageUrl(List<RequestPhotoDto> photos, String fallback) {
         if (photos != null) {
             for (RequestPhotoDto p : photos) {
-                if (p.imageUrl() != null && !p.imageUrl().isBlank() && !p.imageUrl().startsWith("blob:")) {
-                    return p.imageUrl().trim();
+                if (p != null && p.imageUrl() != null && !p.imageUrl().isBlank() && !p.imageUrl().startsWith("blob:")) {
+                    String candidate = p.imageUrl().trim();
+                    if (isSafeImageUrl(candidate)) {
+                        return candidate;
+                    }
                 }
             }
         }

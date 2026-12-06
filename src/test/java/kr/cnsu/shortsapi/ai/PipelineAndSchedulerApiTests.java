@@ -3,7 +3,9 @@ package kr.cnsu.shortsapi.ai;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -272,6 +274,165 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
         // 같은 날 재실행 시 중복 생성 차단(멱등성)
         int secondRun = autoTriggerScheduler.triggerDueRules(todayKst);
         assertThat(secondRun).isZero();
+    }
+
+    @Test
+    void subtitlePreservationV3CutReuseCancelRestoreAndRejectedVNextFlow() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+        User reviewer = createUser(UserRole.REVIEWER);
+
+        // 1) 15초 요청 생성 + 시안 생성 + 확정 + v1 워커 완주
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "상태머신 연속 버전 회귀 테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "버전 이력 보존 검증",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2026-12-25",
+                                  "status": "DRAFT"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        Long reqId = ((Number) JsonPath.read(created.getResponse().getContentAsString(), "$.id")).longValue();
+
+        MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "상태머신 연속 버전 회귀 테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "버전 이력 보존 검증",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "selectedFacts": [],
+                                  "clarifyAnswers": {}
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andReturn();
+        String propId = JsonPath.read(propRes.getResponse().getContentAsString(), "$.proposals[0].id");
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals/" + propId + "/select")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"resolution\":\"720p\"}"))
+                .andExpect(status().isOk());
+        assertThat(pipelineJobWorker.processNextQueuedJob()).isTrue();
+
+        String v1Cut1Id = jdbcTemplate.queryForObject(
+                "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 1 AND scene_no = 1",
+                String.class, reqId);
+        BigDecimal costAfterV1 = jdbcTemplate.queryForObject(
+                "SELECT total_cost_usd FROM content_requests WHERE id = ?", BigDecimal.class, reqId);
+        assertThat(costAfterV1).isGreaterThan(BigDecimal.ZERO);
+
+        // 2) v1 자막 $0 수정 → SUBTITLE_ONLY v2 실행 → v2 자막 보존 검증
+        mockMvc.perform(patch("/api/v1/requests/" + reqId + "/versions/1/subtitles")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "cues": [
+                                    {"index":1,"startSec":0,"endSec":5,"sceneLabel":"1컷","text":"교정된 자막 보존 확인"},
+                                    {"index":2,"startSec":5,"endSec":10,"sceneLabel":"2컷","text":"두 번째 컷 자막"},
+                                    {"index":3,"startSec":10,"endSec":15,"sceneLabel":"3컷","text":"세 번째 컷 자막"}
+                                  ]
+                                }
+                                """))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"target\":\"SUBTITLE\",\"comment\":\"자막 경량 재합성\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.currentVersion").value(2));
+        assertThat(pipelineJobWorker.processNextQueuedJob()).isTrue();
+
+        // 3) v3 부분 재생성 큐 등록 후 취소 → 누적 비용 보존 + 직전 완료 버전(v2) REVIEW_PENDING 복귀 확인
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"target\":\"CLIPS\",\"sceneNos\":[2],\"resolution\":\"720p\",\"comment\":\"취소 테스트\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.currentVersion").value(3));
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/cancel")
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("REVIEW_PENDING"))
+                .andExpect(jsonPath("$.currentVersion").value(2));
+        BigDecimal costAfterCancel = jdbcTemplate.queryForObject(
+                "SELECT total_cost_usd FROM content_requests WHERE id = ?", BigDecimal.class, reqId);
+        assertThat(costAfterCancel).isEqualByComparingTo(costAfterV1);
+
+        // 4) 다시 v3 2번 컷 부분 재생성 실행 → SUBTITLE_ONLY v2 이후에도 v1 1번 컷 $0 재사용 + 교정 자막 보존 검증
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"target\":\"CLIPS\",\"sceneNos\":[2],\"resolution\":\"720p\",\"comment\":\"2컷 개선\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.currentVersion").value(3));
+        assertThat(pipelineJobWorker.processNextQueuedJob()).isTrue();
+
+        String v3Cut1Id = jdbcTemplate.queryForObject(
+                "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 3 AND scene_no = 1",
+                String.class, reqId);
+        assertThat(v3Cut1Id).isEqualTo(v1Cut1Id);
+
+        mockMvc.perform(get("/api/v1/requests/" + reqId).header("Authorization", bearer(reviewer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.versions[2].cues[0].text").value("교정된 자막 보존 확인"));
+
+        // 5) 반려(REJECTED) 후 수정 재제출 시 v3을 덮어쓰지 않고 v4로 분기 생성 검증
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"REJECTED\",\"reasonCode\":\"SCRIPT_ERROR\",\"comment\":\"엔딩 멘트 보완 요청\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("REJECTED"));
+
+        mockMvc.perform(put("/api/v1/requests/" + reqId)
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "상태머신 연속 버전 회귀 테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "반려 반영 재제출",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2026-12-25",
+                                  "status": "GENERATING"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"))
+                .andExpect(jsonPath("$.currentVersion").value(4));
     }
 
     private static byte[] buildSampleDocx(String... lines) throws Exception {

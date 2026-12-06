@@ -37,7 +37,14 @@ public class JwtConfig {
             keyBytes = new byte[32];
             new SecureRandom().nextBytes(keyBytes);
         } else {
-            keyBytes = sha256(properties.secret());
+            String trimmed = properties.secret().trim();
+            if (trimmed.length() < 32 || trimmed.toLowerCase().contains("change-this")) {
+                log.warn("JWT_SECRET이 플레이스홀더이거나 32자 미만입니다. 보안을 위해 임의 256비트 키로 대체합니다. 운영 환경에서는 32자 이상의 안전한 키를 설정하세요.");
+                keyBytes = new byte[32];
+                new SecureRandom().nextBytes(keyBytes);
+            } else {
+                keyBytes = sha256(trimmed);
+            }
         }
         return new SecretKeySpec(keyBytes, HMAC_ALGORITHM);
     }
