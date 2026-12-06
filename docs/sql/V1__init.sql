@@ -157,21 +157,42 @@ CREATE INDEX idx_request_documents_request ON request_documents (request_id);
 -- -----------------------------------------------------------------------------
 -- 7. 첨부 캠퍼스·실습실 참조 사진 (Gemini Omni I2V 최대 6장)
 -- -----------------------------------------------------------------------------
+-- CREATE TABLE request_assets (
+--     id          VARCHAR(64)  PRIMARY KEY,
+--     request_id  BIGINT       NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
+--     name        VARCHAR(255) NOT NULL,
+--     color       VARCHAR(16)  NOT NULL DEFAULT '#1B365D',
+--     storage_key VARCHAR(512),
+--     image_url   TEXT         NOT NULL,
+--     role        VARCHAR(20)  NOT NULL DEFAULT 'I2V_REF'
+--                 CHECK (role IN ('I2V_REF', 'ENDING_CARD')),
+--     sort_order  INTEGER      NOT NULL DEFAULT 0,
+--     created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+-- );
+
+-- COMMENT ON TABLE request_assets IS '요청별 참조 사진 (S3/R2 URL 저장, 1번 사진이 대표 배경으로 사용됨)';
+-- CREATE INDEX idx_request_assets_request_order ON request_assets (request_id, sort_order);
+
 CREATE TABLE request_assets (
     id          VARCHAR(64)  PRIMARY KEY,
-    request_id  BIGINT       NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
+    request_id  BIGINT       NOT NULL
+                REFERENCES content_requests(id) ON DELETE CASCADE,
     name        VARCHAR(255) NOT NULL,
     color       VARCHAR(16)  NOT NULL DEFAULT '#1B365D',
     storage_key VARCHAR(512),
-    image_url   TEXT         NOT NULL,
+    image_url   TEXT,
+    mime_type   VARCHAR(100),
+    size_bytes  BIGINT,
     role        VARCHAR(20)  NOT NULL DEFAULT 'I2V_REF'
                 CHECK (role IN ('I2V_REF', 'ENDING_CARD')),
     sort_order  INTEGER      NOT NULL DEFAULT 0,
-    created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    CONSTRAINT request_assets_size_bytes_nonnegative
+        CHECK (size_bytes IS NULL OR size_bytes >= 0)
 );
 
-COMMENT ON TABLE request_assets IS '요청별 참조 사진 (S3/R2 URL 저장, 1번 사진이 대표 배경으로 사용됨)';
-CREATE INDEX idx_request_assets_request_order ON request_assets (request_id, sort_order);
+CREATE INDEX idx_request_assets_request_order
+    ON request_assets (request_id, sort_order);
 
 -- -----------------------------------------------------------------------------
 -- 8. AI 3안 시안 헤더 (A안 · B안 · C안)

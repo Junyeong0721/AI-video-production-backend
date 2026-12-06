@@ -1,0 +1,313 @@
+package kr.cnsu.shortsapi.request;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import com.jayway.jsonpath.JsonPath;
+import java.nio.charset.StandardCharsets;
+import kr.cnsu.shortsapi.common.enums.UserRole;
+import kr.cnsu.shortsapi.support.ApiTestSupport;
+import kr.cnsu.shortsapi.user.entity.User;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.web.servlet.MvcResult;
+
+class ContentRequestApiTests extends ApiTestSupport {
+
+    private static final byte[] MINIMAL_PNG = new byte[] {
+            (byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D
+    };
+
+    @Test
+    void createListGetUpdateDuplicateCancelAndBulkDeleteFlow() throws Exception {
+        User requesterA = createUser(UserRole.REQUESTER);
+        User requesterB = createUser(UserRole.REQUESTER);
+        User reviewer = createUser(UserRole.REVIEWER);
+
+        // 1) REVIEWER cannot create
+        mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createRequestJson("검수자 불가", "DRAFT")))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+
+        // 2) REQUESTER A creates DRAFT with Idempotency-Key (enforceAiWatermark forces true)
+        MvcResult createRes = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requesterA))
+                        .header("Idempotency-Key", "idem-key-001")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createRequestJson("2027 수시 안내", "DRAFT")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.title").value("2027 수시 안내"))
+                .andExpect(jsonPath("$.status").value("DRAFT"))
+                .andExpect(jsonPath("$.showAiWatermark").value(true))
+                .andExpect(jsonPath("$.steps.length()").value(5))
+                .andReturn();
+        Long reqId = ((Number) JsonPath.read(createRes.getResponse().getContentAsString(), "$.id")).longValue();
+
+        // Duplicate Idempotency-Key returns same request ID without inserting duplicate
+        mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requesterA))
+                        .header("Idempotency-Key", "idem-key-001")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createRequestJson("2027 수시 안내", "DRAFT")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.id").value(reqId));
+
+        // 3) REQUESTER B cannot view REQUESTER A's request, REVIEWER can
+        mockMvc.perform(get("/api/v1/requests/" + reqId)
+                        .header("Authorization", bearer(requesterB)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(get("/api/v1/requests/" + reqId)
+                        .header("Authorization", bearer(reviewer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(reqId));
+
+        // 4) Update DRAFT -> QUEUED, then cancel QUEUED -> CANCELED
+        mockMvc.perform(put("/api/v1/requests/" + reqId)
+                        .header("Authorization", bearer(requesterA))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createRequestJson("2027 수시 안내 수정본", "GENERATING")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.title").value("2027 수시 안내 수정본"))
+                .andExpect(jsonPath("$.status").value("QUEUED"));
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/cancel")
+                        .header("Authorization", bearer(requesterA)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELED"));
+
+        // 5) Duplicate and bulk delete
+        MvcResult dupRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/duplicate")
+                        .header("Authorization", bearer(requesterA)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("DRAFT"))
+                .andReturn();
+        Long dupId = ((Number) JsonPath.read(dupRes.getResponse().getContentAsString(), "$.id")).longValue();
+
+        mockMvc.perform(delete("/api/v1/requests/bulk")
+                        .header("Authorization", bearer(requesterA))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"ids\":[" + reqId + "," + dupId + "]}"))
+                .andExpect(status().isNoContent());
+
+        mockMvc.perform(get("/api/v1/requests/" + dupId)
+                        .header("Authorization", bearer(requesterA)))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void documentUploadDeleteAndPhotoPresignFlow() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+        Long reqId = createDraft(requester, "문서·사진 테스트");
+
+        // Upload TXT document -> facts extracted
+        MockMultipartFile txtFile = new MockMultipartFile(
+                "file",
+                "입시요강.txt",
+                "text/plain",
+                "2027 수시 1차 전액장학금 지원\n9월 8일 원서접수 시작".getBytes(StandardCharsets.UTF_8)
+        );
+        MvcResult docRes = mockMvc.perform(multipart("/api/v1/requests/" + reqId + "/documents")
+                        .file(txtFile)
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.name").value("입시요강.txt"))
+                .andExpect(jsonPath("$.facts[0]").value("2027 수시 1차 전액장학금 지원"))
+                .andReturn();
+        String docId = JsonPath.read(docRes.getResponse().getContentAsString(), "$.id");
+
+        mockMvc.perform(delete("/api/v1/requests/" + reqId + "/documents/" + docId)
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isNoContent());
+
+        // Presign PNG upload -> PUT direct -> GET /api/v1/files/...
+        MvcResult presignRes = mockMvc.perform(post("/api/v1/uploads/presign")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"fileName":"campus.png","contentType":"image/png","sizeBytes":12}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.uploadUrl").isString())
+                .andExpect(jsonPath("$.publicUrl").isString())
+                .andReturn();
+        String uploadUrl = JsonPath.read(presignRes.getResponse().getContentAsString(), "$.uploadUrl");
+        String publicUrl = JsonPath.read(presignRes.getResponse().getContentAsString(), "$.publicUrl");
+        String directPath = uploadUrl.substring(uploadUrl.indexOf("/api/v1/uploads/direct/"));
+
+        mockMvc.perform(put(directPath)
+                        .contentType(MediaType.IMAGE_PNG)
+                        .content(MINIMAL_PNG))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get(publicUrl))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"));
+    }
+
+    @Test
+    void proposalEditSelectProgressRetryReviewSubtitlesDownloadAndDashboard() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+        User reviewer = createUser(UserRole.REVIEWER);
+        User admin = createUser(UserRole.ADMIN);
+
+        // Create request with embedded proposal A
+        String body = """
+                {
+                  "title": "컴퓨터공학과 홍보영상",
+                  "dept": "컴퓨터공학과",
+                  "purpose": "실무 프로젝트 안내",
+                  "durationSec": 15,
+                  "resolution": "720p",
+                  "aspectRatio": "9:16",
+                  "bgmPreset": "campus_bright",
+                  "scriptMode": "AI",
+                  "scriptText": "",
+                  "ttsVoice": "ko_female_bright",
+                  "subtitleStyle": "clean_white",
+                  "showAiWatermark": true,
+                  "desiredPublishDate": "2026-12-20",
+                  "proposals": [
+                    {
+                      "id": "prop-a",
+                      "code": "A",
+                      "name": "공식형",
+                      "tone": "차분한 안내",
+                      "scenes": [
+                        {"sceneNo": 1, "durationSec": 5, "timeRangeLabel": "00:00~00:05", "label": "오프닝", "bg": "#1B365D", "narrationKo": "초기 대본입니다.", "visualPromptEn": "campus"}
+                      ]
+                    }
+                  ],
+                  "status": "PROPOSAL_READY"
+                }
+                """;
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isCreated())
+                .andReturn();
+        Long reqId = ((Number) JsonPath.read(created.getResponse().getContentAsString(), "$.id")).longValue();
+        String proposalId = JsonPath.read(created.getResponse().getContentAsString(), "$.proposals[0].id");
+
+        // PATCH proposal scene
+        mockMvc.perform(patch("/api/v1/requests/" + reqId + "/proposals/" + proposalId)
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"scenes":[{"sceneNo":1,"narrationKo":"수정된 컷 대본입니다.","visualPromptEn":"updated prompt","photoId":null}]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.scenes[0].narrationKo").value("수정된 컷 대본입니다."));
+
+        // POST select proposal -> QUEUED + pipeline_jobs created
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals/" + proposalId + "/select")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"resolution\":\"720p\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"))
+                .andExpect(jsonPath("$.selectedProposalId").value(proposalId));
+
+        // GET progress
+        mockMvc.perform(get("/api/v1/requests/" + reqId + "/progress")
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"))
+                .andExpect(jsonPath("$.steps.length()").value(5));
+
+        // Simulate FAILED -> ADMIN retry
+        jdbcTemplate.update("UPDATE content_requests SET status = 'FAILED' WHERE id = ?", reqId);
+        jdbcTemplate.update("UPDATE job_steps SET status = 'FAILED', error_message = '일시 지연' WHERE request_id = ? AND step = 'CLIPS'", reqId);
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/retry")
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/retry")
+                        .header("Authorization", bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"));
+
+        // Simulate REVIEW_PENDING + video_version v1
+        jdbcTemplate.update("UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = 1 WHERE id = ?", reqId);
+        jdbcTemplate.update(
+                "INSERT INTO video_versions (request_id, version, resolution, video_url, cues_json) "
+                        + "VALUES (?, 1, '720p', '/api/v1/files/videos/demo.mp4', '[{\"index\":1,\"startSec\":0,\"endSec\":5,\"sceneLabel\":\"1컷\",\"text\":\"원본 자막\"}]'::jsonb)",
+                reqId);
+
+        // PATCH subtitles ($0)
+        mockMvc.perform(patch("/api/v1/requests/" + reqId + "/versions/1/subtitles")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"cues":[{"index":1,"startSec":0,"endSec":5,"sceneLabel":"1컷","text":"교정된 자막입니다."}]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.versions[0].cues[0].text").value("교정된 자막입니다."));
+
+        // GET download URL
+        mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.downloadUrl").value("/api/v1/files/videos/demo.mp4"));
+
+        // POST review APPROVED -> PUBLISH_PENDING + notification sent
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"APPROVED\",\"comment\":\"완성도 좋습니다.\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PUBLISH_PENDING"))
+                .andExpect(jsonPath("$.reviews[0].decision").value("APPROVED"));
+
+        // GET dashboard summary reflects publishPending >= 1
+        MvcResult dashRes = mockMvc.perform(get("/api/v1/dashboard/summary")
+                        .header("Authorization", bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.monthlyBudgetUsd").isNumber())
+                .andReturn();
+        Number publishPending = JsonPath.read(dashRes.getResponse().getContentAsString(), "$.publishPending");
+        assertThat(publishPending.longValue()).isGreaterThanOrEqualTo(1L);
+    }
+
+    private Long createDraft(User actor, String title) throws Exception {
+        MvcResult res = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(actor))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createRequestJson(title, "DRAFT")))
+                .andExpect(status().isCreated())
+                .andReturn();
+        return ((Number) JsonPath.read(res.getResponse().getContentAsString(), "$.id")).longValue();
+    }
+
+    private static String createRequestJson(String title, String status) {
+        return """
+                {
+                  "title": "%s",
+                  "dept": "입학홍보처",
+                  "purpose": "2027 수시 전액장학금 홍보",
+                  "durationSec": 20,
+                  "resolution": "720p",
+                  "aspectRatio": "16:9",
+                  "bgmPreset": "campus_bright",
+                  "scriptMode": "AI",
+                  "scriptText": "",
+                  "ttsVoice": "ko_female_bright",
+                  "subtitleStyle": "clean_white",
+                  "showAiWatermark": false,
+                  "desiredPublishDate": "2026-12-20",
+                  "status": "%s"
+                }
+                """.formatted(title, status);
+    }
+}

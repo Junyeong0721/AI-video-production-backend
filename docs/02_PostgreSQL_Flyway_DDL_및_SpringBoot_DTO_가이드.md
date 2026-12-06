@@ -110,8 +110,9 @@ src/main/java/kr/cnsu/shortsapi/
 ├── trigger/            # S04 자동 생성 규칙 API ✅
 ├── user/               # User 엔티티, UserRepository, DevSeedUsersInitializer ✅
 ├── audit/              # AuditLogService (감사 로그 기록/조회) ✅
-├── request/dto/        # S02~S06 대시보드 · 요청 · 기획 · 진행 · 검수 *Dto
-└── publication/dto/    # S07 배포 관리 *Dto
+├── storage/            # LocalFileStorageService, UploadController (/uploads/presign, /files/**) ✅
+├── request/            # S02~S06 대시보드 · 요청 · 문서 · 시안선택 · 진행 · 검수 API + *Dto ✅
+└── publication/        # S07 배포 관리 API (PublicationController, PublicationService, *Dto) ✅
 ```
 
 > **DTO 클래스 명명 규칙 (12/4 반영 완료)**: 백엔드 저장소의 모든 DTO 클래스는 끝에 `Dto`를 붙이는 규칙(`LoginRequestDto`, `UserSummaryResponseDto`, `ErrorResponseDto` 등 37종)으로 통일되었습니다. 아래 명세의 JSON 필드명·타입은 백엔드 `*Dto` 클래스와 100% 동일합니다.

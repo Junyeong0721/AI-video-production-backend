@@ -98,9 +98,12 @@ public class SecurityConfig {
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(PUBLIC_PATHS.toArray(String[]::new)).permitAll()
+                        // Presigned 단건 업로드(토큰 검증) 및 미디어 파일 조회(<img>/<video>는 Bearer 헤더 미전송)
+                        .requestMatchers(HttpMethod.PUT, "/api/v1/uploads/direct/**").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/files/**").permitAll()
                         // 홈 화면이 모든 역할에게 보여주는 조회 API
                         .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules", "/api/v1/admin/policy").authenticated()
-                        .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**").hasRole("ADMIN")
+                        .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**", "/api/v1/publications/**").hasRole("ADMIN")
                         .anyRequest().authenticated()
                 )
                 .oauth2ResourceServer(oauth -> oauth
@@ -139,7 +142,12 @@ public class SecurityConfig {
         DefaultBearerTokenResolver delegate = new DefaultBearerTokenResolver();
         return (HttpServletRequest request) -> {
             String path = request.getRequestURI().substring(request.getContextPath().length());
-            return PUBLIC_PATHS.contains(path) ? null : delegate.resolve(request);
+            if (PUBLIC_PATHS.contains(path)
+                    || path.startsWith("/api/v1/uploads/direct/")
+                    || path.startsWith("/api/v1/files/")) {
+                return null;
+            }
+            return delegate.resolve(request);
         };
     }
 

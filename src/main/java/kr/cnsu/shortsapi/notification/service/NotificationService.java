@@ -76,6 +76,39 @@ public class NotificationService {
                 user.getId(), roleJson(user.getRole()));
     }
 
+    /** 특정 사용자 1명에게 알림 발송 */
+    @Transactional
+    public void notifyUser(Long targetUserId, String message, String targetUrl) {
+        if (targetUserId == null || message == null || message.isBlank()) {
+            return;
+        }
+        String safeUrl = (targetUrl == null || !targetUrl.startsWith("/")) ? "/" : targetUrl;
+        jdbcTemplate.update(
+                "INSERT INTO notifications (message, target_url, is_read, audience_roles_json, target_user_id) "
+                        + "VALUES (?, ?, FALSE, '[]'::jsonb, ?)",
+                truncate(message.trim(), 300), safeUrl, targetUserId);
+    }
+
+    /** 특정 역할(예: ADMIN, REVIEWER) 전체에게 알림 발송 */
+    @Transactional
+    public void notifyRoles(List<UserRole> roles, String message, String targetUrl) {
+        if (message == null || message.isBlank()) {
+            return;
+        }
+        String safeUrl = (targetUrl == null || !targetUrl.startsWith("/")) ? "/" : targetUrl;
+        String rolesJson = roles == null || roles.isEmpty()
+                ? "[]"
+                : "[" + roles.stream().map(r -> "\"" + r.name() + "\"").reduce((a, b) -> a + "," + b).orElse("") + "]";
+        jdbcTemplate.update(
+                "INSERT INTO notifications (message, target_url, is_read, audience_roles_json, target_user_id) "
+                        + "VALUES (?, ?, FALSE, ?::jsonb, NULL)",
+                truncate(message.trim(), 300), safeUrl, rolesJson);
+    }
+
+    private static String truncate(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, max);
+    }
+
     private User loadActiveUser(Long userId) {
         return userRepository.findById(userId)
                 .filter(User::isActive)

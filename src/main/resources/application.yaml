@@ -53,3 +53,9 @@ app:
     # 사용자 테이블이 비어 있을 때만 개발용 계정 4개를 만듭니다. 운영 서버에서는 false로 두세요.
     enabled: ${APP_SEED_ENABLED:true}
     password: ${APP_SEED_PASSWORD:cnsu2027!}
+  storage:
+    # 로컬 파일 저장 디렉터리 (운영 전환 시 S3/R2 어댑터로 교체)
+    local-dir: ${APP_STORAGE_LOCAL_DIR:./uploads}
+  publication:
+    # 대학 홈페이지 배포 URL 접두사
+    base-url: ${APP_PUBLICATION_BASE_URL:https://ipsi.cnsu.ac.kr/shorts}
