@@ -154,6 +154,50 @@ class ContentRequestApiTests extends ApiTestSupport {
         mockMvc.perform(get(publicUrl))
                 .andExpect(status().isOk())
                 .andExpect(header().string("X-Content-Type-Options", "nosniff"));
+
+        // Attach uploaded PNG to request -> verify storage_key / mime_type / size_bytes populated in request_assets
+        String updateWithPhoto = """
+                {
+                  "title": "문서·사진 테스트",
+                  "dept": "입학홍보처",
+                  "purpose": "사진 메타데이터 정합화 확인",
+                  "durationSec": 20,
+                  "resolution": "720p",
+                  "aspectRatio": "16:9",
+                  "bgmPreset": "campus_bright",
+                  "scriptMode": "AI",
+                  "scriptText": "",
+                  "ttsVoice": "ko_female_bright",
+                  "subtitleStyle": "clean_white",
+                  "showAiWatermark": true,
+                  "desiredPublishDate": "2026-12-20",
+                  "photos": [
+                    {"id": "client-p1", "name": "campus.png", "color": "#1B365D", "imageUrl": "%s", "role": "I2V_REF"}
+                  ],
+                  "status": "DRAFT"
+                }
+                """.formatted(publicUrl);
+        mockMvc.perform(put("/api/v1/requests/" + reqId)
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(updateWithPhoto))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.photos[0].imageUrl").value(publicUrl));
+
+        var assetMeta = jdbcTemplate.queryForMap(
+                "SELECT storage_key, mime_type, size_bytes FROM request_assets WHERE request_id = ?", reqId);
+        assertThat((String) assetMeta.get("storage_key")).startsWith("photos/");
+        assertThat(assetMeta.get("mime_type")).isEqualTo("image/png");
+        assertThat(((Number) assetMeta.get("size_bytes")).longValue()).isEqualTo(12L);
+
+        // Verify storage_key-only row (image_url IS NULL) resolves to /api/v1/files/{storage_key}
+        jdbcTemplate.update(
+                "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, sort_order) "
+                        + "VALUES ('ph-null-url', ?, 'manual.jpg', '#1B365D', 'photos/manual.jpg', NULL, 'image/jpeg', 2048, 'I2V_REF', 1)",
+                reqId);
+        mockMvc.perform(get("/api/v1/requests/" + reqId).header("Authorization", bearer(requester)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.photos[1].imageUrl").value("/api/v1/files/photos/manual.jpg"));
     }
 
     @Test

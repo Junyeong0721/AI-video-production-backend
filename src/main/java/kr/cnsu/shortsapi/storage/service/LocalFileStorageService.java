@@ -241,6 +241,46 @@ public class LocalFileStorageService {
         }
     }
 
+    /**
+     * 사진 URL 또는 상대 storage_key로부터 DB 저장용 (storage_key, mime_type, size_bytes) 메타데이터를 추출합니다.
+     * - 형준님 V1__init.sql(request_assets: storage_key / mime_type / size_bytes / nullable image_url) 정합화용.
+     */
+    public StoredFileMeta resolvePhotoMetadata(String imageUrlOrKey) {
+        if (imageUrlOrKey == null || imageUrlOrKey.isBlank()) {
+            return new StoredFileMeta(null, null, null);
+        }
+        String trimmed = imageUrlOrKey.trim();
+        String storageKey = null;
+        int filesIdx = trimmed.indexOf("/api/v1/files/");
+        if (filesIdx >= 0) {
+            storageKey = trimmed.substring(filesIdx + "/api/v1/files/".length()).replaceFirst("^/+", "");
+        } else if (trimmed.startsWith("photos/") || trimmed.startsWith("videos/") || trimmed.startsWith("docs/")) {
+            storageKey = trimmed;
+        }
+
+        String pathForExt = storageKey != null ? storageKey : trimmed.split("\\?", 2)[0];
+        String ext = extractExt(pathForExt);
+        String mimeType = switch (ext) {
+            case ".jpg", ".jpeg" -> "image/jpeg";
+            case ".png" -> "image/png";
+            case ".webp" -> "image/webp";
+            default -> null;
+        };
+
+        Long sizeBytes = null;
+        if (storageKey != null && !storageKey.contains("..")) {
+            try {
+                Path target = resolveSafePath(storageKey);
+                if (Files.exists(target) && Files.isRegularFile(target)) {
+                    sizeBytes = Files.size(target);
+                }
+            } catch (Exception ignored) {
+                // 로컬에 아직 없는 외부/샘플 키는 sizeBytes null 유지
+            }
+        }
+        return new StoredFileMeta(storageKey, mimeType, sizeBytes);
+    }
+
     private Path resolveSafePath(String key) {
         Path resolved = rootDir.resolve(key).normalize();
         if (!resolved.startsWith(rootDir)) {
@@ -321,5 +361,11 @@ public class LocalFileStorageService {
             MediaType mediaType,
             String fileName,
             boolean inline
+    ) {}
+
+    public record StoredFileMeta(
+            String storageKey,
+            String mimeType,
+            Long sizeBytes
     ) {}
 }

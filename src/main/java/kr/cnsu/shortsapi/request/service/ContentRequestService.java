@@ -410,17 +410,26 @@ public class ContentRequestService {
 
         Long newId = extractGeneratedId(keyHolder);
 
-        // 첨부 사진 메타데이터 복제 (신규 고유 ID 발급)
-        List<RequestPhotoDto> srcPhotos = loadPhotos(src.id());
+        // 첨부 사진 메타데이터 복제 (storage_key·mime_type·size_bytes 포함, 신규 고유 ID 발급)
+        List<Map<String, Object>> srcAssets = jdbcTemplate.queryForList(
+                "SELECT name, color, storage_key, image_url, mime_type, size_bytes, role FROM request_assets "
+                        + "WHERE request_id = ? ORDER BY sort_order ASC, created_at ASC",
+                src.id());
         int sort = 0;
-        for (RequestPhotoDto p : srcPhotos) {
+        for (Map<String, Object> asset : srcAssets) {
             String newPhotoId = "ph-" + newId + "-" + UUID.randomUUID().toString().substring(0, 8);
             jdbcTemplate.update(
-                    "INSERT INTO request_assets (id, request_id, name, color, image_url, role, sort_order) "
-                            + "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    newPhotoId, newId, p.name(), safeColor(p.color()),
-                    p.imageUrl() == null ? "" : p.imageUrl(),
-                    (p.role() == null ? PhotoRole.I2V_REF : p.role()).name(), sort++);
+                    "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, sort_order) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    newPhotoId, newId,
+                    asset.get("name"),
+                    safeColor((String) asset.get("color")),
+                    asset.get("storage_key"),
+                    asset.get("image_url"),
+                    asset.get("mime_type"),
+                    asset.get("size_bytes"),
+                    asset.get("role") == null ? PhotoRole.I2V_REF.name() : asset.get("role").toString(),
+                    sort++);
         }
 
         // 첨부 문서 메타데이터 복제
@@ -994,16 +1003,22 @@ public class ContentRequestService {
             if (imageUrl.isEmpty() || imageUrl.startsWith("blob:")) {
                 continue;
             }
+            LocalFileStorageService.StoredFileMeta meta = storageService.resolvePhotoMetadata(imageUrl);
             String incomingId = photo.id() == null ? "" : photo.id().trim();
             String finalId;
             if (!incomingId.isEmpty() && ownedIds.contains(incomingId)) {
                 finalId = incomingId;
                 jdbcTemplate.update(
-                        "UPDATE request_assets SET name = ?, color = ?, image_url = ?, role = ?, sort_order = ? "
+                        "UPDATE request_assets SET name = ?, color = ?, storage_key = COALESCE(?, storage_key), "
+                                + "image_url = ?, mime_type = COALESCE(?, mime_type), "
+                                + "size_bytes = COALESCE(?, size_bytes), role = ?, sort_order = ? "
                                 + "WHERE id = ? AND request_id = ?",
                         truncate(photo.name() == null ? "사진" : photo.name().trim(), 255),
                         safeColor(photo.color()),
+                        meta.storageKey(),
                         imageUrl,
+                        meta.mimeType(),
+                        meta.sizeBytes(),
                         (photo.role() == null ? PhotoRole.I2V_REF : photo.role()).name(),
                         sortOrder,
                         finalId,
@@ -1011,13 +1026,16 @@ public class ContentRequestService {
             } else {
                 finalId = "ph-" + requestId + "-" + UUID.randomUUID().toString().substring(0, 8);
                 jdbcTemplate.update(
-                        "INSERT INTO request_assets (id, request_id, name, color, image_url, role, sort_order) "
-                                + "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, sort_order) "
+                                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         finalId,
                         requestId,
                         truncate(photo.name() == null ? "사진" : photo.name().trim(), 255),
                         safeColor(photo.color()),
+                        meta.storageKey(),
                         imageUrl,
+                        meta.mimeType(),
+                        meta.sizeBytes(),
                         (photo.role() == null ? PhotoRole.I2V_REF : photo.role()).name(),
                         sortOrder);
             }
@@ -1200,14 +1218,23 @@ public class ContentRequestService {
 
     private List<RequestPhotoDto> loadPhotos(Long requestId) {
         return jdbcTemplate.query(
-                "SELECT id, name, color, image_url, role FROM request_assets "
+                "SELECT id, name, color, storage_key, image_url, role FROM request_assets "
                         + "WHERE request_id = ? ORDER BY sort_order ASC, created_at ASC",
-                (rs, rowNum) -> new RequestPhotoDto(
-                        rs.getString("id"),
-                        rs.getString("name"),
-                        rs.getString("color"),
-                        rs.getString("image_url"),
-                        PhotoRole.valueOf(rs.getString("role"))),
+                (rs, rowNum) -> {
+                    String imageUrl = rs.getString("image_url");
+                    String storageKey = rs.getString("storage_key");
+                    String resolvedUrl = (imageUrl != null && !imageUrl.isBlank())
+                            ? imageUrl
+                            : (storageKey != null && !storageKey.isBlank()
+                                    ? "/api/v1/files/" + storageKey.replaceFirst("^/+", "")
+                                    : null);
+                    return new RequestPhotoDto(
+                            rs.getString("id"),
+                            rs.getString("name"),
+                            rs.getString("color"),
+                            resolvedUrl,
+                            PhotoRole.valueOf(rs.getString("role")));
+                },
                 requestId);
     }
 
