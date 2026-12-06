@@ -1,6 +1,6 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-06 *(백엔드 비-AI 코어 API 전량 구현 완료: S02 대시보드 · S03~S06 요청/파일/진행/검수 · S07 배포 관리 + 통합 테스트 56개 통과)*
+- **최종 개정일**: 2026-12-06 *(S01~S08 전체 REST API 100% 구현 · `pipeline_jobs` 워커 · 자동 스케줄러 2종 · PDF/DOCX 추출 · SRT/FFmpeg 합성기 · Docker 배포 패키지 완료 + 통합 테스트 61개 통과)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
@@ -8,15 +8,18 @@
   - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) (`src/main/resources/db/migration/V1__init.sql` 반영 완료)
   - **Java 21 Enum · Record DTO 전체 명세**: [`docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md`](./02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
-- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, 2026-12-06)**:
+  - **프롬프트·영상 변화이력 로그**: [`docs/04_프롬프트_및_영상_변화이력_로그.md`](./04_프롬프트_및_영상_변화이력_로그.md)
+  - **학교 상시 PC 배포·운영 가이드**: [`docs/05_학교서버_배포_및_운영_가이드.md`](./05_학교서버_배포_및_운영_가이드.md)
+- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.7` · 2026-12-06)**:
   - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (팀 버전 통일)
-  - **완료된 실 API (PostgreSQL 통합 테스트 56개 통과 — 외부 AI 호출 3건만 남음)**:
+  - **완료된 실 API · 워커 · 인프라 (PostgreSQL 통합·단위 테스트 61/61 통과 — 404 제로)**:
     - **S01 인증/로그인 (`/api/v1/auth/*`)**: ✅ 완료 (`AccountEnforcementFilter` 포함)
     - **S02 대시보드 · 알림 (`/api/v1/dashboard/summary`, `/api/v1/notifications/*`)**: ✅ 완료
-    - **S03~S06 요청 · 첨부 · 진행 · 검수 (`/api/v1/requests/*`, `/api/v1/uploads/*`, `/api/v1/files/*`)**: ✅ 비-AI 전 기능 완료 (`POST/PUT/GET/duplicate/bulk/cancel`, 문서·사진 업로드, 시안 수정/선택, `progress`/`retry`, `subtitles`/`review`/`download`)
-    - **S07 배포 관리 (`/api/v1/publications/*`)**: ✅ 완료 (즉시/예약 배포 · 예약 취소)
-    - **S08 시스템 설정 · 자동 규칙 (`/api/v1/admin/*`, `/api/v1/triggers/*`)**: ✅ 완료
-  - **남은 외부 AI 연동 대상 (3개 엔드포인트 + 워커)**: `POST /requests/{id}/clarify`, `POST /requests/{id}/proposals`, `POST /requests/{id}/regenerate`, 비동기 `pipeline_jobs` AI 워커(`Kling`·대본 LLM·자체 영상 검증)
+    - **S03~S06 요청 · 첨부 · AI 기획 · 진행 · 검수 · 부분 재생성 (`/api/v1/requests/*`, `/api/v1/uploads/*`, `/api/v1/files/*`)**: ✅ **전 엔드포인트 완료** (`clarify` · `proposals` · `regenerate` 포함, PDF/DOCX 실추출, `PipelineJobWorker` 5단계 워커, SRT/FFmpeg 합성기)
+    - **S07 배포 관리 (`/api/v1/publications/*`)**: ✅ 완료 (즉시/예약 배포 · 예약 취소 + `PublicationScheduler` 예약 시각 자동 게시)
+    - **S08 시스템 설정 · 자동 규칙 (`/api/v1/admin/*`, `/api/v1/triggers/*`)**: ✅ 완료 (`AutoTriggerScheduler` D-n 자동 요청 생성 포함)
+    - **학교 상시 PC 배포 패키지**: ✅ `Dockerfile`(JRE 21 + `ffmpeg` + `fonts-noto-cjk`), `docker-compose.yml`(PostgreSQL 16.16 + API + `cloudflared` 터널) 완료
+  - **남은 외부 AI 실호출 교체 포인트 (`app.ai.mode=live`)**: `ai/adapter/` 내 3개 인터페이스(`ScriptPlannerAdapter`, `TtsSynthesizerAdapter`, `VideoGeneratorAdapter`)에 실제 Claude/GPT·Kling·TTS HTTP 클라이언트 구현체만 추가하면 컨트롤러·DB·워커 무변경으로 실AI 전환 완료
 
 > **결론 요약**: 프론트엔드(Next.js)는 표준 HTTP REST JSON(`/api/v1/**`)으로만 통신합니다. **12/4 회의에서 영상 AI를 `Kling (울트라+)` 단일 모델(영상 생성 + 립싱크 통합)로 확정**했고, **1단계 핵심 목표는 "프론트 → 백엔드 → AI(`Kling`) 영상 생성 → 결과 반환" E2E 연결**입니다. 이미 구현된 S01·S08 API는 프론트 `src/lib/api/`와 100% 호환되며, 아래 요청·진행·영상 생성 엔드포인트만 순차 연동하면 하드코딩 0건으로 실서버 전환됩니다.
 

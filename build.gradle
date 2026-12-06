@@ -31,6 +31,10 @@ dependencies {
 	// Google Gen AI 공식 Java SDK (Gemini 3.5 Flash-Lite 기획 + Gemini Omni 1.2 Flash 영상 생성)
 	implementation 'com.google.genai:google-genai:2.6.0'
 
+	// 참고 문서 실제 텍스트 추출 (모집요강 PDF · 학과안내서 DOCX — WBS A2)
+	implementation 'org.apache.pdfbox:pdfbox:3.0.4'
+	implementation 'org.apache.poi:poi-ooxml:5.4.0'
+
 	compileOnly 'org.projectlombok:lombok'
 	developmentOnly 'org.springframework.boot:spring-boot-devtools'
 	runtimeOnly 'org.postgresql:postgresql'

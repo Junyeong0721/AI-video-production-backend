@@ -1,5 +1,6 @@
 package kr.cnsu.shortsapi.storage.service;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +19,13 @@ import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.request.dto.PresignUploadRequestDto;
 import kr.cnsu.shortsapi.request.dto.PresignUploadResponseDto;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
+import org.apache.poi.xwpf.extractor.XWPFWordExtractor;
+import org.apache.poi.xwpf.usermodel.XWPFDocument;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
@@ -34,6 +42,7 @@ import org.springframework.web.multipart.MultipartFile;
 @Service
 public class LocalFileStorageService {
 
+    private static final Logger log = LoggerFactory.getLogger(LocalFileStorageService.class);
     private static final long MAX_PHOTO_BYTES = 10L * 1024 * 1024;
     private static final long MAX_DOC_BYTES = 15L * 1024 * 1024;
     private static final long PRESIGN_TTL_SECONDS = 600L;
@@ -170,14 +179,14 @@ public class LocalFileStorageService {
                     "문서 저장에 실패했습니다.");
         }
 
+        String rawText = extractDocumentText(bytes, ext);
         String extractedText = null;
         List<String> facts = new ArrayList<>();
-        if (".txt".equals(ext) || ".md".equals(ext)) {
-            String rawText = new String(bytes, StandardCharsets.UTF_8);
+        if (rawText != null && !rawText.isBlank()) {
             extractedText = rawText.length() > 8000 ? rawText.substring(0, 8000) : rawText;
             for (String line : rawText.split("\\R")) {
-                String cleaned = line.replaceAll("^[#*\\->•\\s]+", "").trim();
-                if (cleaned.length() >= 4 && cleaned.length() <= 80) {
+                String cleaned = line.replaceAll("^[#*\\->•▪▫\\s]+", "").trim();
+                if (cleaned.length() >= 4 && cleaned.length() <= 80 && !facts.contains(cleaned)) {
                     facts.add(cleaned);
                     if (facts.size() >= 5) {
                         break;
@@ -279,6 +288,35 @@ public class LocalFileStorageService {
             }
         }
         return new StoredFileMeta(storageKey, mimeType, sizeBytes);
+    }
+
+    /** 내부 파이프라인(SRT·FFmpeg 합성기 등)이 안전하게 관리 디렉터리 내 경로를 해석할 때 사용합니다. */
+    public Path resolveManagedPath(String storageKey) {
+        return resolveSafePath(storageKey);
+    }
+
+    private String extractDocumentText(byte[] bytes, String ext) {
+        try {
+            if (".txt".equals(ext) || ".md".equals(ext)) {
+                return new String(bytes, StandardCharsets.UTF_8);
+            }
+            if (".pdf".equals(ext)) {
+                try (PDDocument pdf = Loader.loadPDF(bytes)) {
+                    PDFTextStripper stripper = new PDFTextStripper();
+                    stripper.setEndPage(Math.min(pdf.getNumberOfPages(), 20));
+                    return stripper.getText(pdf);
+                }
+            }
+            if (".docx".equals(ext)) {
+                try (XWPFDocument doc = new XWPFDocument(new ByteArrayInputStream(bytes));
+                     XWPFWordExtractor extractor = new XWPFWordExtractor(doc)) {
+                    return extractor.getText();
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Document text extraction fallback for ext={}: {}", ext, e.getMessage());
+        }
+        return null;
     }
 
     private Path resolveSafePath(String key) {

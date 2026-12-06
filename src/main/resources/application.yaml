@@ -41,11 +41,23 @@ app:
   gemini:
     api-key: ${GEMINI_API_KEY:}
   ai:
+    # stub: 외부 API 키 없이 로컬/CI에서 전체 파이프라인 E2E 동작 | live: 실제 외부 AI 호출 전환용
+    mode: ${APP_AI_MODE:stub}
+    # kling-native | tts-lipsync (2번 노션 가이드 립싱크 모드 스위치)
+    lipsync-mode: ${APP_AI_LIPSYNC_MODE:kling-native}
     kling:
       # Kling 모델명은 프롬프트/코드에 하드코딩하지 않고 환경변수·설정으로 주입합니다 (v2.6).
       api-key: ${KLING_API_KEY:}
       base-url: ${KLING_BASE_URL:https://api.klingai.com}
       model: ${KLING_MODEL:}
+    ffmpeg:
+      binary: ${APP_FFMPEG_BINARY:ffmpeg}
+      font-path: ${APP_FFMPEG_FONT_PATH:}
+  scheduler:
+    enabled: ${APP_SCHEDULER_ENABLED:true}
+    pipeline-poll-ms: ${APP_PIPELINE_POLL_MS:3000}
+    publication-poll-ms: ${APP_PUBLICATION_POLL_MS:60000}
+    auto-trigger-cron: ${APP_AUTO_TRIGGER_CRON:0 0 9 * * *}
   jwt:
     # 비워두면 서버를 켤 때마다 임의 키가 생성되어 재시작 시 모든 로그인이 풀립니다.
     secret: ${JWT_SECRET:}

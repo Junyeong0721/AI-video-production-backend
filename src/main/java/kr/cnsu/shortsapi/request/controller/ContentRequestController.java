@@ -4,8 +4,13 @@ import jakarta.validation.Valid;
 import java.util.List;
 import kr.cnsu.shortsapi.common.enums.RequestStatus;
 import kr.cnsu.shortsapi.request.dto.BulkDeleteRequestDto;
+import kr.cnsu.shortsapi.request.dto.ClarifyRequestDto;
+import kr.cnsu.shortsapi.request.dto.ClarifyResponseDto;
 import kr.cnsu.shortsapi.request.dto.ContentRequestResponseDto;
 import kr.cnsu.shortsapi.request.dto.DownloadUrlResponseDto;
+import kr.cnsu.shortsapi.request.dto.GenerateProposalsRequestDto;
+import kr.cnsu.shortsapi.request.dto.GenerateProposalsResponseDto;
+import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
 import kr.cnsu.shortsapi.request.dto.ProposalVariantDto;
 import kr.cnsu.shortsapi.request.dto.RequestDocumentDto;
 import kr.cnsu.shortsapi.request.dto.RequestProgressResponseDto;
@@ -132,6 +137,24 @@ public class ContentRequestController {
         return ResponseEntity.noContent().build();
     }
 
+    @PostMapping("/{id}/clarify")
+    public ClarifyResponseDto clarify(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id,
+            @Valid @RequestBody ClarifyRequestDto request
+    ) {
+        return requestService.clarify(actorId(jwt), id, request);
+    }
+
+    @PostMapping("/{id}/proposals")
+    public GenerateProposalsResponseDto generateProposals(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id,
+            @Valid @RequestBody GenerateProposalsRequestDto request
+    ) {
+        return requestService.generateProposals(actorId(jwt), id, request);
+    }
+
     @PatchMapping("/{id}/proposals/{proposalId}")
     public ProposalVariantDto updateProposal(
             @AuthenticationPrincipal Jwt jwt,
@@ -185,6 +208,15 @@ public class ContentRequestController {
             @Valid @RequestBody SubmitReviewRequestDto request
     ) {
         return requestService.submitReview(actorId(jwt), id, request);
+    }
+
+    @PostMapping("/{id}/regenerate")
+    public ContentRequestResponseDto requestPartialRegen(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id,
+            @Valid @RequestBody PartialRegenRequestDto request
+    ) {
+        return requestService.requestPartialRegen(actorId(jwt), id, request);
     }
 
     @GetMapping("/{id}/versions/{version}/download")

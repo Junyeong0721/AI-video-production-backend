@@ -1,0 +1,74 @@
+package kr.cnsu.shortsapi.ai;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.nio.file.Path;
+import java.util.List;
+import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
+import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
+import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
+import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
+import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
+import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
+import kr.cnsu.shortsapi.common.enums.VideoResolution;
+import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
+import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
+import org.junit.jupiter.api.Test;
+
+class SubtitleAndFfmpegUnitTests {
+
+    private final SubtitleSrtService srtService = new SubtitleSrtService();
+
+    @Test
+    void rendersValidUtf8SrtWithBalancedTwoLineWrapping() {
+        List<SubtitleCueDto> cues = List.of(
+                new SubtitleCueDto(1, 0, 5, "1컷", "충남도립대학교 2027 수시 1차 전액장학금 안내입니다."),
+                new SubtitleCueDto(2, 5, 10, "2컷", "지금 지원하세요!")
+        );
+        String srt = srtService.renderSrt(cues);
+
+        assertThat(srt).contains("1\n00:00:00,000 --> 00:00:05,000\n");
+        assertThat(srt).contains("2\n00:00:05,000 --> 00:00:10,000\n지금 지원하세요!");
+        // 20자 초과 문장은 2줄로 균등 줄바꿈되어야 함
+        String firstCueBlock = srt.split("\n\n")[0];
+        assertThat(firstCueBlock.lines().count()).isEqualTo(4);
+    }
+
+    @Test
+    void buildsFfmpegComposeCommandWithXfadeAudioSplitWatermarkAndFaststart() {
+        AiPipelineProperties props = new AiPipelineProperties();
+        FfmpegVideoComposerService composer = new FfmpegVideoComposerService(
+                props, srtService, new LocalFileStorageService("./uploads"));
+
+        List<String> cmd = composer.buildComposeCommand(
+                new FfmpegVideoComposerService.ComposeRequest(
+                        101L, 1, VideoResolution.P1080, AspectRatioCode.PORTRAIT_9_16,
+                        BgmPresetCode.CAMPUS_BRIGHT, Path.of("bgm/campus_bright.mp3"),
+                        SubtitleStyleCode.NAVY_BAR, true, "본 영상은 AI 기술을 활용하여 제작되었습니다",
+                        List.of(
+                                new FfmpegVideoComposerService.ClipInput(Path.of("cut1.mp4"), 5, false),
+                                new FfmpegVideoComposerService.ClipInput(Path.of("cut2.mp4"), 5, true)
+                        ),
+                        List.of(new SubtitleCueDto(1, 0, 5, "1컷", "충남도립대학교"))
+                ),
+                Path.of("uploads/videos/req-101-v1.srt"),
+                Path.of("uploads/videos/req-101-v1.mp4")
+        );
+
+        String joined = String.join(" ", cmd);
+        assertThat(joined).contains("scale=1080:1920");
+        assertThat(joined).contains("xfade=transition=fade:duration=0.3");
+        // 2번 노션 오디오 분리 규칙: 1컷(전경 무음)=0.0, 2컷(대사)=1.0, BGM 덕킹=0.22
+        assertThat(joined).contains("[0:a]volume=0.0[a0]");
+        assertThat(joined).contains("[1:a]volume=1.0[a1]");
+        assertThat(joined).contains("volume=0.22[abgm]");
+        assertThat(joined).contains("subtitles=");
+        assertThat(joined).contains("drawtext=");
+        assertThat(joined).contains("-movflags +faststart");
+
+        List<String> subOnly = composer.buildSubtitleOnlyRecomposeCommand(
+                Path.of("source.mp4"), Path.of("subs.srt"),
+                SubtitleStyleCode.HIGHLIGHT_YELLOW, true, "AI 제작 표기", Path.of("out.mp4"));
+        assertThat(String.join(" ", subOnly)).contains("-c:a copy").contains("-movflags +faststart");
+    }
+}

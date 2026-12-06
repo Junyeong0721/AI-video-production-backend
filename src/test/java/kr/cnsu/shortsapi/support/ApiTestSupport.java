@@ -21,7 +21,7 @@ import org.springframework.web.context.WebApplicationContext;
 /**
  * API 통합 테스트 공통 준비: 실제 PostgreSQL + MockMvc, 테스트마다 롤백.
  */
-@SpringBootTest
+@SpringBootTest(properties = "app.scheduler.enabled=false")
 @Transactional
 public abstract class ApiTestSupport {
 

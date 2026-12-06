@@ -1,0 +1,297 @@
+package kr.cnsu.shortsapi.ai;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import com.jayway.jsonpath.JsonPath;
+import java.io.ByteArrayOutputStream;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.Map;
+import kr.cnsu.shortsapi.ai.worker.PipelineJobWorker;
+import kr.cnsu.shortsapi.common.enums.UserRole;
+import kr.cnsu.shortsapi.publication.scheduler.PublicationScheduler;
+import kr.cnsu.shortsapi.support.ApiTestSupport;
+import kr.cnsu.shortsapi.trigger.scheduler.AutoTriggerScheduler;
+import kr.cnsu.shortsapi.user.entity.User;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.apache.poi.xwpf.usermodel.XWPFDocument;
+import org.apache.poi.xwpf.usermodel.XWPFParagraph;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.web.servlet.MvcResult;
+
+/**
+ * 전체 AI 파이프라인(clarify → proposals → select → pipeline_jobs 워커 → 부분 재생성 → 예약 배포 스케줄러 → D-n 자동 트리거)
+ * 및 PDF/DOCX 실추출 통합 테스트 (실제 PostgreSQL + MockMvc).
+ */
+class PipelineAndSchedulerApiTests extends ApiTestSupport {
+
+    @Autowired
+    private PipelineJobWorker pipelineJobWorker;
+
+    @Autowired
+    private AutoTriggerScheduler autoTriggerScheduler;
+
+    @Autowired
+    private PublicationScheduler publicationScheduler;
+
+    @Test
+    void fullEndToEndWithDocxPdfExtractionClarifyProposalsWorkerPartialRegenAndScheduledPublish() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+        User reviewer = createUser(UserRole.REVIEWER);
+        User admin = createUser(UserRole.ADMIN);
+
+        // 1) DRAFT 생성 (15초, 9:16 세로형)
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "컴퓨터공학과 2027 수시 홍보",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "전액장학금과 AI 실습실 안내",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "9:16",
+                                  "bgmPreset": "trendy_beat",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_male_trust",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2026-12-25",
+                                  "status": "DRAFT"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        Long reqId = ((Number) JsonPath.read(created.getResponse().getContentAsString(), "$.id")).longValue();
+
+        // 2) 실제 DOCX 업로드 → Apache POI 본문 텍스트·팩트 추출 확인
+        MockMultipartFile docxFile = new MockMultipartFile(
+                "file",
+                "컴공_모집요강.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                buildSampleDocx("2027 수시 1차 전액장학금 전원 지원", "AI 소프트웨어 실습실 GPU 장비 구축")
+        );
+        mockMvc.perform(multipart("/api/v1/requests/" + reqId + "/documents")
+                        .file(docxFile)
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.facts[0]").value("2027 수시 1차 전액장학금 전원 지원"));
+
+        // 3) 실제 PDF 업로드 → PDFBox 본문 텍스트·팩트 추출 확인
+        MockMultipartFile pdfFile = new MockMultipartFile(
+                "file",
+                "admission_guide.pdf",
+                "application/pdf",
+                buildSamplePdf("CNSU 2027 Full Scholarship Admission Guide")
+        );
+        mockMvc.perform(multipart("/api/v1/requests/" + reqId + "/documents")
+                        .file(pdfFile)
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.facts[0]").value("CNSU 2027 Full Scholarship Admission Guide"));
+
+        // 4) POST /clarify → 5개 노션 정렬 질문 + DOCX/PDF 추출 팩트 반환
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/clarify")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"title":"컴퓨터공학과 2027 수시 홍보","dept":"컴퓨터공학과","purpose":"전액장학금","durationSec":15,"documentIds":[]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.questions.length()").value(5))
+                .andExpect(jsonPath("$.questions[0].maxSelect").value(3))
+                .andExpect(jsonPath("$.extractedFacts[0]").value("2027 수시 1차 전액장학금 전원 지원"));
+
+        // 5) POST /proposals → 3안(A/B/C) 생성 + 남학생 동적 화자(He) + 1번 드론 컷 레퍼런스 제외 + 9:16 반영 확인
+        MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "컴퓨터공학과 2027 수시 홍보",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "전액장학금과 AI 실습실 안내",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "9:16",
+                                  "bgmPreset": "trendy_beat",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "selectedFacts": ["2027 수시 1차 전액장학금 전원 지원"],
+                                  "clarifyAnswers": {
+                                    "q1": ["등록금 0원 (전액장학금)", "최신 실습실·기숙사"],
+                                    "q4": ["예 · 주인공이 직접 말하는 영상"],
+                                    "q5": ["대학생(남)"]
+                                  }
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PROPOSAL_READY"))
+                .andExpect(jsonPath("$.proposals.length()").value(3))
+                .andReturn();
+        String propBody = propRes.getResponse().getContentAsString();
+        String propId = JsonPath.read(propBody, "$.proposals[0].id");
+        String scene1Prompt = JsonPath.read(propBody, "$.proposals[0].scenes[0].visualPromptEn");
+        String scene2Prompt = JsonPath.read(propBody, "$.proposals[0].scenes[1].visualPromptEn");
+        assertThat(scene1Prompt).contains("vertical 9:16").doesNotContain("same character as the reference image");
+        assertThat(scene2Prompt).contains("same character as the reference image").contains("He (Korean university student (male)) says in Korean");
+
+        // 6) 시안 확정 → QUEUED + pipeline_jobs 큐 등록
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals/" + propId + "/select")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"resolution\":\"720p\",\"aspectRatio\":\"9:16\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"));
+
+        // 7) PipelineJobWorker 1회 실행 → 5단계 DONE · job_cut_tasks 3건 · v1 MP4 생성 · REVIEW_PENDING 전환
+        assertThat(pipelineJobWorker.processNextQueuedJob()).isTrue();
+
+        MvcResult afterV1 = mockMvc.perform(get("/api/v1/requests/" + reqId)
+                        .header("Authorization", bearer(reviewer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("REVIEW_PENDING"))
+                .andExpect(jsonPath("$.currentVersion").value(1))
+                .andExpect(jsonPath("$.versions.length()").value(1))
+                .andExpect(jsonPath("$.versions[0].cues.length()").value(3))
+                .andReturn();
+        String v1VideoUrl = JsonPath.read(afterV1.getResponse().getContentAsString(), "$.versions[0].videoUrl");
+        assertThat(v1VideoUrl).startsWith("/api/v1/files/videos/");
+
+        // 실제 생성된 v1 MP4 서빙 검증
+        mockMvc.perform(get(v1VideoUrl))
+                .andExpect(status().isOk());
+
+        String v1Cut1Interaction = jdbcTemplate.queryForObject(
+                "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 1 AND scene_no = 1",
+                String.class, reqId);
+        String v1Cut2Interaction = jdbcTemplate.queryForObject(
+                "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 1 AND scene_no = 2",
+                String.class, reqId);
+
+        // 8) POST /regenerate (2번 컷만 부분 재생성) → QUEUED · v2 · PARTIAL_REGEN 검수이력
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"target":"CLIPS","sceneNos":[2],"resolution":"720p","comment":"2번 컷 실습실 구도 개선 요청"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"))
+                .andExpect(jsonPath("$.currentVersion").value(2))
+                .andExpect(jsonPath("$.reviews[0].decision").value("PARTIAL_REGEN"));
+
+        // 9) 워커 실행 → 2번 컷만 신규 생성(비용 청구), 1·3번 컷은 v1 재사용($0) 검증
+        assertThat(pipelineJobWorker.processNextQueuedJob()).isTrue();
+
+        Map<String, Object> v2Cut1 = jdbcTemplate.queryForMap(
+                "SELECT interaction_id, cost_usd FROM job_cut_tasks WHERE request_id = ? AND version = 2 AND scene_no = 1",
+                reqId);
+        Map<String, Object> v2Cut2 = jdbcTemplate.queryForMap(
+                "SELECT interaction_id, cost_usd FROM job_cut_tasks WHERE request_id = ? AND version = 2 AND scene_no = 2",
+                reqId);
+        assertThat(v2Cut1.get("interaction_id")).isEqualTo(v1Cut1Interaction);
+        assertThat((BigDecimal) v2Cut1.get("cost_usd")).isEqualByComparingTo(BigDecimal.ZERO);
+        assertThat(v2Cut2.get("interaction_id")).isNotEqualTo(v1Cut2Interaction);
+        assertThat((BigDecimal) v2Cut2.get("cost_usd")).isGreaterThan(BigDecimal.ZERO);
+
+        // 10) 검수 승인 → 예약 배포 생성 → 예약 시각 도래 시 PublicationScheduler 자동 게시 검증
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"APPROVED\",\"comment\":\"v2 컷 개선 완료, 승인합니다.\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PUBLISH_PENDING"));
+
+        MvcResult pubRes = mockMvc.perform(post("/api/v1/publications")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"requestId":%d,"mode":"SCHEDULED","scheduledAt":"2029-01-10T10:00"}
+                                """.formatted(reqId)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("SCHEDULED"))
+                .andReturn();
+        Long pubId = ((Number) JsonPath.read(pubRes.getResponse().getContentAsString(), "$.id")).longValue();
+
+        // 예약 시각을 과거로 당긴 뒤 스케줄러 실행 → 자동 PUBLISHED + externalUrl 발급
+        jdbcTemplate.update("UPDATE publications SET scheduled_at = NOW() - INTERVAL '1 minute' WHERE id = ?", pubId);
+        int publishedCount = publicationScheduler.publishDueScheduled(Instant.now());
+        assertThat(publishedCount).isEqualTo(1);
+
+        String pubStatus = jdbcTemplate.queryForObject("SELECT status FROM publications WHERE id = ?", String.class, pubId);
+        String reqStatus = jdbcTemplate.queryForObject("SELECT status FROM content_requests WHERE id = ?", String.class, reqId);
+        assertThat(pubStatus).isEqualTo("PUBLISHED");
+        assertThat(reqStatus).isEqualTo("PUBLISHED");
+    }
+
+    @Test
+    void autoTriggerSchedulerCreatesDraftOncePerDayWhenDue() {
+        createUser(UserRole.ADMIN);
+        LocalDate todayKst = LocalDate.now(ZoneId.of("Asia/Seoul"));
+        LocalDate baseDate = todayKst.plusDays(7);
+
+        Long scheduleId = jdbcTemplate.queryForObject(
+                "INSERT INTO admission_schedules (name, base_date) VALUES (?, ?) RETURNING id",
+                Long.class, "테스트 입시 일정", java.sql.Date.valueOf(baseDate));
+        jdbcTemplate.update(
+                "INSERT INTO auto_triggers (name, schedule_id, offset_days, duration_sec, tts_voice, active) "
+                        + "VALUES ('수시 D-7 자동 홍보', ?, 7, 20, 'ko_female_bright', TRUE)",
+                scheduleId);
+
+        int firstRun = autoTriggerScheduler.triggerDueRules(todayKst);
+        assertThat(firstRun).isGreaterThanOrEqualTo(1);
+
+        Integer createdCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM content_requests WHERE title LIKE '[자동생성] 수시 D-7 자동 홍보%'",
+                Integer.class);
+        assertThat(createdCount).isEqualTo(1);
+
+        // 같은 날 재실행 시 중복 생성 차단(멱등성)
+        int secondRun = autoTriggerScheduler.triggerDueRules(todayKst);
+        assertThat(secondRun).isZero();
+    }
+
+    private static byte[] buildSampleDocx(String... lines) throws Exception {
+        try (XWPFDocument doc = new XWPFDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            for (String line : lines) {
+                XWPFParagraph p = doc.createParagraph();
+                p.createRun().setText(line);
+            }
+            doc.write(out);
+            return out.toByteArray();
+        }
+    }
+
+    private static byte[] buildSamplePdf(String line) throws Exception {
+        try (PDDocument pdf = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage();
+            pdf.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(pdf, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 700);
+                cs.showText(line);
+                cs.endText();
+            }
+            pdf.save(out);
+            return out.toByteArray();
+        }
+    }
+}

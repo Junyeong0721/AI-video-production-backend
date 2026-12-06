@@ -27,6 +27,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import kr.cnsu.shortsapi.admin.dto.SystemPolicyDto;
 import kr.cnsu.shortsapi.admin.service.AdminGuard;
 import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
+import kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter;
+import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
@@ -44,9 +46,14 @@ import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.notification.service.NotificationService;
 import kr.cnsu.shortsapi.request.dto.BulkDeleteRequestDto;
+import kr.cnsu.shortsapi.request.dto.ClarifyRequestDto;
+import kr.cnsu.shortsapi.request.dto.ClarifyResponseDto;
 import kr.cnsu.shortsapi.request.dto.ContentRequestResponseDto;
 import kr.cnsu.shortsapi.request.dto.DashboardSummaryResponseDto;
 import kr.cnsu.shortsapi.request.dto.DownloadUrlResponseDto;
+import kr.cnsu.shortsapi.request.dto.GenerateProposalsRequestDto;
+import kr.cnsu.shortsapi.request.dto.GenerateProposalsResponseDto;
+import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.ProposalVariantDto;
 import kr.cnsu.shortsapi.request.dto.RequestDocumentDto;
@@ -106,6 +113,8 @@ public class ContentRequestService {
     private final AuditLogService auditLogService;
     private final NotificationService notificationService;
     private final LocalFileStorageService storageService;
+    private final ScriptPlannerAdapter scriptPlannerAdapter;
+    private final AiPipelineProperties aiProperties;
     private final ObjectMapper objectMapper;
 
     private final Map<String, IdempotentEntry> idempotencyCache = new ConcurrentHashMap<>();
@@ -582,6 +591,144 @@ public class ContentRequestService {
     }
 
     // =========================================================================
+    // S03 Step 2~3 AI 보충 질문 · 3안 시안 생성 (ScriptPlannerAdapter 위임)
+    // =========================================================================
+
+    @Transactional(readOnly = true)
+    public ClarifyResponseDto clarify(Long actorId, Long requestId, ClarifyRequestDto dto) {
+        User actor = loadActiveUser(actorId);
+        requireCreatorRole(actor);
+        RequestRow row = loadRequestRow(requestId);
+        enforceCanEdit(actor, row);
+
+        int durationSec = dto.durationSec() == null ? row.durationSec() : dto.durationSec();
+        if (!ALLOWED_DURATIONS.contains(durationSec)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
+                    "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
+        }
+
+        List<Map<String, Object>> docs = jdbcTemplate.queryForList(
+                "SELECT id, extracted_text, facts_json::text AS facts FROM request_documents "
+                        + "WHERE request_id = ? ORDER BY created_at ASC, id ASC",
+                requestId);
+        Set<String> filterIds = dto.documentIds() == null || dto.documentIds().isEmpty()
+                ? Set.of() : new HashSet<>(dto.documentIds());
+
+        List<String> facts = new ArrayList<>();
+        StringBuilder combinedText = new StringBuilder();
+        for (Map<String, Object> doc : docs) {
+            String docId = (String) doc.get("id");
+            if (!filterIds.isEmpty() && !filterIds.contains(docId)) {
+                continue;
+            }
+            for (String f : parseStringList((String) doc.get("facts"))) {
+                if (!facts.contains(f)) {
+                    facts.add(f);
+                }
+            }
+            String txt = (String) doc.get("extracted_text");
+            if (txt != null && !txt.isBlank()) {
+                if (!combinedText.isEmpty()) {
+                    combinedText.append("\n---\n");
+                }
+                combinedText.append(txt);
+            }
+        }
+
+        return scriptPlannerAdapter.buildClarifyQuestions(new ScriptPlannerAdapter.ClarifyCommand(
+                requestId,
+                dto.title().trim(),
+                dto.dept().trim(),
+                dto.purpose() == null ? "" : dto.purpose().trim(),
+                durationSec,
+                facts,
+                combinedText.toString()
+        ));
+    }
+
+    @Transactional
+    public GenerateProposalsResponseDto generateProposals(
+            Long actorId,
+            Long requestId,
+            GenerateProposalsRequestDto dto
+    ) {
+        User actor = loadActiveUser(actorId);
+        requireCreatorRole(actor);
+        RequestRow row = loadRequestRow(requestId);
+        enforceCanEdit(actor, row);
+
+        int durationSec = dto.durationSec() == null ? row.durationSec() : dto.durationSec();
+        if (!ALLOWED_DURATIONS.contains(durationSec)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
+                    "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
+        }
+        String scriptText = dto.scriptText() == null ? "" : dto.scriptText().trim();
+        if (dto.scriptMode() == ScriptMode.MANUAL && !scriptText.isEmpty()) {
+            int speechChars = countSpeechChars(scriptText);
+            int hardMax = scriptHardMaxForDuration(durationSec);
+            if (speechChars > hardMax) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "SCRIPT_TOO_LONG",
+                        durationSec + "초 영상 기준 공백 제외 최대 " + hardMax + "자까지 입력할 수 있습니다. (현재 " + speechChars + "자)");
+            }
+        }
+
+        VideoResolution resolution = dto.resolution() != null ? dto.resolution() : row.resolution();
+        AspectRatioCode aspectRatio = dto.aspectRatio() != null ? dto.aspectRatio() : row.aspectRatio();
+        BgmPresetCode bgmPreset = dto.bgmPreset() != null ? dto.bgmPreset() : row.bgmPreset();
+        Map<String, List<String>> clarifyAnswers = dto.clarifyAnswers() == null ? Map.of() : dto.clarifyAnswers();
+        List<String> selectedFacts = dto.selectedFacts() == null ? List.of() : dto.selectedFacts();
+
+        ScriptPlannerAdapter.ProposalPlanResult plan = scriptPlannerAdapter.generateProposals(
+                new ScriptPlannerAdapter.ProposalCommand(
+                        requestId,
+                        dto.title().trim(),
+                        dto.dept().trim(),
+                        dto.purpose() == null ? "" : dto.purpose().trim(),
+                        durationSec,
+                        resolution,
+                        aspectRatio,
+                        bgmPreset,
+                        dto.scriptMode(),
+                        scriptText,
+                        selectedFacts,
+                        clarifyAnswers,
+                        aiProperties.getLipsyncMode()
+                )
+        );
+
+        syncProposals(requestId, plan.proposals(), null, Map.of(), aspectRatio);
+        BigDecimal planCost = plan.generationCostUsd() == null ? BigDecimal.ZERO : plan.generationCostUsd();
+        jdbcTemplate.update(
+                "UPDATE content_requests SET title = ?, dept = ?, purpose = ?, duration_sec = ?, "
+                        + "resolution = ?, aspect_ratio = ?, bgm_preset = ?, script_mode = ?, script_text = ?, "
+                        + "clarify_answers_json = ?::jsonb, selected_facts_json = ?::jsonb, "
+                        + "status = 'PROPOSAL_READY', total_cost_usd = total_cost_usd + ?, updated_at = NOW() "
+                        + "WHERE id = ?",
+                truncate(dto.title().trim(), 160),
+                truncate(dto.dept().trim(), 80),
+                dto.purpose() == null ? "" : dto.purpose().trim(),
+                (short) durationSec,
+                resolution.getCode(),
+                aspectRatio.getCode(),
+                bgmPreset.getCode(),
+                dto.scriptMode().name(),
+                scriptText,
+                toJson(clarifyAnswers),
+                toJson(selectedFacts),
+                planCost,
+                requestId);
+
+        auditLogService.record(actor.getId(), actor.getName(), "AI 3안 시안 생성",
+                "#" + requestId + " " + dto.title().trim() + " (" + durationSec + "초 · " + aspectRatio.getCode() + ")");
+
+        return new GenerateProposalsResponseDto(
+                RequestStatus.PROPOSAL_READY,
+                loadProposals(requestId),
+                planCost.setScale(2, RoundingMode.HALF_UP)
+        );
+    }
+
+    // =========================================================================
     // S03 Step 3 시안 편집 · 최종 시안 확정
     // =========================================================================
 
@@ -856,6 +1003,110 @@ public class ContentRequestService {
         }
 
         return hydrateOne(loadRequestRow(requestId));
+    }
+
+    @Transactional
+    public ContentRequestResponseDto requestPartialRegen(
+            Long actorId,
+            Long requestId,
+            PartialRegenRequestDto dto
+    ) {
+        User actor = loadActiveUser(actorId);
+        requireReviewerOrAdmin(actor);
+        RequestRow row = loadRequestRow(requestId);
+        if (row.status() != RequestStatus.REVIEW_PENDING && row.status() != RequestStatus.REJECTED) {
+            throw new ApiException(HttpStatus.CONFLICT, "NOT_REGENERATABLE",
+                    "검수 대기(REVIEW_PENDING) 또는 반려(REJECTED) 상태에서만 부분 재생성을 요청할 수 있습니다.");
+        }
+
+        VideoResolution targetRes = dto.resolution() != null ? dto.resolution() : row.resolution();
+        PipelineStep targetStep = PipelineStep.valueOf(dto.target().name());
+        int cutCount = row.durationSec() == 15 ? 3 : (row.durationSec() == 20 ? 4 : 6);
+
+        List<Integer> targetScenes = List.of();
+        if (targetStep == PipelineStep.CLIPS && dto.sceneNos() != null && !dto.sceneNos().isEmpty()) {
+            targetScenes = dto.sceneNos().stream().distinct().sorted().toList();
+            for (Integer sceneNo : targetScenes) {
+                if (sceneNo == null || sceneNo < 1 || sceneNo > cutCount) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCENE_NOS",
+                            "유효한 장면 번호(1~" + cutCount + ")만 선택할 수 있습니다.");
+                }
+            }
+        }
+
+        SystemPolicyDto policy = policyService.get();
+        BigDecimal projectedAddCost = calculatePartialRegenCost(targetStep, row.durationSec(), targetScenes, targetRes);
+        if (projectedAddCost.compareTo(BigDecimal.ZERO) > 0) {
+            BigDecimal projectedTotal = row.totalCostUsd().add(projectedAddCost);
+            if (projectedTotal.compareTo(policy.costLimitUsd()) > 0) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
+                        "부분 재생성 예상 비용($" + projectedTotal + ")이 요청당 상한($" + policy.costLimitUsd() + ")을 초과합니다.");
+            }
+            BigDecimal monthlySpent = calculateCurrentMonthSpentUsd();
+            if (monthlySpent.add(projectedAddCost).compareTo(policy.monthlyBudgetUsd()) > 0) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "MONTHLY_BUDGET_EXCEEDED",
+                        "이번 달 누적 AI 비용이 월 예산($" + policy.monthlyBudgetUsd() + ")을 초과합니다.");
+            }
+        }
+
+        int nextVersion = row.currentVersion() + 1;
+        String comment = dto.comment() == null || dto.comment().isBlank()
+                ? targetStep.name() + (targetScenes.isEmpty() ? "" : " " + targetScenes + "컷") + " 부분 재생성 요청"
+                : dto.comment().trim();
+
+        String reviewId = "rv-" + UUID.randomUUID().toString().substring(0, 8);
+        jdbcTemplate.update(
+                "INSERT INTO reviews (id, request_id, version, reviewer_id, reviewer_name, decision, reason_code, comment) "
+                        + "VALUES (?, ?, ?, ?, ?, 'PARTIAL_REGEN', NULL, ?)",
+                reviewId, requestId, row.currentVersion(), actor.getId(), actor.getName(), comment);
+
+        int startIdx = ORDERED_STEPS.indexOf(targetStep);
+        for (int i = 0; i < ORDERED_STEPS.size(); i++) {
+            PipelineStep s = ORDERED_STEPS.get(i);
+            if (i >= startIdx) {
+                jdbcTemplate.update(
+                        "INSERT INTO job_steps (request_id, step, status, attempts, cost_usd, log) "
+                                + "VALUES (?, ?, 'PENDING', 0, 0.0000, '부분 재생성 대기 중') "
+                                + "ON CONFLICT (request_id, step) DO UPDATE SET "
+                                + "status = 'PENDING', error_message = NULL, log = '부분 재생성 대기 중', updated_at = NOW()",
+                        requestId, s.name());
+            }
+        }
+
+        String jobType = targetStep == PipelineStep.SUBTITLE ? "SUBTITLE_ONLY" : "PARTIAL_REGEN";
+        jdbcTemplate.update(
+                "UPDATE content_requests SET status = 'QUEUED', current_version = ?, resolution = ?, updated_at = NOW() "
+                        + "WHERE id = ?",
+                nextVersion, targetRes.getCode(), requestId);
+        enqueuePipelineJob(requestId, nextVersion, jobType, targetStep, targetScenes, targetRes);
+
+        auditLogService.record(actor.getId(), actor.getName(), "부분 재생성 요청",
+                "#" + requestId + " v" + nextVersion + " " + targetStep.name()
+                        + (targetScenes.isEmpty() ? "" : " cuts=" + targetScenes));
+        notificationService.notifyUser(
+                row.requesterId(),
+                "‘" + row.title() + "’ 영상의 부분 재생성(v" + nextVersion + ")이 대기열에 등록되었습니다: " + truncate(comment, 70),
+                "/requests/" + requestId + "/progress");
+
+        return hydrateOne(loadRequestRow(requestId));
+    }
+
+    private static BigDecimal calculatePartialRegenCost(
+            PipelineStep targetStep,
+            int totalDurationSec,
+            List<Integer> targetScenes,
+            VideoResolution resolution
+    ) {
+        if (targetStep == PipelineStep.SUBTITLE || targetStep == PipelineStep.TTS) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal ratePerSec = resolution == VideoResolution.P1080
+                ? new BigDecimal("0.118") : new BigDecimal("0.084");
+        int regenSec = (targetStep == PipelineStep.CLIPS && !targetScenes.isEmpty())
+                ? targetScenes.size() * 5
+                : totalDurationSec;
+        BigDecimal clipCost = ratePerSec.multiply(BigDecimal.valueOf(regenSec)).setScale(2, RoundingMode.HALF_UP);
+        return targetStep == PipelineStep.SCRIPT ? clipCost.add(new BigDecimal("0.01")) : clipCost;
     }
 
     @Transactional(readOnly = true)

@@ -16,7 +16,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 
-@SpringBootTest
+@SpringBootTest(properties = "app.scheduler.enabled=false")
 class ShortsapiApplicationTests {
 
     private static final List<String> EXPECTED_TABLES = List.of(

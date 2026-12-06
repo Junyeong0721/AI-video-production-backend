@@ -1,0 +1,63 @@
+# =============================================================================
+# Admission Shorts Studio — 학교 상시 가동 PC 배포용 Docker Compose
+# - PostgreSQL 16.16 (팀 통일 버전) + Spring Boot API (FFmpeg/한글 폰트 내장)
+# - 선택: Cloudflare Tunnel(--profile tunnel)로 학교 방화벽 포트포워딩 없이 HTTPS 공개
+# =============================================================================
+
+services:
+  postgres:
+    image: postgres:16.16-alpine
+    container_name: cnsu-shorts-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: shortsapi
+      POSTGRES_USER: ${DB_USERNAME:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD를 .env 파일에 설정해 주세요}
+      TZ: Asia/Seoul
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-postgres} -d shortsapi"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cnsu-shorts-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      PORT: 8080
+      DB_URL: jdbc:postgresql://postgres:5432/shortsapi
+      DB_USERNAME: ${DB_USERNAME:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD를 .env 파일에 설정해 주세요}
+      APP_STORAGE_LOCAL_DIR: /app/uploads
+      APP_SEED_ENABLED: ${APP_SEED_ENABLED:-false}
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - ./uploads:/app/uploads
+
+  # 학교 네트워크에서 포트포워딩 없이 HTTPS 도메인을 연결할 때 사용:
+  # docker compose --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cnsu-shorts-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+
+volumes:
+  pgdata:
