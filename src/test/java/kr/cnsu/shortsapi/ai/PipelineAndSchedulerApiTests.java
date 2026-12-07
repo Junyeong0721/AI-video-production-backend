@@ -280,7 +280,7 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
 
         // 관리자 소유 자동 초안 알림은 타 REQUESTER에게 발송되지 않아야 함 (403 막다른 길 차단)
         Integer requesterNotifCount = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM notifications WHERE (target_user_id = ? OR audience_roles_json::text LIKE '%REQUESTER%') AND message LIKE '[자동 생성]%'",
+                "SELECT COUNT(*) FROM notifications WHERE (target_user_id = ? OR audience_roles_json::text LIKE '%REQUESTER%') AND message LIKE '%[자동생성]%'",
                 Integer.class, requester.getId());
         assertThat(requesterNotifCount).isZero();
 
@@ -481,6 +481,185 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 3 AND scene_no = 1",
                 String.class, reqId);
         assertThat(v3Cut1AfterRetry).isEqualTo(v1Cut1Id);
+    }
+
+    @Test
+    void retryPreservesOriginalJobSemanticsSkipsDoneCutsAndCancelRestoresRejectedAfterPartialRegen() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+        User reviewer = createUser(UserRole.REVIEWER);
+        User admin = createUser(UserRole.ADMIN);
+
+        // 1) 15초 요청 생성 → 시안 생성 → 확정 → v1 완료
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "재시도·반려복귀 정밀 회귀 테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "QA9 백엔드 상태머신 검증",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2026-12-25",
+                                  "status": "DRAFT"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        Long reqId = ((Number) JsonPath.read(created.getResponse().getContentAsString(), "$.id")).longValue();
+
+        MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "재시도·반려복귀 정밀 회귀 테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "QA9 백엔드 상태머신 검증",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "selectedFacts": [],
+                                  "clarifyAnswers": {}
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andReturn();
+        String propId = JsonPath.read(propRes.getResponse().getContentAsString(), "$.proposals[0].id");
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals/" + propId + "/select")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"resolution\":\"720p\"}"))
+                .andExpect(status().isOk());
+        assertThat(pipelineJobWorker.processNextQueuedJob()).isTrue();
+        String v1Cut1Id = jdbcTemplate.queryForObject(
+                "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 1 AND scene_no = 1",
+                String.class, reqId);
+
+        // 2) REJECTED -> PARTIAL_REGEN(v2) -> cancel() 시 PARTIAL_REGEN 이력에 가리지 않고 REJECTED(v1) 복귀 검증
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"decision\":\"REJECTED\",\"reasonCode\":\"SCRIPT_ERROR\",\"comment\":\"2컷 구도 보완 요청\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("REJECTED"));
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"target\":\"CLIPS\",\"sceneNos\":[2],\"resolution\":\"720p\",\"comment\":\"부분 재생성 테스트\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"))
+                .andExpect(jsonPath("$.currentVersion").value(2));
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/cancel")
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("REJECTED"))
+                .andExpect(jsonPath("$.currentVersion").value(1));
+
+        // 3) FULL 재제출(v2)이 TTS 단계에서 실패 후 retryFailed() 시 FULL 잡 유형을 유지해 v2 전 컷을 새로 생성하는지 검증
+        mockMvc.perform(put("/api/v1/requests/" + reqId)
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "재시도·반려복귀 정밀 회귀 테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "v2 FULL 재제출",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2026-12-25",
+                                  "status": "GENERATING"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"))
+                .andExpect(jsonPath("$.currentVersion").value(2));
+
+        jdbcTemplate.update("UPDATE pipeline_jobs SET status = 'FAILED' WHERE request_id = ? AND status = 'QUEUED'", reqId);
+        jdbcTemplate.update("UPDATE content_requests SET status = 'FAILED' WHERE id = ?", reqId);
+        jdbcTemplate.update("UPDATE job_steps SET status = 'DONE' WHERE request_id = ? AND step = 'SCRIPT'", reqId);
+        jdbcTemplate.update("UPDATE job_steps SET status = 'FAILED', error_message = 'TTS 일시 오류' WHERE request_id = ? AND step = 'TTS'", reqId);
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/retry")
+                        .header("Authorization", bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"));
+
+        String retriedV2JobType = jdbcTemplate.queryForObject(
+                "SELECT job_type FROM pipeline_jobs WHERE request_id = ? AND status = 'QUEUED' ORDER BY id DESC LIMIT 1",
+                String.class, reqId);
+        assertThat(retriedV2JobType).isEqualTo("FULL");
+
+        assertThat(pipelineJobWorker.processNextQueuedJob()).isTrue();
+        String v2Cut1Id = jdbcTemplate.queryForObject(
+                "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 2 AND scene_no = 1",
+                String.class, reqId);
+        BigDecimal v2Cut1Cost = jdbcTemplate.queryForObject(
+                "SELECT cost_usd FROM job_cut_tasks WHERE request_id = ? AND version = 2 AND scene_no = 1",
+                BigDecimal.class, reqId);
+        assertThat(v2Cut1Id).isNotEqualTo(v1Cut1Id);
+        assertThat(v2Cut1Cost).isGreaterThan(BigDecimal.ZERO);
+
+        // 4) PARTIAL_REGEN(CLIPS [2, 3]) v3가 2번 컷 완료 후 3번 컷에서 실패 → retry 시 2번 컷 이중 생성·과금 없이 3번 컷만 생성
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"target\":\"CLIPS\",\"sceneNos\":[2,3],\"resolution\":\"720p\",\"comment\":\"2·3컷 개선\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.currentVersion").value(3));
+
+        Long v3OrigJobId = jdbcTemplate.queryForObject(
+                "SELECT id FROM pipeline_jobs WHERE request_id = ? AND target_version = 3 AND status = 'QUEUED' ORDER BY id DESC LIMIT 1",
+                Long.class, reqId);
+        jdbcTemplate.update(
+                "INSERT INTO job_cut_tasks (request_id, job_id, version, scene_no, interaction_id, prompt_en, duration_str, resolution, aspect_ratio, status, attempts, clip_s3_key, clip_public_url, cost_usd) "
+                        + "VALUES (?, ?, 3, 2, 'v3-cut2-already-done', 'prompt', '5s', '720p', '16:9', 'DONE', 1, NULL, NULL, 0.4200)",
+                reqId, v3OrigJobId);
+        jdbcTemplate.update("UPDATE content_requests SET status = 'FAILED', total_cost_usd = total_cost_usd + 0.4200 WHERE id = ?", reqId);
+        jdbcTemplate.update("UPDATE pipeline_jobs SET status = 'FAILED' WHERE id = ?", v3OrigJobId);
+        jdbcTemplate.update("UPDATE job_steps SET status = 'DONE' WHERE request_id = ? AND step IN ('SCRIPT','TTS')", reqId);
+        jdbcTemplate.update("UPDATE job_steps SET status = 'FAILED', error_message = '3컷 타임아웃' WHERE request_id = ? AND step = 'CLIPS'", reqId);
+        BigDecimal costBeforeRetry = jdbcTemplate.queryForObject(
+                "SELECT total_cost_usd FROM content_requests WHERE id = ?", BigDecimal.class, reqId);
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/retry")
+                        .header("Authorization", bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"));
+        assertThat(pipelineJobWorker.processNextQueuedJob()).isTrue();
+
+        String v3Cut1Id = jdbcTemplate.queryForObject(
+                "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 3 AND scene_no = 1",
+                String.class, reqId);
+        String v3Cut2Id = jdbcTemplate.queryForObject(
+                "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 3 AND scene_no = 2",
+                String.class, reqId);
+        BigDecimal costAfterRetry = jdbcTemplate.queryForObject(
+                "SELECT total_cost_usd FROM content_requests WHERE id = ?", BigDecimal.class, reqId);
+        assertThat(v3Cut1Id).isEqualTo(v2Cut1Id);
+        assertThat(v3Cut2Id).isEqualTo("v3-cut2-already-done");
+        // 3번 컷 1개분($0.42)만 추가 과금되었는지 확인
+        assertThat(costAfterRetry.subtract(costBeforeRetry)).isEqualByComparingTo(new BigDecimal("0.4200"));
     }
 
     private static byte[] buildSampleDocx(String... lines) throws Exception {

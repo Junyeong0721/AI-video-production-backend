@@ -17,19 +17,27 @@ public record CorsProperties(List<String> allowedOrigins, String extraOrigins) {
         } else {
             allowedOrigins.stream()
                     .filter(o -> o != null && !o.isBlank())
-                    .map(String::trim)
-                    .forEach(origins::add);
+                    .map(s -> s.trim().replaceAll("/+$", ""))
+                    .filter(CorsProperties::isSafeOrigin)
+                    .forEach(s -> {
+                        if (!origins.contains(s)) {
+                            origins.add(s);
+                        }
+                    });
         }
         if (extraOrigins != null && !extraOrigins.isBlank()) {
             Arrays.stream(extraOrigins.split(","))
-                    .map(String::trim)
-                    .filter(s -> !s.isEmpty()
-                            && !"*".equals(s)
-                            && !s.contains("*")
-                            && (s.startsWith("https://") || s.startsWith("http://"))
-                            && !origins.contains(s))
+                    .map(s -> s.trim().replaceAll("/+$", ""))
+                    .filter(s -> isSafeOrigin(s) && !origins.contains(s))
                     .forEach(origins::add);
         }
         return origins;
+    }
+
+    private static boolean isSafeOrigin(String s) {
+        return !s.isEmpty()
+                && !"*".equals(s)
+                && !s.contains("*")
+                && (s.startsWith("https://") || s.startsWith("http://"));
     }
 }

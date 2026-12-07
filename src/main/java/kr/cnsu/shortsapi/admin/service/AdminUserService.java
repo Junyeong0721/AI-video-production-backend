@@ -100,14 +100,18 @@ public class AdminUserService {
     @Transactional
     public UserSummaryResponseDto updateUser(Long actorId, Long userId, UpdateUserRequestDto request) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        User target = loadUser(userId);
+        // 마지막 활성 관리자 강등 경합 및 AB-BA 데드락 방지를 위해 활성 관리자 행을 id 오름차순으로 선잠금
+        List<User> lockedAdmins = request.role() != UserRole.ADMIN
+                ? userRepository.findForUpdateByRoleAndStatusOrderByIdAsc(UserRole.ADMIN, UserStatus.ACTIVE)
+                : List.of();
+        User target = loadUserForUpdate(userId);
         boolean roleChanged = target.getRole() != request.role();
 
         if (roleChanged && target.getId().equals(actor.getId())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "CANNOT_CHANGE_OWN_ROLE",
                     "본인 계정의 역할은 변경할 수 없습니다.");
         }
-        if (roleChanged && isLastActiveAdmin(target)) {
+        if (roleChanged && isLastActiveAdmin(target, lockedAdmins)) {
             throw lastAdminError();
         }
 
@@ -120,23 +124,31 @@ public class AdminUserService {
     @Transactional
     public UserSummaryResponseDto changeStatus(Long actorId, Long userId, UserStatus newStatus) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        User target = loadUser(userId);
-
         if (newStatus == UserStatus.LOCKED) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_STATUS",
                     "계정 상태는 ACTIVE 또는 INACTIVE로만 바꿀 수 있습니다.");
         }
+        List<User> lockedAdmins = newStatus == UserStatus.INACTIVE
+                ? userRepository.findForUpdateByRoleAndStatusOrderByIdAsc(UserRole.ADMIN, UserStatus.ACTIVE)
+                : List.of();
+        User target = loadUserForUpdate(userId);
+
         if (newStatus == UserStatus.INACTIVE) {
             if (target.getId().equals(actor.getId())) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "CANNOT_DEACTIVATE_SELF",
                         "본인 계정은 비활성화할 수 없습니다.");
             }
-            if (isLastActiveAdmin(target)) {
+            if (isLastActiveAdmin(target, lockedAdmins)) {
                 throw lastAdminError();
             }
         }
 
         target.changeStatus(newStatus);
+        userRepository.flush();
+        if (newStatus == UserStatus.INACTIVE) {
+            // 비활성화 시 기존 발급 JWT 폐기 (추후 재활성화 시 구 토큰 부활 차단)
+            tokenRevocationService.revokeAllForUser(target.getId());
+        }
         audit(actor, newStatus == UserStatus.INACTIVE ? "계정 비활성화" : "계정 활성화", target);
         return UserSummaryResponseDto.from(target);
     }
@@ -144,7 +156,7 @@ public class AdminUserService {
     @Transactional
     public UserSummaryResponseDto unlock(Long actorId, Long userId) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        User target = loadUser(userId);
+        User target = loadUserForUpdate(userId);
 
         target.unlock();
         audit(actor, "계정 잠금 해제", target);
@@ -155,7 +167,7 @@ public class AdminUserService {
     @Transactional
     public TempPasswordResponseDto resetPassword(Long actorId, Long userId) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        User target = loadUser(userId);
+        User target = loadUserForUpdate(userId);
         if (target.getId().equals(actor.getId())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "CANNOT_RESET_OWN_PASSWORD",
                     "본인 계정은 상단 '비밀번호 변경' 메뉴를 이용해 주세요.");
@@ -163,22 +175,23 @@ public class AdminUserService {
 
         String tempPassword = generateTempPassword();
         target.resetPassword(passwordEncoder.encode(tempPassword));
+        userRepository.flush();
         // 초기화 이전에 발급된 기존 세션 JWT 전면 무효화 (탈취 토큰 재활성화 차단)
         tokenRevocationService.revokeAllForUser(target.getId());
         audit(actor, "임시 비밀번호 발급", target);
         return new TempPasswordResponseDto(tempPassword, target.getName(), target.getEmail());
     }
 
-    private User loadUser(Long userId) {
-        return userRepository.findById(userId)
+    private User loadUserForUpdate(Long userId) {
+        return userRepository.findForUpdateById(userId)
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "USER_NOT_FOUND",
                         "사용자를 찾을 수 없습니다."));
     }
 
-    private boolean isLastActiveAdmin(User target) {
+    private boolean isLastActiveAdmin(User target, List<User> lockedAdmins) {
         return target.getRole() == UserRole.ADMIN
                 && target.getStatus() == UserStatus.ACTIVE
-                && userRepository.countByRoleAndStatus(UserRole.ADMIN, UserStatus.ACTIVE) <= 1;
+                && lockedAdmins.size() <= 1;
     }
 
     private static ApiException lastAdminError() {

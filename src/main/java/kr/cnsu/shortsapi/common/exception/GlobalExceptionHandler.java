@@ -19,6 +19,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
@@ -106,6 +107,11 @@ public class GlobalExceptionHandler {
         log.warn("Data integrity violation", e);
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(ErrorResponseDto.of("CONFLICT", "데이터 제약 조건에 위배되어 요청을 처리할 수 없습니다."));
+    }
+
+    @ExceptionHandler(AsyncRequestNotUsableException.class)
+    public void handleClientAbort(AsyncRequestNotUsableException e) {
+        log.debug("Client aborted streaming response: {}", e.getMessage());
     }
 
     @ExceptionHandler(Exception.class)

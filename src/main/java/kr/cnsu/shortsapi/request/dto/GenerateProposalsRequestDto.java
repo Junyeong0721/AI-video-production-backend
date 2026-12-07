@@ -17,6 +17,6 @@ public record GenerateProposalsRequestDto(
         BgmPresetCode bgmPreset,
         @NotNull ScriptMode scriptMode,
         @Size(max = 2000) String scriptText,
-        @Size(max = 20) List<@Size(max = 200) String> selectedFacts,
-        @Size(max = 10) Map<String, @Size(max = 10) List<@Size(max = 200) String>> clarifyAnswers
+        @Size(max = 20) List<@NotNull @Size(max = 200) String> selectedFacts,
+        @Size(max = 10) Map<String, @NotNull @Size(max = 10) List<@NotNull @Size(max = 200) String>> clarifyAnswers
 ) {}

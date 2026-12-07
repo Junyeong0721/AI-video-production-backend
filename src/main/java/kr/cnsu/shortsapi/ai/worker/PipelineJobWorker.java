@@ -168,20 +168,32 @@ public class PipelineJobWorker {
         try {
             executeJob(job, startStep, activeStep);
             return true;
+        } catch (JobSupersededException e) {
+            log.info("Pipeline job #{} (request #{}) stopped early: {}", job.id(), job.requestId(), e.getMessage());
+            return true;
         } catch (Exception e) {
             String msg = e.getMessage() == null ? "파이프라인 처리 중 오류가 발생했습니다." : e.getMessage();
             PipelineStep failedStep = activeStep.get();
             log.warn("Pipeline job #{} (request #{}) failed at {}: {}", job.id(), job.requestId(), failedStep, msg);
             try {
                 txTemplate.executeWithoutResult(status -> {
+                    // content_requests -> pipeline_jobs 순으로 잠가 AB-BA 데드락 및 타임아웃 대체 잡 덮어쓰기 차단
+                    jdbcTemplate.queryForList(
+                            "SELECT id FROM content_requests WHERE id = ? FOR UPDATE",
+                            job.requestId());
+                    int updatedJob = jdbcTemplate.update(
+                            "UPDATE pipeline_jobs SET status = 'FAILED', error_message = ?, finished_at = NOW(), updated_at = NOW() "
+                                    + "WHERE id = ? AND status IN ('QUEUED', 'RUNNING')",
+                            msg, job.id());
+                    if (updatedJob == 0) {
+                        log.info("Skipping stale FAILED mark for superseded pipeline job #{} (request #{})",
+                                job.id(), job.requestId());
+                        return;
+                    }
                     jdbcTemplate.update(
                             "UPDATE content_requests SET status = 'FAILED', updated_at = NOW() "
                                     + "WHERE id = ? AND status IN ('QUEUED', 'GENERATING')",
                             job.requestId());
-                    jdbcTemplate.update(
-                            "UPDATE pipeline_jobs SET status = 'FAILED', error_message = ?, finished_at = NOW(), updated_at = NOW() "
-                                    + "WHERE id = ? AND status IN ('QUEUED', 'RUNNING')",
-                            msg, job.id());
                     jdbcTemplate.update(
                             "UPDATE job_steps SET status = 'FAILED', error_message = ?, log = ?, updated_at = NOW() "
                                     + "WHERE request_id = ? AND step = ?",
@@ -280,6 +292,9 @@ public class PipelineJobWorker {
         boolean includeTargetVersionCuts = startIdx > 2;
         Map<Integer, PreviousCut> prevCuts = txTemplate.execute(
                 s -> loadLatestPreviousCuts(job.requestId(), job.targetVersion(), includeTargetVersionCuts));
+        Map<Integer, PreviousCut> targetVersionDoneCuts = startIdx <= 2
+                ? txTemplate.execute(s -> loadDoneCutsForVersion(job.requestId(), job.targetVersion()))
+                : Map.of();
         List<FfmpegVideoComposerService.ClipInput> clipInputs = new ArrayList<>();
         if (startIdx <= 2) {
             activeStep.set(PipelineStep.CLIPS);
@@ -302,18 +317,30 @@ public class PipelineJobWorker {
             for (ProposalSceneDto sc : scenes) {
                 int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
                 boolean talking = ctx.talkingVideo() && sc.sceneNo() > 1;
+                // 동일 버전에서 이미 DONE 처리·과금 완료된 컷은 재시도 시 중복 생성·이중 과금 없이 그대로 재사용
+                PreviousCut alreadyDone = targetVersionDoneCuts == null ? null : targetVersionDoneCuts.get(sc.sceneNo());
+                if (alreadyDone != null) {
+                    clipInputs.add(new FfmpegVideoComposerService.ClipInput(
+                            safePathOrNull(alreadyDone.clipS3Key()), cutDur, talking));
+                    reusedCount++;
+                    continue;
+                }
                 boolean hasPrev = prevCuts != null && prevCuts.containsKey(sc.sceneNo());
                 boolean reusePrev = hasPrev && (isTtsOnlyRegen || (isPartialCutRegen && !regenTargetScenes.contains(sc.sceneNo())));
 
                 if (reusePrev) {
                     PreviousCut prev = prevCuts.get(sc.sceneNo());
-                    txTemplate.executeWithoutResult(s -> upsertCutTask(
-                            job, ctx, sc, cutDur, prev.interactionId(), prev.clipS3Key(),
-                            prev.clipPublicUrl(), BigDecimal.ZERO));
+                    txTemplate.executeWithoutResult(s -> {
+                        ensureJobStillRunning(job.id());
+                        upsertCutTask(
+                                job, ctx, sc, cutDur, prev.interactionId(), prev.clipS3Key(),
+                                prev.clipPublicUrl(), BigDecimal.ZERO);
+                    });
                     clipInputs.add(new FfmpegVideoComposerService.ClipInput(
                             safePathOrNull(prev.clipS3Key()), cutDur, talking));
                     reusedCount++;
                 } else {
+                    txTemplate.executeWithoutResult(s -> ensureJobStillRunning(job.id()));
                     String refPhotoKey = (photoKeys == null || sc.photoId() == null) ? null : photoKeys.get(sc.photoId());
                     VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateCut(
                             new VideoGeneratorAdapter.CutGenerationCommand(
@@ -327,6 +354,7 @@ public class PipelineJobWorker {
                             ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);
                     // 중간 컷 실패 시에도 이미 발생한 AI 과금이 유실되지 않도록 컷 저장과 동일 TX에 즉시 적립
                     txTemplate.executeWithoutResult(s -> {
+                        ensureJobStillRunning(job.id());
                         upsertCutTask(job, ctx, sc, cutDur, generated.interactionId(), generated.clipStorageKey(),
                                 generated.clipPublicUrl(), cutCost);
                         if (cutCost.compareTo(BigDecimal.ZERO) > 0) {
@@ -357,9 +385,12 @@ public class PipelineJobWorker {
                 int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
                 PreviousCut prev = prevCuts == null ? null : prevCuts.get(sc.sceneNo());
                 if (prev != null && prev.version() < job.targetVersion()) {
-                    txTemplate.executeWithoutResult(s -> upsertCutTask(
-                            job, ctx, sc, cutDur, prev.interactionId(), prev.clipS3Key(),
-                            prev.clipPublicUrl(), BigDecimal.ZERO));
+                    txTemplate.executeWithoutResult(s -> {
+                        ensureJobStillRunning(job.id());
+                        upsertCutTask(
+                                job, ctx, sc, cutDur, prev.interactionId(), prev.clipS3Key(),
+                                prev.clipPublicUrl(), BigDecimal.ZERO);
+                    });
                 }
                 clipInputs.add(new FfmpegVideoComposerService.ClipInput(
                         prev == null ? null : safePathOrNull(prev.clipS3Key()),
@@ -376,7 +407,11 @@ public class PipelineJobWorker {
         List<SubtitleCueDto> carriedCues = shouldCarryPrevCues
                 ? txTemplate.execute(s -> loadLatestPreviousCues(job.requestId(), job.targetVersion()))
                 : List.of();
-        List<SubtitleCueDto> cues = (carriedCues != null && !carriedCues.isEmpty())
+        boolean validCarriedCues = carriedCues != null && !carriedCues.isEmpty()
+                && carriedCues.size() <= scenes.size()
+                && carriedCues.stream().allMatch(c ->
+                        c != null && c.startSec() >= 0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec());
+        List<SubtitleCueDto> cues = validCarriedCues
                 ? carriedCues
                 : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec());
         if (startIdx <= 3) {
@@ -408,9 +443,22 @@ public class PipelineJobWorker {
             default -> job.targetVersion() == 1 ? "최초 생성본" : "수정 후 재생성 v" + job.targetVersion();
         };
 
-        // 단일 완료 TX: video_versions + content_requests(REVIEW_PENDING) + pipeline_jobs(DONE) 원자적 커밋
-        txTemplate.executeWithoutResult(s -> {
-            markStepDone(job.requestId(), job.id(), PipelineStep.COMPOSE, BigDecimal.ZERO, 3,
+        // 단일 완료 TX: content_requests -> pipeline_jobs 순으로 잠그고 RUNNING 상태일 때만 원자적 커밋
+        boolean committed = Boolean.TRUE.equals(txTemplate.execute(s -> {
+            jdbcTemplate.queryForList(
+                    "SELECT id FROM content_requests WHERE id = ? FOR UPDATE",
+                    job.requestId());
+            int updatedJob = jdbcTemplate.update(
+                    "UPDATE pipeline_jobs SET status = 'DONE', finished_at = NOW(), updated_at = NOW() "
+                            + "WHERE id = ? AND status = 'RUNNING'",
+                    job.id());
+            if (updatedJob == 0) {
+                log.warn("Pipeline job #{} (request #{}) was superseded before completion; discarding late output",
+                        job.id(), job.requestId());
+                return false;
+            }
+
+            markStepDoneUnchecked(job.requestId(), job.id(), PipelineStep.COMPOSE, BigDecimal.ZERO, 3,
                     "배경음악·자막 하나로 합치기 완료", composed.summaryLog(), null);
 
             jdbcTemplate.update(
@@ -427,10 +475,6 @@ public class PipelineJobWorker {
                             + "WHERE id = ? AND status = 'GENERATING'",
                     job.targetVersion(), job.requestId());
 
-            jdbcTemplate.update(
-                    "UPDATE pipeline_jobs SET status = 'DONE', finished_at = NOW(), updated_at = NOW() WHERE id = ?",
-                    job.id());
-
             notificationService.notifyRoles(
                     List.of(UserRole.REVIEWER, UserRole.ADMIN),
                     "검수 요청: ‘" + ctx.title() + "’ v" + job.targetVersion() + " 영상이 완성되었습니다.",
@@ -441,7 +485,11 @@ public class PipelineJobWorker {
                     "/requests/" + job.requestId() + "/review");
             auditLogService.record(null, "시스템 워커", "영상 파이프라인 완료",
                     "#" + job.requestId() + " v" + job.targetVersion() + " " + ctx.title());
-        });
+            return true;
+        }));
+        if (!committed) {
+            storageService.deleteQuietly(composed.videoStorageKey());
+        }
     }
 
     private void upsertCutTask(
@@ -470,7 +518,17 @@ public class PipelineJobWorker {
                 clipKey, clipUrl, costUsd.setScale(4, RoundingMode.HALF_UP));
     }
 
+    private void ensureJobStillRunning(Long jobId) {
+        List<String> statuses = jdbcTemplate.queryForList(
+                "SELECT status FROM pipeline_jobs WHERE id = ?",
+                String.class, jobId);
+        if (statuses.isEmpty() || !"RUNNING".equals(statuses.get(0))) {
+            throw new JobSupersededException("잡 #" + jobId + " 이(가) 이미 중단되거나 재시도로 대체되었습니다.");
+        }
+    }
+
     private void markStepRunning(Long requestId, Long jobId, PipelineStep step, String logMsg) {
+        ensureJobStillRunning(jobId);
         jdbcTemplate.update(
                 "INSERT INTO job_steps (request_id, job_id, step, status, attempts, cost_usd, log) "
                         + "VALUES (?, ?, ?, 'RUNNING', 1, 0.0000, ?) "
@@ -481,6 +539,14 @@ public class PipelineJobWorker {
     }
 
     private void markStepDone(
+            Long requestId, Long jobId, PipelineStep step, BigDecimal costUsd,
+            int durationSec, String logMsg, String previewText, String audioPreviewUrl
+    ) {
+        ensureJobStillRunning(jobId);
+        markStepDoneUnchecked(requestId, jobId, step, costUsd, durationSec, logMsg, previewText, audioPreviewUrl);
+    }
+
+    private void markStepDoneUnchecked(
             Long requestId, Long jobId, PipelineStep step, BigDecimal costUsd,
             int durationSec, String logMsg, String previewText, String audioPreviewUrl
     ) {
@@ -503,7 +569,7 @@ public class PipelineJobWorker {
                         + "FROM content_requests WHERE id = ?",
                 (rs, rowNum) -> {
                     String qaRaw = rs.getString("qa");
-                    boolean talking = qaRaw != null && qaRaw.contains("예 · 주인공이 직접 말하는 영상");
+                    boolean talking = isTalkingVideoFromClarifyJson(qaRaw);
                     return new RequestContext(
                             rs.getLong("id"),
                             rs.getString("title"),
@@ -521,6 +587,31 @@ public class PipelineJobWorker {
                 },
                 requestId);
         return list.isEmpty() ? null : list.get(0);
+    }
+
+    private boolean isTalkingVideoFromClarifyJson(String qaRaw) {
+        if (qaRaw == null || qaRaw.isBlank()) {
+            return false;
+        }
+        try {
+            Map<String, List<String>> qa = objectMapper.readValue(
+                    qaRaw, new TypeReference<Map<String, List<String>>>() {});
+            if (qa == null) {
+                return false;
+            }
+            List<String> q4 = qa.get("q4");
+            if (q4 == null) {
+                return false;
+            }
+            for (String item : q4) {
+                if (item != null && !item.isBlank()) {
+                    return item.trim().startsWith("예");
+                }
+            }
+            return false;
+        } catch (Exception ignored) {
+            return qaRaw.contains("예 · 주인공이 직접 말하는 영상");
+        }
     }
 
     private List<ProposalSceneDto> loadActiveScenes(RequestContext ctx) {
@@ -599,10 +690,27 @@ public class PipelineJobWorker {
         return map;
     }
 
+    private Map<Integer, PreviousCut> loadDoneCutsForVersion(Long requestId, int version) {
+        Map<Integer, PreviousCut> map = new HashMap<>();
+        jdbcTemplate.query(
+                "SELECT scene_no, version, interaction_id, clip_s3_key, clip_public_url "
+                        + "FROM job_cut_tasks "
+                        + "WHERE request_id = ? AND version = ? AND status = 'DONE'",
+                rs -> {
+                    map.put(rs.getInt("scene_no"), new PreviousCut(
+                            rs.getInt("version"),
+                            rs.getString("interaction_id"),
+                            rs.getString("clip_s3_key"),
+                            rs.getString("clip_public_url")));
+                },
+                requestId, version);
+        return map;
+    }
+
     private boolean wasScriptExecutedForVersion(Long requestId, int targetVersion) {
         Integer count = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM pipeline_jobs "
-                        + "WHERE request_id = ? AND target_version = ? "
+                        + "WHERE request_id = ? AND target_version = ? AND status <> 'CANCELED' "
                         + "AND (job_type = 'FULL' OR target_step = 'SCRIPT')",
                 Integer.class, requestId, targetVersion);
         return count != null && count > 0;
@@ -647,6 +755,16 @@ public class PipelineJobWorker {
 
     private static PipelineStep resolveStartStep(QueuedJob job) {
         if ("SUBTITLE_ONLY".equals(job.jobType())) {
+            if (job.targetStep() != null && !job.targetStep().isBlank()) {
+                try {
+                    PipelineStep parsed = PipelineStep.valueOf(job.targetStep());
+                    if (parsed == PipelineStep.SUBTITLE || parsed == PipelineStep.COMPOSE) {
+                        return parsed;
+                    }
+                } catch (IllegalArgumentException ignored) {
+                    // fall through to SUBTITLE
+                }
+            }
             return PipelineStep.SUBTITLE;
         }
         if (job.targetStep() != null && !job.targetStep().isBlank()) {
@@ -696,4 +814,10 @@ public class PipelineJobWorker {
     ) {}
 
     private record PreviousCut(int version, String interactionId, String clipS3Key, String clipPublicUrl) {}
+
+    private static final class JobSupersededException extends RuntimeException {
+        JobSupersededException(String message) {
+            super(message);
+        }
+    }
 }

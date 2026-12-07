@@ -136,47 +136,55 @@ public class FfmpegVideoComposerService {
                 ? (req.resolution() == VideoResolution.P1080 ? 1920 : 1280)
                 : (req.resolution() == VideoResolution.P1080 ? 1080 : 720);
 
-        if (clips.size() <= 1) {
-            filter.append("[0:v]scale=").append(width).append(":").append(height)
-                    .append(":force_original_aspect_ratio=decrease,pad=")
-                    .append(width).append(":").append(height).append(":(ow-iw)/2:(oh-ih)/2,setsar=1[vbase];");
-        } else {
-            for (int i = 0; i < clips.size(); i++) {
-                filter.append("[").append(i).append(":v]scale=").append(width).append(":").append(height)
-                        .append(":force_original_aspect_ratio=decrease,pad=")
-                        .append(width).append(":").append(height).append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v")
-                        .append(i).append("];");
-            }
-            double offset = Math.max(0.5, clips.get(0).durationSec() - 0.3);
-            String prev = "[v0]";
-            for (int i = 1; i < clips.size(); i++) {
-                String outLabel = (i == clips.size() - 1) ? "[vbase]" : "[vx" + i + "]";
-                filter.append(prev).append("[v").append(i).append("]xfade=transition=fade:duration=0.3:offset=")
-                        .append(String.format(java.util.Locale.US, "%.2f", offset)).append(outLabel).append(";");
-                prev = outLabel;
-                offset += Math.max(0.5, clips.get(i).durationSec() - 0.3);
-            }
-        }
-
-        // 자막 burn-in (3가지 스타일) + AI 기본법 워터마크(textfile + expansion=none으로 필터 인젝션 원천 차단)
-        String escapedSrt = escapeFilterPath(srtPath);
-        String subtitleFilter = "subtitles='" + escapedSrt + "':force_style='"
-                + forceStyleFor(req.subtitleStyle()) + "'";
-        String videoChain = "[vbase]" + subtitleFilter;
-        if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank() && watermarkFilePath != null) {
-            String fontArg = resolveFontArg();
-            videoChain += ",drawtext=" + fontArg + "textfile='" + escapeFilterPath(watermarkFilePath)
-                    + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
-        }
-        filter.append(videoChain).append("[vout];");
-
-        // 2번 노션 오디오 분리 규칙: 대사 씬 오디오 유지(1.0), 말 없는 씬 주변 소음 차단(0.0) + 비디오 xfade(0.3s)와 동일한 acrossfade 동기화
         if (!clips.isEmpty()) {
+            if (clips.size() == 1) {
+                filter.append("[0:v]scale=").append(width).append(":").append(height)
+                        .append(":force_original_aspect_ratio=decrease,pad=")
+                        .append(width).append(":").append(height).append(":(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[vbase];");
+            } else {
+                for (int i = 0; i < clips.size(); i++) {
+                    filter.append("[").append(i).append(":v]scale=").append(width).append(":").append(height)
+                            .append(":force_original_aspect_ratio=decrease,pad=")
+                            .append(width).append(":").append(height).append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v")
+                            .append(i).append("];");
+                }
+                double offset = Math.max(0.5, clips.get(0).durationSec() - 0.3);
+                String prev = "[v0]";
+                for (int i = 1; i < clips.size(); i++) {
+                    String outLabel = (i == clips.size() - 1) ? "[vbase]" : "[vx" + i + "]";
+                    filter.append(prev).append("[v").append(i).append("]xfade=transition=fade:duration=0.3:offset=")
+                            .append(String.format(java.util.Locale.US, "%.2f", offset)).append(outLabel).append(";");
+                    prev = outLabel;
+                    offset += Math.max(0.5, clips.get(i).durationSec() - 0.3);
+                }
+            }
+
+            // 자막 burn-in (3가지 스타일) + AI 기본법 워터마크(textfile + expansion=none으로 필터 인젝션 원천 차단)
+            String escapedSrt = escapeFilterPath(srtPath);
+            String subtitleFilter = "subtitles=filename='" + escapedSrt + "':force_style='"
+                    + forceStyleFor(req.subtitleStyle()) + "'";
+            String videoChain = "[vbase]" + subtitleFilter;
+            if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank() && watermarkFilePath != null) {
+                String fontArg = resolveFontArg();
+                videoChain += ",drawtext=" + fontArg + "textfile='" + escapeFilterPath(watermarkFilePath)
+                        + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
+            }
+            filter.append(videoChain).append("[vout];");
+
+            // 2번 노션 오디오 분리 규칙: 대사 씬 오디오 유지(1.0), 말 없는 씬 주변 소음 차단(0.0) + 비디오 xfade(0.3s)와 동일한 acrossfade 동기화
+            // 오디오 스트림이 없는 실제 클립은 무음 소스(aevalsrc)로 대체해 FFmpeg 스트림 누락 오류 차단
             for (int i = 0; i < clips.size(); i++) {
-                double vol = clips.get(i).talkingScene() ? 1.0 : 0.0;
-                filter.append("[").append(i).append(":a]volume=")
-                        .append(String.format(java.util.Locale.US, "%.1f", vol))
-                        .append("[a").append(i).append("];");
+                ClipInput clip = clips.get(i);
+                if (clipHasAudioStream(clip.clipPath())) {
+                    double vol = clip.talkingScene() ? 1.0 : 0.0;
+                    filter.append("[").append(i).append(":a]volume=")
+                            .append(String.format(java.util.Locale.US, "%.1f", vol))
+                            .append("[a").append(i).append("];");
+                } else {
+                    int dur = Math.max(1, clip.durationSec());
+                    filter.append("aevalsrc=0:c=stereo:s=44100:d=").append(dur)
+                            .append("[a").append(i).append("];");
+                }
             }
             if (clips.size() == 1) {
                 filter.append("[a0]anull[avoice]");
@@ -244,7 +252,7 @@ public class FfmpegVideoComposerService {
             Path watermarkFilePath,
             Path outputPath
     ) {
-        String vf = "subtitles='" + escapeFilterPath(srtPath) + "':force_style='" + forceStyleFor(style) + "'";
+        String vf = "subtitles=filename='" + escapeFilterPath(srtPath) + "':force_style='" + forceStyleFor(style) + "'";
         if (showWatermark && watermarkText != null && !watermarkText.isBlank() && watermarkFilePath != null) {
             vf += ",drawtext=" + resolveFontArg() + "textfile='" + escapeFilterPath(watermarkFilePath)
                     + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
@@ -263,6 +271,31 @@ public class FfmpegVideoComposerService {
     private String ffmpegBinary() {
         String bin = aiProperties.getFfmpeg().getBinary();
         return bin == null || bin.isBlank() ? "ffmpeg" : bin.trim();
+    }
+
+    private boolean clipHasAudioStream(Path clipPath) {
+        if (clipPath == null || !Files.isRegularFile(clipPath)) {
+            return true;
+        }
+        String ffprobe = ffmpegBinary().replaceAll("(?i)ffmpeg(\\.exe)?$", "ffprobe$1");
+        try {
+            Process p = new ProcessBuilder(
+                    ffprobe, "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=codec_type", "-of", "csv=p=0",
+                    clipPath.toAbsolutePath().toString()
+            ).redirectErrorStream(true).start();
+            String output = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+            if (!p.waitFor(5, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return true;
+            }
+            if (p.exitValue() != 0) {
+                return true;
+            }
+            return !output.isEmpty();
+        } catch (Exception e) {
+            return true;
+        }
     }
 
     private boolean isFfmpegAvailable() {

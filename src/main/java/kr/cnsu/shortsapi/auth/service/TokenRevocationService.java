@@ -9,6 +9,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
 
@@ -27,6 +28,15 @@ public class TokenRevocationService {
 
     private final Map<String, Instant> revokedUntil = new ConcurrentHashMap<>();
     private final Map<Long, UserRevocation> userRevocations = new ConcurrentHashMap<>();
+    private final AtomicLong monotonicEpochMs = new AtomicLong(0L);
+
+    /**
+     * 발급(iat_ms)과 폐기 기준 시각이 동일 밀리초 또는 NTP 시계 역행에 겹치지 않도록
+     * 단조 증가 타임스탬프를 제공합니다.
+     */
+    public long nextMonotonicEpochMs() {
+        return monotonicEpochMs.updateAndGet(prev -> Math.max(System.currentTimeMillis(), prev + 1L));
+    }
 
     public void revoke(String rawToken, Instant expiresAt) {
         if (rawToken == null || rawToken.isBlank()) {
@@ -49,13 +59,13 @@ public class TokenRevocationService {
         revokedUntil.put(digest(rawToken), until);
     }
 
-    /** 관리자 비밀번호 초기화 시 해당 사용자의 기존 모든 JWT를 즉시 무효화합니다. */
+    /** 관리자 비밀번호 초기화·계정 비활성화 시 해당 사용자의 기존 모든 JWT를 즉시 무효화합니다. */
     public void revokeAllForUser(Long userId) {
         if (userId == null) {
             return;
         }
         trimUserRevocationsIfNeeded();
-        userRevocations.put(userId, new UserRevocation(System.currentTimeMillis(), null));
+        userRevocations.put(userId, new UserRevocation(nextMonotonicEpochMs(), null));
     }
 
     /** 사용자 비밀번호 변경 시 현재 요청 토큰은 유지하고, 이전에 발급된 다른 모든 세션 JWT를 무효화합니다. */
@@ -65,7 +75,7 @@ public class TokenRevocationService {
         }
         trimUserRevocationsIfNeeded();
         String exempt = (currentRawToken == null || currentRawToken.isBlank()) ? null : digest(currentRawToken);
-        userRevocations.put(userId, new UserRevocation(System.currentTimeMillis(), exempt));
+        userRevocations.put(userId, new UserRevocation(nextMonotonicEpochMs(), exempt));
     }
 
     public boolean isRevoked(String rawToken) {

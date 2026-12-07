@@ -84,25 +84,25 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         AspectRatioCode ratio = cmd.aspectRatio() == null ? AspectRatioCode.LANDSCAPE_16_9 : cmd.aspectRatio();
         Map<String, List<String>> qa = cmd.clarifyAnswers() == null ? Map.of() : cmd.clarifyAnswers();
 
-        List<String> q1 = qa.getOrDefault("q1", List.of());
-        List<String> q2 = qa.getOrDefault("q2", List.of());
-        List<String> q3 = qa.getOrDefault("q3", List.of());
-        List<String> q4 = qa.getOrDefault("q4", List.of());
-        List<String> q5 = qa.getOrDefault("q5", List.of());
+        String q1First = firstNonBlank(qa, "q1");
+        String q2First = firstNonBlank(qa, "q2");
+        String q3First = firstNonBlank(qa, "q3");
+        String q4First = firstNonBlank(qa, "q4");
+        String q5First = firstNonBlank(qa, "q5");
+        String firstFact = firstNonBlank(cmd.selectedFacts());
 
         String dept = cmd.dept() == null || cmd.dept().isBlank() ? "충남도립대학교" : cmd.dept().trim();
-        String primaryStrength = !q1.isEmpty() ? q1.get(0)
-                : (cmd.selectedFacts() != null && !cmd.selectedFacts().isEmpty()
-                        ? truncate(cmd.selectedFacts().get(0), 14) : "전액장학금 혜택");
-        String ctaLine = (!q3.isEmpty() && q3.get(0).contains("설명회"))
+        String primaryStrength = q1First != null ? q1First
+                : (firstFact != null ? truncate(firstFact, 14) : "전액장학금 혜택");
+        String ctaLine = (q3First != null && q3First.contains("설명회"))
                 ? "지금 입시설명회를 신청해 보세요."
-                : (!q3.isEmpty() && q3.get(0).contains("원서접수"))
+                : (q3First != null && q3First.contains("원서접수"))
                         ? "2027 수시 원서접수, 지금 지원하세요."
                         : "2027 모집요강, 입학처에서 확인하세요.";
-        String toneTag = q2.isEmpty() ? "" : " (" + q2.get(0) + ")";
+        String toneTag = q2First == null ? "" : " (" + q2First + ")";
 
-        boolean isTalking = !q4.isEmpty() && q4.get(0).startsWith("예");
-        String protagonist = q5.isEmpty() ? "AI 자동 추천" : q5.get(0);
+        boolean isTalking = q4First != null && q4First.startsWith("예");
+        String protagonist = q5First == null ? "AI 자동 추천" : q5First;
         boolean isMale = protagonist.contains("남");
         boolean isHighSchool = protagonist.contains("고3");
         String pronoun = isMale ? "He" : "She";
@@ -251,6 +251,25 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
             parts.add(sb.toString());
         }
         return parts;
+    }
+
+    private static String firstNonBlank(Map<String, List<String>> qa, String key) {
+        if (qa == null) {
+            return null;
+        }
+        return firstNonBlank(qa.get(key));
+    }
+
+    private static String firstNonBlank(List<String> values) {
+        if (values == null) {
+            return null;
+        }
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v.trim();
+            }
+        }
+        return null;
     }
 
     private static String truncate(String s, int max) {

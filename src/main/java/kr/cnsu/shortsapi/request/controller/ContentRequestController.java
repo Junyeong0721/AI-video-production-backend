@@ -2,8 +2,6 @@ package kr.cnsu.shortsapi.request.controller;
 
 import jakarta.validation.Valid;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import kr.cnsu.shortsapi.common.enums.RequestStatus;
 import kr.cnsu.shortsapi.request.dto.BulkDeleteRequestDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyRequestDto;
@@ -51,10 +49,18 @@ import org.springframework.web.multipart.MultipartFile;
 @RequiredArgsConstructor
 public class ContentRequestController {
 
-    private static final int MAX_IDEMPOTENCY_LOCKS = 2_000;
+    private static final int IDEMPOTENCY_LOCK_STRIPES = 256;
     private final ContentRequestService requestService;
-    /** 트랜잭션 밖에서 동일 (actorId:Idempotency-Key) 동시 생성 요청을 직렬화해 중복 생성 레이스를 차단합니다. */
-    private final Map<String, Object> idempotencyLocks = new ConcurrentHashMap<>();
+    /** 고정 크기 스트라이프 락으로 동일 (actorId:Idempotency-Key) 동시 생성 요청을 직렬화해 clear()/remove() 레이스를 차단합니다. */
+    private final Object[] idempotencyLockStripes = createLockStripes(IDEMPOTENCY_LOCK_STRIPES);
+
+    private static Object[] createLockStripes(int count) {
+        Object[] stripes = new Object[count];
+        for (int i = 0; i < count; i++) {
+            stripes[i] = new Object();
+        }
+        return stripes;
+    }
 
     @GetMapping
     public List<ContentRequestResponseDto> list(
@@ -89,17 +95,10 @@ public class ContentRequestController {
                     .body(requestService.create(actorId, request, idempotencyKey));
         }
         String lockKey = actorId + ":" + idempotencyKey.trim();
-        if (idempotencyLocks.size() >= MAX_IDEMPOTENCY_LOCKS) {
-            idempotencyLocks.clear();
-        }
-        Object lock = idempotencyLocks.computeIfAbsent(lockKey, k -> new Object());
-        try {
-            synchronized (lock) {
-                return ResponseEntity.status(HttpStatus.CREATED)
-                        .body(requestService.create(actorId, request, idempotencyKey));
-            }
-        } finally {
-            idempotencyLocks.remove(lockKey, lock);
+        Object lock = idempotencyLockStripes[Math.floorMod(lockKey.hashCode(), IDEMPOTENCY_LOCK_STRIPES)];
+        synchronized (lock) {
+            return ResponseEntity.status(HttpStatus.CREATED)
+                    .body(requestService.create(actorId, request, idempotencyKey));
         }
     }
 

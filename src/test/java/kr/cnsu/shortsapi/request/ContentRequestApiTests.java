@@ -12,7 +12,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.jayway.jsonpath.JsonPath;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.support.ApiTestSupport;
 import kr.cnsu.shortsapi.user.entity.User;
@@ -669,6 +672,82 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.durationSec").value(15))
                 .andExpect(jsonPath("$.proposals[0].scenes.length()").value(3));
+    }
+
+    @Test
+    void fileRangeStreamingHwpxExtractionAndNulByteGuards() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+        Long reqId = createDraft(requester, "Range·HWPX·NUL 검증");
+
+        // 1) Presign PNG 업로드 → HTTP Range 206 Partial Content 및 416 검증
+        MvcResult presignRes = mockMvc.perform(post("/api/v1/uploads/presign")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"fileName":"range-test.png","contentType":"image/png","sizeBytes":12}
+                                """))
+                .andExpect(status().isOk())
+                .andReturn();
+        String uploadUrl = JsonPath.read(presignRes.getResponse().getContentAsString(), "$.uploadUrl");
+        String publicUrl = JsonPath.read(presignRes.getResponse().getContentAsString(), "$.publicUrl");
+        String directPath = uploadUrl.substring(uploadUrl.indexOf("/api/v1/uploads/direct/"));
+
+        mockMvc.perform(put(directPath)
+                        .contentType(MediaType.IMAGE_PNG)
+                        .content(MINIMAL_PNG))
+                .andExpect(status().isOk());
+
+        MvcResult rangeRes = mockMvc.perform(get(publicUrl)
+                        .header("Range", "bytes=0-7"))
+                .andExpect(status().isPartialContent())
+                .andExpect(header().string("Accept-Ranges", "bytes"))
+                .andExpect(header().string("Content-Range", "bytes 0-7/12"))
+                .andExpect(header().string("Content-Length", "8"))
+                .andReturn();
+        assertThat(rangeRes.getResponse().getContentAsByteArray()).hasSize(8);
+
+        mockMvc.perform(get(publicUrl)
+                        .header("Range", "bytes=999-1000"))
+                .andExpect(status().isRequestedRangeNotSatisfiable())
+                .andExpect(header().string("Content-Range", "bytes */12"));
+
+        // 2) HWPX(ZIP XML) 본문 텍스트·팩트 추출 검증
+        byte[] hwpxBytes = buildSampleHwpx(
+                "2027 충남도립대 수시 1차 전액장학금",
+                "9월 8일부터 원서접수 시작 및 신축 기숙사 지원");
+        MockMultipartFile hwpxFile = new MockMultipartFile(
+                "file", "모집요강.hwpx", "application/hwp+zip", hwpxBytes);
+        mockMvc.perform(multipart("/api/v1/requests/" + reqId + "/documents")
+                        .file(hwpxFile)
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.facts[0]").value("2027 충남도립대 수시 1차 전액장학금"));
+
+        // 3) 4KB 이후(offset 5000)에 NUL 바이트가 숨겨진 위장 TXT는 400 INVALID_DOCUMENT_CONTENT 차단
+        byte[] poisonedTxt = new byte[5200];
+        java.util.Arrays.fill(poisonedTxt, (byte) 'A');
+        poisonedTxt[5000] = 0x00;
+        MockMultipartFile badTxt = new MockMultipartFile("file", "poisoned.txt", "text/plain", poisonedTxt);
+        mockMvc.perform(multipart("/api/v1/requests/" + reqId + "/documents")
+                        .file(badTxt)
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_DOCUMENT_CONTENT"));
+    }
+
+    private static byte[] buildSampleHwpx(String... paragraphs) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(out)) {
+            zos.putNextEntry(new ZipEntry("Contents/section0.xml"));
+            StringBuilder xml = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><hs:sec>");
+            for (String p : paragraphs) {
+                xml.append("<hp:p><hp:t>").append(p).append("</hp:t></hp:p>");
+            }
+            xml.append("</hs:sec>");
+            zos.write(xml.toString().getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        return out.toByteArray();
     }
 
     private Long createDraft(User actor, String title) throws Exception {

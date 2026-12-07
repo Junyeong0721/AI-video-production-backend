@@ -144,9 +144,10 @@ class AdminUserApiTests {
                         .content("{\"status\":\"INACTIVE\"}"))
                 .andExpect(status().isOk());
 
-        // 토큰은 아직 유효하지만 비활성화된 관리자는 관리자 API를 못 씀
+        // 비활성화 즉시 기존 JWT가 폐기되어 관리자 API 호출이 401 UNAUTHORIZED로 차단되어야 함
         mockMvc.perform(get("/api/v1/admin/users").header("Authorization", otherToken))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
     }
 
     @Test
@@ -288,6 +289,34 @@ class AdminUserApiTests {
                         .content(createJson("긴이메일", tooLongEmail, "REQUESTER")))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+    }
+
+    @Test
+    void deactivateRevokesExistingTokenEvenAfterReactivation() throws Exception {
+        User target = createUser(UserRole.REQUESTER, UserStatus.ACTIVE);
+        String oldToken = bearer(target);
+
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", oldToken))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(patch("/api/v1/admin/users/" + target.getId() + "/status")
+                        .header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"INACTIVE\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("INACTIVE"));
+
+        mockMvc.perform(patch("/api/v1/admin/users/" + target.getId() + "/status")
+                        .header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"ACTIVE\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACTIVE"));
+
+        // 비활성화 시점 이전에 발급된 기존 JWT는 재활성화 후에도 계속 차단되어야 함
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", oldToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
     }
 
     private User createUser(UserRole role, UserStatus status) {

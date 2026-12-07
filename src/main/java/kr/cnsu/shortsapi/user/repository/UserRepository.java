@@ -19,6 +19,16 @@ public interface UserRepository extends JpaRepository<User, Long> {
     @Query("SELECT u FROM User u WHERE LOWER(u.email) = LOWER(:email)")
     Optional<User> findForUpdateByEmailIgnoreCase(@Param("email") String email);
 
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT u FROM User u WHERE u.id = :id")
+    Optional<User> findForUpdateById(@Param("id") Long id);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT u FROM User u WHERE u.role = :role AND u.status = :status ORDER BY u.id ASC")
+    List<User> findForUpdateByRoleAndStatusOrderByIdAsc(
+            @Param("role") UserRole role,
+            @Param("status") UserStatus status);
+
     boolean existsByEmailIgnoreCase(String email);
 
     List<User> findAllByOrderByIdAsc();

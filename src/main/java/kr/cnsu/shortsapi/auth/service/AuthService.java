@@ -111,7 +111,11 @@ public class AuthService {
 
     @Transactional
     public void changePassword(Long userId, ChangePasswordRequestDto request, String currentRawToken) {
-        User user = loadActiveUser(userId);
+        // 관리자 resetPassword()/동시 로그인과 직렬화하기 위해 행 락 확보 후 변경·폐기
+        User user = userRepository.findForUpdateById(userId)
+                .filter(User::isActive)
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
+                        "로그인이 필요합니다."));
 
         if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CURRENT_PASSWORD",
@@ -136,6 +140,7 @@ public class AuthService {
         }
 
         user.changePassword(passwordEncoder.encode(newPassword));
+        userRepository.flush();
         // 현재 호출 세션 외 이전에 발급된 모든 타 세션 토큰을 즉시 무효화
         tokenRevocationService.revokeOtherTokensForUser(user.getId(), currentRawToken);
     }

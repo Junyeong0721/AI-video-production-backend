@@ -71,8 +71,8 @@ app:
     # 관리자가 S08에서 새 사용자를 등록할 때의 초기 비밀번호 (첫 로그인 시 변경 강제)
     initial-password: ${APP_INITIAL_PASSWORD:cnsu2027!}
   seed:
-    # 사용자 테이블이 비어 있을 때만 개발용 계정 4개를 만듭니다. 운영 서버에서는 false로 두세요.
-    enabled: ${APP_SEED_ENABLED:true}
+    # 사용자 테이블이 비어 있을 때만 개발용 계정 4개를 만듭니다. 기본값 false(운영 안전), 로컬 개발 시 APP_SEED_ENABLED=true로 활성화하세요.
+    enabled: ${APP_SEED_ENABLED:false}
     password: ${APP_SEED_PASSWORD:cnsu2027!}
   storage:
     # 로컬 파일 저장 디렉터리 (운영 전환 시 S3/R2 어댑터로 교체)

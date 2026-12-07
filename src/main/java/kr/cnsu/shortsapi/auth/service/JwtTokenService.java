@@ -25,10 +25,12 @@ public class JwtTokenService {
 
     private final JwtEncoder jwtEncoder;
     private final JwtProperties properties;
+    private final TokenRevocationService tokenRevocationService;
 
     public String issue(User user, boolean remember) {
         Instant now = Instant.now();
         Instant expiresAt = now.plus(remember ? properties.rememberTtl() : properties.sessionTtl());
+        long issuedAtMs = tokenRevocationService.nextMonotonicEpochMs();
 
         JwtClaimsSet claims = JwtClaimsSet.builder()
                 .issuer(properties.issuer())
@@ -37,7 +39,7 @@ public class JwtTokenService {
                 .subject(String.valueOf(user.getId()))
                 .claim(ROLE_CLAIM, user.getRole().name())
                 .claim("email", user.getEmail())
-                .claim(ISSUED_AT_MS_CLAIM, now.toEpochMilli())
+                .claim(ISSUED_AT_MS_CLAIM, issuedAtMs)
                 .build();
 
         JwsHeader header = JwsHeader.with(MacAlgorithm.HS256).build();

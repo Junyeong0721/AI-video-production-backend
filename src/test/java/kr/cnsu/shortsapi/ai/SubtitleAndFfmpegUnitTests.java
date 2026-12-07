@@ -5,13 +5,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter;
+import kr.cnsu.shortsapi.ai.adapter.StubScriptPlannerAdapter;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
 import kr.cnsu.shortsapi.common.config.CorsProperties;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
+import kr.cnsu.shortsapi.common.enums.ScriptMode;
 import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
@@ -67,7 +73,8 @@ class SubtitleAndFfmpegUnitTests {
         assertThat(joined).contains("[1:a]volume=1.0[a1]");
         assertThat(joined).contains("acrossfade=d=0.3:c1=tri:c2=tri");
         assertThat(joined).contains("volume=0.22[abgm]");
-        assertThat(joined).contains("subtitles=");
+        assertThat(joined).contains("format=yuv420p");
+        assertThat(joined).contains("subtitles=filename=");
         assertThat(joined).contains("drawtext=");
         assertThat(joined).contains("fontfile=");
         assertThat(joined).contains("textfile=");
@@ -95,6 +102,7 @@ class SubtitleAndFfmpegUnitTests {
                 SubtitleStyleCode.HIGHLIGHT_YELLOW, true, "AI 제작 표기", Path.of("out.mp4"));
         assertThat(String.join(" ", subOnly))
                 .contains("-c:a copy")
+                .contains("subtitles=filename=")
                 .contains("fontfile=")
                 .contains("textfile=")
                 .contains("expansion=none")
@@ -116,7 +124,7 @@ class SubtitleAndFfmpegUnitTests {
     }
 
     @Test
-    void liveModeRejectsDummyFallbackWhenClipsOrFfmpegMissingAndCorsFiltersWildcards() {
+    void liveModeRejectsDummyFallbackWhenClipsOrFfmpegMissingAndCorsNormalizesTrailingSlash() {
         AiPipelineProperties liveProps = new AiPipelineProperties();
         liveProps.setMode("live");
         liveProps.getFfmpeg().setBinary("nonexistent-ffmpeg-binary-xyz");
@@ -131,10 +139,31 @@ class SubtitleAndFfmpegUnitTests {
         ))).isInstanceOf(IOException.class);
 
         CorsProperties cors = new CorsProperties(
-                List.of("http://localhost:3000"),
-                "*, https://*.evil.test, javascript:alert(1), https://shorts.cnsu.ac.kr"
+                List.of("http://localhost:3000/", "https://*.bad.test"),
+                "*, https://*.evil.test, javascript:alert(1), https://shorts.cnsu.ac.kr/"
         );
         assertThat(cors.resolvedOriginPatterns())
                 .containsExactly("http://localhost:3000", "https://shorts.cnsu.ac.kr");
+    }
+
+    @Test
+    void stubScriptPlannerHandlesNullClarifyValuesAndNullElementsSafely() {
+        StubScriptPlannerAdapter adapter = new StubScriptPlannerAdapter();
+        Map<String, List<String>> qa = new HashMap<>();
+        qa.put("q1", null);
+        qa.put("q4", Arrays.asList(null, "예 · 주인공이 직접 말하는 영상"));
+        qa.put("q5", Arrays.asList(null, "대학생(남)"));
+
+        ScriptPlannerAdapter.ProposalPlanResult result = adapter.generateProposals(
+                new ScriptPlannerAdapter.ProposalCommand(
+                        1L, "컴공 홍보", "컴퓨터공학과", "전액장학금",
+                        15, VideoResolution.P720, AspectRatioCode.PORTRAIT_9_16,
+                        BgmPresetCode.CAMPUS_BRIGHT, ScriptMode.AI, "",
+                        Arrays.asList(null, "전액장학금"), qa, "native_audio"
+                ));
+        assertThat(result.proposals()).hasSize(3);
+        assertThat(result.proposals().get(0).scenes()).hasSize(3);
+        assertThat(result.proposals().get(0).scenes().get(1).visualPromptEn())
+                .contains("He (Korean university student (male))");
     }
 }

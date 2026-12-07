@@ -16,6 +16,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.request.dto.PresignUploadRequestDto;
 import kr.cnsu.shortsapi.request.dto.PresignUploadResponseDto;
@@ -227,6 +229,10 @@ public class LocalFileStorageService {
         String rawText = extractDocumentText(bytes, ext);
         String extractedText = null;
         List<String> facts = new ArrayList<>();
+        if (rawText != null) {
+            // PostgreSQL TEXT/JSONB는 NUL 바이트(\u0000)를 허용하지 않으므로 저장 전 일괄 제거
+            rawText = rawText.replace("\u0000", "");
+        }
         if (rawText != null && !rawText.isBlank()) {
             extractedText = rawText.length() > 8000 ? rawText.substring(0, 8000) : rawText;
             // 15MB 전체가 아닌 8,000자 제한 extractedText에서만 팩트 라인을 추출해 CPU/힙 DoS 차단
@@ -309,16 +315,17 @@ public class LocalFileStorageService {
             return new StoredFileMeta(null, null, null);
         }
         String trimmed = imageUrlOrKey.trim();
+        String pathOnly = trimmed.split("[?#]", 2)[0];
         String storageKey = null;
-        int filesIdx = trimmed.indexOf("/api/v1/files/");
-        if (filesIdx >= 0) {
-            String candidate = trimmed.substring(filesIdx + "/api/v1/files/".length()).replaceFirst("^/+", "");
+        // 외부 도메인 URL의 경로 오매칭 방지: 상대 /api/v1/files/ 또는 photos/ 경로만 로컬 키로 해석
+        if (pathOnly.startsWith("/api/v1/files/")) {
+            String candidate = pathOnly.substring("/api/v1/files/".length()).replaceFirst("^/+", "");
             storageKey = normalizeSafePhotoKey(candidate);
-        } else if (trimmed.startsWith("photos/")) {
-            storageKey = normalizeSafePhotoKey(trimmed);
+        } else if (pathOnly.startsWith("photos/")) {
+            storageKey = normalizeSafePhotoKey(pathOnly);
         }
 
-        String pathForExt = storageKey != null ? storageKey : trimmed.split("\\?", 2)[0];
+        String pathForExt = storageKey != null ? storageKey : pathOnly;
         String ext = extractExt(pathForExt);
         String mimeType = switch (ext) {
             case ".jpg", ".jpeg" -> "image/jpeg";
@@ -376,10 +383,64 @@ public class LocalFileStorageService {
                     return extractor.getText();
                 }
             }
+            if (".hwpx".equals(ext)) {
+                return extractHwpxText(bytes);
+            }
         } catch (Exception e) {
             log.warn("Document text extraction fallback for ext={}: {}", ext, e.getMessage());
         }
         return null;
+    }
+
+    /** HWPX(OWPML ZIP) 내 Contents/section*.xml 본문 텍스트를 ZipBomb 방어 한도 내에서 안전 추출 */
+    private static String extractHwpxText(byte[] bytes) throws IOException {
+        final int maxEntries = 50;
+        final int maxTotalBytes = 2 * 1024 * 1024;
+        final int maxChars = 16_000;
+        StringBuilder sb = new StringBuilder();
+        int entries = 0;
+        int totalRead = 0;
+        byte[] buf = new byte[4096];
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(bytes), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null && entries < maxEntries && sb.length() < maxChars) {
+                entries++;
+                String name = entry.getName();
+                if (entry.isDirectory() || name == null
+                        || !name.toLowerCase(Locale.ROOT).matches("^contents/section\\d+\\.xml$")) {
+                    continue;
+                }
+                java.io.ByteArrayOutputStream sectionOut = new java.io.ByteArrayOutputStream();
+                int n;
+                while ((n = zis.read(buf)) != -1) {
+                    totalRead += n;
+                    if (totalRead > maxTotalBytes) {
+                        break;
+                    }
+                    sectionOut.write(buf, 0, n);
+                }
+                String xml = sectionOut.toString(StandardCharsets.UTF_8);
+                String text = xml
+                        .replaceAll("</(?:hp:)?p>", "\n")
+                        .replaceAll("<[^>]+>", " ")
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replaceAll("[ \\t]+", " ");
+                if (!text.isBlank()) {
+                    if (!sb.isEmpty()) {
+                        sb.append('\n');
+                    }
+                    sb.append(text);
+                }
+                if (totalRead > maxTotalBytes) {
+                    break;
+                }
+            }
+        }
+        return sb.isEmpty() ? null : sb.toString();
     }
 
     private Path resolveSafePath(String key) {
@@ -438,9 +499,9 @@ public class LocalFileStorageService {
                     && (bytes[0] & 0xFF) == 0xD0 && (bytes[1] & 0xFF) == 0xCF
                     && (bytes[2] & 0xFF) == 0x11 && (bytes[3] & 0xFF) == 0xE0;
             case ".txt", ".md" -> {
-                int checkLen = Math.min(bytes.length, 4096);
-                for (int i = 0; i < checkLen; i++) {
-                    if (bytes[i] == 0x00) {
+                // 4KB 이후 NUL 바이트가 섞여 PostgreSQL 저장 시 크래시 나는 경우까지 전 버퍼 차단
+                for (byte b : bytes) {
+                    if (b == 0x00) {
                         yield false;
                     }
                 }

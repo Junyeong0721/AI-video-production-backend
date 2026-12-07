@@ -3,7 +3,15 @@ package kr.cnsu.shortsapi.storage.controller;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.channels.Channels;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.request.dto.PresignUploadRequestDto;
@@ -13,10 +21,12 @@ import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpRange;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -26,6 +36,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
@@ -40,6 +51,8 @@ import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 @RequestMapping("/api/v1")
 @RequiredArgsConstructor
 public class UploadController {
+
+    private static final long MAX_RANGE_CHUNK_BYTES = 2L * 1024 * 1024;
 
     private final LocalFileStorageService storageService;
     private final UserRepository userRepository;
@@ -77,18 +90,114 @@ public class UploadController {
     @GetMapping("/files/{category}/{fileName}")
     public ResponseEntity<Resource> serveFile(
             @PathVariable String category,
-            @PathVariable String fileName
-    ) {
+            @PathVariable String fileName,
+            @RequestHeader HttpHeaders requestHeaders
+    ) throws IOException {
         LocalFileStorageService.LoadedFile loaded = storageService.loadFile(category, fileName);
         ContentDisposition disposition = loaded.inline()
                 ? ContentDisposition.inline().filename(loaded.fileName(), StandardCharsets.UTF_8).build()
                 : ContentDisposition.attachment().filename(loaded.fileName(), StandardCharsets.UTF_8).build();
 
+        long contentLength = loaded.resource().contentLength();
+        long lastModified = loaded.resource().lastModified();
+        CacheControl cacheControl = CacheControl.maxAge(30, TimeUnit.DAYS).cachePrivate();
+
+        List<HttpRange> ranges;
+        try {
+            ranges = requestHeaders.getRange();
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    .header(HttpHeaders.CONTENT_RANGE, "bytes */" + contentLength)
+                    .build();
+        }
+
+        if (ranges != null && !ranges.isEmpty()) {
+            if (contentLength <= 0) {
+                return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        .header(HttpHeaders.CONTENT_RANGE, "bytes */0")
+                        .build();
+            }
+            HttpRange range = ranges.get(0);
+            long start = range.getRangeStart(contentLength);
+            long end = range.getRangeEnd(contentLength);
+            if (start < 0 || start >= contentLength || end < start) {
+                return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        .header(HttpHeaders.CONTENT_RANGE, "bytes */" + contentLength)
+                        .build();
+            }
+            long rangeLength = Math.min(end - start + 1, MAX_RANGE_CHUNK_BYTES);
+            long actualEnd = start + rangeLength - 1;
+            Resource partial = boundedRangeResource(loaded.resource().getFile().toPath(), start, rangeLength);
+            return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
+                    .contentType(loaded.mediaType())
+                    .contentLength(rangeLength)
+                    .cacheControl(cacheControl)
+                    .lastModified(lastModified)
+                    .header(HttpHeaders.ACCEPT_RANGES, "bytes")
+                    .header(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + actualEnd + "/" + contentLength)
+                    .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(partial);
+        }
+
         return ResponseEntity.ok()
                 .contentType(loaded.mediaType())
-                .cacheControl(CacheControl.noCache())
+                .contentLength(contentLength)
+                .cacheControl(cacheControl)
+                .lastModified(lastModified)
+                .header(HttpHeaders.ACCEPT_RANGES, "bytes")
                 .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
                 .header("X-Content-Type-Options", "nosniff")
                 .body(loaded.resource());
+    }
+
+    private static Resource boundedRangeResource(Path path, long start, long length) throws IOException {
+        SeekableByteChannel channel = Files.newByteChannel(path, StandardOpenOption.READ);
+        try {
+            channel.position(start);
+        } catch (IOException e) {
+            channel.close();
+            throw e;
+        }
+        InputStream raw = Channels.newInputStream(channel);
+        InputStream bounded = new InputStream() {
+            private long remaining = length;
+
+            @Override
+            public int read() throws IOException {
+                if (remaining <= 0) {
+                    return -1;
+                }
+                int b = raw.read();
+                if (b >= 0) {
+                    remaining--;
+                }
+                return b;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (remaining <= 0) {
+                    return -1;
+                }
+                int toRead = (int) Math.min(len, remaining);
+                int n = raw.read(b, off, toRead);
+                if (n > 0) {
+                    remaining -= n;
+                }
+                return n;
+            }
+
+            @Override
+            public void close() throws IOException {
+                raw.close();
+            }
+        };
+        return new InputStreamResource(bounded) {
+            @Override
+            public long contentLength() {
+                return length;
+            }
+        };
     }
 }

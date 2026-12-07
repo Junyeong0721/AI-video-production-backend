@@ -3,6 +3,7 @@ package kr.cnsu.shortsapi.trigger.scheduler;
 import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Comparator;
@@ -115,7 +116,10 @@ public class AutoTriggerScheduler {
         }
 
         SystemPolicyDto policy = policyService.get();
-        java.sql.Timestamp triggeredAt = java.sql.Timestamp.from(todayKst.atStartOfDay(KST).plusHours(9).toInstant());
+        Instant triggeredInstant = todayKst.equals(LocalDate.now(KST))
+                ? Instant.now()
+                : todayKst.atStartOfDay(KST).plusHours(9).toInstant();
+        java.sql.Timestamp triggeredAt = java.sql.Timestamp.from(triggeredInstant);
         int count = 0;
         for (DueTrigger trigger : due) {
             String title = truncate("[자동생성] " + trigger.name() + " (D-" + trigger.offsetDays() + ")", 160);

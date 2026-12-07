@@ -84,9 +84,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
@@ -131,6 +133,7 @@ public class ContentRequestService {
     private final SubtitleSrtService subtitleSrtService;
     private final AiPipelineProperties aiProperties;
     private final ObjectMapper objectMapper;
+    private final PlatformTransactionManager transactionManager;
 
     private final Map<String, IdempotentEntry> idempotencyCache = new ConcurrentHashMap<>();
 
@@ -579,10 +582,29 @@ public class ContentRequestService {
             candidateFiles.addAll(jdbcTemplate.queryForList(
                     "SELECT clip_s3_key FROM job_cut_tasks WHERE request_id = ? AND clip_s3_key IS NOT NULL",
                     String.class, id));
-            List<Integer> versions = jdbcTemplate.queryForList(
-                    "SELECT version FROM video_versions WHERE request_id = ?", Integer.class, id);
-            for (Integer ver : versions) {
+            Set<Integer> versionsToClean = new LinkedHashSet<>(jdbcTemplate.queryForList(
+                    "SELECT version FROM video_versions WHERE request_id = ?", Integer.class, id));
+            versionsToClean.addAll(jdbcTemplate.queryForList(
+                    "SELECT DISTINCT target_version FROM pipeline_jobs WHERE request_id = ?", Integer.class, id));
+            for (Integer ver : versionsToClean) {
                 candidateFiles.add("videos/req-" + id + "-v" + ver + ".srt");
+                candidateFiles.add("videos/req-" + id + "-v" + ver + "-tts.mp3");
+            }
+            List<String> audioUrls = jdbcTemplate.queryForList(
+                    "SELECT audio_preview_url FROM job_steps WHERE request_id = ? AND audio_preview_url IS NOT NULL",
+                    String.class, id);
+            for (String audioUrl : audioUrls) {
+                int marker = audioUrl.indexOf("/api/v1/files/");
+                if (marker >= 0) {
+                    String key = audioUrl.substring(marker + "/api/v1/files/".length());
+                    int qIdx = key.indexOf('?');
+                    if (qIdx >= 0) {
+                        key = key.substring(0, qIdx);
+                    }
+                    if (!key.isBlank() && !key.contains("..")) {
+                        candidateFiles.add(key);
+                    }
+                }
             }
             jdbcTemplate.update("DELETE FROM content_requests WHERE id = ?", id);
         }
@@ -624,6 +646,7 @@ public class ContentRequestService {
         if (row.currentVersion() > 1 && latestCompletedVer != null) {
             List<String> lastDecisions = jdbcTemplate.queryForList(
                     "SELECT decision FROM reviews WHERE request_id = ? AND version = ? "
+                            + "AND decision IN ('APPROVED', 'REJECTED') "
                             + "ORDER BY created_at DESC, id DESC LIMIT 1",
                     String.class, requestId, latestCompletedVer);
             String restoredStatus = (!lastDecisions.isEmpty() && "REJECTED".equals(lastDecisions.get(0)))
@@ -767,90 +790,109 @@ public class ContentRequestService {
         ));
     }
 
-    @Transactional
     public GenerateProposalsResponseDto generateProposals(
             Long actorId,
             Long requestId,
             GenerateProposalsRequestDto dto
     ) {
-        User actor = loadActiveUser(actorId);
-        requireCreatorRole(actor);
-        RequestRow row = loadRequestRowForUpdate(requestId);
-        enforceCanEdit(actor, row);
+        TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+        // 1단계(락 없는 짧은 TX): 권한·상태·대본 길이·예산 사전 점검만 수행해 외부 LLM 호출 중 system_policies(1) 행 락 점유 차단
+        ProposalPrecheck pre = txTemplate.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            requireCreatorRole(actor);
+            RequestRow row = loadRequestRow(requestId);
+            enforceCanEdit(actor, row);
 
-        int durationSec = dto.durationSec() == null ? row.durationSec() : dto.durationSec();
-        if (!ALLOWED_DURATIONS.contains(durationSec)) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
-                    "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
-        }
-        String scriptText = dto.scriptText() == null ? "" : dto.scriptText().trim();
-        if (dto.scriptMode() == ScriptMode.MANUAL && !scriptText.isEmpty()) {
-            int speechChars = countSpeechChars(scriptText);
-            int hardMax = scriptHardMaxForDuration(durationSec);
-            if (speechChars > hardMax) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, "SCRIPT_TOO_LONG",
-                        durationSec + "초 영상 기준 공백 제외 최대 " + hardMax + "자까지 입력할 수 있습니다. (현재 " + speechChars + "자)");
+            int durationSec = dto.durationSec() == null ? row.durationSec() : dto.durationSec();
+            if (!ALLOWED_DURATIONS.contains(durationSec)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
+                        "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
             }
-        }
+            String scriptText = dto.scriptText() == null ? "" : dto.scriptText().trim();
+            if (dto.scriptMode() == ScriptMode.MANUAL && !scriptText.isEmpty()) {
+                int speechChars = countSpeechChars(scriptText);
+                int hardMax = scriptHardMaxForDuration(durationSec);
+                if (speechChars > hardMax) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "SCRIPT_TOO_LONG",
+                            durationSec + "초 영상 기준 공백 제외 최대 " + hardMax + "자까지 입력할 수 있습니다. (현재 " + speechChars + "자)");
+                }
+            }
 
-        SystemPolicyDto policy = policyService.get();
-        enforceBudgetDelta(row.totalCostUsd(), PROPOSAL_GENERATION_EST_COST, policy);
+            SystemPolicyDto policy = policyService.get();
+            precheckBudgetDelta(row.totalCostUsd(), PROPOSAL_GENERATION_EST_COST, policy);
 
-        VideoResolution resolution = dto.resolution() != null ? dto.resolution() : row.resolution();
-        AspectRatioCode aspectRatio = dto.aspectRatio() != null ? dto.aspectRatio() : row.aspectRatio();
-        BgmPresetCode bgmPreset = dto.bgmPreset() != null ? dto.bgmPreset() : row.bgmPreset();
-        Map<String, List<String>> clarifyAnswers = dto.clarifyAnswers() == null ? Map.of() : dto.clarifyAnswers();
-        List<String> selectedFacts = dto.selectedFacts() == null ? List.of() : dto.selectedFacts();
+            VideoResolution resolution = dto.resolution() != null ? dto.resolution() : row.resolution();
+            AspectRatioCode aspectRatio = dto.aspectRatio() != null ? dto.aspectRatio() : row.aspectRatio();
+            BgmPresetCode bgmPreset = dto.bgmPreset() != null ? dto.bgmPreset() : row.bgmPreset();
+            Map<String, List<String>> clarifyAnswers = dto.clarifyAnswers() == null ? Map.of() : dto.clarifyAnswers();
+            List<String> selectedFacts = dto.selectedFacts() == null ? List.of() : dto.selectedFacts();
+            return new ProposalPrecheck(
+                    durationSec, scriptText, resolution, aspectRatio, bgmPreset, clarifyAnswers, selectedFacts);
+        });
 
+        // 2단계(트랜잭션 밖): 외부 AI 시안 기획 호출 — DB 커넥션/락 점유 0ms
         ScriptPlannerAdapter.ProposalPlanResult plan = scriptPlannerAdapter.generateProposals(
                 new ScriptPlannerAdapter.ProposalCommand(
                         requestId,
                         dto.title().trim(),
                         dto.dept().trim(),
                         dto.purpose() == null ? "" : dto.purpose().trim(),
-                        durationSec,
-                        resolution,
-                        aspectRatio,
-                        bgmPreset,
+                        pre.durationSec(),
+                        pre.resolution(),
+                        pre.aspectRatio(),
+                        pre.bgmPreset(),
                         dto.scriptMode(),
-                        scriptText,
-                        selectedFacts,
-                        clarifyAnswers,
+                        pre.scriptText(),
+                        pre.selectedFacts(),
+                        pre.clarifyAnswers(),
                         aiProperties.getLipsyncMode()
                 )
         );
 
-        syncProposals(requestId, plan.proposals(), null, Map.of(), aspectRatio, durationSec);
-        BigDecimal planCost = plan.generationCostUsd() == null ? BigDecimal.ZERO : plan.generationCostUsd();
-        jdbcTemplate.update(
-                "UPDATE content_requests SET title = ?, dept = ?, purpose = ?, duration_sec = ?, "
-                        + "resolution = ?, aspect_ratio = ?, bgm_preset = ?, script_mode = ?, script_text = ?, "
-                        + "clarify_answers_json = ?::jsonb, selected_facts_json = ?::jsonb, "
-                        + "selected_proposal_id = NULL, status = 'PROPOSAL_READY', "
-                        + "total_cost_usd = total_cost_usd + ?, updated_at = NOW() "
-                        + "WHERE id = ?",
-                truncate(dto.title().trim(), 160),
-                truncate(dto.dept().trim(), 80),
-                dto.purpose() == null ? "" : dto.purpose().trim(),
-                (short) durationSec,
-                resolution.getCode(),
-                aspectRatio.getCode(),
-                bgmPreset.getCode(),
-                dto.scriptMode().name(),
-                scriptText,
-                toJson(clarifyAnswers),
-                toJson(selectedFacts),
-                planCost,
-                requestId);
+        // 3단계(짧은 쓰기 TX): 요청 행 잠금 + 최신 예산 재검증(FOR UPDATE) + 시안 저장 및 과금 원자 커밋
+        return txTemplate.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            requireCreatorRole(actor);
+            RequestRow lockedRow = loadRequestRowForUpdate(requestId);
+            enforceCanEdit(actor, lockedRow);
 
-        auditLogService.record(actor.getId(), actor.getName(), "AI 3안 시안 생성",
-                "#" + requestId + " " + dto.title().trim() + " (" + durationSec + "초 · " + aspectRatio.getCode() + ")");
+            BigDecimal planCost = plan.generationCostUsd() == null ? BigDecimal.ZERO : plan.generationCostUsd();
+            BigDecimal budgetCheckDelta = planCost.compareTo(BigDecimal.ZERO) > 0
+                    ? planCost : PROPOSAL_GENERATION_EST_COST;
+            SystemPolicyDto latestPolicy = policyService.get();
+            enforceBudgetDelta(lockedRow.totalCostUsd(), budgetCheckDelta, latestPolicy);
 
-        return new GenerateProposalsResponseDto(
-                RequestStatus.PROPOSAL_READY,
-                loadProposals(requestId),
-                planCost.setScale(2, RoundingMode.HALF_UP)
-        );
+            syncProposals(requestId, plan.proposals(), null, Map.of(), pre.aspectRatio(), pre.durationSec());
+            jdbcTemplate.update(
+                    "UPDATE content_requests SET title = ?, dept = ?, purpose = ?, duration_sec = ?, "
+                            + "resolution = ?, aspect_ratio = ?, bgm_preset = ?, script_mode = ?, script_text = ?, "
+                            + "clarify_answers_json = ?::jsonb, selected_facts_json = ?::jsonb, "
+                            + "selected_proposal_id = NULL, status = 'PROPOSAL_READY', "
+                            + "total_cost_usd = total_cost_usd + ?, updated_at = NOW() "
+                            + "WHERE id = ?",
+                    truncate(dto.title().trim(), 160),
+                    truncate(dto.dept().trim(), 80),
+                    dto.purpose() == null ? "" : dto.purpose().trim(),
+                    (short) pre.durationSec(),
+                    pre.resolution().getCode(),
+                    pre.aspectRatio().getCode(),
+                    pre.bgmPreset().getCode(),
+                    dto.scriptMode().name(),
+                    pre.scriptText(),
+                    toJson(pre.clarifyAnswers()),
+                    toJson(pre.selectedFacts()),
+                    planCost,
+                    requestId);
+
+            auditLogService.record(actor.getId(), actor.getName(), "AI 3안 시안 생성",
+                    "#" + requestId + " " + dto.title().trim() + " (" + pre.durationSec() + "초 · " + pre.aspectRatio().getCode() + ")");
+
+            return new GenerateProposalsResponseDto(
+                    RequestStatus.PROPOSAL_READY,
+                    loadProposals(requestId),
+                    planCost.setScale(2, RoundingMode.HALF_UP)
+            );
+        });
     }
 
     // =========================================================================
@@ -987,6 +1029,24 @@ public class ContentRequestService {
                         + "WHERE request_id = ? AND status IN ('QUEUED', 'RUNNING')",
                 requestId);
 
+        // 현재 버전의 직전 비취소 파이프라인 잡 유형·대상 컷·해상도를 보존해 재시도 시 FULL/PARTIAL_REGEN 시맨틱이 뒤바뀌지 않도록 보장
+        List<Map<String, Object>> origJobs = jdbcTemplate.queryForList(
+                "SELECT job_type, target_step, target_scene_nos_json::text AS scene_nos, resolution "
+                        + "FROM pipeline_jobs "
+                        + "WHERE request_id = ? AND target_version = ? AND status <> 'CANCELED' "
+                        + "ORDER BY id DESC LIMIT 1",
+                requestId, row.currentVersion());
+        String retryJobType = origJobs.isEmpty() || origJobs.get(0).get("job_type") == null
+                ? "FULL"
+                : String.valueOf(origJobs.get(0).get("job_type"));
+        String origTargetStep = origJobs.isEmpty() ? null : (String) origJobs.get(0).get("target_step");
+        List<Integer> retrySceneNos = ("PARTIAL_REGEN".equals(retryJobType) && !origJobs.isEmpty())
+                ? parseIntList((String) origJobs.get(0).get("scene_nos"))
+                : List.of();
+        VideoResolution retryRes = (!origJobs.isEmpty() && origJobs.get(0).get("resolution") != null)
+                ? VideoResolution.from(String.valueOf(origJobs.get(0).get("resolution")))
+                : row.resolution();
+
         List<StepStateDto> steps = loadSteps(requestId);
         PipelineStep failedStep = steps.stream()
                 .filter(s -> s.status() == StepStatus.FAILED)
@@ -998,9 +1058,51 @@ public class ContentRequestService {
                         .findFirst()
                         .orElse(PipelineStep.SCRIPT));
 
+        boolean isIntentionalTtsOnlyRegen = "PARTIAL_REGEN".equals(retryJobType)
+                && PipelineStep.TTS.name().equals(origTargetStep);
+        PipelineStep retryTargetStep;
+        if ("SUBTITLE_ONLY".equals(retryJobType)) {
+            retryTargetStep = (failedStep == PipelineStep.COMPOSE) ? PipelineStep.COMPOSE : PipelineStep.SUBTITLE;
+        } else if (isIntentionalTtsOnlyRegen && failedStep == PipelineStep.CLIPS) {
+            retryTargetStep = PipelineStep.TTS;
+        } else {
+            retryTargetStep = failedStep;
+        }
+
+        // 이미 현재 버전에서 DONE 처리·과금 완료된 컷은 재시도 예산에서 제외해 이중 예산 차단 방지
+        Set<Integer> alreadyDoneScenes = new HashSet<>(jdbcTemplate.queryForList(
+                "SELECT scene_no FROM job_cut_tasks WHERE request_id = ? AND version = ? AND status = 'DONE'",
+                Integer.class, requestId, row.currentVersion()));
+        int activeCutCount = resolveActiveCutCount(requestId, row.selectedProposalId(), row.durationSec());
+        BigDecimal projectedRetryCost;
+        if ("SUBTITLE_ONLY".equals(retryJobType)
+                || isIntentionalTtsOnlyRegen
+                || retryTargetStep == PipelineStep.SUBTITLE
+                || retryTargetStep == PipelineStep.COMPOSE) {
+            projectedRetryCost = BigDecimal.ZERO;
+        } else {
+            int remainingCuts;
+            if ("PARTIAL_REGEN".equals(retryJobType) && !retrySceneNos.isEmpty()) {
+                remainingCuts = (int) retrySceneNos.stream().filter(sc -> !alreadyDoneScenes.contains(sc)).count();
+            } else {
+                int doneInRange = 0;
+                for (int sc = 1; sc <= activeCutCount; sc++) {
+                    if (alreadyDoneScenes.contains(sc)) {
+                        doneInRange++;
+                    }
+                }
+                remainingCuts = Math.max(0, activeCutCount - doneInRange);
+            }
+            BigDecimal ratePerSec = retryRes == VideoResolution.P1080
+                    ? new BigDecimal("0.118") : new BigDecimal("0.084");
+            BigDecimal clipCost = ratePerSec.multiply(BigDecimal.valueOf(remainingCuts * 5L))
+                    .setScale(2, RoundingMode.HALF_UP);
+            projectedRetryCost = retryTargetStep == PipelineStep.SCRIPT
+                    ? clipCost.add(new BigDecimal("0.01"))
+                    : clipCost;
+        }
+
         SystemPolicyDto policy = policyService.get();
-        BigDecimal projectedRetryCost = calculatePartialRegenCost(
-                failedStep, row.durationSec(), List.of(), row.resolution());
         if (projectedRetryCost.compareTo(BigDecimal.ZERO) > 0) {
             if (row.totalCostUsd().compareTo(policy.costLimitUsd()) >= 0) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
@@ -1009,7 +1111,7 @@ public class ContentRequestService {
             enforceBudgetDelta(row.totalCostUsd(), projectedRetryCost, policy);
         }
 
-        int failedIdx = ORDERED_STEPS.indexOf(failedStep);
+        int failedIdx = ORDERED_STEPS.indexOf(retryTargetStep);
         for (int i = Math.max(0, failedIdx); i < ORDERED_STEPS.size(); i++) {
             PipelineStep s = ORDERED_STEPS.get(i);
             jdbcTemplate.update(
@@ -1022,10 +1124,10 @@ public class ContentRequestService {
         jdbcTemplate.update(
                 "UPDATE content_requests SET status = 'QUEUED', updated_at = NOW() WHERE id = ?",
                 requestId);
-        enqueuePipelineJob(requestId, row.currentVersion(), "PARTIAL_REGEN", failedStep, List.of(), row.resolution());
+        enqueuePipelineJob(requestId, row.currentVersion(), retryJobType, retryTargetStep, retrySceneNos, retryRes);
 
         auditLogService.record(admin.getId(), admin.getName(), "실패 단계 수동 재시도",
-                "#" + requestId + " " + row.title() + " (" + failedStep.name() + ")");
+                "#" + requestId + " " + row.title() + " (" + retryTargetStep.name() + ")");
         return hydrateOne(loadRequestRow(requestId));
     }
 
@@ -1432,6 +1534,28 @@ public class ContentRequestService {
         enforceBudgetDelta(currentRequestCost, estClipCost, policy);
     }
 
+    private void precheckBudgetDelta(
+            BigDecimal currentRequestCost,
+            BigDecimal projectedAddCost,
+            SystemPolicyDto policy
+    ) {
+        if (projectedAddCost == null || projectedAddCost.compareTo(BigDecimal.ZERO) <= 0) {
+            return;
+        }
+        BigDecimal projectedReqCost = currentRequestCost.add(projectedAddCost);
+        if (projectedReqCost.compareTo(policy.costLimitUsd()) > 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
+                    "예상 비용($" + projectedReqCost.setScale(2, RoundingMode.HALF_UP)
+                            + ")이 요청당 상한($" + policy.costLimitUsd() + ")을 초과합니다.");
+        }
+        BigDecimal monthlySpent = calculateCurrentMonthSpentUsd();
+        BigDecimal reservedActive = calculateReservedActiveJobsCostUsd();
+        if (monthlySpent.add(reservedActive).add(projectedAddCost).compareTo(policy.monthlyBudgetUsd()) > 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "MONTHLY_BUDGET_EXCEEDED",
+                    "이번 달 누적·진행 예정 AI 비용이 월 예산($" + policy.monthlyBudgetUsd() + ")을 초과합니다.");
+        }
+    }
+
     private void enforceBudgetDelta(
             BigDecimal currentRequestCost,
             BigDecimal projectedAddCost,
@@ -1486,8 +1610,11 @@ public class ContentRequestService {
     private BigDecimal calculateReservedActiveJobsCostUsd() {
         ZonedDateTime startOfMonth = ZonedDateTime.now(KST).withDayOfMonth(1).toLocalDate().atStartOfDay(KST);
         List<Map<String, Object>> activeJobs = jdbcTemplate.queryForList(
-                "SELECT j.job_type, j.target_step, j.target_scene_nos_json::text AS scene_nos, "
-                        + "j.resolution, r.duration_sec "
+                "SELECT j.id, j.request_id, j.target_version, j.job_type, j.target_step, "
+                        + "j.target_scene_nos_json::text AS scene_nos, j.resolution, r.duration_sec, "
+                        + "COALESCE((SELECT SUM(jct.cost_usd) FROM job_cut_tasks jct "
+                        + "  WHERE jct.request_id = j.request_id AND jct.version = j.target_version "
+                        + "  AND jct.status = 'DONE'), 0) AS version_billed_usd "
                         + "FROM pipeline_jobs j "
                         + "JOIN content_requests r ON r.id = j.request_id "
                         + "WHERE j.status IN ('QUEUED', 'RUNNING') AND j.created_at >= ?",
@@ -1499,16 +1626,27 @@ public class ContentRequestService {
             int durationSec = ((Number) job.get("duration_sec")).intValue();
             VideoResolution res = VideoResolution.from(String.valueOf(job.get("resolution")));
             List<Integer> sceneNos = parseIntList((String) job.get("scene_nos"));
+            BigDecimal alreadyBilled = job.get("version_billed_usd") instanceof BigDecimal bd
+                    ? bd : BigDecimal.ZERO;
             if ("SUBTITLE_ONLY".equals(jobType)) {
                 continue;
             }
+            BigDecimal estimated;
             if ("PARTIAL_REGEN".equals(jobType) && targetStepRaw != null) {
                 PipelineStep step = PipelineStep.valueOf(targetStepRaw);
-                total = total.add(calculatePartialRegenCost(step, durationSec, sceneNos, res));
+                estimated = calculatePartialRegenCost(step, durationSec, sceneNos, res);
+            } else if (targetStepRaw != null && (PipelineStep.SUBTITLE.name().equals(targetStepRaw)
+                    || PipelineStep.COMPOSE.name().equals(targetStepRaw))) {
+                estimated = BigDecimal.ZERO;
             } else {
                 BigDecimal rate = res == VideoResolution.P1080
                         ? new BigDecimal("0.118") : new BigDecimal("0.084");
-                total = total.add(rate.multiply(BigDecimal.valueOf(durationSec)).setScale(2, RoundingMode.HALF_UP));
+                estimated = rate.multiply(BigDecimal.valueOf(durationSec)).setScale(2, RoundingMode.HALF_UP);
+            }
+            // 이미 content_requests.total_cost_usd에 적립된 해당 버전 DONE 컷 비용을 차감해 월 예산 이중 계상 차단
+            BigDecimal remaining = estimated.subtract(alreadyBilled);
+            if (remaining.compareTo(BigDecimal.ZERO) > 0) {
+                total = total.add(remaining);
             }
         }
         return total;
@@ -2297,6 +2435,16 @@ public class ContentRequestService {
     }
 
     private record IdempotentEntry(Long requestId, Instant expiresAt) {}
+
+    private record ProposalPrecheck(
+            int durationSec,
+            String scriptText,
+            VideoResolution resolution,
+            AspectRatioCode aspectRatio,
+            BgmPresetCode bgmPreset,
+            Map<String, List<String>> clarifyAnswers,
+            List<String> selectedFacts
+    ) {}
 
     private record ProposalHeader(String id, ProposalCode code, String name, String tone) {}
 
