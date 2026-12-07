@@ -80,7 +80,7 @@ public class PublicPublicationController {
 
         List<VersionRow> versions = jdbcTemplate.query(
                 "SELECT version, resolution, video_s3_key, video_url, cues_json::text AS cues "
-                        + "FROM video_versions WHERE request_id = ? ORDER BY version DESC LIMIT 1",
+                        + "FROM video_versions WHERE request_id = ? AND version = ? LIMIT 1",
                 (rs, rowNum) -> new VersionRow(
                         rs.getInt("version"),
                         VideoResolution.from(rs.getString("resolution")),
@@ -88,7 +88,20 @@ public class PublicPublicationController {
                         rs.getString("video_url"),
                         rs.getString("cues")
                 ),
-                requestId);
+                requestId, row.currentVersion());
+        if (versions.isEmpty()) {
+            versions = jdbcTemplate.query(
+                    "SELECT version, resolution, video_s3_key, video_url, cues_json::text AS cues "
+                            + "FROM video_versions WHERE request_id = ? ORDER BY version DESC LIMIT 1",
+                    (rs, rowNum) -> new VersionRow(
+                            rs.getInt("version"),
+                            VideoResolution.from(rs.getString("resolution")),
+                            rs.getString("video_s3_key"),
+                            rs.getString("video_url"),
+                            rs.getString("cues")
+                    ),
+                    requestId);
+        }
         VersionRow ver = versions.isEmpty() ? null : versions.get(0);
 
         String videoUrl = ver == null ? null : ver.videoUrl();
@@ -132,8 +145,11 @@ public class PublicPublicationController {
             List<SubtitleCueDto> out = new ArrayList<>();
             int idx = 1;
             for (JsonNode item : arr) {
+                int cueIndex = item.has("index")
+                        ? item.path("index").asInt(idx)
+                        : item.path("id").asInt(idx);
                 out.add(new SubtitleCueDto(
-                        item.path("id").asInt(idx),
+                        cueIndex,
                         item.path("startSec").asInt(0),
                         item.path("endSec").asInt(5),
                         item.path("sceneLabel").asText(idx + "컷"),

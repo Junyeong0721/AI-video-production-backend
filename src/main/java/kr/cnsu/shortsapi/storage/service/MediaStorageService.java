@@ -21,6 +21,10 @@ public interface MediaStorageService {
 
     Path rootDirectory();
 
+    default PresignUploadResponseDto createPhotoPresign(Long actorId, PresignUploadRequestDto req, String baseOrigin) {
+        return createPhotoPresign(req, baseOrigin);
+    }
+
     PresignUploadResponseDto createPhotoPresign(PresignUploadRequestDto req, String baseOrigin);
 
     void receiveDirectUpload(String token, InputStream body, String contentType);
@@ -55,10 +59,15 @@ public interface MediaStorageService {
 
     record LoadedFile(
             Resource resource,
+            Path filePath,
             MediaType mediaType,
             String fileName,
             boolean inline
-    ) {}
+    ) {
+        public LoadedFile(Resource resource, MediaType mediaType, String fileName, boolean inline) {
+            this(resource, null, mediaType, fileName, inline);
+        }
+    }
 
     record StoredFileMeta(
             String storageKey,

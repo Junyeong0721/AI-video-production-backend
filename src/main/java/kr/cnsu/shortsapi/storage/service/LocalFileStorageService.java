@@ -50,6 +50,8 @@ public class LocalFileStorageService implements MediaStorageService {
     private static final long MAX_DOC_BYTES = 15L * 1024 * 1024;
     private static final long PRESIGN_TTL_SECONDS = 600L;
     private static final int MAX_PENDING_UPLOADS = 500;
+    private static final int MAX_PENDING_PER_USER = 30;
+    private static final long USAGE_CACHE_TTL_MS = 30_000L;
 
     static {
         // Apache POI ZipBomb / OOM 방어 한도 강화 (QA Round 7 P1-10)
@@ -78,6 +80,8 @@ public class LocalFileStorageService implements MediaStorageService {
 
     private final Path rootDir;
     private final Map<String, PendingUpload> pendingUploads = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong cachedUploadsBytes = new java.util.concurrent.atomic.AtomicLong(0L);
+    private final java.util.concurrent.atomic.AtomicLong cachedUploadsAtMs = new java.util.concurrent.atomic.AtomicLong(0L);
 
     public LocalFileStorageService(
             @Value("${app.storage.local-dir:./uploads}") String localDir
@@ -97,10 +101,24 @@ public class LocalFileStorageService implements MediaStorageService {
 
     @Override
     public PresignUploadResponseDto createPhotoPresign(PresignUploadRequestDto req, String baseOrigin) {
+        return createPhotoPresign(null, req, baseOrigin);
+    }
+
+    @Override
+    public PresignUploadResponseDto createPhotoPresign(Long actorId, PresignUploadRequestDto req, String baseOrigin) {
         purgeExpiredTokens();
         if (pendingUploads.size() >= MAX_PENDING_UPLOADS) {
             throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "TOO_MANY_UPLOADS",
                     "동시 업로드 대기 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.");
+        }
+        if (actorId != null) {
+            long userPending = pendingUploads.values().stream()
+                    .filter(p -> actorId.equals(p.actorId()))
+                    .count();
+            if (userPending >= MAX_PENDING_PER_USER) {
+                throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "TOO_MANY_UPLOADS",
+                        "사용자별 동시 업로드 대기 한도를 초과했습니다. 잠시 후 다시 시도해 주세요.");
+            }
         }
         String mime = req.contentType() == null ? "" : req.contentType().trim().toLowerCase(Locale.ROOT);
         String ext = PHOTO_MIME_TO_EXT.get(mime);
@@ -118,6 +136,7 @@ public class LocalFileStorageService implements MediaStorageService {
         String fileKey = "photos/" + storedName;
 
         pendingUploads.put(token, new PendingUpload(
+                actorId,
                 fileKey,
                 mime,
                 MAX_PHOTO_BYTES,
@@ -145,6 +164,16 @@ public class LocalFileStorageService implements MediaStorageService {
         if (pending == null || Instant.now().isAfter(pending.expiresAt())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_UPLOAD_TOKEN",
                     "업로드 링크가 만료되었거나 유효하지 않습니다. 다시 시도해 주세요.");
+        }
+        if (contentType != null && !contentType.isBlank()) {
+            String suppliedMime = contentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+            if (!"application/octet-stream".equals(suppliedMime)
+                    && !suppliedMime.equals(pending.contentType())
+                    && !("image/jpeg".equals(pending.contentType()) && "image/jpg".equals(suppliedMime))
+                    && !("image/jpg".equals(pending.contentType()) && "image/jpeg".equals(suppliedMime))) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "CONTENT_TYPE_MISMATCH",
+                        "사전 서명된 이미지 형식(" + pending.contentType() + ")과 업로드 Content-Type이 일치하지 않습니다.");
+            }
         }
 
         Path target = resolveSafePath(pending.fileKey());
@@ -291,7 +320,18 @@ public class LocalFileStorageService implements MediaStorageService {
         }
 
         Path target = resolveSafePath(category + "/" + fileName);
-        if (!Files.exists(target) || !Files.isRegularFile(target)) {
+        if (!Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                || Files.isSymbolicLink(target)
+                || !Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
+        }
+        try {
+            Path realRoot = rootDir.toRealPath();
+            Path realTarget = target.toRealPath();
+            if (!realTarget.startsWith(realRoot)) {
+                throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
+            }
+        } catch (IOException e) {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
 
@@ -304,7 +344,7 @@ public class LocalFileStorageService implements MediaStorageService {
             case ".mp3" -> MediaType.parseMediaType("audio/mpeg");
             default -> MediaType.APPLICATION_OCTET_STREAM;
         };
-        return new LoadedFile(new FileSystemResource(target), mediaType, fileName, true);
+        return new LoadedFile(new FileSystemResource(target), target, mediaType, fileName, true);
     }
 
     @Override
@@ -320,6 +360,7 @@ public class LocalFileStorageService implements MediaStorageService {
             Files.write(tmp, data);
             Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             tmp = null;
+            cachedUploadsAtMs.set(0L);
             return target;
         } catch (IOException e) {
             throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "STORAGE_WRITE_FAILED",
@@ -364,22 +405,29 @@ public class LocalFileStorageService implements MediaStorageService {
     public StorageUsageSnapshot inspectUsage() {
         long total = 0L;
         long usable = 0L;
-        long uploads = 0L;
+        long uploads = cachedUploadsBytes.get();
         try {
             Files.createDirectories(rootDir);
             var store = Files.getFileStore(rootDir);
             total = store.getTotalSpace();
             usable = store.getUsableSpace();
-            try (var walk = Files.walk(rootDir)) {
-                uploads = walk.filter(Files::isRegularFile)
-                        .mapToLong(p -> {
-                            try {
-                                return Files.size(p);
-                            } catch (IOException ignored) {
-                                return 0L;
-                            }
-                        })
-                        .sum();
+            long now = System.currentTimeMillis();
+            if (now - cachedUploadsAtMs.get() >= USAGE_CACHE_TTL_MS) {
+                // 최대 깊이 3 + 심볼릭 링크 미추적으로 대량 호출 DoS 및 외부 루프 차단 (QA10 P2-4)
+                try (var walk = Files.walk(rootDir, 3)) {
+                    uploads = walk
+                            .filter(p -> !Files.isSymbolicLink(p) && Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                            .mapToLong(p -> {
+                                try {
+                                    return Files.size(p);
+                                } catch (IOException ignored) {
+                                    return 0L;
+                                }
+                            })
+                            .sum();
+                }
+                cachedUploadsBytes.set(uploads);
+                cachedUploadsAtMs.set(now);
             }
         } catch (Exception ignored) {
             // 파일시스템 조회 실패 시 0으로 폴백
@@ -394,7 +442,9 @@ public class LocalFileStorageService implements MediaStorageService {
         }
         try {
             Path target = resolveSafePath(storageKey);
-            Files.deleteIfExists(target);
+            if (!Files.isSymbolicLink(target) && Files.deleteIfExists(target)) {
+                cachedUploadsAtMs.set(0L);
+            }
         } catch (Exception ignored) {
             // 파일 정리 실패는 트랜잭션 롤백 사유로 삼지 않음
         }
@@ -635,5 +685,5 @@ public class LocalFileStorageService implements MediaStorageService {
         return String.format(Locale.US, "%.1f MB", kb / 1024.0);
     }
 
-    private record PendingUpload(String fileKey, String contentType, long maxBytes, Instant expiresAt) {}
+    private record PendingUpload(Long actorId, String fileKey, String contentType, long maxBytes, Instant expiresAt) {}
 }

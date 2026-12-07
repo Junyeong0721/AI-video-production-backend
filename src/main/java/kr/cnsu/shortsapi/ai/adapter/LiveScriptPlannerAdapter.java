@@ -43,12 +43,15 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
 
     private static final Logger log = LoggerFactory.getLogger(LiveScriptPlannerAdapter.class);
     private static final int CUT_SEC = 5;
+    private static final long MAX_JSON_BYTES = 10L * 1024 * 1024;
     private static final String[] PALETTE = {
             "#1B365D", "#254E85", "#1F5B78", "#2B6A6C", "#3A4E7A", "#162C4E"
     };
     private static final Pattern CODE_FENCE_PATTERN =
             Pattern.compile("```(?:json)?\\s*([\\s\\S]*?)\\s*```", Pattern.CASE_INSENSITIVE);
     private static final Pattern RATIO_TOKEN_PATTERN = Pattern.compile("\\b(16:9|9:16)\\b");
+    private static final Pattern USER_REQUEST_TAG_PATTERN =
+            Pattern.compile("</?user_request\\s*>", Pattern.CASE_INSENSITIVE);
 
     private final AiPipelineProperties aiProperties;
     private final ObjectMapper objectMapper;
@@ -272,18 +275,23 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
                     .build();
 
-            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            BoundedHttpReader.BoundedResponse resp = BoundedHttpReader.sendBytes(httpClient, req, MAX_JSON_BYTES);
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                log.warn("Gemini live call failed status={} body={}", resp.statusCode(), truncate(resp.body(), 300));
+                log.warn("Gemini live call failed status={} body={}", resp.statusCode(), truncate(resp.bodyAsString(), 300));
                 throw new ApiException(HttpStatus.BAD_GATEWAY, "AI_PROVIDER_ERROR",
                         "기획 LLM 호출에 실패했습니다. (HTTP " + resp.statusCode() + ")");
             }
 
-            JsonNode root = objectMapper.readTree(resp.body());
-            String text = root.path("candidates").path(0).path("content").path("parts").path(0).path("text").asText("");
+            JsonNode root = objectMapper.readTree(resp.bodyAsString());
+            JsonNode candidate0 = root.path("candidates").path(0);
+            String text = extractNonThoughtText(candidate0.path("content").path("parts"));
             if (text.isBlank()) {
+                String finishReason = candidate0.path("finishReason").asText("");
+                String blockReason = root.path("promptFeedback").path("blockReason").asText("");
+                log.warn("Gemini returned empty non-thought text (finishReason={}, blockReason={})",
+                        finishReason, blockReason);
                 throw new ApiException(HttpStatus.BAD_GATEWAY, "AI_EMPTY_RESPONSE",
-                        "기획 LLM이 빈 응답을 반환했습니다.");
+                        "기획 LLM이 유효한 응답을 반환하지 않았습니다.");
             }
             long promptTokens = root.path("usageMetadata").path("promptTokenCount").asLong(0);
             long outTokens = root.path("usageMetadata").path("candidatesTokenCount").asLong(0);
@@ -304,8 +312,29 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         } catch (Exception e) {
             log.warn("Gemini live call exception: {}", e.getMessage());
             throw new ApiException(HttpStatus.BAD_GATEWAY, "AI_PROVIDER_ERROR",
-                    "기획 LLM 통신 중 오류가 발생했습니다: " + e.getMessage());
+                    "기획 LLM 통신 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.");
         }
+    }
+
+    /** Gemini 2.5 Flash Thinking 모델에서 thought=true 파트를 건너뛰고 실제 JSON 응답 텍스트만 결합 (QA10 P1-2) */
+    private static String extractNonThoughtText(JsonNode partsNode) {
+        if (partsNode == null || !partsNode.isArray()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (JsonNode part : partsNode) {
+            if (part.path("thought").asBoolean(false)) {
+                continue;
+            }
+            String partText = part.path("text").asText("");
+            if (!partText.isBlank()) {
+                if (!sb.isEmpty()) {
+                    sb.append('\n');
+                }
+                sb.append(partText);
+            }
+        }
+        return sb.toString().trim();
     }
 
     private JsonNode parseJsonLenient(String raw) {
@@ -335,7 +364,13 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             sb.append(", college students in casual clothes or college varsity jackets, no high school uniforms");
         }
         if (!lower.contains("no text")) {
-            sb.append(", no text on screen, no logos, no watermark");
+            sb.append(", no text on screen");
+        }
+        if (!lower.contains("no logos") && !lower.contains("no logo")) {
+            sb.append(", no logos");
+        }
+        if (!lower.contains("no watermark")) {
+            sb.append(", no watermark");
         }
         if (!includeCharacterRef) {
             String stripped = sb.toString().replaceAll("(?i),?\\s*same character as the reference image\\.?", "");
@@ -392,7 +427,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         if (s == null) {
             return "";
         }
-        return s.replace("</user_request>", "[/user_request]").trim();
+        return USER_REQUEST_TAG_PATTERN.matcher(s).replaceAll("[/user_request]").trim();
     }
 
     private static String truncate(String s, int maxLen) {

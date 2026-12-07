@@ -1,9 +1,12 @@
 package kr.cnsu.shortsapi.ai.service;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -22,11 +25,10 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 /**
- * STEP 5: FFmpeg 최종 영상 합성 및 $0 자막 재합성 서비스 (WBS B6).
- * - 컷 클립 0.3초 xfade 연결
- * - 2번 노션 가이드 오디오 분리 규칙: 대사 씬 오디오 유지(volume=1.0), 말 없는 씬 주변 소음 음소거(volume=0.0) + BGM 덕킹
- * - 한글 자막 3스타일(clean_white / highlight_yellow / navy_bar) burn-in
- * - 2026 「AI 기본법」 제31조 우측 상단 워터마크 표기 + 웹 스트리밍(-movflags +faststart)
+ * STEP 5: FFmpeg 최종 영상 합성 및 $0 자막 재합성 서비스 (WBS B6 · QA10 v2.12 하드닝).
+ * - 컷 클립 0.3초 xfade 연결 + 전 오디오 브랜치 44.1kHz/stereo/fltp 정규화 + amix normalize=0
+ * - 실 FFmpeg 합성 시 자막/워터마크 전 클린 마스터({token}-raw.mp4)를 보존해 $0 자막 교정 시 이중 소각(double burn-in) 원천 차단
+ * - inspectRuntime/clipHasAudioStream 비동기 바운드 stdout 드레인으로 서브프로세스 파이프 데드락 차단
  */
 @Service
 @RequiredArgsConstructor
@@ -34,6 +36,7 @@ public class FfmpegVideoComposerService {
 
     private static final Logger log = LoggerFactory.getLogger(FfmpegVideoComposerService.class);
     private static final long FFMPEG_TIMEOUT_SECONDS = 180L;
+    private static final String AUDIO_NORM_FILTER = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo";
     private static final String DEFAULT_LINUX_CJK_FONT =
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
 
@@ -51,12 +54,16 @@ public class FfmpegVideoComposerService {
     public ComposeResult compose(ComposeRequest req) throws IOException {
         String token = UUID.randomUUID().toString().replace("-", "");
         String srtKey = "videos/req-" + req.requestId() + "-v" + req.version() + ".srt";
+        String tempSrtKey = "videos/" + token + ".srt";
         String wmKey = "videos/" + token + ".wm.txt";
         // 예측 불가능한 UUID 파일명 사용으로 미배포 영상 순차 열거 차단 (QA Round 7 P0-1)
         String outKey = "videos/" + token + ".mp4";
+        String rawMasterKey = extractRawMasterKey(outKey);
         Path srtPath = storageService.resolveManagedPath(srtKey);
+        Path tempSrtPath = storageService.resolveManagedPath(tempSrtKey);
         Path wmPath = storageService.resolveManagedPath(wmKey);
         Path outPath = storageService.resolveManagedPath(outKey);
+        Path rawMasterPath = storageService.resolveManagedPath(rawMasterKey);
         subtitleSrtService.writeSrtFile(srtPath, req.cues());
         Files.createDirectories(outPath.getParent());
         try {
@@ -65,23 +72,36 @@ public class FfmpegVideoComposerService {
                 Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
             }
 
-            List<String> command = buildComposeCommand(req, srtPath, wmPath, outPath);
             boolean allClipsExist = req.clips() != null && !req.clips().isEmpty()
                     && req.clips().stream().allMatch(c -> c.clipPath() != null && Files.isRegularFile(c.clipPath()));
             boolean ffmpegReady = isFfmpegAvailable();
             boolean liveMode = "live".equalsIgnoreCase(aiProperties.getMode());
 
             if (allClipsExist && ffmpegReady) {
-                boolean ok = executeFfmpeg(command);
+                subtitleSrtService.writeSrtFile(tempSrtPath, req.cues());
+                // 1단계: 자막·워터마크 없는 클린 마스터 생성 (추후 $0 자막 교정 시 이중 소각 방지 — QA10 P1-3)
+                List<String> cleanCmd = buildCleanMasterCommand(req, rawMasterPath);
+                boolean cleanOk = executeFfmpeg(cleanCmd)
+                        && Files.isRegularFile(rawMasterPath) && Files.size(rawMasterPath) > 0;
+                if (!cleanOk) {
+                    storageService.deleteQuietly(rawMasterKey);
+                    throw new IOException("FFmpeg 클린 마스터 영상 합성에 실패했습니다.");
+                }
+                // 2단계: 클린 마스터에 자막 + AI 기본법 워터마크 burn-in
+                List<String> burnCmd = buildSubtitleOnlyRecomposeCommand(
+                        rawMasterPath, tempSrtPath, req.subtitleStyle(),
+                        req.showAiWatermark(), req.aiWatermarkText(), wmPath, outPath);
+                boolean ok = executeFfmpeg(burnCmd);
                 if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
                     String thumbKey = extractThumbnailKey(outKey);
                     String thumbUrl = extractThumbnailIfPossible(outPath, thumbKey);
                     return new ComposeResult(outKey, "/api/v1/files/" + outKey, srtKey,
-                            thumbUrl != null ? thumbKey : null, thumbUrl, false,
+                            thumbUrl != null ? thumbKey : null, thumbUrl, rawMasterKey, false,
                             "FFmpeg 실합성 완료 (" + req.resolution().getCode() + ", " + req.aspectRatio().getCode() + ")");
                 }
                 storageService.deleteQuietly(outKey);
-                throw new IOException("FFmpeg 영상 합성에 실패했습니다. (exit code 오류 또는 출력 파일 비어 있음)");
+                storageService.deleteQuietly(rawMasterKey);
+                throw new IOException("FFmpeg 자막·워터마크 합성에 실패했습니다. (exit code 오류 또는 출력 파일 비어 있음)");
             }
 
             if (liveMode) {
@@ -96,6 +116,7 @@ public class FfmpegVideoComposerService {
                     srtKey,
                     null,
                     null,
+                    null,
                     true,
                     "FFmpeg 합성 파이프라인 준비 완료 (" + req.resolution().getCode()
                             + ", 자막 " + req.subtitleStyle().getCode()
@@ -103,6 +124,7 @@ public class FfmpegVideoComposerService {
             );
         } finally {
             storageService.deleteQuietly(wmKey);
+            storageService.deleteQuietly(tempSrtKey);
         }
     }
 
@@ -112,10 +134,25 @@ public class FfmpegVideoComposerService {
         return buildComposeCommand(req, srtPath, wmPath, outputPath);
     }
 
+    /** 자막·워터마크 burn-in 전 클린 마스터 MP4(클립 xfade + 정규화 오디오 믹싱) 생성 명령 (QA10 P1-3) */
+    public List<String> buildCleanMasterCommand(ComposeRequest req, Path outputPath) {
+        return buildPipelineCommand(req, null, null, outputPath, false);
+    }
+
     /**
-     * 클립 concat(0.3s xfade) + 대사/무음 씬 오디오 분리 + BGM 덕킹 + 자막 3종 + AI 워터마크(textfile+expansion=none) FFmpeg CLI 명령을 생성합니다.
+     * 클립 concat(0.3s xfade) + 대사/무음 씬 오디오 분리 + 정규화 BGM/TTS 덕킹 + 자막 3종 + AI 워터마크 FFmpeg CLI 명령 생성.
      */
     public List<String> buildComposeCommand(ComposeRequest req, Path srtPath, Path watermarkFilePath, Path outputPath) {
+        return buildPipelineCommand(req, srtPath, watermarkFilePath, outputPath, true);
+    }
+
+    private List<String> buildPipelineCommand(
+            ComposeRequest req,
+            Path srtPath,
+            Path watermarkFilePath,
+            Path outputPath,
+            boolean includeOverlays
+    ) {
         List<String> cmd = new ArrayList<>();
         cmd.add(ffmpegBinary());
         cmd.add("-y");
@@ -172,30 +209,34 @@ public class FfmpegVideoComposerService {
                 }
             }
 
-            // 자막 burn-in (3가지 스타일) + AI 기본법 워터마크(textfile + expansion=none으로 필터 인젝션 원천 차단)
-            String escapedSrt = escapeFilterPath(srtPath);
-            String subtitleFilter = "subtitles=filename='" + escapedSrt + "':force_style='"
-                    + forceStyleFor(req.subtitleStyle()) + "'";
-            String videoChain = "[vbase]" + subtitleFilter;
-            if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank() && watermarkFilePath != null) {
-                String fontArg = resolveFontArg();
-                videoChain += ",drawtext=" + fontArg + "textfile='" + escapeFilterPath(watermarkFilePath)
-                        + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
+            if (includeOverlays && srtPath != null) {
+                // 자막 burn-in (3가지 스타일) + AI 기본법 워터마크(textfile + expansion=none으로 필터 인젝션 원천 차단)
+                String escapedSrt = escapeFilterPath(srtPath);
+                String subtitleFilter = "subtitles=filename='" + escapedSrt + "':force_style='"
+                        + forceStyleFor(req.subtitleStyle()) + "'";
+                String videoChain = "[vbase]" + subtitleFilter;
+                if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank() && watermarkFilePath != null) {
+                    String fontArg = resolveFontArg();
+                    videoChain += ",drawtext=" + fontArg + "textfile='" + escapeFilterPath(watermarkFilePath)
+                            + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
+                }
+                filter.append(videoChain).append("[vout];");
+            } else {
+                filter.append("[vbase]null[vout];");
             }
-            filter.append(videoChain).append("[vout];");
 
-            // 2번 노션 오디오 분리 규칙: 대사 씬 오디오 유지(1.0), 말 없는 씬 주변 소음 차단(0.0) + 비디오 xfade(0.3s)와 동일한 acrossfade 동기화
-            // 오디오 스트림이 없는 실제 클립은 무음 소스(aevalsrc)로 대체해 FFmpeg 스트림 누락 오류 차단
+            // 모든 오디오 입력을 44.1kHz / stereo / fltp로 정규화한 뒤 acrossfade 및 normalize=0 amix 적용 (QA10 P1-5)
             for (int i = 0; i < clips.size(); i++) {
                 ClipInput clip = clips.get(i);
                 if (clipHasAudioStream(clip.clipPath())) {
                     double vol = clip.talkingScene() ? 1.0 : 0.0;
-                    filter.append("[").append(i).append(":a]volume=")
-                            .append(String.format(java.util.Locale.US, "%.1f", vol))
+                    filter.append("[").append(i).append(":a]").append(AUDIO_NORM_FILTER)
+                            .append(",volume=").append(String.format(java.util.Locale.US, "%.1f", vol))
                             .append("[a").append(i).append("];");
                 } else {
                     int dur = Math.max(1, clip.durationSec());
                     filter.append("aevalsrc=0:c=stereo:s=44100:d=").append(dur)
+                            .append(",").append(AUDIO_NORM_FILTER)
                             .append("[a").append(i).append("];");
                 }
             }
@@ -214,15 +255,15 @@ public class FfmpegVideoComposerService {
                 }
             }
             if (ttsInputIndex >= 0 && bgmInputIndex >= 0) {
-                filter.append(";[").append(ttsInputIndex).append(":a]volume=1.0[atts];")
-                        .append("[").append(bgmInputIndex).append(":a]volume=0.22[abgm];")
+                filter.append(";[").append(ttsInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=1.0[atts];")
+                        .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=0.22[abgm];")
                         .append("[avoice][atts][abgm]amix=inputs=3:duration=first:dropout_transition=2:normalize=0[aout]");
             } else if (ttsInputIndex >= 0) {
-                filter.append(";[").append(ttsInputIndex).append(":a]volume=1.0[atts];")
+                filter.append(";[").append(ttsInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=1.0[atts];")
                         .append("[avoice][atts]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
             } else if (bgmInputIndex >= 0) {
-                filter.append(";[").append(bgmInputIndex).append(":a]volume=0.22[abgm];")
-                        .append("[avoice][abgm]amix=inputs=2:duration=first:dropout_transition=2[aout]");
+                filter.append(";[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=0.22[abgm];")
+                        .append("[avoice][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
             } else {
                 filter.append(";[avoice]anull[aout]");
             }
@@ -289,8 +330,8 @@ public class FfmpegVideoComposerService {
     }
 
     /**
-     * 검수실 $0 자막 교정 시 SRT 갱신 및 실제 MP4(스텁 플레이스홀더 제외) + FFmpeg 가용 환경에서
-     * 자막 burn-in 실재합성을 수행합니다.
+     * 검수실 $0 자막 교정 시 UUID 격리 SRT 및 클린 마스터({token}-raw.mp4) 우선 사용으로
+     * 동시 덮어쓰기와 자막·워터마크 이중 소각을 원천 차단하는 실재합성 (QA10 P1-3, P1-4).
      */
     public Optional<SubtitleRecomposeResult> recomposeSubtitlesOnly(
             Long requestId,
@@ -301,51 +342,58 @@ public class FfmpegVideoComposerService {
             String watermarkText,
             List<SubtitleCueDto> cues
     ) {
-        String srtKey = "videos/req-" + requestId + "-v" + version + ".srt";
-        Path srtPath = storageService.resolveManagedPath(srtKey);
-        try {
-            subtitleSrtService.writeSrtFile(srtPath, cues);
-        } catch (IOException e) {
-            log.warn("Failed to write SRT during subtitle recompose request #{} v{}: {}", requestId, version, e.getMessage());
-            return Optional.empty();
-        }
-
         if (existingVideoKey == null || existingVideoKey.isBlank()) {
             return Optional.empty();
         }
+        // 클린 마스터({token}-raw.mp4)가 있으면 우선 사용해 이중 소각 차단 (QA10 P1-3)
+        String existingRawKey = extractRawMasterKey(existingVideoKey);
+        boolean hasCleanMaster = existingRawKey != null && storageService.sizeBytes(existingRawKey) > 256L;
+        String sourceKey = hasCleanMaster ? existingRawKey : existingVideoKey;
+
         // 24바이트 Stub 플레이스홀더는 FFmpeg로 디코딩할 수 없으므로 실제 영상(>256B)일 때만 실재합성 실행
-        if (storageService.sizeBytes(existingVideoKey) <= 256L || !isFfmpegAvailable()) {
+        if (storageService.sizeBytes(sourceKey) <= 256L || !isFfmpegAvailable()) {
             return Optional.empty();
         }
 
-        Path sourcePath = storageService.resolveManagedPath(existingVideoKey);
+        Path sourcePath = storageService.resolveManagedPath(sourceKey);
         String token = UUID.randomUUID().toString().replace("-", "");
         String outKey = "videos/" + token + ".mp4";
+        String newRawKey = hasCleanMaster ? extractRawMasterKey(outKey) : null;
+        String tempSrtKey = "videos/" + token + ".srt";
         String wmKey = "videos/" + token + ".wm.txt";
         Path outPath = storageService.resolveManagedPath(outKey);
+        Path tempSrtPath = storageService.resolveManagedPath(tempSrtKey);
         Path wmPath = storageService.resolveManagedPath(wmKey);
         try {
             Files.createDirectories(outPath.getParent());
+            subtitleSrtService.writeSrtFile(tempSrtPath, cues);
             if (showWatermark && watermarkText != null && !watermarkText.isBlank()) {
                 String safeWatermark = watermarkText.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
                 Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
             }
             List<String> cmd = buildSubtitleOnlyRecomposeCommand(
-                    sourcePath, srtPath, style, showWatermark, watermarkText, wmPath, outPath);
+                    sourcePath, tempSrtPath, style, showWatermark, watermarkText, wmPath, outPath);
             if (executeFfmpeg(cmd) && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
+                if (newRawKey != null) {
+                    Path newRawPath = storageService.resolveManagedPath(newRawKey);
+                    Files.copy(sourcePath, newRawPath, StandardCopyOption.REPLACE_EXISTING);
+                }
                 String thumbKey = extractThumbnailKey(outKey);
                 String thumbUrl = extractThumbnailIfPossible(outPath, thumbKey);
                 return Optional.of(new SubtitleRecomposeResult(
-                        outKey, "/api/v1/files/" + outKey, thumbUrl != null ? thumbKey : null));
+                        outKey, "/api/v1/files/" + outKey, thumbUrl != null ? thumbKey : null, newRawKey));
             }
             storageService.deleteQuietly(outKey);
+            storageService.deleteQuietly(newRawKey);
             return Optional.empty();
         } catch (Exception e) {
             storageService.deleteQuietly(outKey);
+            storageService.deleteQuietly(newRawKey);
             log.warn("Subtitle-only FFmpeg recompose failed for request #{} v{}: {}", requestId, version, e.getMessage());
             return Optional.empty();
         } finally {
             storageService.deleteQuietly(wmKey);
+            storageService.deleteQuietly(tempSrtKey);
         }
     }
 
@@ -366,6 +414,18 @@ public class FfmpegVideoComposerService {
             return null;
         }
         String replaced = videoStorageKey.replaceFirst("(?i)\\.(mp4|webm)$", ".jpg");
+        return replaced.equals(videoStorageKey) ? null : replaced;
+    }
+
+    /** 자막·워터마크 burn-in 전 클린 마스터 경로({token}-raw.mp4) 도출 */
+    public static String extractRawMasterKey(String videoStorageKey) {
+        if (videoStorageKey == null || videoStorageKey.isBlank()) {
+            return null;
+        }
+        if (videoStorageKey.toLowerCase(java.util.Locale.ROOT).endsWith("-raw.mp4")) {
+            return videoStorageKey;
+        }
+        String replaced = videoStorageKey.replaceFirst("(?i)\\.(mp4|webm)$", "-raw.mp4");
         return replaced.equals(videoStorageKey) ? null : replaced;
     }
 
@@ -394,24 +454,16 @@ public class FfmpegVideoComposerService {
         return null;
     }
 
-    /** S08 시스템 런타임 진단용: FFmpeg 가용 여부·버전·한글 폰트 존재 여부 */
+    /** S08 시스템 런타임 진단용: 비동기 바운드 stdout 드레인으로 데드락 없는 FFmpeg 점검 (QA10 P1-7) */
     public FfmpegDiagnostics inspectRuntime() {
         String bin = ffmpegBinary();
         boolean available = false;
         String versionLine = null;
-        try {
-            Process p = new ProcessBuilder(bin, "-version")
-                    .redirectErrorStream(true)
-                    .start();
-            byte[] outBytes = p.getInputStream().readAllBytes();
-            if (p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0) {
-                available = true;
-                String full = new String(outBytes, StandardCharsets.UTF_8);
-                int nl = full.indexOf('\n');
-                versionLine = (nl > 0 ? full.substring(0, nl) : full).trim();
-            }
-        } catch (Exception ignored) {
-            available = false;
+        ProcessResult res = runProcessCapture(List.of(bin, "-version"), 5L, 65_536);
+        if (res.completed() && res.exitCode() == 0) {
+            available = true;
+            int nl = res.output().indexOf('\n');
+            versionLine = (nl > 0 ? res.output().substring(0, nl) : res.output()).trim();
         }
         String configuredFont = aiProperties.getFfmpeg().getFontPath();
         String effectiveFont = (configuredFont != null && !configuredFont.isBlank())
@@ -430,43 +482,82 @@ public class FfmpegVideoComposerService {
         if (clipPath == null || !Files.isRegularFile(clipPath)) {
             return true;
         }
-        String ffprobe = ffmpegBinary().replaceAll("(?i)ffmpeg(\\.exe)?$", "ffprobe$1");
+        boolean realMediaFile;
         try {
-            Process p = new ProcessBuilder(
-                    ffprobe, "-v", "error", "-select_streams", "a:0",
-                    "-show_entries", "stream=codec_type", "-of", "csv=p=0",
-                    clipPath.toAbsolutePath().toString()
-            ).redirectErrorStream(true).start();
-            String output = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            if (!p.waitFor(5, TimeUnit.SECONDS)) {
-                p.destroyForcibly();
-                return true;
-            }
-            if (p.exitValue() != 0) {
-                return true;
-            }
-            return !output.isEmpty();
-        } catch (Exception e) {
+            realMediaFile = Files.size(clipPath) > 256L;
+        } catch (IOException e) {
+            return false;
+        }
+        if (!realMediaFile) {
             return true;
+        }
+        String ffprobe = ffmpegBinary().replaceAll("(?i)ffmpeg(\\.exe)?$", "ffprobe$1");
+        ProcessResult res = runProcessCapture(List.of(
+                ffprobe, "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0",
+                clipPath.toAbsolutePath().toString()
+        ), 5L, 4096);
+        // 실파일(>256B)에서 ffprobe 실패/타임아웃 시 fail-safe로 무음 소스(aevalsrc) 대체 (QA10 P1-7)
+        if (!res.completed() || res.exitCode() != 0) {
+            return false;
+        }
+        return !res.output().trim().isEmpty();
+    }
+
+    private ProcessResult runProcessCapture(List<String> command, long timeoutSeconds, int maxOutputBytes) {
+        Process p = null;
+        try {
+            p = new ProcessBuilder(command).redirectErrorStream(true).start();
+            final InputStream in = p.getInputStream();
+            final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            Thread drainer = new Thread(() -> {
+                byte[] buf = new byte[4096];
+                try {
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        int remaining = maxOutputBytes - baos.size();
+                        if (remaining > 0) {
+                            baos.write(buf, 0, Math.min(n, remaining));
+                        }
+                    }
+                } catch (IOException ignored) {
+                }
+            }, "ffmpeg-stdout-drainer");
+            drainer.setDaemon(true);
+            drainer.start();
+
+            boolean finished = p.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                drainer.join(500);
+                return new ProcessResult(false, -1, "");
+            }
+            drainer.join(1000);
+            return new ProcessResult(true, p.exitValue(), baos.toString(StandardCharsets.UTF_8));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (p != null) {
+                p.destroyForcibly();
+            }
+            return new ProcessResult(false, -1, "");
+        } catch (Exception e) {
+            if (p != null) {
+                p.destroyForcibly();
+            }
+            return new ProcessResult(false, -1, "");
         }
     }
 
     private boolean isFfmpegAvailable() {
-        try {
-            Process p = new ProcessBuilder(ffmpegBinary(), "-version")
-                    .redirectErrorStream(true)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .start();
-            return p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0;
-        } catch (Exception e) {
-            return false;
-        }
+        ProcessResult res = runProcessCapture(List.of(ffmpegBinary(), "-version"), 5L, 4096);
+        return res.completed() && res.exitCode() == 0;
     }
 
     private boolean executeFfmpeg(List<String> command) {
+        Process p = null;
         try {
-            // 64KB 파이프 버퍼 데드락 방지: stderr 통합 스트림을 반드시 DISCARD(또는 비동기 드레인) 처리
-            Process p = new ProcessBuilder(command)
+            // 64KB 파이프 버퍼 데드락 방지: stderr 통합 스트림을 반드시 DISCARD 처리
+            p = new ProcessBuilder(command)
                     .redirectErrorStream(true)
                     .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .start();
@@ -477,7 +568,16 @@ public class FfmpegVideoComposerService {
                 return false;
             }
             return p.exitValue() == 0;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (p != null) {
+                p.destroyForcibly();
+            }
+            return false;
         } catch (Exception e) {
+            if (p != null) {
+                p.destroyForcibly();
+            }
             log.warn("FFmpeg compose execution failed: {}", e.getMessage());
             return false;
         }
@@ -507,7 +607,7 @@ public class FfmpegVideoComposerService {
         return "";
     }
 
-    private static String escapeFilterPath(Path path) {
+    static String escapeFilterPath(Path path) {
         return path.toAbsolutePath().toString()
                 .replace("\\", "/")
                 .replace(":", "\\:")
@@ -515,6 +615,8 @@ public class FfmpegVideoComposerService {
                 .replace(",", "\\,")
                 .replace(";", "\\;");
     }
+
+    private record ProcessResult(boolean completed, int exitCode, String output) {}
 
     public record ClipInput(Path clipPath, int durationSec, boolean talkingScene) {}
 
@@ -556,6 +658,7 @@ public class FfmpegVideoComposerService {
             String srtStorageKey,
             String thumbnailStorageKey,
             String thumbnailPublicUrl,
+            String rawMasterStorageKey,
             boolean placeholder,
             String summaryLog
     ) {}
@@ -563,7 +666,8 @@ public class FfmpegVideoComposerService {
     public record SubtitleRecomposeResult(
             String videoStorageKey,
             String videoPublicUrl,
-            String thumbnailStorageKey
+            String thumbnailStorageKey,
+            String rawMasterStorageKey
     ) {}
 
     public record FfmpegDiagnostics(

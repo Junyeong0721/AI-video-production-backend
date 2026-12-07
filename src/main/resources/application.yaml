@@ -32,6 +32,11 @@ spring:
     multipart:
       max-file-size: 20MB
       max-request-size: 25MB
+  task:
+    scheduling:
+      pool:
+        size: 4
+      thread-name-prefix: shorts-sched-
 
 app:
   cors:
@@ -63,6 +68,7 @@ app:
       poll-interval-ms: ${KLING_POLL_INTERVAL_MS:5000}
       max-poll-attempts: ${KLING_MAX_POLL_ATTEMPTS:72}
       timeout-seconds: ${KLING_TIMEOUT_SECONDS:60}
+      allow-private-download-urls: ${KLING_ALLOW_PRIVATE_DOWNLOAD_URLS:false}
     tts:
       api-key: ${GOOGLE_TTS_API_KEY:}
       base-url: ${GOOGLE_TTS_BASE_URL:https://texttospeech.googleapis.com}

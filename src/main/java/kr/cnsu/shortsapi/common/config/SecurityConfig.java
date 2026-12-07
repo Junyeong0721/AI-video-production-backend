@@ -101,10 +101,10 @@ public class SecurityConfig {
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(PUBLIC_PATHS.toArray(String[]::new)).permitAll()
-                        // Presigned 단건 업로드(토큰 검증), 공개 배포 영상 조회, 미디어 파일 조회(<img>/<video>는 Bearer 헤더 미전송)
+                        // Presigned 단건 업로드(토큰 검증), 공개 배포 영상 조회, 미디어 파일 조회(GET/HEAD 모두 허용 — QA10 P2-1)
                         .requestMatchers(HttpMethod.PUT, "/api/v1/uploads/direct/**").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/v1/files/**").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/v1/public/publications/**").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/files/**", "/api/v1/public/publications/**").permitAll()
+                        .requestMatchers(HttpMethod.HEAD, "/api/v1/files/**", "/api/v1/public/publications/**").permitAll()
                         // 홈 화면이 모든 역할에게 보여주는 조회 API
                         .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules", "/api/v1/admin/policy").authenticated()
                         .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**", "/api/v1/publications/**").hasRole("ADMIN")

@@ -49,6 +49,8 @@ public class AiPipelineProperties {
         private long pollIntervalMs = 5000L;
         private int maxPollAttempts = 72;
         private int timeoutSeconds = 60;
+        /** SSRF 방어: 운영에서는 반드시 false. 로컬 Mock HTTP 테스트에서만 true 허용 */
+        private boolean allowPrivateDownloadUrls = false;
     }
 
     @Getter

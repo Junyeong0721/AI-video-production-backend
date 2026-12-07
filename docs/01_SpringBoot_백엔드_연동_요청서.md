@@ -1,6 +1,6 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-07 *(v2.11 — S01~S08 전체 REST API + 비인증 공개 배포 API + S08 런타임 진단 API + `live` AI 어댑터 3종 + `MediaStorageService` 추상화 + HTTP 206 Range 스트리밍 + PDF/DOCX/HWPX 추출 + FFmpeg 자막 실재합성·BGM·썸네일 완료 + 통합·단위 테스트 81/81 통과)*
+- **최종 개정일**: 2026-12-07 *(v2.12 — 10차 QA 37건 전수 패치: SSRF/스트리밍 OOM 방어 · Gemini 2.5 Thinking 필터 · FFmpeg 클린 마스터/오디오 정규화 · `HEAD /files/**` 200 · 워커 풀/하트비트 · 예산 MVCC 통합 · 공개 뷰어/검수실/CSP/Vitest(RTL) 보강 + 백엔드 테스트 82/82 · 프론트 18/18 통과)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
@@ -10,15 +10,15 @@
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
   - **프롬프트·영상 변화이력 로그**: [`docs/04_프롬프트_및_영상_변화이력_로그.md`](./04_프롬프트_및_영상_변화이력_로그.md)
   - **학교 상시 PC 배포·운영 가이드**: [`docs/05_학교서버_배포_및_운영_가이드.md`](./05_학교서버_배포_및_운영_가이드.md)
-- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.11` · 2026-12-07)**:
+- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.12` · 2026-12-07)**:
   - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (팀 버전 통일)
-  - **완료된 실 API · 워커 · 인프라 (PostgreSQL 통합·단위 테스트 81/81 통과 — 404 제로)**:
+  - **완료된 실 API · 워커 · 인프라 (PostgreSQL 통합·단위 테스트 82/82 통과 — 404 제로)**:
     - **S01 인증/로그인 (`/api/v1/auth/*`)**: ✅ 완료 (`AccountEnforcementFilter`, 단조 ms JWT 즉시 폐기, 로그인 행 락 포함)
     - **S02 대시보드 · 알림 (`/api/v1/dashboard/summary`, `/api/v1/notifications/*`)**: ✅ 완료
-    - **S03~S06 요청 · 첨부 · AI 기획 · 진행 · 검수 · 부분 재생성 (`/api/v1/requests/*`, `/api/v1/uploads/*`, `/api/v1/files/*`)**: ✅ **전 엔드포인트 완료** (`clarify` · `proposals` · `regenerate`, PDF/DOCX/HWPX 실추출, HTTP `Range 206` O(1) 스트리밍, `PipelineJobWorker` 5단계 워커, FFmpeg 자막 `$0` 실재합성·BGM 프리셋·대표 썸네일 자동 추출)
-    - **S07 배포 관리 · 공개 뷰어 (`/api/v1/publications/*`, `/api/v1/public/publications/{requestId}`)**: ✅ 완료 (즉시/예약 배포 · 예약 취소 + `PublicationScheduler` + 비인증 공개 영상 뷰어 `/shorts/[id]`)
+    - **S03~S06 요청 · 첨부 · AI 기획 · 진행 · 검수 · 부분 재생성 (`/api/v1/requests/*`, `/api/v1/uploads/*`, `/api/v1/files/*`)**: ✅ **전 엔드포인트 완료** (`clarify` · `proposals` · `regenerate`, PDF/DOCX/HWPX 실추출, HTTP `GET`/`HEAD` `Range 206` 지연 오픈 O(1) 스트리밍, `PipelineJobWorker` 4스레드 전용 풀 + 하트비트 워커, FFmpeg 클린 마스터(`-raw.mp4`) 기반 자막 `$0` 실재합성·정규화 오디오 믹싱·BGM 프리셋·대표 썸네일 자동 추출)
+    - **S07 배포 관리 · 공개 뷰어 (`/api/v1/publications/*`, `GET`/`HEAD` `/api/v1/public/publications/{requestId}`)**: ✅ 완료 (즉시/예약 배포 · 예약 취소 + `PublicationScheduler` + 비인증 공개 영상 뷰어 `/shorts/[id]` · `cnsu.ac.kr` 루트/서브도메인 임베드 허용)
     - **S08 시스템 설정 · 런타임 진단 · 자동 규칙 (`/api/v1/admin/*`, `/api/v1/admin/system-status`, `/api/v1/triggers/*`)**: ✅ 완료 (`AutoTriggerScheduler` D-n 자동 요청 생성 + 관리자 AI/FFmpeg/스토리지/워커 진단 대시보드 포함)
-    - **외부 AI 실연동 어댑터 (`app.ai.mode=live`)**: ✅ **`LiveScriptPlannerAdapter` · `LiveVideoGeneratorAdapter` · `LiveTtsSynthesizerAdapter` 3종 구현 및 Mock HTTP 검증 완료** — `.env`에 키 입력 + `APP_AI_MODE=live` 전환만으로 즉시 실호출 가능
+    - **외부 AI 실연동 어댑터 (`app.ai.mode=live`)**: ✅ **`LiveScriptPlannerAdapter` · `LiveVideoGeneratorAdapter` · `LiveTtsSynthesizerAdapter` 3종 구현 및 SSRF/스트리밍/Thinking/JWT Mock HTTP 검증 완료** — `.env`에 키 입력 + `APP_AI_MODE=live` 전환만으로 즉시 실호출 가능
     - **학교 상시 PC 배포 패키지 & 스토리지 추상화**: ✅ `Dockerfile`(JRE 21 + `ffmpeg` + `fonts-noto-cjk`), `docker-compose.yml`(PostgreSQL 16.16 + API + `cloudflared` 터널), `MediaStorageService` 인터페이스 분리 완료
 
 > **결론 요약**: 프론트엔드(Next.js)는 표준 HTTP REST JSON(`/api/v1/**`)으로만 통신합니다. **12/4 회의에서 영상 AI를 `Kling (울트라+)` 단일 모델(영상 생성 + 립싱크 통합)로 확정**했고, **1단계 핵심 목표는 "프론트 → 백엔드 → AI(`Kling`) 영상 생성 → 결과 반환" E2E 연결**입니다. 이미 구현된 S01·S08 API는 프론트 `src/lib/api/`와 100% 호환되며, 아래 요청·진행·영상 생성 엔드포인트만 순차 연동하면 하드코딩 0건으로 실서버 전환됩니다.

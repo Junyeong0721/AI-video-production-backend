@@ -138,6 +138,8 @@ public class ContentRequestService {
     private final PlatformTransactionManager transactionManager;
 
     private final Map<String, IdempotentEntry> idempotencyCache = new ConcurrentHashMap<>();
+    /** 동일 요청에 대한 동시 POST /proposals 중복 과금 차단용 인플라이트 집합 (QA10 P2-7) */
+    private final Set<Long> activeProposalRequests = ConcurrentHashMap.newKeySet();
 
     // =========================================================================
     // S02 대시보드 요약
@@ -587,6 +589,10 @@ public class ContentRequestService {
                 if (thumbKey != null) {
                     candidateFiles.add(thumbKey);
                 }
+                String rawMasterKey = FfmpegVideoComposerService.extractRawMasterKey(videoKey);
+                if (rawMasterKey != null) {
+                    candidateFiles.add(rawMasterKey);
+                }
             }
             candidateFiles.addAll(jdbcTemplate.queryForList(
                     "SELECT clip_s3_key FROM job_cut_tasks WHERE request_id = ? AND clip_s3_key IS NOT NULL",
@@ -800,6 +806,22 @@ public class ContentRequestService {
     }
 
     public GenerateProposalsResponseDto generateProposals(
+            Long actorId,
+            Long requestId,
+            GenerateProposalsRequestDto dto
+    ) {
+        if (!activeProposalRequests.add(requestId)) {
+            throw new ApiException(HttpStatus.CONFLICT, "PROPOSAL_GENERATION_IN_PROGRESS",
+                    "해당 요청의 AI 시안 생성이 이미 진행 중입니다. 잠시만 기다려 주세요.");
+        }
+        try {
+            return generateProposalsInternal(actorId, requestId, dto);
+        } finally {
+            activeProposalRequests.remove(requestId);
+        }
+    }
+
+    private GenerateProposalsResponseDto generateProposalsInternal(
             Long actorId,
             Long requestId,
             GenerateProposalsRequestDto dto
@@ -1125,7 +1147,7 @@ public class ContentRequestService {
             PipelineStep s = ORDERED_STEPS.get(i);
             jdbcTemplate.update(
                     "UPDATE job_steps SET status = 'PENDING', cost_usd = 0.0000, duration_sec = NULL, "
-                            + "preview_text = NULL, audio_preview_url = NULL, "
+                            + "preview_text = NULL, "
                             + "log = '관리자 재시도 대기 중', error_message = NULL, updated_at = NOW() "
                             + "WHERE request_id = ? AND step = ?",
                     requestId, s.name());
@@ -1144,113 +1166,158 @@ public class ContentRequestService {
     // S06 검수실: 자막 경량 수정 · 승인/반려 · 다운로드 URL
     // =========================================================================
 
-    @Transactional
+    /**
+     * 검수실 $0 자막 교정 (QA10 P1-3, P1-4):
+     * - 1단계 짧은 TX: 권한·상태·버전·타임코드 검증 후 기존 비디오 키 확보
+     * - 2단계(TX 밖): 실MP4+FFmpeg 환경이면 클린 마스터 기반 자막 재합성 (DB 행 락 미점유)
+     * - 3단계 짧은 TX: content_requests FOR UPDATE 후 REVIEW_PENDING·currentVersion 재검증 →
+     *   신규 videoUrl까지 원자 반영하고 응답 반환 (구 URL 반환·배포본 덮어쓰기 원천 차단)
+     */
     public ContentRequestResponseDto updateSubtitles(
             Long actorId,
             Long requestId,
             int version,
             UpdateSubtitlesRequestDto dto
     ) {
-        User actor = loadActiveUser(actorId);
-        requireReviewerOrAdmin(actor);
-        RequestRow row = loadRequestRowForUpdate(requestId);
-        if (row.status() != RequestStatus.REVIEW_PENDING) {
-            throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
-                    "검수 대기 상태의 영상만 자막을 수정할 수 있습니다.");
-        }
-        if (version != row.currentVersion()) {
-            throw new ApiException(HttpStatus.CONFLICT, "STALE_VERSION",
-                    "최신 버전(v" + row.currentVersion() + ")에서만 자막을 수정할 수 있습니다.");
-        }
+        TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+        record SubtitlePrecheck(
+                Long actorIdVal,
+                String actorName,
+                String title,
+                String existingVideoKey,
+                SubtitleStyleCode style,
+                boolean showWatermark,
+                String watermarkText,
+                List<SubtitleCueDto> cues
+        ) {}
 
-        List<SubtitleCueDto> normalized = new ArrayList<>();
-        int prevEndSec = 0;
-        for (int i = 0; i < dto.cues().size(); i++) {
-            SubtitleCueDto cue = dto.cues().get(i);
-            String text = cue.text() == null ? "" : cue.text().trim();
-            if (text.isEmpty() || text.length() > 60) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
-                        (i + 1) + "컷 자막은 1~60자 사이로 입력해 주세요.");
+        SubtitlePrecheck pre = txTemplate.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            requireReviewerOrAdmin(actor);
+            RequestRow row = loadRequestRowForUpdate(requestId);
+            if (row.status() != RequestStatus.REVIEW_PENDING) {
+                throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
+                        "검수 대기 상태의 영상만 자막을 수정할 수 있습니다.");
             }
-            if (cue.startSec() < 0 || cue.endSec() <= cue.startSec()) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
-                        (i + 1) + "컷 종료 시점은 시작 시점보다 커야 합니다.");
+            if (version != row.currentVersion()) {
+                throw new ApiException(HttpStatus.CONFLICT, "STALE_VERSION",
+                        "최신 버전(v" + row.currentVersion() + ")에서만 자막을 수정할 수 있습니다.");
             }
-            if (cue.startSec() < prevEndSec) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
-                        (i + 1) + "컷 시작 시점(" + cue.startSec() + "초)이 이전 컷 종료 시점(" + prevEndSec + "초)과 겹칩니다.");
-            }
-            if (cue.endSec() > row.durationSec()) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
-                        (i + 1) + "컷 종료 시점(" + cue.endSec() + "초)이 영상 길이(" + row.durationSec() + "초)를 초과합니다.");
-            }
-            prevEndSec = cue.endSec();
-            normalized.add(new SubtitleCueDto(
-                    i + 1,
-                    cue.startSec(),
-                    cue.endSec(),
-                    cue.sceneLabel() == null || cue.sceneLabel().isBlank() ? (i + 1) + "컷" : cue.sceneLabel(),
-                    text
-            ));
-        }
 
-        List<String> existingKeys = jdbcTemplate.queryForList(
-                "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND version = ?",
-                String.class, requestId, version);
-        String existingVideoKey = existingKeys.isEmpty() ? null : existingKeys.get(0);
+            List<SubtitleCueDto> normalized = new ArrayList<>();
+            int prevEndSec = 0;
+            for (int i = 0; i < dto.cues().size(); i++) {
+                SubtitleCueDto cue = dto.cues().get(i);
+                String text = cue.text() == null ? "" : cue.text().trim();
+                if (text.isEmpty() || text.length() > 60) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
+                            (i + 1) + "컷 자막은 1~60자 사이로 입력해 주세요.");
+                }
+                if (cue.startSec() < 0 || cue.endSec() <= cue.startSec()) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
+                            (i + 1) + "컷 종료 시점은 시작 시점보다 커야 합니다.");
+                }
+                if (cue.startSec() < prevEndSec) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
+                            (i + 1) + "컷 시작 시점(" + cue.startSec() + "초)이 이전 컷 종료 시점(" + prevEndSec + "초)과 겹칩니다.");
+                }
+                if (cue.endSec() > row.durationSec()) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
+                            (i + 1) + "컷 종료 시점(" + cue.endSec() + "초)이 영상 길이(" + row.durationSec() + "초)를 초과합니다.");
+                }
+                prevEndSec = cue.endSec();
+                normalized.add(new SubtitleCueDto(
+                        i + 1,
+                        cue.startSec(),
+                        cue.endSec(),
+                        cue.sceneLabel() == null || cue.sceneLabel().isBlank() ? (i + 1) + "컷" : cue.sceneLabel(),
+                        text
+                ));
+            }
 
-        int updated = jdbcTemplate.update(
-                "UPDATE video_versions SET cues_json = ?::jsonb, note = '자막 교정 반영 ($0)' "
-                        + "WHERE request_id = ? AND version = ?",
-                toJson(normalized), requestId, version);
-        if (updated == 0) {
-            throw new ApiException(HttpStatus.NOT_FOUND, "VERSION_NOT_FOUND",
-                    "해당 영상 버전(v" + version + ")을 찾을 수 없습니다.");
-        }
-        jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
+            List<String> existingKeys = jdbcTemplate.queryForList(
+                    "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND version = ?",
+                    String.class, requestId, version);
+            if (existingKeys.isEmpty()) {
+                throw new ApiException(HttpStatus.NOT_FOUND, "VERSION_NOT_FOUND",
+                        "해당 영상 버전(v" + version + ")을 찾을 수 없습니다.");
+            }
+            SystemPolicyDto policy = policyService.get();
+            boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
+            return new SubtitlePrecheck(
+                    actor.getId(), actor.getName(), row.title(), existingKeys.get(0),
+                    row.subtitleStyle(), showWatermark, policy.aiWatermarkText(), List.copyOf(normalized));
+        });
 
-        SystemPolicyDto policy = policyService.get();
-        final boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
-        final String watermarkText = policy.aiWatermarkText();
-        final SubtitleStyleCode style = row.subtitleStyle();
-        final List<SubtitleCueDto> committedCues = List.copyOf(normalized);
-        Runnable syncSrtAndRecompose = () -> {
-            try {
-                var recomposed = composerService.recomposeSubtitlesOnly(
-                        requestId, version, existingVideoKey, style, showWatermark, watermarkText, committedCues);
+        // 2단계(TX 밖): 실MP4+FFmpeg 환경이면 클린 마스터 기반 자막 재합성 (Stub 환경에서는 즉시 Optional.empty())
+        var recomposed = composerService.recomposeSubtitlesOnly(
+                requestId, version, pre.existingVideoKey(), pre.style(),
+                pre.showWatermark(), pre.watermarkText(), pre.cues());
+
+        // 3단계(짧은 쓰기 TX): 상태·버전 재검증 + DB 갱신 + 신규 videoUrl 포함 응답 반환
+        String[] oldKeyToDelete = { null };
+        ContentRequestResponseDto response;
+        try {
+            response = txTemplate.execute(status -> {
+                User actor = loadActiveUser(actorId);
+                requireReviewerOrAdmin(actor);
+                RequestRow lockedRow = loadRequestRowForUpdate(requestId);
+                if (lockedRow.status() != RequestStatus.REVIEW_PENDING || lockedRow.currentVersion() != version) {
+                    throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
+                            "자막 반영 중 검수 상태 또는 버전이 변경되었습니다. 화면을 새로고침해 주세요.");
+                }
+
+                List<String> currentKeys = jdbcTemplate.queryForList(
+                        "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND version = ?",
+                        String.class, requestId, version);
+                if (currentKeys.isEmpty()) {
+                    throw new ApiException(HttpStatus.NOT_FOUND, "VERSION_NOT_FOUND",
+                            "해당 영상 버전(v" + version + ")을 찾을 수 없습니다.");
+                }
+                String currentKey = currentKeys.get(0);
+
                 if (recomposed.isPresent()) {
                     var res = recomposed.get();
-                    TransactionTemplate tx = new TransactionTemplate(transactionManager);
-                    Integer swapped = tx.execute(s -> jdbcTemplate.update(
-                            "UPDATE video_versions SET video_s3_key = ?, video_url = ? "
-                                    + "WHERE request_id = ? AND version = ? AND video_s3_key = ?",
-                            res.videoStorageKey(), res.videoPublicUrl(), requestId, version, existingVideoKey));
-                    if (swapped != null && swapped > 0) {
-                        storageService.deleteQuietly(existingVideoKey);
-                        storageService.deleteQuietly(FfmpegVideoComposerService.extractThumbnailKey(existingVideoKey));
-                    } else {
-                        storageService.deleteQuietly(res.videoStorageKey());
-                        storageService.deleteQuietly(res.thumbnailStorageKey());
+                    jdbcTemplate.update(
+                            "UPDATE video_versions SET cues_json = ?::jsonb, note = '자막 교정 반영 ($0)', "
+                                    + "video_s3_key = ?, video_url = ? WHERE request_id = ? AND version = ?",
+                            toJson(pre.cues()), res.videoStorageKey(), res.videoPublicUrl(), requestId, version);
+                    if (currentKey != null && !currentKey.equals(res.videoStorageKey())) {
+                        oldKeyToDelete[0] = currentKey;
                     }
+                } else {
+                    jdbcTemplate.update(
+                            "UPDATE video_versions SET cues_json = ?::jsonb, note = '자막 교정 반영 ($0)' "
+                                    + "WHERE request_id = ? AND version = ?",
+                            toJson(pre.cues()), requestId, version);
                 }
-            } catch (Exception e) {
-                log.warn("Failed to sync SRT/recompose for request #{} v{}: {}", requestId, version, e.getMessage());
-            }
-        };
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    syncSrtAndRecompose.run();
-                }
+                jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
+                auditLogService.record(actor.getId(), actor.getName(), "자막 오타 수정 ($0)",
+                        "#" + requestId + " v" + version + " " + lockedRow.title());
+                return hydrateOne(loadRequestRow(requestId));
             });
-        } else {
-            syncSrtAndRecompose.run();
+        } catch (RuntimeException e) {
+            recomposed.ifPresent(res -> {
+                storageService.deleteQuietly(res.videoStorageKey());
+                storageService.deleteQuietly(res.thumbnailStorageKey());
+                storageService.deleteQuietly(res.rawMasterStorageKey());
+            });
+            throw e;
         }
 
-        auditLogService.record(actor.getId(), actor.getName(), "자막 오타 수정 ($0)",
-                "#" + requestId + " v" + version + " " + row.title());
-        return hydrateOne(loadRequestRow(requestId));
+        // 커밋 성공 후: 대표 SRT 파일 갱신 및 교체된 구 파일 정리
+        try {
+            Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + version + ".srt");
+            subtitleSrtService.writeSrtFile(srtPath, pre.cues());
+        } catch (Exception e) {
+            log.warn("Failed to rewrite canonical SRT for request #{} v{}: {}", requestId, version, e.getMessage());
+        }
+        if (oldKeyToDelete[0] != null) {
+            storageService.deleteQuietly(oldKeyToDelete[0]);
+            storageService.deleteQuietly(FfmpegVideoComposerService.extractThumbnailKey(oldKeyToDelete[0]));
+            storageService.deleteQuietly(FfmpegVideoComposerService.extractRawMasterKey(oldKeyToDelete[0]));
+        }
+        return response;
     }
 
     @Transactional
@@ -1343,6 +1410,11 @@ public class ContentRequestService {
 
         List<Integer> targetScenes = List.of();
         if (targetStep == PipelineStep.CLIPS && dto.sceneNos() != null && !dto.sceneNos().isEmpty()) {
+            // 특정 컷 선택 재생성은 기존 컷들과 해상도 불일치 방지를 위해 동일 해상도만 허용 (QA10 P3-3)
+            if (dto.resolution() != null && dto.resolution() != row.resolution()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "RESOLUTION_MISMATCH",
+                        "특정 컷 부분 재생성은 기존 영상 해상도(" + row.resolution().getCode() + ")와 동일해야 합니다.");
+            }
             targetScenes = dto.sceneNos().stream().distinct().sorted().toList();
             for (Integer sceneNo : targetScenes) {
                 if (sceneNo == null || sceneNo < 1 || sceneNo > cutCount) {
@@ -1378,7 +1450,7 @@ public class ContentRequestService {
                                 + "VALUES (?, ?, 'PENDING', 0, 0.0000, '부분 재생성 대기 중') "
                                 + "ON CONFLICT (request_id, step) DO UPDATE SET "
                                 + "status = 'PENDING', cost_usd = 0.0000, duration_sec = NULL, "
-                                + "preview_text = NULL, audio_preview_url = NULL, error_message = NULL, "
+                                + "preview_text = NULL, error_message = NULL, "
                                 + "log = '부분 재생성 대기 중', updated_at = NOW()",
                         requestId, s.name());
             }
@@ -1581,9 +1653,8 @@ public class ContentRequestService {
                     "예상 비용($" + projectedReqCost.setScale(2, RoundingMode.HALF_UP)
                             + ")이 요청당 상한($" + policy.costLimitUsd() + ")을 초과합니다.");
         }
-        BigDecimal monthlySpent = calculateCurrentMonthSpentUsd();
-        BigDecimal reservedActive = calculateReservedActiveJobsCostUsd();
-        if (monthlySpent.add(reservedActive).add(projectedAddCost).compareTo(policy.monthlyBudgetUsd()) > 0) {
+        BigDecimal committedMonthly = calculateCurrentMonthCommittedUsd();
+        if (committedMonthly.add(projectedAddCost).compareTo(policy.monthlyBudgetUsd()) > 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "MONTHLY_BUDGET_EXCEEDED",
                     "이번 달 누적·진행 예정 AI 비용이 월 예산($" + policy.monthlyBudgetUsd() + ")을 초과합니다.");
         }
@@ -1618,9 +1689,9 @@ public class ContentRequestService {
                     "예상 비용($" + projectedReqCost.setScale(2, RoundingMode.HALF_UP)
                             + ")이 요청당 상한($" + costLimitUsd + ")을 초과합니다.");
         }
-        BigDecimal monthlySpent = calculateCurrentMonthSpentUsd();
-        BigDecimal reservedActive = calculateReservedActiveJobsCostUsd();
-        if (monthlySpent.add(reservedActive).add(projectedAddCost).compareTo(monthlyBudgetUsd) > 0) {
+        // 단일 PostgreSQL MVCC 스냅샷 쿼리로 당월 실발생 + 전월 경계 포함 활성(QUEUED/RUNNING) 예약액을 원자 집계 (QA10 P1-10)
+        BigDecimal committedMonthly = calculateCurrentMonthCommittedUsd();
+        if (committedMonthly.add(projectedAddCost).compareTo(monthlyBudgetUsd) > 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "MONTHLY_BUDGET_EXCEEDED",
                     "이번 달 누적·진행 예정 AI 비용이 월 예산($" + monthlyBudgetUsd + ")을 초과합니다.");
         }
@@ -1640,20 +1711,41 @@ public class ContentRequestService {
         return sum == null ? BigDecimal.ZERO : sum;
     }
 
-    private BigDecimal calculateReservedActiveJobsCostUsd() {
+    /** 단일 MVCC 스냅샷으로 당월 누적 실발생 + 월 경계 포함 전체 활성 잡 미집행 예약액을 함께 집계 (QA10 P1-10) */
+    private BigDecimal calculateCurrentMonthCommittedUsd() {
         ZonedDateTime startOfMonth = ZonedDateTime.now(KST).withDayOfMonth(1).toLocalDate().atStartOfDay(KST);
-        List<Map<String, Object>> activeJobs = jdbcTemplate.queryForList(
-                "SELECT j.id, j.request_id, j.target_version, j.job_type, j.target_step, "
-                        + "j.target_scene_nos_json::text AS scene_nos, j.resolution, r.duration_sec, "
-                        + "COALESCE((SELECT SUM(jct.cost_usd) FROM job_cut_tasks jct "
-                        + "  WHERE jct.request_id = j.request_id AND jct.version = j.target_version "
-                        + "  AND jct.status = 'DONE'), 0) AS version_billed_usd "
-                        + "FROM pipeline_jobs j "
-                        + "JOIN content_requests r ON r.id = j.request_id "
-                        + "WHERE j.status IN ('QUEUED', 'RUNNING') AND j.created_at >= ?",
-                Timestamp.from(startOfMonth.toInstant()));
-        BigDecimal total = BigDecimal.ZERO;
-        for (Map<String, Object> job : activeJobs) {
+        Timestamp monthStart = Timestamp.from(startOfMonth.toInstant());
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "WITH spent AS ("
+                        + "  SELECT COALESCE((SELECT SUM(total_cost_usd) FROM content_requests WHERE created_at >= ?), 0) "
+                        + "       + COALESCE((SELECT SUM(jct.cost_usd) FROM job_cut_tasks jct "
+                        + "           JOIN content_requests r2 ON r2.id = jct.request_id "
+                        + "           WHERE r2.created_at < ? AND jct.created_at >= ?), 0) AS monthly_spent_usd"
+                        + "), active_jobs AS ("
+                        + "  SELECT j.id, j.request_id, j.target_version, j.job_type, j.target_step, "
+                        + "         j.target_scene_nos_json::text AS scene_nos, j.resolution, r.duration_sec, "
+                        + "         COALESCE((SELECT SUM(jct.cost_usd) FROM job_cut_tasks jct "
+                        + "           WHERE jct.request_id = j.request_id AND jct.version = j.target_version "
+                        + "           AND jct.status = 'DONE'), 0) AS version_billed_usd "
+                        + "  FROM pipeline_jobs j "
+                        + "  JOIN content_requests r ON r.id = j.request_id "
+                        + "  WHERE j.status IN ('QUEUED', 'RUNNING')"
+                        + ") "
+                        + "SELECT s.monthly_spent_usd, a.id AS job_id, a.job_type, a.target_step, "
+                        + "       a.scene_nos, a.resolution, a.duration_sec, a.version_billed_usd "
+                        + "FROM spent s LEFT JOIN active_jobs a ON TRUE",
+                monthStart, monthStart, monthStart);
+
+        if (rows.isEmpty()) {
+            return BigDecimal.ZERO;
+        }
+        BigDecimal monthlySpent = rows.get(0).get("monthly_spent_usd") instanceof BigDecimal bd
+                ? bd : BigDecimal.ZERO;
+        BigDecimal reservedTotal = BigDecimal.ZERO;
+        for (Map<String, Object> job : rows) {
+            if (job.get("job_id") == null) {
+                continue;
+            }
             String jobType = String.valueOf(job.get("job_type"));
             String targetStepRaw = (String) job.get("target_step");
             int durationSec = ((Number) job.get("duration_sec")).intValue();
@@ -1676,13 +1768,12 @@ public class ContentRequestService {
                         ? new BigDecimal("0.118") : new BigDecimal("0.084");
                 estimated = rate.multiply(BigDecimal.valueOf(durationSec)).setScale(2, RoundingMode.HALF_UP);
             }
-            // 이미 content_requests.total_cost_usd에 적립된 해당 버전 DONE 컷 비용을 차감해 월 예산 이중 계상 차단
             BigDecimal remaining = estimated.subtract(alreadyBilled);
             if (remaining.compareTo(BigDecimal.ZERO) > 0) {
-                total = total.add(remaining);
+                reservedTotal = reservedTotal.add(remaining);
             }
         }
-        return total;
+        return monthlySpent.add(reservedTotal);
     }
 
     private void syncInitialDocuments(Long requestId, List<RequestDocumentDto> documents) {
@@ -1918,7 +2009,7 @@ public class ContentRequestService {
                             + "VALUES (?, ?, 'PENDING', 0, 0.0000, ?) "
                             + "ON CONFLICT (request_id, step) DO UPDATE SET "
                             + "status = 'PENDING', cost_usd = 0.0000, duration_sec = NULL, "
-                            + "preview_text = NULL, audio_preview_url = NULL, error_message = NULL, "
+                            + "preview_text = NULL, error_message = NULL, "
                             + "log = EXCLUDED.log, updated_at = NOW()",
                     requestId, step.name(), logText);
         }

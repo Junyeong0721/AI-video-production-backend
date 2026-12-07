@@ -22,9 +22,9 @@ import org.springframework.stereotype.Service;
 @Service
 public class TokenRevocationService {
 
-    private static final int MAX_ENTRIES = 5_000;
+    private static final int MAX_ENTRIES = 20_000;
     private static final int EVICT_BATCH = 500;
-    private static final int MAX_USER_REVOCATIONS = 2_000;
+    private static final int MAX_USER_REVOCATIONS = 10_000;
 
     private final Map<String, Instant> revokedUntil = new ConcurrentHashMap<>();
     private final Map<Long, UserRevocation> userRevocations = new ConcurrentHashMap<>();

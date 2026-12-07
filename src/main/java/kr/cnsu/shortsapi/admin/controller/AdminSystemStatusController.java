@@ -31,7 +31,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RequiredArgsConstructor
 public class AdminSystemStatusController {
 
-    private static final String APP_VERSION = "v2.11";
+    private static final String APP_VERSION = "v2.12";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
 
@@ -45,8 +45,10 @@ public class AdminSystemStatusController {
     @Value("${app.scheduler.enabled:true}")
     private boolean schedulerEnabled;
 
+    /**
+     * FFmpeg 서브프로세스·파일시스템 점검 중 DB 커넥션을 점유하지 않도록 @Transactional을 제거 (QA10 P2-3).
+     */
     @GetMapping
-    @Transactional(readOnly = true)
     public SystemStatusResponseDto getSystemStatus(@AuthenticationPrincipal Jwt jwt) {
         Long actorId = Long.valueOf(jwt.getSubject());
         adminGuard.requireActiveAdmin(actorId);

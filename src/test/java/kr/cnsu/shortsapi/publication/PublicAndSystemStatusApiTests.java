@@ -2,6 +2,7 @@ package kr.cnsu.shortsapi.publication;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -141,6 +142,14 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
         assertThat(body).doesNotContain(admin.getEmail());
         assertThat(body).doesNotContain("totalCostUsd");
         assertThat(body).doesNotContain("visualPromptEn");
+
+        // HEAD /api/v1/public/publications/{id} 및 HEAD /api/v1/files/videos/...mp4 비인증 200 OK 검증 (P2-1)
+        mockMvc.perform(head("/api/v1/public/publications/" + reqId))
+                .andExpect(status().isOk());
+        String videoUrl = objectMapper.readTree(body).path("videoUrl").asText();
+        assertThat(videoUrl).startsWith("/api/v1/files/videos/");
+        mockMvc.perform(head(videoUrl))
+                .andExpect(status().isOk());
     }
 
     @Test
@@ -166,7 +175,7 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
         MvcResult res = mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", bearer(admin)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.11"))
+                .andExpect(jsonPath("$.appVersion").value("v2.12"))
                 .andExpect(jsonPath("$.aiMode").value("stub"))
                 .andExpect(jsonPath("$.providers.geminiConfigured").isBoolean())
                 .andExpect(jsonPath("$.providers.klingConfigured").isBoolean())

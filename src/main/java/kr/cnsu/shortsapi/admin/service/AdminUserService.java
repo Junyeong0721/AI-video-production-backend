@@ -99,11 +99,11 @@ public class AdminUserService {
 
     @Transactional
     public UserSummaryResponseDto updateUser(Long actorId, Long userId, UpdateUserRequestDto request) {
-        User actor = adminGuard.requireActiveAdmin(actorId);
-        // 마지막 활성 관리자 강등 경합 및 AB-BA 데드락 방지를 위해 활성 관리자 행을 id 오름차순으로 선잠금
+        // 마지막 활성 관리자 강등 경합 및 AB-BA 데드락 방지를 위해 활성 관리자 행을 id 오름차순으로 선잠금 (QA10 P3-5)
         List<User> lockedAdmins = request.role() != UserRole.ADMIN
                 ? userRepository.findForUpdateByRoleAndStatusOrderByIdAsc(UserRole.ADMIN, UserStatus.ACTIVE)
                 : List.of();
+        User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUserForUpdate(userId);
         boolean roleChanged = target.getRole() != request.role();
 
@@ -123,7 +123,6 @@ public class AdminUserService {
     /** 프론트 토글 버튼: ACTIVE ↔ INACTIVE. 잠금(LOCKED)은 잠금 해제 API로만 풉니다. */
     @Transactional
     public UserSummaryResponseDto changeStatus(Long actorId, Long userId, UserStatus newStatus) {
-        User actor = adminGuard.requireActiveAdmin(actorId);
         if (newStatus == UserStatus.LOCKED) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_STATUS",
                     "계정 상태는 ACTIVE 또는 INACTIVE로만 바꿀 수 있습니다.");
@@ -131,6 +130,7 @@ public class AdminUserService {
         List<User> lockedAdmins = newStatus == UserStatus.INACTIVE
                 ? userRepository.findForUpdateByRoleAndStatusOrderByIdAsc(UserRole.ADMIN, UserStatus.ACTIVE)
                 : List.of();
+        User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUserForUpdate(userId);
 
         if (newStatus == UserStatus.INACTIVE) {

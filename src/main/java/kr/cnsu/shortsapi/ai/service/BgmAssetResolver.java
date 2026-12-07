@@ -33,6 +33,7 @@ public class BgmAssetResolver {
 
     private final AiPipelineProperties aiProperties;
     private final MediaStorageService storageService;
+    private final java.util.concurrent.ConcurrentHashMap<String, Object> presetLocks = new java.util.concurrent.ConcurrentHashMap<>();
 
     public Path resolve(BgmPresetCode preset) {
         if (preset == null || preset == BgmPresetCode.NONE) {
@@ -52,17 +53,20 @@ public class BgmAssetResolver {
             }
         }
 
-        // 2) 관리 스토리지(uploads/bgm/{code}.wav) 캐시 확인 또는 저작권 프리 루프 생성
+        // 2) 관리 스토리지(uploads/bgm/{code}.wav) 캐시 확인 또는 저작권 프리 루프 생성 (프리셋별 동기화 — QA10 P2-2)
         String storageKey = "bgm/" + code + ".wav";
-        try {
-            if (!storageService.exists(storageKey) || storageService.sizeBytes(storageKey) < 1024) {
-                byte[] wav = synthesizeAmbientLoopWav(preset);
-                storageService.storeBytes(storageKey, wav);
+        Object lock = presetLocks.computeIfAbsent(code, k -> new Object());
+        synchronized (lock) {
+            try {
+                if (!storageService.exists(storageKey) || storageService.sizeBytes(storageKey) < 1024) {
+                    byte[] wav = synthesizeAmbientLoopWav(preset);
+                    storageService.storeBytes(storageKey, wav);
+                }
+                return storageService.resolveManagedPath(storageKey);
+            } catch (Exception e) {
+                log.warn("BGM preset resolve failed for {}: {}", code, e.getMessage());
+                return null;
             }
-            return storageService.resolveManagedPath(storageKey);
-        } catch (Exception e) {
-            log.warn("BGM preset resolve failed for {}: {}", code, e.getMessage());
-            return null;
         }
     }
 

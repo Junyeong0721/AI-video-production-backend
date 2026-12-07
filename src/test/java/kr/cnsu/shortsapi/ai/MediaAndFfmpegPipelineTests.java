@@ -57,12 +57,16 @@ class MediaAndFfmpegPipelineTests {
                 .isEqualTo("videos/abc123.jpg");
         assertThat(FfmpegVideoComposerService.extractThumbnailKey("videos/abc123.srt"))
                 .isNull();
+        assertThat(FfmpegVideoComposerService.extractRawMasterKey("videos/abc123.mp4"))
+                .isEqualTo("videos/abc123-raw.mp4");
+        assertThat(FfmpegVideoComposerService.extractRawMasterKey("videos/abc123-raw.mp4"))
+                .isEqualTo("videos/abc123-raw.mp4");
 
         List<String> thumbCmd = composer.buildThumbnailCommand(
                 tempDir.resolve("in.mp4"), tempDir.resolve("out.jpg"), "00:00:01");
         assertThat(thumbCmd).contains("-ss", "00:00:01", "-vframes", "1", "-q:v", "4");
 
-        // 24바이트 Stub MP4에 대해서는 .srt만 안전하게 갱신하고 Optional.empty() 반환
+        // 24바이트 Stub MP4에 대해서는 Optional.empty() 반환 및 임시 .srt 미잔류 확인 (공용 req-77-v1.srt는 서비스 TX 커밋 후 갱신)
         byte[] stubMp4 = new byte[24];
         storage.storeBytes("videos/stubtest.mp4", stubMp4);
         var result = composer.recomposeSubtitlesOnly(
@@ -71,8 +75,7 @@ class MediaAndFfmpegPipelineTests {
                 List.of(new SubtitleCueDto(1, 0, 5, "1컷", "충남도립대 자막 수정 테스트"))
         );
         assertThat(result).isEmpty();
-        Path srt = storage.resolveManagedPath("videos/req-77-v1.srt");
-        assertThat(Files.readString(srt, StandardCharsets.UTF_8)).contains("충남도립대 자막 수정 테스트");
+        assertThat(storage.exists("videos/req-77-v1.srt")).isFalse();
 
         var diag = composer.inspectRuntime();
         assertThat(diag.binary()).isEqualTo("ffmpeg");
@@ -98,9 +101,30 @@ class MediaAndFfmpegPipelineTests {
         );
         String filterArg = ttsMixCmd.get(ttsMixCmd.indexOf("-filter_complex") + 1);
         assertThat(ttsMixCmd).contains(tempDir.resolve("tts.mp3").toString());
-        assertThat(filterArg).contains("[2:a]volume=1.0[atts]");
-        assertThat(filterArg).contains("[1:a]volume=0.22[abgm]");
+        assertThat(filterArg).contains("[2:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[atts]");
+        assertThat(filterArg).contains("[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.22[abgm]");
         assertThat(filterArg).contains("amix=inputs=3:duration=first:dropout_transition=2:normalize=0[aout]");
+
+        // 클린 마스터(-raw.mp4) 명령은 subtitles/drawtext 소각을 포함하지 않아 자막 재합성 시 이중 소각 방지
+        List<String> cleanCmd = composer.buildCleanMasterCommand(
+                new FfmpegVideoComposerService.ComposeRequest(
+                        77L, 1,
+                        kr.cnsu.shortsapi.common.enums.VideoResolution.P720,
+                        kr.cnsu.shortsapi.common.enums.AspectRatioCode.PORTRAIT_9_16,
+                        BgmPresetCode.CAMPUS_BRIGHT,
+                        tempDir.resolve("bgm.wav"),
+                        null,
+                        SubtitleStyleCode.CLEAN_WHITE,
+                        true, "AI 제작 표기",
+                        List.of(new FfmpegVideoComposerService.ClipInput(tempDir.resolve("c1.mp4"), 5, false)),
+                        List.of(new SubtitleCueDto(1, 0, 5, "1컷", "안내 자막"))
+                ),
+                tempDir.resolve("out-raw.mp4")
+        );
+        String cleanFilter = cleanCmd.get(cleanCmd.indexOf("-filter_complex") + 1);
+        assertThat(cleanFilter).doesNotContain("subtitles=");
+        assertThat(cleanFilter).doesNotContain("drawtext=");
+        assertThat(cleanFilter).contains("amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
     }
 
     @Test

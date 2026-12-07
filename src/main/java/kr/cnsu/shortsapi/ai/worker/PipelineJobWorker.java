@@ -114,11 +114,12 @@ public class PipelineJobWorker {
     /** 비정상 종료로 15분 이상 RUNNING 상태에 머문 좀비 잡을 FAILED로 복구해 관리자가 재시도할 수 있게 합니다. */
     public int recoverStaleRunningJobs() {
         Integer recovered = txTemplate.execute(status -> {
+            // 정상 폴링 중인 장기 Live Kling 잡 강제 종료 방지를 위해 updated_at 하트비트 기준으로 15분 고착만 판별 (QA10 P1-6)
             List<Map<String, Object>> stale = jdbcTemplate.queryForList(
                     "SELECT j.id, j.request_id FROM content_requests r "
                             + "JOIN pipeline_jobs j ON j.request_id = r.id "
-                            + "WHERE j.status = 'RUNNING' AND j.started_at < NOW() - INTERVAL '15 minutes' "
-                            + "ORDER BY j.started_at ASC, j.id ASC FOR UPDATE OF r, j SKIP LOCKED");
+                            + "WHERE j.status = 'RUNNING' AND COALESCE(j.updated_at, j.started_at) < NOW() - INTERVAL '15 minutes' "
+                            + "ORDER BY COALESCE(j.updated_at, j.started_at) ASC, j.id ASC FOR UPDATE OF r, j SKIP LOCKED");
             int count = 0;
             for (Map<String, Object> row : stale) {
                 Long jobId = ((Number) row.get("id")).longValue();
@@ -283,15 +284,33 @@ public class PipelineJobWorker {
                     job.requestId(), job.targetVersion(), ctx.ttsVoice(), fullNarration, ctx.durationSec()));
             ttsAudioKey = tts.audioStorageKey();
             BigDecimal ttsCost = tts.costUsd() == null ? BigDecimal.ZERO : tts.costUsd().setScale(4, RoundingMode.HALF_UP);
-            txTemplate.executeWithoutResult(s -> {
-                markStepDone(job.requestId(), job.id(), PipelineStep.TTS, ttsCost, 2,
-                        "안내 목소리 녹음 완료", tts.summaryLog(), tts.audioPublicUrl());
-                if (ttsCost.compareTo(BigDecimal.ZERO) > 0) {
-                    jdbcTemplate.update(
-                            "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
-                            ttsCost, job.requestId());
-                }
-            });
+            String replacedTtsKey;
+            try {
+                replacedTtsKey = txTemplate.execute(s -> {
+                    touchJobHeartbeat(job.id());
+                    List<String> prevUrls = jdbcTemplate.queryForList(
+                            "SELECT audio_preview_url FROM job_steps WHERE request_id = ? AND step = 'TTS' AND audio_preview_url IS NOT NULL",
+                            String.class, job.requestId());
+                    String oldKey = (!prevUrls.isEmpty() && prevUrls.get(0) != null
+                            && prevUrls.get(0).trim().startsWith("/api/v1/files/"))
+                            ? prevUrls.get(0).trim().substring("/api/v1/files/".length()) : null;
+                    markStepDone(job.requestId(), job.id(), PipelineStep.TTS, ttsCost, 2,
+                            "안내 목소리 녹음 완료", tts.summaryLog(), tts.audioPublicUrl());
+                    if (ttsCost.compareTo(BigDecimal.ZERO) > 0) {
+                        jdbcTemplate.update(
+                                "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
+                                ttsCost, job.requestId());
+                    }
+                    return (oldKey != null && !oldKey.equals(tts.audioStorageKey())) ? oldKey : null;
+                });
+            } catch (RuntimeException e) {
+                // 선점 해제/DB 오류 시 방금 생성된 고아 TTS 파일 즉시 회수 (QA10 P1-8)
+                storageService.deleteQuietly(tts.audioStorageKey());
+                throw e;
+            }
+            if (replacedTtsKey != null) {
+                storageService.deleteQuietly(replacedTtsKey);
+            }
         } else {
             ttsAudioKey = txTemplate.execute(s -> {
                 List<String> urls = jdbcTemplate.queryForList(
@@ -357,7 +376,10 @@ public class PipelineJobWorker {
                             safePathOrNull(prev.clipS3Key()), cutDur, talking));
                     reusedCount++;
                 } else {
-                    txTemplate.executeWithoutResult(s -> ensureJobStillRunning(job.id()));
+                    txTemplate.executeWithoutResult(s -> {
+                        ensureJobStillRunning(job.id());
+                        touchJobHeartbeat(job.id());
+                    });
                     String refPhotoKey = (photoKeys == null || sc.photoId() == null) ? null : photoKeys.get(sc.photoId());
                     VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateCut(
                             new VideoGeneratorAdapter.CutGenerationCommand(
@@ -369,17 +391,28 @@ public class PipelineJobWorker {
                             ));
                     BigDecimal cutCost = generated.costUsd() == null
                             ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);
-                    // 중간 컷 실패 시에도 이미 발생한 AI 과금이 유실되지 않도록 컷 저장과 동일 TX에 즉시 적립
-                    txTemplate.executeWithoutResult(s -> {
-                        ensureJobStillRunning(job.id());
-                        upsertCutTask(job, ctx, sc, cutDur, generated.interactionId(), generated.clipStorageKey(),
-                                generated.clipPublicUrl(), cutCost);
-                        if (cutCost.compareTo(BigDecimal.ZERO) > 0) {
-                            jdbcTemplate.update(
-                                    "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
-                                    cutCost, job.requestId());
-                        }
-                    });
+                    // 중간 컷 실패/선점 해제 시 고아 클립 정리 + 덮어쓰기 이전 클립 정리 + 하트비트 갱신 (QA10 P1-6, P1-8)
+                    String replacedClipKey;
+                    try {
+                        replacedClipKey = txTemplate.execute(s -> {
+                            ensureJobStillRunning(job.id());
+                            touchJobHeartbeat(job.id());
+                            String oldClip = upsertCutTask(job, ctx, sc, cutDur, generated.interactionId(),
+                                    generated.clipStorageKey(), generated.clipPublicUrl(), cutCost);
+                            if (cutCost.compareTo(BigDecimal.ZERO) > 0) {
+                                jdbcTemplate.update(
+                                        "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
+                                        cutCost, job.requestId());
+                            }
+                            return oldClip;
+                        });
+                    } catch (RuntimeException e) {
+                        storageService.deleteQuietly(generated.clipStorageKey());
+                        throw e;
+                    }
+                    if (replacedClipKey != null) {
+                        storageService.deleteQuietly(replacedClipKey);
+                    }
                     clipsCost = clipsCost.add(cutCost);
                     clipInputs.add(new FfmpegVideoComposerService.ClipInput(
                             safePathOrNull(generated.clipStorageKey()), cutDur, talking));
@@ -425,7 +458,7 @@ public class PipelineJobWorker {
                 ? txTemplate.execute(s -> loadLatestPreviousCues(job.requestId(), job.targetVersion()))
                 : List.of();
         boolean validCarriedCues = carriedCues != null && !carriedCues.isEmpty()
-                && carriedCues.size() <= scenes.size()
+                && carriedCues.size() <= Math.max(12, scenes.size() * 2)
                 && carriedCues.stream().allMatch(c ->
                         c != null && c.startSec() >= 0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec());
         List<SubtitleCueDto> cues = validCarriedCues
@@ -466,58 +499,79 @@ public class PipelineJobWorker {
             default -> job.targetVersion() == 1 ? "최초 생성본" : "수정 후 재생성 v" + job.targetVersion();
         };
 
-        // 단일 완료 TX: content_requests -> pipeline_jobs 순으로 잠그고 RUNNING 상태일 때만 원자적 커밋
-        boolean committed = Boolean.TRUE.equals(txTemplate.execute(s -> {
-            jdbcTemplate.queryForList(
-                    "SELECT id FROM content_requests WHERE id = ? FOR UPDATE",
-                    job.requestId());
-            int updatedJob = jdbcTemplate.update(
-                    "UPDATE pipeline_jobs SET status = 'DONE', finished_at = NOW(), updated_at = NOW() "
-                            + "WHERE id = ? AND status = 'RUNNING'",
-                    job.id());
-            if (updatedJob == 0) {
-                log.warn("Pipeline job #{} (request #{}) was superseded before completion; discarding late output",
-                        job.id(), job.requestId());
-                return false;
-            }
+        // 단일 완료 TX: content_requests -> pipeline_jobs 순으로 잠그고 RUNNING 상태일 때만 원자적 커밋 + 고아/교체 파일 완전 정리 (QA10 P1-8)
+        String[] replacedVideoKeyHolder = { null };
+        boolean committed = false;
+        try {
+            committed = Boolean.TRUE.equals(txTemplate.execute(s -> {
+                jdbcTemplate.queryForList(
+                        "SELECT id FROM content_requests WHERE id = ? FOR UPDATE",
+                        job.requestId());
+                int updatedJob = jdbcTemplate.update(
+                        "UPDATE pipeline_jobs SET status = 'DONE', finished_at = NOW(), updated_at = NOW() "
+                                + "WHERE id = ? AND status = 'RUNNING'",
+                        job.id());
+                if (updatedJob == 0) {
+                    log.warn("Pipeline job #{} (request #{}) was superseded before completion; discarding late output",
+                            job.id(), job.requestId());
+                    return false;
+                }
 
-            markStepDoneUnchecked(job.requestId(), job.id(), PipelineStep.COMPOSE, BigDecimal.ZERO, 3,
-                    "배경음악·자막 하나로 합치기 완료", composed.summaryLog(), null);
+                List<String> prevVideoKeys = jdbcTemplate.queryForList(
+                        "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND version = ? AND video_s3_key IS NOT NULL",
+                        String.class, job.requestId(), job.targetVersion());
+                if (!prevVideoKeys.isEmpty() && !prevVideoKeys.get(0).equals(composed.videoStorageKey())) {
+                    replacedVideoKeyHolder[0] = prevVideoKeys.get(0);
+                }
 
-            jdbcTemplate.update(
-                    "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note) "
-                            + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?) "
-                            + "ON CONFLICT (request_id, version) DO UPDATE SET "
-                            + "resolution = EXCLUDED.resolution, video_s3_key = EXCLUDED.video_s3_key, "
-                            + "video_url = EXCLUDED.video_url, cues_json = EXCLUDED.cues_json, note = EXCLUDED.note",
-                    job.requestId(), job.targetVersion(), job.resolution().getCode(),
-                    composed.videoStorageKey(), composed.videoPublicUrl(), cuesJson, versionNote);
+                markStepDoneUnchecked(job.requestId(), job.id(), PipelineStep.COMPOSE, BigDecimal.ZERO, 3,
+                        "배경음악·자막 하나로 합치기 완료", composed.summaryLog(), null);
 
-            jdbcTemplate.update(
-                    "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, "
-                            + "thumb_image_url = COALESCE(thumb_image_url, ?), updated_at = NOW() "
-                            + "WHERE id = ? AND status = 'GENERATING'",
-                    job.targetVersion(), composed.thumbnailPublicUrl(), job.requestId());
+                jdbcTemplate.update(
+                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note) "
+                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?) "
+                                + "ON CONFLICT (request_id, version) DO UPDATE SET "
+                                + "resolution = EXCLUDED.resolution, video_s3_key = EXCLUDED.video_s3_key, "
+                                + "video_url = EXCLUDED.video_url, cues_json = EXCLUDED.cues_json, note = EXCLUDED.note",
+                        job.requestId(), job.targetVersion(), job.resolution().getCode(),
+                        composed.videoStorageKey(), composed.videoPublicUrl(), cuesJson, versionNote);
 
-            notificationService.notifyRoles(
-                    List.of(UserRole.REVIEWER, UserRole.ADMIN),
-                    "검수 요청: ‘" + ctx.title() + "’ v" + job.targetVersion() + " 영상이 완성되었습니다.",
-                    "/requests/" + job.requestId() + "/review");
-            notificationService.notifyUser(
-                    ctx.requesterId(),
-                    "요청하신 ‘" + ctx.title() + "’ v" + job.targetVersion() + " 영상 제작이 완료되어 검수 대기 중입니다.",
-                    "/requests/" + job.requestId() + "/review");
-            auditLogService.record(null, "시스템 워커", "영상 파이프라인 완료",
-                    "#" + job.requestId() + " v" + job.targetVersion() + " " + ctx.title());
-            return true;
-        }));
+                jdbcTemplate.update(
+                        "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, "
+                                + "thumb_image_url = COALESCE(thumb_image_url, ?), updated_at = NOW() "
+                                + "WHERE id = ? AND status = 'GENERATING'",
+                        job.targetVersion(), composed.thumbnailPublicUrl(), job.requestId());
+
+                notificationService.notifyRoles(
+                        List.of(UserRole.REVIEWER, UserRole.ADMIN),
+                        "검수 요청: ‘" + ctx.title() + "’ v" + job.targetVersion() + " 영상이 완성되었습니다.",
+                        "/requests/" + job.requestId() + "/review");
+                notificationService.notifyUser(
+                        ctx.requesterId(),
+                        "요청하신 ‘" + ctx.title() + "’ v" + job.targetVersion() + " 영상 제작이 완료되어 검수 대기 중입니다.",
+                        "/requests/" + job.requestId() + "/review");
+                auditLogService.record(null, "시스템 워커", "영상 파이프라인 완료",
+                        "#" + job.requestId() + " v" + job.targetVersion() + " " + ctx.title());
+                return true;
+            }));
+        } catch (RuntimeException e) {
+            storageService.deleteQuietly(composed.videoStorageKey());
+            storageService.deleteQuietly(composed.thumbnailStorageKey());
+            storageService.deleteQuietly(composed.rawMasterStorageKey());
+            throw e;
+        }
         if (!committed) {
             storageService.deleteQuietly(composed.videoStorageKey());
             storageService.deleteQuietly(composed.thumbnailStorageKey());
+            storageService.deleteQuietly(composed.rawMasterStorageKey());
+        } else if (replacedVideoKeyHolder[0] != null) {
+            storageService.deleteQuietly(replacedVideoKeyHolder[0]);
+            storageService.deleteQuietly(FfmpegVideoComposerService.extractThumbnailKey(replacedVideoKeyHolder[0]));
+            storageService.deleteQuietly(FfmpegVideoComposerService.extractRawMasterKey(replacedVideoKeyHolder[0]));
         }
     }
 
-    private void upsertCutTask(
+    private String upsertCutTask(
             QueuedJob job,
             RequestContext ctx,
             ProposalSceneDto sc,
@@ -527,6 +581,10 @@ public class PipelineJobWorker {
             String clipUrl,
             BigDecimal costUsd
     ) {
+        List<String> prevKeys = jdbcTemplate.queryForList(
+                "SELECT clip_s3_key FROM job_cut_tasks WHERE request_id = ? AND version = ? AND scene_no = ? AND clip_s3_key IS NOT NULL",
+                String.class, job.requestId(), job.targetVersion(), sc.sceneNo());
+        String oldKey = (!prevKeys.isEmpty() && !prevKeys.get(0).equals(clipKey)) ? prevKeys.get(0) : null;
         jdbcTemplate.update(
                 "INSERT INTO job_cut_tasks ("
                         + "request_id, job_id, version, scene_no, interaction_id, prompt_en, ref_photo_id, "
@@ -541,6 +599,13 @@ public class PipelineJobWorker {
                 sc.visualPromptEn() == null ? "" : sc.visualPromptEn(),
                 sc.photoId(), cutDur + "s", job.resolution().getCode(), ctx.aspectRatio().getCode(),
                 clipKey, clipUrl, costUsd.setScale(4, RoundingMode.HALF_UP));
+        return oldKey;
+    }
+
+    private void touchJobHeartbeat(Long jobId) {
+        jdbcTemplate.update(
+                "UPDATE pipeline_jobs SET updated_at = NOW() WHERE id = ? AND status = 'RUNNING'",
+                jobId);
     }
 
     private void ensureJobStillRunning(Long jobId) {

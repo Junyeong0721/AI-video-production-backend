@@ -156,11 +156,18 @@ public class AuthService {
             resetRequestCooldowns.entrySet().removeIf(e -> now.isAfter(e.getValue()));
         }
         userRepository.findByEmailIgnoreCase(email).ifPresent(user -> {
-            Instant blockedUntil = resetRequestCooldowns.get(user.getId());
-            if (blockedUntil != null && now.isBefore(blockedUntil)) {
+            // ConcurrentHashMap.compute로 동시 비밀번호 초기화 알림 폭주 레이스 원자 차단 (QA10 P3-5)
+            boolean[] allowed = { false };
+            resetRequestCooldowns.compute(user.getId(), (k, existingUntil) -> {
+                if (existingUntil != null && now.isBefore(existingUntil)) {
+                    return existingUntil;
+                }
+                allowed[0] = true;
+                return now.plusSeconds(RESET_COOLDOWN_SECONDS);
+            });
+            if (!allowed[0]) {
                 return;
             }
-            resetRequestCooldowns.put(user.getId(), now.plusSeconds(RESET_COOLDOWN_SECONDS));
             jdbcTemplate.update(
                     "INSERT INTO notifications (message, target_url, audience_roles_json) VALUES (?, ?, ?::jsonb)",
                     "[비밀번호 초기화 요청] " + user.getName() + " (" + user.getDept() + ", " + user.getEmail() + ")",

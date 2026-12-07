@@ -75,7 +75,7 @@ public class UploadController {
         String baseOrigin = (configuredPublicOrigin != null && !configuredPublicOrigin.isBlank())
                 ? configuredPublicOrigin.trim()
                 : ServletUriComponentsBuilder.fromCurrentContextPath().build().toUriString();
-        return storageService.createPhotoPresign(request, baseOrigin);
+        return storageService.createPhotoPresign(actor.getId(), request, baseOrigin);
     }
 
     @PutMapping("/uploads/direct/{token}")
@@ -127,7 +127,8 @@ public class UploadController {
             }
             long rangeLength = Math.min(end - start + 1, MAX_RANGE_CHUNK_BYTES);
             long actualEnd = start + rangeLength - 1;
-            Resource partial = boundedRangeResource(loaded.resource().getFile().toPath(), start, rangeLength);
+            Path targetPath = loaded.filePath() != null ? loaded.filePath() : loaded.resource().getFile().toPath();
+            Resource partial = boundedRangeResource(targetPath, start, rangeLength);
             return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
                     .contentType(loaded.mediaType())
                     .contentLength(rangeLength)
@@ -151,52 +152,65 @@ public class UploadController {
                 .body(loaded.resource());
     }
 
-    private static Resource boundedRangeResource(Path path, long start, long length) throws IOException {
-        SeekableByteChannel channel = Files.newByteChannel(path, StandardOpenOption.READ);
-        try {
-            channel.position(start);
-        } catch (IOException e) {
-            channel.close();
-            throw e;
-        }
-        InputStream raw = Channels.newInputStream(channel);
-        InputStream bounded = new InputStream() {
-            private long remaining = length;
-
+    /**
+     * 지연 오픈(Lazy Open) Range Resource (QA10 P2-1 / P3-4):
+     * - HEAD 요청이나 응답 전송 전 연결 중단 시 getInputStream()이 호출되지 않으므로 SeekableByteChannel FD 누수 0건 보장.
+     */
+    private static Resource boundedRangeResource(Path path, long start, long length) {
+        return new org.springframework.core.io.AbstractResource() {
             @Override
-            public int read() throws IOException {
-                if (remaining <= 0) {
-                    return -1;
-                }
-                int b = raw.read();
-                if (b >= 0) {
-                    remaining--;
-                }
-                return b;
+            public String getDescription() {
+                return "BoundedRange[" + path.getFileName() + ":" + start + "+" + length + "]";
             }
 
-            @Override
-            public int read(byte[] b, int off, int len) throws IOException {
-                if (remaining <= 0) {
-                    return -1;
-                }
-                int toRead = (int) Math.min(len, remaining);
-                int n = raw.read(b, off, toRead);
-                if (n > 0) {
-                    remaining -= n;
-                }
-                return n;
-            }
-
-            @Override
-            public void close() throws IOException {
-                raw.close();
-            }
-        };
-        return new InputStreamResource(bounded) {
             @Override
             public long contentLength() {
                 return length;
+            }
+
+            @Override
+            public InputStream getInputStream() throws IOException {
+                SeekableByteChannel channel = Files.newByteChannel(path, StandardOpenOption.READ);
+                try {
+                    channel.position(start);
+                } catch (IOException e) {
+                    channel.close();
+                    throw e;
+                }
+                InputStream raw = Channels.newInputStream(channel);
+                return new InputStream() {
+                    private long remaining = length;
+
+                    @Override
+                    public int read() throws IOException {
+                        if (remaining <= 0) {
+                            return -1;
+                        }
+                        int b = raw.read();
+                        if (b >= 0) {
+                            remaining--;
+                        }
+                        return b;
+                    }
+
+                    @Override
+                    public int read(byte[] b, int off, int len) throws IOException {
+                        if (remaining <= 0) {
+                            return -1;
+                        }
+                        int toRead = (int) Math.min(len, remaining);
+                        int n = raw.read(b, off, toRead);
+                        if (n > 0) {
+                            remaining -= n;
+                        }
+                        return n;
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        raw.close();
+                    }
+                };
             }
         };
     }
