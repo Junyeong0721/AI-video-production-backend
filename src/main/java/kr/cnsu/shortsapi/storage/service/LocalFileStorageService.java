@@ -43,7 +43,7 @@ import org.springframework.web.multipart.MultipartFile;
  * - 경로 역참조(../), 0바이트·허용 외 확장자·이미지/문서 매직바이트 위조·ZipBomb·docs 비인증 노출을 차단합니다.
  */
 @Service
-public class LocalFileStorageService {
+public class LocalFileStorageService implements MediaStorageService {
 
     private static final Logger log = LoggerFactory.getLogger(LocalFileStorageService.class);
     private static final long MAX_PHOTO_BYTES = 10L * 1024 * 1024;
@@ -71,7 +71,8 @@ public class LocalFileStorageService {
     /** 공개 미디어 엔드포인트(/api/v1/files/**)는 사진·영상만 허용 (docs 및 .srt/.txt 비인증 노출 차단) */
     private static final Set<String> ALLOWED_PUBLIC_CATEGORIES = Set.of("photos", "videos");
     private static final Set<String> ALLOWED_PUBLIC_PHOTO_EXTS = Set.of(".jpg", ".jpeg", ".png", ".webp");
-    private static final Set<String> ALLOWED_PUBLIC_VIDEO_EXTS = Set.of(".mp4", ".webm");
+    /** videos/ 하위 공개 허용 확장자: UUID 기반 최종 MP4/WebM · 자동 추출 썸네일(.jpg) · TTS 미리듣기(.mp3). .srt/.wm.txt/docs는 차단 유지 */
+    private static final Set<String> ALLOWED_PUBLIC_VIDEO_EXTS = Set.of(".mp4", ".webm", ".jpg", ".mp3");
     private static final Pattern SAFE_FILENAME_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,120}$");
     private static final Pattern LINE_BULLET_PREFIX = Pattern.compile("^[#*\\->•▪▫\\s]+");
 
@@ -84,6 +85,17 @@ public class LocalFileStorageService {
         this.rootDir = Paths.get(localDir).toAbsolutePath().normalize();
     }
 
+    @Override
+    public String backendName() {
+        return "local";
+    }
+
+    @Override
+    public Path rootDirectory() {
+        return rootDir;
+    }
+
+    @Override
     public PresignUploadResponseDto createPhotoPresign(PresignUploadRequestDto req, String baseOrigin) {
         purgeExpiredTokens();
         if (pendingUploads.size() >= MAX_PENDING_UPLOADS) {
@@ -289,11 +301,93 @@ public class LocalFileStorageService {
             case ".webp" -> MediaType.parseMediaType("image/webp");
             case ".mp4" -> MediaType.parseMediaType("video/mp4");
             case ".webm" -> MediaType.parseMediaType("video/webm");
+            case ".mp3" -> MediaType.parseMediaType("audio/mpeg");
             default -> MediaType.APPLICATION_OCTET_STREAM;
         };
         return new LoadedFile(new FileSystemResource(target), mediaType, fileName, true);
     }
 
+    @Override
+    public Path storeBytes(String storageKey, byte[] data) {
+        if (data == null || data.length == 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "EMPTY_FILE", "빈 파일은 저장할 수 없습니다.");
+        }
+        Path target = resolveSafePath(storageKey);
+        Path tmp = null;
+        try {
+            Files.createDirectories(target.getParent());
+            tmp = Files.createTempFile(target.getParent(), "media-", ".tmp");
+            Files.write(tmp, data);
+            Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            tmp = null;
+            return target;
+        } catch (IOException e) {
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "STORAGE_WRITE_FAILED",
+                    "미디어 파일 저장에 실패했습니다.");
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+
+    @Override
+    public boolean exists(String storageKey) {
+        if (storageKey == null || storageKey.isBlank()) {
+            return false;
+        }
+        try {
+            Path target = resolveSafePath(storageKey);
+            return Files.exists(target) && Files.isRegularFile(target);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    @Override
+    public long sizeBytes(String storageKey) {
+        if (storageKey == null || storageKey.isBlank()) {
+            return 0L;
+        }
+        try {
+            Path target = resolveSafePath(storageKey);
+            return Files.isRegularFile(target) ? Files.size(target) : 0L;
+        } catch (Exception ignored) {
+            return 0L;
+        }
+    }
+
+    @Override
+    public StorageUsageSnapshot inspectUsage() {
+        long total = 0L;
+        long usable = 0L;
+        long uploads = 0L;
+        try {
+            Files.createDirectories(rootDir);
+            var store = Files.getFileStore(rootDir);
+            total = store.getTotalSpace();
+            usable = store.getUsableSpace();
+            try (var walk = Files.walk(rootDir)) {
+                uploads = walk.filter(Files::isRegularFile)
+                        .mapToLong(p -> {
+                            try {
+                                return Files.size(p);
+                            } catch (IOException ignored) {
+                                return 0L;
+                            }
+                        })
+                        .sum();
+            }
+        } catch (Exception ignored) {
+            // 파일시스템 조회 실패 시 0으로 폴백
+        }
+        return new StorageUsageSnapshot(backendName(), rootDir.toString(), total, usable, uploads);
+    }
+
+    @Override
     public void deleteQuietly(String storageKey) {
         if (storageKey == null || storageKey.isBlank()) {
             return;
@@ -542,26 +636,4 @@ public class LocalFileStorageService {
     }
 
     private record PendingUpload(String fileKey, String contentType, long maxBytes, Instant expiresAt) {}
-
-    public record StoredDocument(
-            String id,
-            String name,
-            String sizeLabel,
-            String storageKey,
-            String extractedText,
-            List<String> facts
-    ) {}
-
-    public record LoadedFile(
-            Resource resource,
-            MediaType mediaType,
-            String fileName,
-            boolean inline
-    ) {}
-
-    public record StoredFileMeta(
-            String storageKey,
-            String mimeType,
-            Long sizeBytes
-    ) {}
 }

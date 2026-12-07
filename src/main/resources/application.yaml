@@ -48,14 +48,30 @@ app:
     mode: ${APP_AI_MODE:stub}
     # kling-native | tts-lipsync (2번 노션 가이드 립싱크 모드 스위치)
     lipsync-mode: ${APP_AI_LIPSYNC_MODE:kling-native}
+    gemini:
+      api-key: ${GEMINI_API_KEY:}
+      base-url: ${GEMINI_BASE_URL:https://generativelanguage.googleapis.com}
+      model: ${GEMINI_MODEL:gemini-2.5-flash}
+      timeout-seconds: ${GEMINI_TIMEOUT_SECONDS:45}
     kling:
       # Kling 모델명은 프롬프트/코드에 하드코딩하지 않고 환경변수·설정으로 주입합니다 (v2.6).
       api-key: ${KLING_API_KEY:}
+      access-key: ${KLING_ACCESS_KEY:}
+      secret-key: ${KLING_SECRET_KEY:}
       base-url: ${KLING_BASE_URL:https://api.klingai.com}
-      model: ${KLING_MODEL:}
+      model: ${KLING_MODEL:kling-v2-master}
+      poll-interval-ms: ${KLING_POLL_INTERVAL_MS:5000}
+      max-poll-attempts: ${KLING_MAX_POLL_ATTEMPTS:72}
+      timeout-seconds: ${KLING_TIMEOUT_SECONDS:60}
+    tts:
+      api-key: ${GOOGLE_TTS_API_KEY:}
+      base-url: ${GOOGLE_TTS_BASE_URL:https://texttospeech.googleapis.com}
+      timeout-seconds: ${GOOGLE_TTS_TIMEOUT_SECONDS:30}
     ffmpeg:
       binary: ${APP_FFMPEG_BINARY:ffmpeg}
       font-path: ${APP_FFMPEG_FONT_PATH:}
+    bgm:
+      dir: ${APP_BGM_DIR:}
   scheduler:
     enabled: ${APP_SCHEDULER_ENABLED:true}
     pipeline-poll-ms: ${APP_PIPELINE_POLL_MS:3000}

@@ -12,7 +12,7 @@ import kr.cnsu.shortsapi.request.dto.ClarifyQuestionDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyResponseDto;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.ProposalVariantDto;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
@@ -20,8 +20,8 @@ import org.springframework.stereotype.Component;
  * - 노션 1·2번 가이드의 5구간 고정 구조(① 전경→② 학교소개→③ 학과소개→④ 학생생활→⑤ 마무리),
  *   공백 제외 초당 4.2자 대사, 화면비율 동적 치환, 과잠 허용·교복 금지, 드론 컷 레퍼런스 분리 규칙을 준수합니다.
  */
-@Component
-@ConditionalOnMissingBean(name = "liveScriptPlannerAdapter")
+@Component("stubScriptPlannerAdapter")
+@ConditionalOnProperty(prefix = "app.ai", name = "mode", havingValue = "stub", matchIfMissing = true)
 public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
 
     private static final int CUT_SEC = 5;

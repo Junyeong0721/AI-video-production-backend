@@ -1,6 +1,6 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-06 *(S01~S08 전체 REST API 100% 구현 · `pipeline_jobs` 워커 · 자동 스케줄러 2종 · PDF/DOCX 추출 · SRT/FFmpeg 합성기 · Docker 배포 패키지 완료 + 통합 테스트 61개 통과)*
+- **최종 개정일**: 2026-12-07 *(v2.11 — S01~S08 전체 REST API + 비인증 공개 배포 API + S08 런타임 진단 API + `live` AI 어댑터 3종 + `MediaStorageService` 추상화 + HTTP 206 Range 스트리밍 + PDF/DOCX/HWPX 추출 + FFmpeg 자막 실재합성·BGM·썸네일 완료 + 통합·단위 테스트 81/81 통과)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
@@ -10,16 +10,16 @@
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
   - **프롬프트·영상 변화이력 로그**: [`docs/04_프롬프트_및_영상_변화이력_로그.md`](./04_프롬프트_및_영상_변화이력_로그.md)
   - **학교 상시 PC 배포·운영 가이드**: [`docs/05_학교서버_배포_및_운영_가이드.md`](./05_학교서버_배포_및_운영_가이드.md)
-- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.7` · 2026-12-06)**:
+- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.11` · 2026-12-07)**:
   - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (팀 버전 통일)
-  - **완료된 실 API · 워커 · 인프라 (PostgreSQL 통합·단위 테스트 61/61 통과 — 404 제로)**:
-    - **S01 인증/로그인 (`/api/v1/auth/*`)**: ✅ 완료 (`AccountEnforcementFilter` 포함)
+  - **완료된 실 API · 워커 · 인프라 (PostgreSQL 통합·단위 테스트 81/81 통과 — 404 제로)**:
+    - **S01 인증/로그인 (`/api/v1/auth/*`)**: ✅ 완료 (`AccountEnforcementFilter`, 단조 ms JWT 즉시 폐기, 로그인 행 락 포함)
     - **S02 대시보드 · 알림 (`/api/v1/dashboard/summary`, `/api/v1/notifications/*`)**: ✅ 완료
-    - **S03~S06 요청 · 첨부 · AI 기획 · 진행 · 검수 · 부분 재생성 (`/api/v1/requests/*`, `/api/v1/uploads/*`, `/api/v1/files/*`)**: ✅ **전 엔드포인트 완료** (`clarify` · `proposals` · `regenerate` 포함, PDF/DOCX 실추출, `PipelineJobWorker` 5단계 워커, SRT/FFmpeg 합성기)
-    - **S07 배포 관리 (`/api/v1/publications/*`)**: ✅ 완료 (즉시/예약 배포 · 예약 취소 + `PublicationScheduler` 예약 시각 자동 게시)
-    - **S08 시스템 설정 · 자동 규칙 (`/api/v1/admin/*`, `/api/v1/triggers/*`)**: ✅ 완료 (`AutoTriggerScheduler` D-n 자동 요청 생성 포함)
-    - **학교 상시 PC 배포 패키지**: ✅ `Dockerfile`(JRE 21 + `ffmpeg` + `fonts-noto-cjk`), `docker-compose.yml`(PostgreSQL 16.16 + API + `cloudflared` 터널) 완료
-  - **남은 외부 AI 실호출 교체 포인트 (`app.ai.mode=live`)**: `ai/adapter/` 내 3개 인터페이스(`ScriptPlannerAdapter`, `TtsSynthesizerAdapter`, `VideoGeneratorAdapter`)에 실제 Claude/GPT·Kling·TTS HTTP 클라이언트 구현체만 추가하면 컨트롤러·DB·워커 무변경으로 실AI 전환 완료
+    - **S03~S06 요청 · 첨부 · AI 기획 · 진행 · 검수 · 부분 재생성 (`/api/v1/requests/*`, `/api/v1/uploads/*`, `/api/v1/files/*`)**: ✅ **전 엔드포인트 완료** (`clarify` · `proposals` · `regenerate`, PDF/DOCX/HWPX 실추출, HTTP `Range 206` O(1) 스트리밍, `PipelineJobWorker` 5단계 워커, FFmpeg 자막 `$0` 실재합성·BGM 프리셋·대표 썸네일 자동 추출)
+    - **S07 배포 관리 · 공개 뷰어 (`/api/v1/publications/*`, `/api/v1/public/publications/{requestId}`)**: ✅ 완료 (즉시/예약 배포 · 예약 취소 + `PublicationScheduler` + 비인증 공개 영상 뷰어 `/shorts/[id]`)
+    - **S08 시스템 설정 · 런타임 진단 · 자동 규칙 (`/api/v1/admin/*`, `/api/v1/admin/system-status`, `/api/v1/triggers/*`)**: ✅ 완료 (`AutoTriggerScheduler` D-n 자동 요청 생성 + 관리자 AI/FFmpeg/스토리지/워커 진단 대시보드 포함)
+    - **외부 AI 실연동 어댑터 (`app.ai.mode=live`)**: ✅ **`LiveScriptPlannerAdapter` · `LiveVideoGeneratorAdapter` · `LiveTtsSynthesizerAdapter` 3종 구현 및 Mock HTTP 검증 완료** — `.env`에 키 입력 + `APP_AI_MODE=live` 전환만으로 즉시 실호출 가능
+    - **학교 상시 PC 배포 패키지 & 스토리지 추상화**: ✅ `Dockerfile`(JRE 21 + `ffmpeg` + `fonts-noto-cjk`), `docker-compose.yml`(PostgreSQL 16.16 + API + `cloudflared` 터널), `MediaStorageService` 인터페이스 분리 완료
 
 > **결론 요약**: 프론트엔드(Next.js)는 표준 HTTP REST JSON(`/api/v1/**`)으로만 통신합니다. **12/4 회의에서 영상 AI를 `Kling (울트라+)` 단일 모델(영상 생성 + 립싱크 통합)로 확정**했고, **1단계 핵심 목표는 "프론트 → 백엔드 → AI(`Kling`) 영상 생성 → 결과 반환" E2E 연결**입니다. 이미 구현된 S01·S08 API는 프론트 `src/lib/api/`와 100% 호환되며, 아래 요청·진행·영상 생성 엔드포인트만 순차 연동하면 하드코딩 0건으로 실서버 전환됩니다.
 
@@ -58,7 +58,7 @@ dependencies {
 | **JSON 네이밍** | **camelCase** (`desiredPublishDate`, `totalCostUsd`) | Jackson 기본 설정 그대로 사용 (프론트 `src/types/domain.ts`, `src/lib/api/types.ts`와 1:1 일치) |
 | **목록 응답 호환** | `T[]` 또는 Spring Data `Page<T>` (`{ content: T[] }`) 또는 `{ items: T[] }` | 프론트 `unwrapListResponse`가 3가지 포맷을 모두 자동 언래핑 |
 | **날짜/시각 포맷** | ISO-8601 KST 또는 `YYYY-MM-DD` / `YYYY-MM-DD HH:mm` | `Asia/Seoul` 기준 |
-| **CORS 허용 Origin** | `http://localhost:3000`, `http://127.0.0.1:3000`, `https://admission-shorts-studio.vercel.app`, `https://*.vercel.app` | **`allowCredentials(true)` 필수**, 허용 메서드 `GET,POST,PUT,PATCH,DELETE,OPTIONS`, 헤더 `Authorization,Content-Type,Accept,Idempotency-Key` |
+| **CORS 허용 Origin** | `http://localhost:3000`, `http://127.0.0.1:3000`, `https://admission-shorts-studio.vercel.app` + `APP_CORS_ALLOWED_ORIGINS` | **`allowCredentials(true)` 필수**, 허용 메서드 `GET,POST,PUT,PATCH,DELETE,OPTIONS`, 허용 헤더 `Authorization,Content-Type,Accept,X-Requested-With,Idempotency-Key,Range`, 노출 헤더 `Accept-Ranges,Content-Range,Content-Length,Content-Disposition` |
 | **세션 만료 · 계정 강제** | 미인증/만료/비활성화 시 **`401`/`403`**, 임시 비밀번호 미변경 시 **`403 PASSWORD_CHANGE_REQUIRED`**, 5회 실패 잠금 **`423 ACCOUNT_LOCKED`** | `AccountEnforcementFilter`가 매 요청마다 DB 실시간 상태·역할·`mustChangePassword`를 검증 |
 | **파일 업로드 한도** | Multipart 파일당 `20MB` · 요청당 `25MB` 초과 시 **`413 FILE_TOO_LARGE`** JSON 반환 | 문서(15MB)·사진(10MB) 업로드 수용 및 HTML 에러 페이지 방지 |
 | **에러 응답 형식** | `{ "code": "BUDGET_EXCEEDED", "message": "요청당 비용 상한을 초과했습니다." }` | `ErrorResponseDto` (`code`, `message`, `fieldErrors`) 자동 파싱 |
@@ -73,7 +73,7 @@ dependencies {
 
 ## 2. 반드시 일치해야 하는 공통 Enum 코드값
 
-프론트엔드 [`src/types/domain.ts`](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/types/domain.ts)와 문자열이 정확히 같아야 합니다.
+프론트엔드 [`src/types/domain.ts`](../src/types/domain.ts)와 문자열이 정확히 같아야 합니다.
 
 - **`UserRole`**: `REQUESTER` (요청자) | `REVIEWER` (검수자) | `ADMIN` (관리자)
 - **`UserStatus`**: `ACTIVE` | `INACTIVE` | `LOCKED`
@@ -158,24 +158,26 @@ dependencies {
 | `POST` | `/requests/{id}/review` | REVIEWER, ADMIN | *(2단계 확장)* Req: `{ decision: "APPROVED" \| "REJECTED", reasonCode?, comment? }` → 승인 시 `PUBLISH_PENDING`, 반려 시 `REJECTED` |
 | `POST` | `/requests/{id}/regenerate` | REVIEWER, ADMIN | *(2단계 · 교수님 반복 수정 시나리오 핵심)* Req: `{ target: "SCRIPT" \| "TTS" \| "CLIPS" \| "SUBTITLE", comment?, sceneNos?: number[], resolution?: "720p" \| "1080p" }` → `sceneNos` 지정 시 해당 컷만 재호출하고 정상 컷 재사용 |
 
-### 3.7 배포 관리 (S07) — *(2단계 확장)*
+### 3.7 배포 관리 · 공개 뷰어 (S07) — ✅ 구현 완료
 | Method | Endpoint | 권한 | 설명 |
 | --- | --- | --- | --- |
 | `GET` | `/publications` | ADMIN | 배포 이력 (`q`, `page`, `size`) |
 | `POST` | `/publications` | ADMIN | Req: `{ requestId, mode: "IMMEDIATE" \| "SCHEDULED", scheduledAt? }` → 즉시 시 `PUBLISHED` + 게시용 `externalUrl` 발급, 예약 시 `PUBLISH_SCHEDULED` |
 | `POST` | `/publications/{id}/cancel` | ADMIN | 예약 배포 취소 → 요청 상태를 `PUBLISH_PENDING`으로 복귀 |
+| `GET` | `/public/publications/{requestId}` | **공개 (비인증)** | `PUBLISHED` 상태인 배포 영상만 안전 조회 (`/shorts/[id]` 공개 뷰어용 · 이메일/비용/프롬프트 미포함 · 미배포 건 404 은닉) |
 
-### 3.8 시스템 설정 (S08) — ✅ 전 기능 구현 완료
+### 3.8 시스템 설정 · 런타임 진단 (S08) — ✅ 전 기능 구현 완료
 | Method | Endpoint | 권한 | 설명 |
 | --- | --- | --- | --- |
 | `GET` / `POST` / `PATCH` | `/admin/users`, `/admin/users/{id}` | ADMIN | ✅ 구현 완료 — 사용자 목록·등록(`@cnsu.ac.kr` 검증)·정보 수정 (본인 역할 변경 및 마지막 활성 `ADMIN` 강등 400/409 차단) |
-| `PATCH` | `/admin/users/{id}/status` | ADMIN | ✅ 구현 완료 — 계정 활성/비활성 전환 (본인 및 마지막 활성 `ADMIN` 비활성화 차단) |
+| `PATCH` | `/admin/users/{id}/status` | ADMIN | ✅ 구현 완료 — 계정 활성/비활성 전환 (본인 및 마지막 활성 `ADMIN` 비활성화 차단 + 기존 JWT 즉시 폐기) |
 | `POST` | `/admin/users/{id}/unlock` | ADMIN | ✅ 구현 완료 — 5회 실패 잠금 해제 |
 | `POST` | `/admin/users/{id}/reset-password` | ADMIN | ✅ 구현 완료 — 1회용 임시 비밀번호 발급 (`mustChangePassword=true`, 본인 계정 초기화 `400 CANNOT_RESET_OWN_PASSWORD` 차단) |
 | `GET` | `/admin/schedules`, `/admin/policy` | 로그인 전체 (`authenticated`) | ✅ 구현 완료 — 스튜디오·규칙 화면에서 입시 일정 및 AI 워터마크·비용 정책 조회 |
 | `POST` / `PUT` / `DELETE` | `/admin/schedules`, `/admin/schedules/{id}` | ADMIN | ✅ 구현 완료 — 입시 일정 마스터 CUD (연결된 자동 규칙 존재 시 삭제 차단) |
 | `PUT` | `/admin/policy` | ADMIN | ✅ 구현 완료 — `costLimitUsd`, `monthlyBudgetUsd`, `aiWatermarkEnabled`, `enforceAiWatermark`, `aiWatermarkText` 수정 |
 | `GET` | `/admin/audit-logs` | ADMIN | ✅ 구현 완료 — 감사 로그 조회 (`q`, `page`, `size`) |
+| `GET` | `/admin/system-status` | ADMIN | ✅ 구현 완료 — AI 모드(`stub/live`)·API 키 설정 여부(값 미노출)·FFmpeg/폰트/BGM 상태·스토리지 여유 공간·스케줄러 큐 실시간 진단 |
 
 ---
 
@@ -219,6 +221,6 @@ dependencies {
 | **3단계 (배포 · 운영 완성)** | `/dashboard/summary` + `/notifications` + `/publications` + `/triggers` + `/admin/schedules` · `/policy` · `/audit-logs` 조회 | 대시보드 통계, 홈페이지 배포, 예산 경고, 감사 로그 등 포털 전 기능 완성 |
 
 > **프론트엔드 실서버 연동 방법 (Fail-Closed 기본값 적용)**  
-> 프론트엔드 저장소의 [`src/lib/api/`](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/lib/api/) 모듈(`client.ts`, `types.ts`, `auth.ts`, `requests.ts`, `publications.ts`, `admin.ts`)에 위 모든 엔드포인트 호출 코드가 이미 구현되어 있습니다.  
+> 프론트엔드 저장소의 [`src/lib/api/`](../src/lib/api/) 모듈(`client.ts`, `types.ts`, `auth.ts`, `requests.ts`, `publications.ts`, `admin.ts`)에 위 모든 엔드포인트 호출 코드가 이미 구현되어 있습니다.  
 > - **기본값 (`NEXT_PUBLIC_USE_MOCK=false` 또는 미설정)**: 실제 Spring Boot 백엔드(`NEXT_PUBLIC_API_BASE_URL`, 기본 `http://localhost:8080/api/v1`)와 즉시 통신합니다.  
 > - **로컬 단독 미리보기 모드**: `NEXT_PUBLIC_USE_MOCK=true`를 명시적으로 설정한 경우에만 브라우저 목업 스토어로 동작합니다.

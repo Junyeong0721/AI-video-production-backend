@@ -16,7 +16,7 @@ import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.request.dto.PresignUploadRequestDto;
 import kr.cnsu.shortsapi.request.dto.PresignUploadResponseDto;
-import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
+import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
@@ -54,7 +54,7 @@ public class UploadController {
 
     private static final long MAX_RANGE_CHUNK_BYTES = 2L * 1024 * 1024;
 
-    private final LocalFileStorageService storageService;
+    private final MediaStorageService storageService;
     private final UserRepository userRepository;
 
     @Value("${app.storage.public-origin:}")
@@ -93,7 +93,7 @@ public class UploadController {
             @PathVariable String fileName,
             @RequestHeader HttpHeaders requestHeaders
     ) throws IOException {
-        LocalFileStorageService.LoadedFile loaded = storageService.loadFile(category, fileName);
+        MediaStorageService.LoadedFile loaded = storageService.loadFile(category, fileName);
         ContentDisposition disposition = loaded.inline()
                 ? ContentDisposition.inline().filename(loaded.fileName(), StandardCharsets.UTF_8).build()
                 : ContentDisposition.attachment().filename(loaded.fileName(), StandardCharsets.UTF_8).build();

@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
@@ -14,7 +15,7 @@ import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
 import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
-import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
+import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,7 +46,7 @@ public class FfmpegVideoComposerService {
 
     private final AiPipelineProperties aiProperties;
     private final SubtitleSrtService subtitleSrtService;
-    private final LocalFileStorageService storageService;
+    private final MediaStorageService storageService;
 
     public ComposeResult compose(ComposeRequest req) throws IOException {
         String token = UUID.randomUUID().toString().replace("-", "");
@@ -73,7 +74,10 @@ public class FfmpegVideoComposerService {
             if (allClipsExist && ffmpegReady) {
                 boolean ok = executeFfmpeg(command);
                 if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
-                    return new ComposeResult(outKey, "/api/v1/files/" + outKey, srtKey, false,
+                    String thumbKey = extractThumbnailKey(outKey);
+                    String thumbUrl = extractThumbnailIfPossible(outPath, thumbKey);
+                    return new ComposeResult(outKey, "/api/v1/files/" + outKey, srtKey,
+                            thumbUrl != null ? thumbKey : null, thumbUrl, false,
                             "FFmpeg 실합성 완료 (" + req.resolution().getCode() + ", " + req.aspectRatio().getCode() + ")");
                 }
                 storageService.deleteQuietly(outKey);
@@ -90,6 +94,8 @@ public class FfmpegVideoComposerService {
                     outKey,
                     "/api/v1/files/" + outKey,
                     srtKey,
+                    null,
+                    null,
                     true,
                     "FFmpeg 합성 파이프라인 준비 완료 (" + req.resolution().getCode()
                             + ", 자막 " + req.subtitleStyle().getCode()
@@ -268,6 +274,139 @@ public class FfmpegVideoComposerService {
         );
     }
 
+    /**
+     * 검수실 $0 자막 교정 시 SRT 갱신 및 실제 MP4(스텁 플레이스홀더 제외) + FFmpeg 가용 환경에서
+     * 자막 burn-in 실재합성을 수행합니다.
+     */
+    public Optional<SubtitleRecomposeResult> recomposeSubtitlesOnly(
+            Long requestId,
+            int version,
+            String existingVideoKey,
+            SubtitleStyleCode style,
+            boolean showWatermark,
+            String watermarkText,
+            List<SubtitleCueDto> cues
+    ) {
+        String srtKey = "videos/req-" + requestId + "-v" + version + ".srt";
+        Path srtPath = storageService.resolveManagedPath(srtKey);
+        try {
+            subtitleSrtService.writeSrtFile(srtPath, cues);
+        } catch (IOException e) {
+            log.warn("Failed to write SRT during subtitle recompose request #{} v{}: {}", requestId, version, e.getMessage());
+            return Optional.empty();
+        }
+
+        if (existingVideoKey == null || existingVideoKey.isBlank()) {
+            return Optional.empty();
+        }
+        // 24바이트 Stub 플레이스홀더는 FFmpeg로 디코딩할 수 없으므로 실제 영상(>256B)일 때만 실재합성 실행
+        if (storageService.sizeBytes(existingVideoKey) <= 256L || !isFfmpegAvailable()) {
+            return Optional.empty();
+        }
+
+        Path sourcePath = storageService.resolveManagedPath(existingVideoKey);
+        String token = UUID.randomUUID().toString().replace("-", "");
+        String outKey = "videos/" + token + ".mp4";
+        String wmKey = "videos/" + token + ".wm.txt";
+        Path outPath = storageService.resolveManagedPath(outKey);
+        Path wmPath = storageService.resolveManagedPath(wmKey);
+        try {
+            Files.createDirectories(outPath.getParent());
+            if (showWatermark && watermarkText != null && !watermarkText.isBlank()) {
+                String safeWatermark = watermarkText.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
+                Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
+            }
+            List<String> cmd = buildSubtitleOnlyRecomposeCommand(
+                    sourcePath, srtPath, style, showWatermark, watermarkText, wmPath, outPath);
+            if (executeFfmpeg(cmd) && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
+                String thumbKey = extractThumbnailKey(outKey);
+                String thumbUrl = extractThumbnailIfPossible(outPath, thumbKey);
+                return Optional.of(new SubtitleRecomposeResult(
+                        outKey, "/api/v1/files/" + outKey, thumbUrl != null ? thumbKey : null));
+            }
+            storageService.deleteQuietly(outKey);
+            return Optional.empty();
+        } catch (Exception e) {
+            storageService.deleteQuietly(outKey);
+            log.warn("Subtitle-only FFmpeg recompose failed for request #{} v{}: {}", requestId, version, e.getMessage());
+            return Optional.empty();
+        } finally {
+            storageService.deleteQuietly(wmKey);
+        }
+    }
+
+    /** 대표 프레임 썸네일 추출 명령 (1초 지점 우선, 1초 미만 영상은 0초 폴백) */
+    public List<String> buildThumbnailCommand(Path videoPath, Path outputThumbPath, String seekTimestamp) {
+        return List.of(
+                ffmpegBinary(), "-y",
+                "-ss", seekTimestamp,
+                "-i", videoPath.toString(),
+                "-vframes", "1",
+                "-q:v", "4",
+                outputThumbPath.toString()
+        );
+    }
+
+    public static String extractThumbnailKey(String videoStorageKey) {
+        if (videoStorageKey == null || videoStorageKey.isBlank()) {
+            return null;
+        }
+        String replaced = videoStorageKey.replaceFirst("(?i)\\.(mp4|webm)$", ".jpg");
+        return replaced.equals(videoStorageKey) ? null : replaced;
+    }
+
+    private String extractThumbnailIfPossible(Path videoPath, String thumbKey) {
+        if (thumbKey == null || videoPath == null || !Files.isRegularFile(videoPath)) {
+            return null;
+        }
+        try {
+            if (Files.size(videoPath) <= 256L || !isFfmpegAvailable()) {
+                return null;
+            }
+            Path thumbPath = storageService.resolveManagedPath(thumbKey);
+            Files.createDirectories(thumbPath.getParent());
+            boolean ok = executeFfmpeg(buildThumbnailCommand(videoPath, thumbPath, "00:00:01"));
+            if (!ok || !Files.isRegularFile(thumbPath) || Files.size(thumbPath) == 0) {
+                ok = executeFfmpeg(buildThumbnailCommand(videoPath, thumbPath, "00:00:00"));
+            }
+            if (ok && Files.isRegularFile(thumbPath) && Files.size(thumbPath) > 0) {
+                return "/api/v1/files/" + thumbKey;
+            }
+            storageService.deleteQuietly(thumbKey);
+        } catch (Exception e) {
+            storageService.deleteQuietly(thumbKey);
+            log.debug("Thumbnail extraction skipped: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    /** S08 시스템 런타임 진단용: FFmpeg 가용 여부·버전·한글 폰트 존재 여부 */
+    public FfmpegDiagnostics inspectRuntime() {
+        String bin = ffmpegBinary();
+        boolean available = false;
+        String versionLine = null;
+        try {
+            Process p = new ProcessBuilder(bin, "-version")
+                    .redirectErrorStream(true)
+                    .start();
+            byte[] outBytes = p.getInputStream().readAllBytes();
+            if (p.waitFor(5, TimeUnit.SECONDS) && p.exitValue() == 0) {
+                available = true;
+                String full = new String(outBytes, StandardCharsets.UTF_8);
+                int nl = full.indexOf('\n');
+                versionLine = (nl > 0 ? full.substring(0, nl) : full).trim();
+            }
+        } catch (Exception ignored) {
+            available = false;
+        }
+        String configuredFont = aiProperties.getFfmpeg().getFontPath();
+        String effectiveFont = (configuredFont != null && !configuredFont.isBlank())
+                ? configuredFont.trim()
+                : DEFAULT_LINUX_CJK_FONT;
+        boolean fontExists = Files.isRegularFile(Path.of(effectiveFont));
+        return new FfmpegDiagnostics(available, bin, versionLine, effectiveFont, fontExists);
+    }
+
     private String ffmpegBinary() {
         String bin = aiProperties.getFfmpeg().getBinary();
         return bin == null || bin.isBlank() ? "ffmpeg" : bin.trim();
@@ -383,7 +522,23 @@ public class FfmpegVideoComposerService {
             String videoStorageKey,
             String videoPublicUrl,
             String srtStorageKey,
+            String thumbnailStorageKey,
+            String thumbnailPublicUrl,
             boolean placeholder,
             String summaryLog
+    ) {}
+
+    public record SubtitleRecomposeResult(
+            String videoStorageKey,
+            String videoPublicUrl,
+            String thumbnailStorageKey
+    ) {}
+
+    public record FfmpegDiagnostics(
+            boolean available,
+            String binary,
+            String version,
+            String fontPath,
+            boolean fontExists
     ) {}
 }

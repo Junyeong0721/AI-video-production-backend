@@ -15,6 +15,7 @@ import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
 import kr.cnsu.shortsapi.ai.adapter.TtsSynthesizerAdapter;
 import kr.cnsu.shortsapi.ai.adapter.VideoGeneratorAdapter;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
+import kr.cnsu.shortsapi.ai.service.BgmAssetResolver;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
@@ -27,7 +28,7 @@ import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import kr.cnsu.shortsapi.notification.service.NotificationService;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
-import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
+import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -63,7 +64,8 @@ public class PipelineJobWorker {
     private final VideoGeneratorAdapter videoGeneratorAdapter;
     private final SubtitleSrtService subtitleSrtService;
     private final FfmpegVideoComposerService composerService;
-    private final LocalFileStorageService storageService;
+    private final BgmAssetResolver bgmAssetResolver;
+    private final MediaStorageService storageService;
     private final NotificationService notificationService;
     private final AuditLogService auditLogService;
     private final ObjectMapper objectMapper;
@@ -77,7 +79,8 @@ public class PipelineJobWorker {
             VideoGeneratorAdapter videoGeneratorAdapter,
             SubtitleSrtService subtitleSrtService,
             FfmpegVideoComposerService composerService,
-            LocalFileStorageService storageService,
+            BgmAssetResolver bgmAssetResolver,
+            MediaStorageService storageService,
             NotificationService notificationService,
             AuditLogService auditLogService,
             ObjectMapper objectMapper,
@@ -90,6 +93,7 @@ public class PipelineJobWorker {
         this.videoGeneratorAdapter = videoGeneratorAdapter;
         this.subtitleSrtService = subtitleSrtService;
         this.composerService = composerService;
+        this.bgmAssetResolver = bgmAssetResolver;
         this.storageService = storageService;
         this.notificationService = notificationService;
         this.auditLogService = auditLogService;
@@ -427,10 +431,11 @@ public class PipelineJobWorker {
         txTemplate.executeWithoutResult(s -> markStepRunning(
                 job.requestId(), job.id(), PipelineStep.COMPOSE, "클립·BGM·자막·AI 표기를 합성 중입니다."));
         boolean showWatermark = policy.enforceAiWatermark() || ctx.showAiWatermark();
+        Path bgmPath = bgmAssetResolver.resolve(ctx.bgmPreset());
         FfmpegVideoComposerService.ComposeResult composed = composerService.compose(
                 new FfmpegVideoComposerService.ComposeRequest(
                         job.requestId(), job.targetVersion(), job.resolution(), ctx.aspectRatio(),
-                        ctx.bgmPreset(), null, ctx.subtitleStyle(),
+                        ctx.bgmPreset(), bgmPath, ctx.subtitleStyle(),
                         showWatermark, policy.aiWatermarkText(), clipInputs, cues
                 ));
 
@@ -471,9 +476,10 @@ public class PipelineJobWorker {
                     composed.videoStorageKey(), composed.videoPublicUrl(), cuesJson, versionNote);
 
             jdbcTemplate.update(
-                    "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, updated_at = NOW() "
+                    "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, "
+                            + "thumb_image_url = COALESCE(thumb_image_url, ?), updated_at = NOW() "
                             + "WHERE id = ? AND status = 'GENERATING'",
-                    job.targetVersion(), job.requestId());
+                    job.targetVersion(), composed.thumbnailPublicUrl(), job.requestId());
 
             notificationService.notifyRoles(
                     List.of(UserRole.REVIEWER, UserRole.ADMIN),
@@ -489,6 +495,7 @@ public class PipelineJobWorker {
         }));
         if (!committed) {
             storageService.deleteQuietly(composed.videoStorageKey());
+            storageService.deleteQuietly(composed.thumbnailStorageKey());
         }
     }
 

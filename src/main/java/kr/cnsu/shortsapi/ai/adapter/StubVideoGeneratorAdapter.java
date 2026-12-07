@@ -4,15 +4,15 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.UUID;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
  * 기본 로컬 Kling 영상 컷 생성 어댑터 (app.ai.mode=stub).
- * - Kling 공식 API / fal.ai 실연동 구현체가 등록되면 자동 대체됩니다.
+ * - app.ai.mode=live 설정 시 {@link LiveVideoGeneratorAdapter}로 자동 전환됩니다.
  */
-@Component
-@ConditionalOnMissingBean(name = "liveVideoGeneratorAdapter")
+@Component("stubVideoGeneratorAdapter")
+@ConditionalOnProperty(prefix = "app.ai", name = "mode", havingValue = "stub", matchIfMissing = true)
 public class StubVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
     @Override

@@ -32,6 +32,7 @@ import kr.cnsu.shortsapi.admin.service.AdminGuard;
 import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
 import kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
+import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
@@ -73,7 +74,7 @@ import kr.cnsu.shortsapi.request.dto.UpdateProposalRequestDto;
 import kr.cnsu.shortsapi.request.dto.UpdateProposalSceneItemDto;
 import kr.cnsu.shortsapi.request.dto.UpdateSubtitlesRequestDto;
 import kr.cnsu.shortsapi.request.dto.VideoVersionDto;
-import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
+import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
@@ -128,9 +129,10 @@ public class ContentRequestService {
     private final AdminPolicyService policyService;
     private final AuditLogService auditLogService;
     private final NotificationService notificationService;
-    private final LocalFileStorageService storageService;
+    private final MediaStorageService storageService;
     private final ScriptPlannerAdapter scriptPlannerAdapter;
     private final SubtitleSrtService subtitleSrtService;
+    private final FfmpegVideoComposerService composerService;
     private final AiPipelineProperties aiProperties;
     private final ObjectMapper objectMapper;
     private final PlatformTransactionManager transactionManager;
@@ -576,9 +578,16 @@ public class ContentRequestService {
             candidateFiles.addAll(jdbcTemplate.queryForList(
                     "SELECT storage_key FROM request_assets WHERE request_id = ? AND storage_key IS NOT NULL",
                     String.class, id));
-            candidateFiles.addAll(jdbcTemplate.queryForList(
+            List<String> versionVideoKeys = jdbcTemplate.queryForList(
                     "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND video_s3_key IS NOT NULL",
-                    String.class, id));
+                    String.class, id);
+            candidateFiles.addAll(versionVideoKeys);
+            for (String videoKey : versionVideoKeys) {
+                String thumbKey = FfmpegVideoComposerService.extractThumbnailKey(videoKey);
+                if (thumbKey != null) {
+                    candidateFiles.add(thumbKey);
+                }
+            }
             candidateFiles.addAll(jdbcTemplate.queryForList(
                     "SELECT clip_s3_key FROM job_cut_tasks WHERE request_id = ? AND clip_s3_key IS NOT NULL",
                     String.class, id));
@@ -690,7 +699,7 @@ public class ContentRequestService {
                     "참고 문서는 요청당 최대 3건까지 첨부할 수 있습니다.");
         }
 
-        LocalFileStorageService.StoredDocument stored = storageService.storeDocument(file);
+        MediaStorageService.StoredDocument stored = storageService.storeDocument(file);
         if (TransactionSynchronizationManager.isSynchronizationActive() && stored.storageKey() != null) {
             final String storedKey = stored.storageKey();
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -1185,6 +1194,11 @@ public class ContentRequestService {
             ));
         }
 
+        List<String> existingKeys = jdbcTemplate.queryForList(
+                "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND version = ?",
+                String.class, requestId, version);
+        String existingVideoKey = existingKeys.isEmpty() ? null : existingKeys.get(0);
+
         int updated = jdbcTemplate.update(
                 "UPDATE video_versions SET cues_json = ?::jsonb, note = '자막 교정 반영 ($0)' "
                         + "WHERE request_id = ? AND version = ?",
@@ -1195,24 +1209,43 @@ public class ContentRequestService {
         }
         jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
 
+        SystemPolicyDto policy = policyService.get();
+        final boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
+        final String watermarkText = policy.aiWatermarkText();
+        final SubtitleStyleCode style = row.subtitleStyle();
         final List<SubtitleCueDto> committedCues = List.copyOf(normalized);
-        Runnable writeSrt = () -> {
+        Runnable syncSrtAndRecompose = () -> {
             try {
-                Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + version + ".srt");
-                subtitleSrtService.writeSrtFile(srtPath, committedCues);
+                var recomposed = composerService.recomposeSubtitlesOnly(
+                        requestId, version, existingVideoKey, style, showWatermark, watermarkText, committedCues);
+                if (recomposed.isPresent()) {
+                    var res = recomposed.get();
+                    TransactionTemplate tx = new TransactionTemplate(transactionManager);
+                    Integer swapped = tx.execute(s -> jdbcTemplate.update(
+                            "UPDATE video_versions SET video_s3_key = ?, video_url = ? "
+                                    + "WHERE request_id = ? AND version = ? AND video_s3_key = ?",
+                            res.videoStorageKey(), res.videoPublicUrl(), requestId, version, existingVideoKey));
+                    if (swapped != null && swapped > 0) {
+                        storageService.deleteQuietly(existingVideoKey);
+                        storageService.deleteQuietly(FfmpegVideoComposerService.extractThumbnailKey(existingVideoKey));
+                    } else {
+                        storageService.deleteQuietly(res.videoStorageKey());
+                        storageService.deleteQuietly(res.thumbnailStorageKey());
+                    }
+                }
             } catch (Exception e) {
-                log.warn("Failed to rewrite SRT file for request #{} v{}: {}", requestId, version, e.getMessage());
+                log.warn("Failed to sync SRT/recompose for request #{} v{}: {}", requestId, version, e.getMessage());
             }
         };
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    writeSrt.run();
+                    syncSrtAndRecompose.run();
                 }
             });
         } else {
-            writeSrt.run();
+            syncSrtAndRecompose.run();
         }
 
         auditLogService.record(actor.getId(), actor.getName(), "자막 오타 수정 ($0)",
@@ -1716,7 +1749,7 @@ public class ContentRequestService {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE_URL",
                         "허용되지 않은 사진 URL 형식입니다.");
             }
-            LocalFileStorageService.StoredFileMeta meta = storageService.resolvePhotoMetadata(imageUrl);
+            MediaStorageService.StoredFileMeta meta = storageService.resolvePhotoMetadata(imageUrl);
             String incomingId = photo.id() == null ? "" : photo.id().trim();
             if (!incomingId.isEmpty() && !seenIncomingIds.add(incomingId)) {
                 continue;
@@ -2216,15 +2249,23 @@ public class ContentRequestService {
 
     private List<VideoVersionDto> loadVersions(Long requestId) {
         return jdbcTemplate.query(
-                "SELECT version, created_at, video_url, resolution, cues_json::text AS cues, note "
+                "SELECT version, created_at, video_s3_key, video_url, resolution, cues_json::text AS cues, note "
                         + "FROM video_versions WHERE request_id = ? ORDER BY version ASC",
-                (rs, rowNum) -> new VideoVersionDto(
-                        rs.getInt("version"),
-                        formatTimestamp(rs.getTimestamp("created_at")),
-                        rs.getString("video_url"),
-                        VideoResolution.from(rs.getString("resolution")),
-                        parseCueList(rs.getString("cues")),
-                        rs.getString("note")),
+                (rs, rowNum) -> {
+                    String videoKey = rs.getString("video_s3_key");
+                    String thumbKey = FfmpegVideoComposerService.extractThumbnailKey(videoKey);
+                    String thumbUrl = (thumbKey != null && storageService.exists(thumbKey))
+                            ? "/api/v1/files/" + thumbKey
+                            : null;
+                    return new VideoVersionDto(
+                            rs.getInt("version"),
+                            formatTimestamp(rs.getTimestamp("created_at")),
+                            rs.getString("video_url"),
+                            thumbUrl,
+                            VideoResolution.from(rs.getString("resolution")),
+                            parseCueList(rs.getString("cues")),
+                            rs.getString("note"));
+                },
                 requestId);
     }
 
