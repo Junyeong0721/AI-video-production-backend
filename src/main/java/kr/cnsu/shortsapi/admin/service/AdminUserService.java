@@ -9,6 +9,7 @@ import kr.cnsu.shortsapi.admin.dto.TempPasswordResponseDto;
 import kr.cnsu.shortsapi.admin.dto.UpdateUserRequestDto;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.auth.dto.UserSummaryResponseDto;
+import kr.cnsu.shortsapi.auth.service.TokenRevocationService;
 import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.common.enums.UserStatus;
 import kr.cnsu.shortsapi.common.exception.ApiException;
@@ -38,6 +39,7 @@ public class AdminUserService {
     private final PasswordEncoder passwordEncoder;
     private final AuditLogService auditLogService;
     private final AdminGuard adminGuard;
+    private final TokenRevocationService tokenRevocationService;
     private final String initialPassword;
     private final SecureRandom random = new SecureRandom();
 
@@ -46,13 +48,17 @@ public class AdminUserService {
             PasswordEncoder passwordEncoder,
             AuditLogService auditLogService,
             AdminGuard adminGuard,
+            TokenRevocationService tokenRevocationService,
             @Value("${app.user.initial-password:cnsu2027!}") String initialPassword
     ) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.auditLogService = auditLogService;
         this.adminGuard = adminGuard;
-        this.initialPassword = initialPassword;
+        this.tokenRevocationService = tokenRevocationService;
+        this.initialPassword = (initialPassword == null || initialPassword.isBlank())
+                ? "cnsu2027!"
+                : initialPassword.trim();
     }
 
     @Transactional(readOnly = true)
@@ -157,6 +163,8 @@ public class AdminUserService {
 
         String tempPassword = generateTempPassword();
         target.resetPassword(passwordEncoder.encode(tempPassword));
+        // 초기화 이전에 발급된 기존 세션 JWT 전면 무효화 (탈취 토큰 재활성화 차단)
+        tokenRevocationService.revokeAllForUser(target.getId());
         audit(actor, "임시 비밀번호 발급", target);
         return new TempPasswordResponseDto(tempPassword, target.getName(), target.getEmail());
     }

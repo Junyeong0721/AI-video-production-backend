@@ -576,6 +576,101 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("INVALID_SUBTITLE_TIMECODE"));
     }
 
+    @Test
+    void validationGuardsNullElementsUnsupportedMediaTypesAndPrunesExcessScenesOnDurationShorten() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+
+        // 1) DTO List 내 null 원소는 500이 아닌 400 VALIDATION_FAILED
+        mockMvc.perform(delete("/api/v1/requests/bulk")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"ids\":[null]}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+
+        // 2) 미지원 Content-Type은 500이 아닌 415 UNSUPPORTED_MEDIA_TYPE
+        mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content("plain text"))
+                .andExpect(status().isUnsupportedMediaType())
+                .andExpect(jsonPath("$.code").value("UNSUPPORTED_MEDIA_TYPE"));
+
+        // 3) 30초(6컷) 시안 저장 후 proposals=null로 15초(3컷) 단축 시 초과 scene_no > 3 자동 정리
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "30초에서 15초 단축 테스트",
+                                  "dept": "입학홍보처",
+                                  "purpose": "컷 정리 검증",
+                                  "durationSec": 30,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2026-12-20",
+                                  "proposals": [
+                                    {
+                                      "id": "prop-a",
+                                      "code": "A",
+                                      "name": "공식형",
+                                      "tone": "차분함",
+                                      "scenes": [
+                                        {"sceneNo": 1, "durationSec": 5, "timeRangeLabel": "00:00~00:05", "label": "1컷", "bg": "#1B365D", "narrationKo": "1컷 대본", "visualPromptEn": "c1"},
+                                        {"sceneNo": 2, "durationSec": 5, "timeRangeLabel": "00:05~00:10", "label": "2컷", "bg": "#1B365D", "narrationKo": "2컷 대본", "visualPromptEn": "c2"},
+                                        {"sceneNo": 3, "durationSec": 5, "timeRangeLabel": "00:10~00:15", "label": "3컷", "bg": "#1B365D", "narrationKo": "3컷 대본", "visualPromptEn": "c3"},
+                                        {"sceneNo": 4, "durationSec": 5, "timeRangeLabel": "00:15~00:20", "label": "4컷", "bg": "#1B365D", "narrationKo": "4컷 대본", "visualPromptEn": "c4"},
+                                        {"sceneNo": 5, "durationSec": 5, "timeRangeLabel": "00:20~00:25", "label": "5컷", "bg": "#1B365D", "narrationKo": "5컷 대본", "visualPromptEn": "c5"},
+                                        {"sceneNo": 6, "durationSec": 5, "timeRangeLabel": "00:25~00:30", "label": "6컷", "bg": "#1B365D", "narrationKo": "6컷 대본", "visualPromptEn": "c6"}
+                                      ]
+                                    }
+                                  ],
+                                  "status": "PROPOSAL_READY"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.proposals[0].scenes.length()").value(6))
+                .andReturn();
+        Long reqId = ((Number) JsonPath.read(created.getResponse().getContentAsString(), "$.id")).longValue();
+
+        // 파일 파트 누락 멀티파트 요청도 500이 아닌 400 BAD_REQUEST
+        mockMvc.perform(multipart("/api/v1/requests/" + reqId + "/documents")
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("BAD_REQUEST"));
+
+        mockMvc.perform(put("/api/v1/requests/" + reqId)
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "30초에서 15초 단축 테스트",
+                                  "dept": "입학홍보처",
+                                  "purpose": "컷 정리 검증",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2026-12-20",
+                                  "status": "DRAFT"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.durationSec").value(15))
+                .andExpect(jsonPath("$.proposals[0].scenes.length()").value(3));
+    }
+
     private Long createDraft(User actor, String title) throws Exception {
         MvcResult res = mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(actor))

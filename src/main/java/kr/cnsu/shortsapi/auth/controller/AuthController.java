@@ -66,7 +66,7 @@ public class AuthController {
             @AuthenticationPrincipal Jwt jwt,
             @Valid @RequestBody ChangePasswordRequestDto request
     ) {
-        authService.changePassword(userId(jwt), request);
+        authService.changePassword(userId(jwt), request, jwt.getTokenValue());
         return ResponseEntity.noContent().build();
     }
 

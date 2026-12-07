@@ -42,6 +42,7 @@ public class AuthService {
     private final JwtTokenService jwtTokenService;
     private final JdbcTemplate jdbcTemplate;
     private final AuditLogService auditLogService;
+    private final TokenRevocationService tokenRevocationService;
     /** 없는 이메일로 로그인할 때도 비밀번호 비교 시간을 똑같이 쓰기 위한 더미 해시 */
     private final String dummyPasswordHash;
 
@@ -50,13 +51,15 @@ public class AuthService {
             PasswordEncoder passwordEncoder,
             JwtTokenService jwtTokenService,
             JdbcTemplate jdbcTemplate,
-            AuditLogService auditLogService
+            AuditLogService auditLogService,
+            TokenRevocationService tokenRevocationService
     ) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtTokenService = jwtTokenService;
         this.jdbcTemplate = jdbcTemplate;
         this.auditLogService = auditLogService;
+        this.tokenRevocationService = tokenRevocationService;
         this.dummyPasswordHash = passwordEncoder.encode("timing-equalizer-not-a-real-password");
     }
 
@@ -64,7 +67,8 @@ public class AuthService {
     @Transactional(noRollbackFor = ApiException.class)
     public LoginResponseDto login(LoginRequestDto request) {
         String email = normalizeEmail(request.email());
-        User user = userRepository.findByEmailIgnoreCase(email).orElse(null);
+        // 동시 로그인 시도로 5회 실패 잠금을 우회하지 못하도록 사용자 행에 비관적 쓰기 락 적용
+        User user = userRepository.findForUpdateByEmailIgnoreCase(email).orElse(null);
 
         if (user == null) {
             passwordEncoder.matches(request.password(), dummyPasswordHash);
@@ -102,6 +106,11 @@ public class AuthService {
 
     @Transactional
     public void changePassword(Long userId, ChangePasswordRequestDto request) {
+        changePassword(userId, request, null);
+    }
+
+    @Transactional
+    public void changePassword(Long userId, ChangePasswordRequestDto request, String currentRawToken) {
         User user = loadActiveUser(userId);
 
         if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
@@ -127,6 +136,8 @@ public class AuthService {
         }
 
         user.changePassword(passwordEncoder.encode(newPassword));
+        // 현재 호출 세션 외 이전에 발급된 모든 타 세션 토큰을 즉시 무효화
+        tokenRevocationService.revokeOtherTokensForUser(user.getId(), currentRawToken);
     }
 
     /**

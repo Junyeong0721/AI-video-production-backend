@@ -382,19 +382,28 @@ public class ContentRequestService {
         if (dto.proposals() != null) {
             mappedSelectedProposalId = syncProposals(
                     requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio(), valid.durationSec());
-        } else if (dto.selectedProposalId() != null) {
-            String candidate = dto.selectedProposalId().trim();
-            if (candidate.isEmpty()) {
-                mappedSelectedProposalId = null;
-            } else {
-                Integer ownedProposal = jdbcTemplate.queryForObject(
-                        "SELECT COUNT(*) FROM request_proposals WHERE id = ? AND request_id = ?",
-                        Integer.class, candidate, requestId);
-                if (ownedProposal == null || ownedProposal == 0) {
-                    throw new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
-                            "선택한 시안을 찾을 수 없습니다.");
+        } else {
+            if (valid.durationSec() < row.durationSec()) {
+                // 영상 길이를 단축하면서 proposals를 생략한 경우 초과 컷을 정리해 2배 예산 우회·자막 길이 초과 차단
+                jdbcTemplate.update(
+                        "DELETE FROM proposal_scenes ps USING request_proposals rp "
+                                + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? AND ps.scene_no > ?",
+                        requestId, cutCountForDuration(valid.durationSec()));
+            }
+            if (dto.selectedProposalId() != null) {
+                String candidate = dto.selectedProposalId().trim();
+                if (candidate.isEmpty()) {
+                    mappedSelectedProposalId = null;
+                } else {
+                    Integer ownedProposal = jdbcTemplate.queryForObject(
+                            "SELECT COUNT(*) FROM request_proposals WHERE id = ? AND request_id = ?",
+                            Integer.class, candidate, requestId);
+                    if (ownedProposal == null || ownedProposal == 0) {
+                        throw new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
+                                "선택한 시안을 찾을 수 없습니다.");
+                    }
+                    mappedSelectedProposalId = candidate;
                 }
-                mappedSelectedProposalId = candidate;
             }
         }
 
@@ -441,7 +450,8 @@ public class ContentRequestService {
     public ContentRequestResponseDto duplicate(Long actorId, Long requestId) {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
-        RequestRow src = loadRequestRow(requestId);
+        // 동시 bulkDelete()의 공유 사진 조기 삭제 레이스를 막기 위해 원본 요청 행 잠금
+        RequestRow src = loadRequestRowForUpdate(requestId);
         enforceCanView(actor, src);
 
         SystemPolicyDto policy = policyService.get();
@@ -607,15 +617,27 @@ public class ContentRequestService {
                     "이미 제작 워커가 작업을 시작해 취소할 수 없습니다.");
         }
 
-        // 기존 완료 버전(v1 등)이 존재하면 v2+ 부분 재생성 취소 시 직전 완료 버전 검수 대기 상태로 복귀 (누적 비용은 보존)
+        // 기존 완료 버전(v1 등)이 존재하면 직전 완료 버전의 상태(반려본은 REJECTED, 정상본은 REVIEW_PENDING)와 해상도로 복귀
         Integer latestCompletedVer = jdbcTemplate.queryForObject(
                 "SELECT MAX(version) FROM video_versions WHERE request_id = ?",
                 Integer.class, requestId);
         if (row.currentVersion() > 1 && latestCompletedVer != null) {
+            List<String> lastDecisions = jdbcTemplate.queryForList(
+                    "SELECT decision FROM reviews WHERE request_id = ? AND version = ? "
+                            + "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    String.class, requestId, latestCompletedVer);
+            String restoredStatus = (!lastDecisions.isEmpty() && "REJECTED".equals(lastDecisions.get(0)))
+                    ? RequestStatus.REJECTED.name()
+                    : RequestStatus.REVIEW_PENDING.name();
+            List<String> prevResList = jdbcTemplate.queryForList(
+                    "SELECT resolution FROM video_versions WHERE request_id = ? AND version = ?",
+                    String.class, requestId, latestCompletedVer);
+            String restoredRes = (!prevResList.isEmpty() && prevResList.get(0) != null)
+                    ? prevResList.get(0) : row.resolution().getCode();
             jdbcTemplate.update(
-                    "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, updated_at = NOW() "
+                    "UPDATE content_requests SET status = ?, current_version = ?, resolution = ?, updated_at = NOW() "
                             + "WHERE id = ?",
-                    latestCompletedVer, requestId);
+                    restoredStatus, latestCompletedVer, restoredRes, requestId);
         } else {
             jdbcTemplate.update(
                     "UPDATE content_requests SET status = 'CANCELED', updated_at = NOW() WHERE id = ?",
@@ -646,6 +668,17 @@ public class ContentRequestService {
         }
 
         LocalFileStorageService.StoredDocument stored = storageService.storeDocument(file);
+        if (TransactionSynchronizationManager.isSynchronizationActive() && stored.storageKey() != null) {
+            final String storedKey = stored.storageKey();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        storageService.deleteQuietly(storedKey);
+                    }
+                }
+            });
+        }
         jdbcTemplate.update(
                 "INSERT INTO request_documents (id, request_id, name, size_label, storage_key, extracted_text, facts_json) "
                         + "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)",
@@ -959,16 +992,20 @@ public class ContentRequestService {
                 .filter(s -> s.status() == StepStatus.FAILED)
                 .map(StepStateDto::step)
                 .findFirst()
-                .orElse(PipelineStep.CLIPS);
+                .orElseGet(() -> steps.stream()
+                        .filter(s -> s.status() != StepStatus.DONE)
+                        .map(StepStateDto::step)
+                        .findFirst()
+                        .orElse(PipelineStep.SCRIPT));
 
         SystemPolicyDto policy = policyService.get();
-        if (row.totalCostUsd().compareTo(policy.costLimitUsd()) >= 0) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
-                    "요청당 비용 상한($" + policy.costLimitUsd() + ")에 도달해 재시도할 수 없습니다.");
-        }
         BigDecimal projectedRetryCost = calculatePartialRegenCost(
                 failedStep, row.durationSec(), List.of(), row.resolution());
         if (projectedRetryCost.compareTo(BigDecimal.ZERO) > 0) {
+            if (row.totalCostUsd().compareTo(policy.costLimitUsd()) >= 0) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
+                        "요청당 비용 상한($" + policy.costLimitUsd() + ")에 도달해 재시도할 수 없습니다.");
+            }
             enforceBudgetDelta(row.totalCostUsd(), projectedRetryCost, policy);
         }
 
@@ -1056,11 +1093,24 @@ public class ContentRequestService {
         }
         jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
 
-        try {
-            Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + version + ".srt");
-            subtitleSrtService.writeSrtFile(srtPath, normalized);
-        } catch (Exception e) {
-            log.warn("Failed to rewrite SRT file for request #{} v{}: {}", requestId, version, e.getMessage());
+        final List<SubtitleCueDto> committedCues = List.copyOf(normalized);
+        Runnable writeSrt = () -> {
+            try {
+                Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + version + ".srt");
+                subtitleSrtService.writeSrtFile(srtPath, committedCues);
+            } catch (Exception e) {
+                log.warn("Failed to rewrite SRT file for request #{} v{}: {}", requestId, version, e.getMessage());
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    writeSrt.run();
+                }
+            });
+        } else {
+            writeSrt.run();
         }
 
         auditLogService.record(actor.getId(), actor.getName(), "자막 오타 수정 ($0)",
@@ -1223,7 +1273,9 @@ public class ContentRequestService {
             List<Integer> targetScenes,
             VideoResolution resolution
     ) {
-        if (targetStep == PipelineStep.SUBTITLE || targetStep == PipelineStep.TTS) {
+        if (targetStep == PipelineStep.SUBTITLE
+                || targetStep == PipelineStep.TTS
+                || targetStep == PipelineStep.COMPOSE) {
             return BigDecimal.ZERO;
         }
         BigDecimal ratePerSec = resolution == VideoResolution.P1080
@@ -1388,29 +1440,46 @@ public class ContentRequestService {
         if (projectedAddCost == null || projectedAddCost.compareTo(BigDecimal.ZERO) <= 0) {
             return;
         }
-        // 동시 요청의 월 예산 초과 레이스를 차단하기 위해 정책 행을 트랜잭션 내 직렬화 락
-        jdbcTemplate.queryForList("SELECT id FROM system_policies WHERE id = 1 FOR UPDATE");
+        // 동시 요청의 월 예산 초과 레이스 및 구 정책값 참조를 차단하기 위해 정책 행을 잠그고 최신 상한을 직접 조회
+        List<Map<String, Object>> lockedRows = jdbcTemplate.queryForList(
+                "SELECT cost_limit_usd, monthly_budget_usd FROM system_policies WHERE id = 1 FOR UPDATE");
+        BigDecimal costLimitUsd = policy.costLimitUsd();
+        BigDecimal monthlyBudgetUsd = policy.monthlyBudgetUsd();
+        if (!lockedRows.isEmpty()) {
+            Map<String, Object> locked = lockedRows.get(0);
+            if (locked.get("cost_limit_usd") instanceof BigDecimal cl) {
+                costLimitUsd = cl;
+            }
+            if (locked.get("monthly_budget_usd") instanceof BigDecimal mb) {
+                monthlyBudgetUsd = mb;
+            }
+        }
 
         BigDecimal projectedReqCost = currentRequestCost.add(projectedAddCost);
-        if (projectedReqCost.compareTo(policy.costLimitUsd()) > 0) {
+        if (projectedReqCost.compareTo(costLimitUsd) > 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "BUDGET_EXCEEDED",
                     "예상 비용($" + projectedReqCost.setScale(2, RoundingMode.HALF_UP)
-                            + ")이 요청당 상한($" + policy.costLimitUsd() + ")을 초과합니다.");
+                            + ")이 요청당 상한($" + costLimitUsd + ")을 초과합니다.");
         }
         BigDecimal monthlySpent = calculateCurrentMonthSpentUsd();
         BigDecimal reservedActive = calculateReservedActiveJobsCostUsd();
-        if (monthlySpent.add(reservedActive).add(projectedAddCost).compareTo(policy.monthlyBudgetUsd()) > 0) {
+        if (monthlySpent.add(reservedActive).add(projectedAddCost).compareTo(monthlyBudgetUsd) > 0) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "MONTHLY_BUDGET_EXCEEDED",
-                    "이번 달 누적·진행 예정 AI 비용이 월 예산($" + policy.monthlyBudgetUsd() + ")을 초과합니다.");
+                    "이번 달 누적·진행 예정 AI 비용이 월 예산($" + monthlyBudgetUsd + ")을 초과합니다.");
         }
     }
 
     private BigDecimal calculateCurrentMonthSpentUsd() {
         ZonedDateTime startOfMonth = ZonedDateTime.now(KST).withDayOfMonth(1).toLocalDate().atStartOfDay(KST);
-        // 취소(CANCELED)된 요청이라도 실제 발생한 기획·이전 버전 비용은 월 누적 예산에 합산
+        Timestamp monthStart = Timestamp.from(startOfMonth.toInstant());
+        // 당월 생성 요청의 전체 비용 + 전월 이전 생성 요청에서 당월 실발생한 컷 비용을 이중 계상 없이 합산
         BigDecimal sum = jdbcTemplate.queryForObject(
-                "SELECT COALESCE(SUM(total_cost_usd), 0) FROM content_requests WHERE created_at >= ?",
-                BigDecimal.class, Timestamp.from(startOfMonth.toInstant()));
+                "SELECT "
+                        + "COALESCE((SELECT SUM(total_cost_usd) FROM content_requests WHERE created_at >= ?), 0) "
+                        + "+ COALESCE((SELECT SUM(jct.cost_usd) FROM job_cut_tasks jct "
+                        + "  JOIN content_requests r ON r.id = jct.request_id "
+                        + "  WHERE r.created_at < ? AND jct.created_at >= ?), 0)",
+                BigDecimal.class, monthStart, monthStart, monthStart);
         return sum == null ? BigDecimal.ZERO : sum;
     }
 
@@ -1451,8 +1520,11 @@ public class ContentRequestService {
         }
         int inserted = 0;
         for (RequestDocumentDto doc : documents) {
-            if (doc == null || inserted >= 3) {
+            if (inserted >= 3) {
                 break;
+            }
+            if (doc == null) {
+                continue;
             }
             String name = doc.name() == null || doc.name().isBlank() ? "참고문서" : truncate(doc.name().trim(), 255);
             String sizeLabel = doc.sizeLabel() == null || doc.sizeLabel().isBlank()
@@ -1488,6 +1560,7 @@ public class ContentRequestService {
                 requestId);
         Set<String> keptIds = new HashSet<>();
         Set<String> seenIncomingIds = new HashSet<>();
+        Set<String> removedKeys = new LinkedHashSet<>();
 
         int sortOrder = 0;
         for (RequestPhotoDto photo : photos) {
@@ -1513,10 +1586,13 @@ public class ContentRequestService {
             String finalId;
             if (!incomingId.isEmpty() && ownedStorageKeys.containsKey(incomingId)) {
                 finalId = incomingId;
+                String oldKey = ownedStorageKeys.get(incomingId);
+                if (oldKey != null && !oldKey.isBlank() && !oldKey.equals(meta.storageKey())) {
+                    removedKeys.add(oldKey);
+                }
                 jdbcTemplate.update(
-                        "UPDATE request_assets SET name = ?, color = ?, storage_key = COALESCE(?, storage_key), "
-                                + "image_url = ?, mime_type = COALESCE(?, mime_type), "
-                                + "size_bytes = COALESCE(?, size_bytes), role = ?, sort_order = ? "
+                        "UPDATE request_assets SET name = ?, color = ?, storage_key = ?, "
+                                + "image_url = ?, mime_type = ?, size_bytes = ?, role = ?, sort_order = ? "
                                 + "WHERE id = ? AND request_id = ?",
                         truncate(photo.name() == null ? "사진" : photo.name().trim(), 255),
                         safeColor(photo.color()),
@@ -1551,7 +1627,6 @@ public class ContentRequestService {
             sortOrder++;
         }
 
-        Set<String> removedKeys = new LinkedHashSet<>();
         for (Map.Entry<String, String> entry : ownedStorageKeys.entrySet()) {
             if (!keptIds.contains(entry.getKey())) {
                 jdbcTemplate.update("DELETE FROM request_assets WHERE id = ? AND request_id = ?",
@@ -1581,6 +1656,9 @@ public class ContentRequestService {
         int maxCuts = cutCountForDuration(durationSec);
         Set<ProposalCode> seenCodes = EnumSet.noneOf(ProposalCode.class);
         for (ProposalVariantDto variant : proposals) {
+            if (variant == null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_PROPOSAL", "시안 정보가 비어 있습니다.");
+            }
             ProposalCode code = variant.code() == null ? ProposalCode.A : variant.code();
             if (!seenCodes.add(code)) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "DUPLICATE_PROPOSAL_CODE",
@@ -1593,7 +1671,7 @@ public class ContentRequestService {
                 }
                 Set<Integer> seenScenes = new HashSet<>();
                 for (ProposalSceneDto sc : variant.scenes()) {
-                    if (sc.sceneNo() < 1 || sc.sceneNo() > maxCuts) {
+                    if (sc == null || sc.sceneNo() < 1 || sc.sceneNo() > maxCuts) {
                         throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCENE_NO",
                                 "장면 번호는 1~" + maxCuts + " 범위여야 합니다.");
                     }

@@ -250,6 +250,26 @@ class AuthApiTests {
                 .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
     }
 
+    @Test
+    void changePasswordRevokesOtherPreChangeSessionsWhileKeepingCurrentToken() throws Exception {
+        User user = createUser(UserRole.REQUESTER, UserStatus.ACTIVE);
+        String stolenToken = tokenFor(user.getEmail(), PASSWORD);
+        String currentToken = tokenFor(user.getEmail(), PASSWORD);
+
+        mockMvc.perform(post("/api/v1/auth/change-password")
+                        .header("Authorization", "Bearer " + currentToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"" + PASSWORD + "\",\"newPassword\":\"Secur3Pass!\"}"))
+                .andExpect(status().isNoContent());
+
+        // 변경을 수행한 현재 세션은 유지되고, 변경 전에 발급된 타 세션 토큰은 즉시 폐기
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + currentToken))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + stolenToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
+    }
+
     private ResultActions login(String email, String password) throws Exception {
         return mockMvc.perform(post("/api/v1/auth/login")
                 .contentType(MediaType.APPLICATION_JSON)

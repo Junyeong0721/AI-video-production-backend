@@ -2,6 +2,8 @@ package kr.cnsu.shortsapi.request.controller;
 
 import jakarta.validation.Valid;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import kr.cnsu.shortsapi.common.enums.RequestStatus;
 import kr.cnsu.shortsapi.request.dto.BulkDeleteRequestDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyRequestDto;
@@ -49,7 +51,10 @@ import org.springframework.web.multipart.MultipartFile;
 @RequiredArgsConstructor
 public class ContentRequestController {
 
+    private static final int MAX_IDEMPOTENCY_LOCKS = 2_000;
     private final ContentRequestService requestService;
+    /** 트랜잭션 밖에서 동일 (actorId:Idempotency-Key) 동시 생성 요청을 직렬화해 중복 생성 레이스를 차단합니다. */
+    private final Map<String, Object> idempotencyLocks = new ConcurrentHashMap<>();
 
     @GetMapping
     public List<ContentRequestResponseDto> list(
@@ -78,8 +83,24 @@ public class ContentRequestController {
             @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
             @Valid @RequestBody RequestUpsertRequestDto request
     ) {
-        return ResponseEntity.status(HttpStatus.CREATED)
-                .body(requestService.create(actorId(jwt), request, idempotencyKey));
+        Long actorId = actorId(jwt);
+        if (idempotencyKey == null || idempotencyKey.isBlank() || idempotencyKey.trim().length() > 128) {
+            return ResponseEntity.status(HttpStatus.CREATED)
+                    .body(requestService.create(actorId, request, idempotencyKey));
+        }
+        String lockKey = actorId + ":" + idempotencyKey.trim();
+        if (idempotencyLocks.size() >= MAX_IDEMPOTENCY_LOCKS) {
+            idempotencyLocks.clear();
+        }
+        Object lock = idempotencyLocks.computeIfAbsent(lockKey, k -> new Object());
+        try {
+            synchronized (lock) {
+                return ResponseEntity.status(HttpStatus.CREATED)
+                        .body(requestService.create(actorId, request, idempotencyKey));
+            }
+        } finally {
+            idempotencyLocks.remove(lockKey, lock);
+        }
     }
 
     @PutMapping("/{id}")

@@ -61,16 +61,16 @@ public class AccountEnforcementFilter extends OncePerRequestFilter {
             return;
         }
 
-        if (tokenRevocationService.isRevoked(jwtAuth.getToken().getTokenValue())) {
+        Long userId;
+        try {
+            userId = Long.valueOf(jwtAuth.getToken().getSubject());
+        } catch (NumberFormatException e) {
             SecurityContextHolder.clearContext();
             writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHORIZED", "로그인이 필요합니다.");
             return;
         }
 
-        Long userId;
-        try {
-            userId = Long.valueOf(jwtAuth.getToken().getSubject());
-        } catch (NumberFormatException e) {
+        if (tokenRevocationService.isRevoked(jwtAuth.getToken(), userId)) {
             SecurityContextHolder.clearContext();
             writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHORIZED", "로그인이 필요합니다.");
             return;

@@ -33,6 +33,8 @@ public class FfmpegVideoComposerService {
 
     private static final Logger log = LoggerFactory.getLogger(FfmpegVideoComposerService.class);
     private static final long FFMPEG_TIMEOUT_SECONDS = 180L;
+    private static final String DEFAULT_LINUX_CJK_FONT =
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
 
     /** Stub/CI 환경에서 실제 MP4 바이트가 없을 때 서빙 검증용 최소 유효 ISO-BMFF(ftypisom) 헤더 */
     private static final byte[] MINIMAL_MP4_PLACEHOLDER = new byte[] {
@@ -56,36 +58,46 @@ public class FfmpegVideoComposerService {
         Path outPath = storageService.resolveManagedPath(outKey);
         subtitleSrtService.writeSrtFile(srtPath, req.cues());
         Files.createDirectories(outPath.getParent());
-        if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank()) {
-            String safeWatermark = req.aiWatermarkText().replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
-            Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
-        }
-
-        List<String> command = buildComposeCommand(req, srtPath, wmPath, outPath);
-        boolean allClipsExist = req.clips() != null && !req.clips().isEmpty()
-                && req.clips().stream().allMatch(c -> c.clipPath() != null && Files.isRegularFile(c.clipPath()));
-
-        if (allClipsExist && isFfmpegAvailable()) {
-            boolean ok = executeFfmpeg(command);
-            if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
-                storageService.deleteQuietly(wmKey);
-                return new ComposeResult(outKey, "/api/v1/files/" + outKey, srtKey, false,
-                        "FFmpeg 실합성 완료 (" + req.resolution().getCode() + ", " + req.aspectRatio().getCode() + ")");
+        try {
+            if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank()) {
+                String safeWatermark = req.aiWatermarkText().replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
+                Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
             }
-        }
-        storageService.deleteQuietly(wmKey);
 
-        // Stub 모드 또는 로컬 개발 PC에 ffmpeg/실클립이 없는 경우 최소 유효 MP4 컨테이너를 생성해 다운로드·서빙 계약을 완결
-        Files.write(outPath, MINIMAL_MP4_PLACEHOLDER);
-        return new ComposeResult(
-                outKey,
-                "/api/v1/files/" + outKey,
-                srtKey,
-                true,
-                "FFmpeg 합성 파이프라인 준비 완료 (" + req.resolution().getCode()
-                        + ", 자막 " + req.subtitleStyle().getCode()
-                        + ", BGM " + req.bgmPreset().getCode() + ")"
-        );
+            List<String> command = buildComposeCommand(req, srtPath, wmPath, outPath);
+            boolean allClipsExist = req.clips() != null && !req.clips().isEmpty()
+                    && req.clips().stream().allMatch(c -> c.clipPath() != null && Files.isRegularFile(c.clipPath()));
+            boolean ffmpegReady = isFfmpegAvailable();
+            boolean liveMode = "live".equalsIgnoreCase(aiProperties.getMode());
+
+            if (allClipsExist && ffmpegReady) {
+                boolean ok = executeFfmpeg(command);
+                if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
+                    return new ComposeResult(outKey, "/api/v1/files/" + outKey, srtKey, false,
+                            "FFmpeg 실합성 완료 (" + req.resolution().getCode() + ", " + req.aspectRatio().getCode() + ")");
+                }
+                storageService.deleteQuietly(outKey);
+                throw new IOException("FFmpeg 영상 합성에 실패했습니다. (exit code 오류 또는 출력 파일 비어 있음)");
+            }
+
+            if (liveMode) {
+                throw new IOException("live 모드에서는 실제 영상 클립과 FFmpeg가 모두 준비되어 있어야 합니다.");
+            }
+
+            // Stub 모드에서 로컬 개발 PC에 ffmpeg/실클립이 없는 경우 최소 유효 MP4 컨테이너를 생성해 다운로드·서빙 계약을 완결
+            Files.write(outPath, MINIMAL_MP4_PLACEHOLDER);
+            return new ComposeResult(
+                    outKey,
+                    "/api/v1/files/" + outKey,
+                    srtKey,
+                    true,
+                    "FFmpeg 합성 파이프라인 준비 완료 (" + req.resolution().getCode()
+                            + ", 자막 " + req.subtitleStyle().getCode()
+                            + ", BGM " + req.bgmPreset().getCode() + ")"
+            );
+        } finally {
+            storageService.deleteQuietly(wmKey);
+        }
     }
 
     /** 하위 호환 오버로드: 워터마크 텍스트 파일 경로를 출력 파일 옆 .wm.txt로 자동 지정합니다. */
@@ -152,26 +164,34 @@ public class FfmpegVideoComposerService {
                 + forceStyleFor(req.subtitleStyle()) + "'";
         String videoChain = "[vbase]" + subtitleFilter;
         if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank() && watermarkFilePath != null) {
-            String fontArg = aiProperties.getFfmpeg().getFontPath() != null
-                    && !aiProperties.getFfmpeg().getFontPath().isBlank()
-                    ? "fontfile='" + escapeFilterPath(Path.of(aiProperties.getFfmpeg().getFontPath())) + "':"
-                    : "";
+            String fontArg = resolveFontArg();
             videoChain += ",drawtext=" + fontArg + "textfile='" + escapeFilterPath(watermarkFilePath)
                     + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
         }
         filter.append(videoChain).append("[vout];");
 
-        // 2번 노션 오디오 분리 규칙: 대사 씬 오디오 유지(1.0), 말 없는 씬 주변 소음 차단(0.0)
+        // 2번 노션 오디오 분리 규칙: 대사 씬 오디오 유지(1.0), 말 없는 씬 주변 소음 차단(0.0) + 비디오 xfade(0.3s)와 동일한 acrossfade 동기화
         if (!clips.isEmpty()) {
-            StringBuilder audioInputs = new StringBuilder();
             for (int i = 0; i < clips.size(); i++) {
                 double vol = clips.get(i).talkingScene() ? 1.0 : 0.0;
                 filter.append("[").append(i).append(":a]volume=")
                         .append(String.format(java.util.Locale.US, "%.1f", vol))
                         .append("[a").append(i).append("];");
-                audioInputs.append("[a").append(i).append("]");
             }
-            filter.append(audioInputs).append("concat=n=").append(clips.size()).append(":v=0:a=1[avoice]");
+            if (clips.size() == 1) {
+                filter.append("[a0]anull[avoice]");
+            } else {
+                String prevAudio = "[a0]";
+                for (int i = 1; i < clips.size(); i++) {
+                    String outAudio = (i == clips.size() - 1) ? "[avoice]" : "[ax" + i + "]";
+                    filter.append(prevAudio).append("[a").append(i)
+                            .append("]acrossfade=d=0.3:c1=tri:c2=tri").append(outAudio);
+                    if (i < clips.size() - 1) {
+                        filter.append(";");
+                    }
+                    prevAudio = outAudio;
+                }
+            }
             if (bgmInputIndex >= 0) {
                 filter.append(";[").append(bgmInputIndex).append(":a]volume=0.22[abgm];")
                         .append("[avoice][abgm]amix=inputs=2:duration=first:dropout_transition=2[aout]");
@@ -226,7 +246,7 @@ public class FfmpegVideoComposerService {
     ) {
         String vf = "subtitles='" + escapeFilterPath(srtPath) + "':force_style='" + forceStyleFor(style) + "'";
         if (showWatermark && watermarkText != null && !watermarkText.isBlank() && watermarkFilePath != null) {
-            vf += ",drawtext=textfile='" + escapeFilterPath(watermarkFilePath)
+            vf += ",drawtext=" + resolveFontArg() + "textfile='" + escapeFilterPath(watermarkFilePath)
                     + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
         }
         return List.of(
@@ -289,11 +309,23 @@ public class FfmpegVideoComposerService {
         };
     }
 
+    private String resolveFontArg() {
+        String configured = aiProperties.getFfmpeg().getFontPath();
+        if (configured != null && !configured.isBlank()) {
+            return "fontfile='" + escapeFilterPath(Path.of(configured.trim())) + "':";
+        }
+        Path defaultFont = Path.of(DEFAULT_LINUX_CJK_FONT);
+        if (Files.isRegularFile(defaultFont)) {
+            return "fontfile='" + escapeFilterPath(defaultFont) + "':";
+        }
+        return "";
+    }
+
     private static String escapeFilterPath(Path path) {
         return path.toAbsolutePath().toString()
                 .replace("\\", "/")
                 .replace(":", "\\:")
-                .replace("'", "")
+                .replace("'", "'\\\\\\''")
                 .replace(",", "\\,")
                 .replace(";", "\\;");
     }

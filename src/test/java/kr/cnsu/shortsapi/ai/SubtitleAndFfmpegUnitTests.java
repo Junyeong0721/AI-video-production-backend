@@ -1,12 +1,15 @@
 package kr.cnsu.shortsapi.ai;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
+import kr.cnsu.shortsapi.common.config.CorsProperties;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
 import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
@@ -37,6 +40,7 @@ class SubtitleAndFfmpegUnitTests {
     @Test
     void buildsFfmpegComposeCommandWithXfadeAudioSplitWatermarkAndFaststart() {
         AiPipelineProperties props = new AiPipelineProperties();
+        props.getFfmpeg().setFontPath("/usr/share/fonts/NotoSansCJK.ttc");
         FfmpegVideoComposerService composer = new FfmpegVideoComposerService(
                 props, srtService, new LocalFileStorageService("./uploads"));
 
@@ -58,12 +62,14 @@ class SubtitleAndFfmpegUnitTests {
         String joined = String.join(" ", cmd);
         assertThat(joined).contains("scale=1080:1920");
         assertThat(joined).contains("xfade=transition=fade:duration=0.3");
-        // 2번 노션 오디오 분리 규칙: 1컷(전경 무음)=0.0, 2컷(대사)=1.0, BGM 덕킹=0.22
+        // 2번 노션 오디오 분리 규칙: 1컷(전경 무음)=0.0, 2컷(대사)=1.0, acrossfade 0.3s 동기화, BGM 덕킹=0.22
         assertThat(joined).contains("[0:a]volume=0.0[a0]");
         assertThat(joined).contains("[1:a]volume=1.0[a1]");
+        assertThat(joined).contains("acrossfade=d=0.3:c1=tri:c2=tri");
         assertThat(joined).contains("volume=0.22[abgm]");
         assertThat(joined).contains("subtitles=");
         assertThat(joined).contains("drawtext=");
+        assertThat(joined).contains("fontfile=");
         assertThat(joined).contains("textfile=");
         assertThat(joined).contains("expansion=none");
         assertThat(joined).contains("-movflags +faststart");
@@ -89,20 +95,46 @@ class SubtitleAndFfmpegUnitTests {
                 SubtitleStyleCode.HIGHLIGHT_YELLOW, true, "AI 제작 표기", Path.of("out.mp4"));
         assertThat(String.join(" ", subOnly))
                 .contains("-c:a copy")
+                .contains("fontfile=")
                 .contains("textfile=")
                 .contains("expansion=none")
                 .contains("-movflags +faststart");
     }
 
     @Test
-    void stripsAssAndHtmlOverrideTagsFromSrtOutput() {
+    void stripsAssAndHtmlOverrideTagsAndSkipsTagOnlyCues() {
         List<SubtitleCueDto> cues = List.of(
-                new SubtitleCueDto(1, 0, 5, "1컷", "{\\pos(0,0)}<b>충남도립대</b>\\N입시 안내")
+                new SubtitleCueDto(1, 0, 5, "1컷", "{\\pos(0,0)}<b>충남도립대</b>\\N입시 안내"),
+                new SubtitleCueDto(2, 5, 10, "2컷", "{\\pos(0,0)}<b></b>")
         );
         String srt = srtService.renderSrt(cues);
         assertThat(srt).doesNotContain("{\\pos");
         assertThat(srt).doesNotContain("<b>");
         assertThat(srt).doesNotContain("\\");
         assertThat(srt).contains("충남도립대");
+        assertThat(srt).doesNotContain("00:00:05,000 --> 00:00:10,000");
+    }
+
+    @Test
+    void liveModeRejectsDummyFallbackWhenClipsOrFfmpegMissingAndCorsFiltersWildcards() {
+        AiPipelineProperties liveProps = new AiPipelineProperties();
+        liveProps.setMode("live");
+        liveProps.getFfmpeg().setBinary("nonexistent-ffmpeg-binary-xyz");
+        FfmpegVideoComposerService composer = new FfmpegVideoComposerService(
+                liveProps, srtService, new LocalFileStorageService("./uploads"));
+
+        assertThatThrownBy(() -> composer.compose(new FfmpegVideoComposerService.ComposeRequest(
+                999L, 1, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                BgmPresetCode.NONE, null, SubtitleStyleCode.CLEAN_WHITE, true, "AI 제작",
+                List.of(new FfmpegVideoComposerService.ClipInput(Path.of("missing-clip.mp4"), 5, false)),
+                List.of(new SubtitleCueDto(1, 0, 5, "1컷", "테스트"))
+        ))).isInstanceOf(IOException.class);
+
+        CorsProperties cors = new CorsProperties(
+                List.of("http://localhost:3000"),
+                "*, https://*.evil.test, javascript:alert(1), https://shorts.cnsu.ac.kr"
+        );
+        assertThat(cors.resolvedOriginPatterns())
+                .containsExactly("http://localhost:3000", "https://shorts.cnsu.ac.kr");
     }
 }

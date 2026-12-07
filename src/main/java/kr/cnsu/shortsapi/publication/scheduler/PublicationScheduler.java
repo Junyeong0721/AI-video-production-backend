@@ -101,7 +101,7 @@ public class PublicationScheduler {
             notificationService.notifyUser(
                     item.requesterId(),
                     "예약하신 ‘" + item.requestTitle() + "’ 영상이 홈페이지에 자동 게시되었습니다.",
-                    "/publications");
+                    "/requests/" + item.requestId() + "/review");
             notificationService.notifyRoles(
                     List.of(UserRole.ADMIN),
                     "예약 배포 완료: ‘" + item.requestTitle() + "’ 영상이 자동 게시되었습니다.",

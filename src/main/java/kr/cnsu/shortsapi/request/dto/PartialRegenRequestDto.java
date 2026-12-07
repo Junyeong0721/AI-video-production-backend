@@ -8,7 +8,7 @@ import kr.cnsu.shortsapi.common.enums.VideoResolution;
 
 public record PartialRegenRequestDto(
         @NotNull RegenTarget target,
-        @Size(max = 12) List<Integer> sceneNos,
+        @Size(max = 12) List<@NotNull Integer> sceneNos,
         VideoResolution resolution,
         @Size(max = 2000) String comment
 ) {}

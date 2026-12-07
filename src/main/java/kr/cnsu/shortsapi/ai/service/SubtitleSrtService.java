@@ -52,11 +52,15 @@ public class SubtitleSrtService {
             if (cue == null || cue.text() == null || cue.text().isBlank()) {
                 continue;
             }
+            String wrapped = wrapTwoLines(cue.text().trim());
+            if (wrapped.isEmpty()) {
+                continue;
+            }
             int start = Math.max(0, cue.startSec());
             int end = Math.max(start + 1, cue.endSec());
             sb.append(idx++).append('\n')
                     .append(formatSrtTimestamp(start)).append(" --> ").append(formatSrtTimestamp(end)).append('\n')
-                    .append(wrapTwoLines(cue.text().trim())).append("\n\n");
+                    .append(wrapped).append("\n\n");
         }
         return sb.toString();
     }

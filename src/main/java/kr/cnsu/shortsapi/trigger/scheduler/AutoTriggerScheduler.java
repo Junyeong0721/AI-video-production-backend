@@ -161,10 +161,17 @@ public class AutoTriggerScheduler {
 
             auditLogService.record(owner.getId(), "자동 스케줄러", "D-n 자동 요청 생성",
                     "#" + requestId + " " + title);
-            notificationService.notifyRoles(
-                    List.of(UserRole.ADMIN, UserRole.REQUESTER),
-                    "입시일정 자동 규칙으로 ‘" + title + "’ 초안이 생성되었습니다.",
-                    "/requests/" + requestId + "/edit");
+            if (owner.getRole() == UserRole.ADMIN) {
+                notificationService.notifyRoles(
+                        List.of(UserRole.ADMIN),
+                        "입시일정 자동 규칙으로 ‘" + title + "’ 초안이 생성되었습니다.",
+                        "/requests/" + requestId + "/edit");
+            } else {
+                notificationService.notifyUser(
+                        owner.getId(),
+                        "입시일정 자동 규칙으로 ‘" + title + "’ 초안이 생성되었습니다.",
+                        "/requests/" + requestId + "/edit");
+            }
             count++;
         }
         return count;

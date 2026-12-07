@@ -242,6 +242,54 @@ class AdminUserApiTests {
                 .andExpect(jsonPath("$.code").value("NOT_FOUND"));
     }
 
+    @Test
+    void resetPasswordRevokesPreResetTokensEvenAfterUserChangesPassword() throws Exception {
+        User victim = createUser(UserRole.REQUESTER, UserStatus.ACTIVE);
+        String stolenToken = bearer(victim);
+
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", stolenToken))
+                .andExpect(status().isOk());
+
+        String resetBody = mockMvc.perform(post("/api/v1/admin/users/" + victim.getId() + "/reset-password")
+                        .header("Authorization", adminToken))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String tempPassword = JsonPath.read(resetBody, "$.tempPassword");
+
+        // 초기화 즉시 기존 탈취 토큰 차단
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", stolenToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
+
+        // 임시 비밀번호 로그인 후 비밀번호를 변경해 mustChangePassword=false가 되어도 구 토큰은 계속 차단
+        String loginBody = mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"" + victim.getEmail() + "\",\"password\":\"" + tempPassword + "\"}"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String freshToken = "Bearer " + JsonPath.read(loginBody, "$.accessToken");
+
+        mockMvc.perform(post("/api/v1/auth/change-password")
+                        .header("Authorization", freshToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"" + tempPassword + "\",\"newPassword\":\"Recovered1!\"}"))
+                .andExpect(status().isNoContent());
+
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", freshToken))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", stolenToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
+
+        // 120자 초과 이메일은 DB 예외(409)가 아닌 400 VALIDATION_FAILED 반환
+        String tooLongEmail = "a".repeat(115) + "@cnsu.ac.kr";
+        mockMvc.perform(post("/api/v1/admin/users").header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createJson("긴이메일", tooLongEmail, "REQUESTER")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+    }
+
     private User createUser(UserRole role, UserStatus status) {
         return userRepository.saveAndFlush(User.create(
                 "테스트", "입학홍보처", "admin-test-" + UUID.randomUUID() + "@cnsu.ac.kr",

@@ -247,11 +247,18 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
         String reqStatus = jdbcTemplate.queryForObject("SELECT status FROM content_requests WHERE id = ?", String.class, reqId);
         assertThat(pubStatus).isEqualTo("PUBLISHED");
         assertThat(reqStatus).isEqualTo("PUBLISHED");
+
+        // 예약 배포 완료 시 요청자 알림은 관리자 전용 /publications가 아닌 검수실(/review)로 안내되어야 함
+        String requesterNotifUrl = jdbcTemplate.queryForObject(
+                "SELECT target_url FROM notifications WHERE target_user_id = ? AND message LIKE '예약하신 %' ORDER BY id DESC LIMIT 1",
+                String.class, requester.getId());
+        assertThat(requesterNotifUrl).isEqualTo("/requests/" + reqId + "/review");
     }
 
     @Test
     void autoTriggerSchedulerCreatesDraftOncePerDayWhenDue() {
         createUser(UserRole.ADMIN);
+        User requester = createUser(UserRole.REQUESTER);
         LocalDate todayKst = LocalDate.now(ZoneId.of("Asia/Seoul"));
         LocalDate baseDate = todayKst.plusDays(7);
 
@@ -270,6 +277,12 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 "SELECT COUNT(*) FROM content_requests WHERE title LIKE '[자동생성] 수시 D-7 자동 홍보%'",
                 Integer.class);
         assertThat(createdCount).isEqualTo(1);
+
+        // 관리자 소유 자동 초안 알림은 타 REQUESTER에게 발송되지 않아야 함 (403 막다른 길 차단)
+        Integer requesterNotifCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM notifications WHERE (target_user_id = ? OR audience_roles_json::text LIKE '%REQUESTER%') AND message LIKE '[자동 생성]%'",
+                Integer.class, requester.getId());
+        assertThat(requesterNotifCount).isZero();
 
         // 같은 날 재실행 시 중복 생성 차단(멱등성)
         int secondRun = autoTriggerScheduler.triggerDueRules(todayKst);
@@ -433,6 +446,41 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("QUEUED"))
                 .andExpect(jsonPath("$.currentVersion").value(4));
+
+        // 6) 반려(REJECTED)된 v3의 재제출(v4 QUEUED)을 취소하면 REVIEW_PENDING이 아닌 REJECTED v3으로 복귀해야 함
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/cancel")
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("REJECTED"))
+                .andExpect(jsonPath("$.currentVersion").value(3));
+
+        // 7) COMPOSE 실패 시 요청당 비용 상한에 도달했더라도 $0 무료 재시도 허용 + 현재 버전 컷 보존 검증
+        User admin = createUser(UserRole.ADMIN);
+        jdbcTemplate.update(
+                "UPDATE content_requests SET status = 'FAILED', total_cost_usd = (SELECT cost_limit_usd FROM system_policies WHERE id = 1) WHERE id = ?",
+                reqId);
+        jdbcTemplate.update(
+                "UPDATE job_steps SET status = 'DONE', error_message = NULL WHERE request_id = ? AND step IN ('SCRIPT','TTS','CLIPS','SUBTITLE')",
+                reqId);
+        jdbcTemplate.update(
+                "UPDATE job_steps SET status = 'FAILED', error_message = 'FFmpeg 일시 오류' WHERE request_id = ? AND step = 'COMPOSE'",
+                reqId);
+        jdbcTemplate.update("UPDATE pipeline_jobs SET status = 'FAILED' WHERE request_id = ? AND status IN ('QUEUED','RUNNING')", reqId);
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/retry")
+                        .header("Authorization", bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"));
+
+        assertThat(pipelineJobWorker.processNextQueuedJob()).isTrue();
+        mockMvc.perform(get("/api/v1/requests/" + reqId).header("Authorization", bearer(reviewer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("REVIEW_PENDING"))
+                .andExpect(jsonPath("$.currentVersion").value(3));
+        String v3Cut1AfterRetry = jdbcTemplate.queryForObject(
+                "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 3 AND scene_no = 1",
+                String.class, reqId);
+        assertThat(v3Cut1AfterRetry).isEqualTo(v1Cut1Id);
     }
 
     private static byte[] buildSampleDocx(String... lines) throws Exception {

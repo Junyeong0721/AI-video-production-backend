@@ -23,7 +23,11 @@ public record CorsProperties(List<String> allowedOrigins, String extraOrigins) {
         if (extraOrigins != null && !extraOrigins.isBlank()) {
             Arrays.stream(extraOrigins.split(","))
                     .map(String::trim)
-                    .filter(s -> !s.isEmpty() && !origins.contains(s))
+                    .filter(s -> !s.isEmpty()
+                            && !"*".equals(s)
+                            && !s.contains("*")
+                            && (s.startsWith("https://") || s.startsWith("http://"))
+                            && !origins.contains(s))
                     .forEach(origins::add);
         }
         return origins;

@@ -51,6 +51,7 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD를 .env 파일에 설정해 주세요}
       APP_STORAGE_LOCAL_DIR: /app/uploads
       APP_SEED_ENABLED: ${APP_SEED_ENABLED:-false}
+      APP_FFMPEG_FONT_PATH: ${APP_FFMPEG_FONT_PATH:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}
     ports:
       # 기본값 127.0.0.1 바인딩(터널/리버스프록시 전용). 교내 LAN 직접 노출 시에만 API_BIND_HOST=0.0.0.0 지정
       - "${API_BIND_HOST:-127.0.0.1}:${PORT:-8080}:8080"

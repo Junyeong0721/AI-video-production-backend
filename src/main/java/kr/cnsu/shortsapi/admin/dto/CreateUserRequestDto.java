@@ -9,6 +9,6 @@ import kr.cnsu.shortsapi.common.enums.UserRole;
 public record CreateUserRequestDto(
         @NotBlank @Size(max = 60) String name,
         @NotBlank @Size(max = 80) String dept,
-        @NotBlank @Email String email,
+        @NotBlank @Email @Size(max = 120) String email,
         @NotNull UserRole role
 ) {}
