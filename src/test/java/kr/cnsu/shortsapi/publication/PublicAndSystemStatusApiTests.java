@@ -9,13 +9,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.util.List;
 import java.util.Map;
 import kr.cnsu.shortsapi.ai.worker.PipelineJobWorker;
+import kr.cnsu.shortsapi.common.enums.UserRole;
+import kr.cnsu.shortsapi.support.ApiTestSupport;
+import kr.cnsu.shortsapi.user.entity.User;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
-import org.springframework.test.context.ActiveProfiles;
-import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -24,39 +23,22 @@ import tools.jackson.databind.ObjectMapper;
  * 비인증 공개 영상 API(/api/v1/public/publications/{id}) 및
  * 관리자 시스템 런타임 진단 API(/api/v1/admin/system-status) 통합 테스트.
  */
-@SpringBootTest
-@AutoConfigureMockMvc
-@ActiveProfiles("test")
-class PublicAndSystemStatusApiTests {
-
-    @Autowired
-    private MockMvc mockMvc;
-
-    @Autowired
-    private ObjectMapper objectMapper;
+class PublicAndSystemStatusApiTests extends ApiTestSupport {
 
     @Autowired
     private PipelineJobWorker pipelineJobWorker;
 
-    private String loginAs(String email) throws Exception {
-        MvcResult res = mockMvc.perform(post("/api/v1/auth/login")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(Map.of(
-                                "email", email,
-                                "password", "cnsu2027!"
-                        ))))
-                .andExpect(status().isOk())
-                .andReturn();
-        return objectMapper.readTree(res.getResponse().getContentAsString()).get("accessToken").asText();
-    }
+    @Autowired
+    private ObjectMapper objectMapper;
 
     @Test
     void publicPublicationEndpointOnlyExposesPublishedVideosWithoutInternalPii() throws Exception {
-        String adminToken = loginAs("admin@cnsu.ac.kr");
+        User admin = createUser(UserRole.ADMIN);
+        String adminAuth = bearer(admin);
 
         // 1) 요청 생성 -> 시안 생성 -> 제출 -> 워커 완료 -> 검수 승인 (아직 PUBLISH_PENDING)
         MvcResult createRes = mockMvc.perform(post("/api/v1/requests")
-                        .header("Authorization", "Bearer " + adminToken)
+                        .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.ofEntries(
                                 Map.entry("title", "공개 뷰어 검증용 홍보영상"),
@@ -85,7 +67,7 @@ class PublicAndSystemStatusApiTests {
                 .andExpect(jsonPath("$.code").value("PUBLICATION_NOT_FOUND"));
 
         MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
-                        .header("Authorization", "Bearer " + adminToken)
+                        .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.ofEntries(
                                 Map.entry("title", "공개 뷰어 검증용 홍보영상"),
@@ -106,7 +88,7 @@ class PublicAndSystemStatusApiTests {
                 .path("proposals").path(0).path("id").asText();
 
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals/" + proposalId + "/select")
-                        .header("Authorization", "Bearer " + adminToken)
+                        .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isOk());
@@ -120,7 +102,7 @@ class PublicAndSystemStatusApiTests {
 
         // 승인 (PUBLISH_PENDING)
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
-                        .header("Authorization", "Bearer " + adminToken)
+                        .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "decision", "APPROVED",
@@ -134,7 +116,7 @@ class PublicAndSystemStatusApiTests {
 
         // 즉시 배포 실행 (PUBLISHED)
         mockMvc.perform(post("/api/v1/publications")
-                        .header("Authorization", "Bearer " + adminToken)
+                        .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "requestId", reqId,
@@ -156,7 +138,7 @@ class PublicAndSystemStatusApiTests {
                 .andReturn();
 
         String body = pubRes.getResponse().getContentAsString();
-        assertThat(body).doesNotContain("admin@cnsu.ac.kr");
+        assertThat(body).doesNotContain(admin.getEmail());
         assertThat(body).doesNotContain("totalCostUsd");
         assertThat(body).doesNotContain("visualPromptEn");
     }
@@ -168,21 +150,21 @@ class PublicAndSystemStatusApiTests {
                 .andExpect(status().isUnauthorized());
 
         // 2) 요청자 -> 403
-        String requesterToken = loginAs("requester@cnsu.ac.kr");
+        User requester = createUser(UserRole.REQUESTER);
         mockMvc.perform(get("/api/v1/admin/system-status")
-                        .header("Authorization", "Bearer " + requesterToken))
+                        .header("Authorization", bearer(requester)))
                 .andExpect(status().isForbidden());
 
         // 3) 검수자 -> 403
-        String reviewerToken = loginAs("reviewer@cnsu.ac.kr");
+        User reviewer = createUser(UserRole.REVIEWER);
         mockMvc.perform(get("/api/v1/admin/system-status")
-                        .header("Authorization", "Bearer " + reviewerToken))
+                        .header("Authorization", bearer(reviewer)))
                 .andExpect(status().isForbidden());
 
         // 4) 관리자 -> 200 OK + 진단 메타 확인
-        String adminToken = loginAs("admin@cnsu.ac.kr");
+        User admin = createUser(UserRole.ADMIN);
         MvcResult res = mockMvc.perform(get("/api/v1/admin/system-status")
-                        .header("Authorization", "Bearer " + adminToken))
+                        .header("Authorization", bearer(admin)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.appVersion").value("v2.11"))
                 .andExpect(jsonPath("$.aiMode").value("stub"))
