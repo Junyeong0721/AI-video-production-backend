@@ -269,6 +269,7 @@ public class PipelineJobWorker {
         }
 
         // STEP 2: TTS
+        String ttsAudioKey = null;
         if (startIdx <= 1) {
             activeStep.set(PipelineStep.TTS);
             txTemplate.executeWithoutResult(s -> markStepRunning(
@@ -280,6 +281,7 @@ public class PipelineJobWorker {
                     .orElse(ctx.title());
             TtsSynthesizerAdapter.TtsResult tts = ttsAdapter.synthesize(new TtsSynthesizerAdapter.TtsCommand(
                     job.requestId(), job.targetVersion(), ctx.ttsVoice(), fullNarration, ctx.durationSec()));
+            ttsAudioKey = tts.audioStorageKey();
             BigDecimal ttsCost = tts.costUsd() == null ? BigDecimal.ZERO : tts.costUsd().setScale(4, RoundingMode.HALF_UP);
             txTemplate.executeWithoutResult(s -> {
                 markStepDone(job.requestId(), job.id(), PipelineStep.TTS, ttsCost, 2,
@@ -289,6 +291,17 @@ public class PipelineJobWorker {
                             "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
                             ttsCost, job.requestId());
                 }
+            });
+        } else {
+            ttsAudioKey = txTemplate.execute(s -> {
+                List<String> urls = jdbcTemplate.queryForList(
+                        "SELECT audio_preview_url FROM job_steps WHERE request_id = ? AND step = 'TTS' AND audio_preview_url IS NOT NULL",
+                        String.class, job.requestId());
+                if (urls.isEmpty() || urls.get(0) == null) {
+                    return null;
+                }
+                String url = urls.get(0).trim();
+                return url.startsWith("/api/v1/files/") ? url.substring("/api/v1/files/".length()) : null;
             });
         }
 
@@ -432,10 +445,15 @@ public class PipelineJobWorker {
                 job.requestId(), job.id(), PipelineStep.COMPOSE, "클립·BGM·자막·AI 표기를 합성 중입니다."));
         boolean showWatermark = policy.enforceAiWatermark() || ctx.showAiWatermark();
         Path bgmPath = bgmAssetResolver.resolve(ctx.bgmPreset());
+        boolean attachTtsTrack = (!ctx.talkingVideo()
+                || !"kling-native".equalsIgnoreCase(aiProperties.getLipsyncMode()))
+                && ttsAudioKey != null
+                && storageService.exists(ttsAudioKey);
+        Path ttsPath = attachTtsTrack ? safePathOrNull(ttsAudioKey) : null;
         FfmpegVideoComposerService.ComposeResult composed = composerService.compose(
                 new FfmpegVideoComposerService.ComposeRequest(
                         job.requestId(), job.targetVersion(), job.resolution(), ctx.aspectRatio(),
-                        ctx.bgmPreset(), bgmPath, ctx.subtitleStyle(),
+                        ctx.bgmPreset(), bgmPath, ttsPath, ctx.subtitleStyle(),
                         showWatermark, policy.aiWatermarkText(), clipInputs, cues
                 ));
 

@@ -125,13 +125,20 @@ public class FfmpegVideoComposerService {
             cmd.add("-i");
             cmd.add(clip.clipPath() == null ? "missing.mp4" : clip.clipPath().toString());
         }
+        int nextInputIdx = clips.size();
         int bgmInputIndex = -1;
         if (req.bgmPreset() != BgmPresetCode.NONE && req.bgmPath() != null) {
-            bgmInputIndex = clips.size();
+            bgmInputIndex = nextInputIdx++;
             cmd.add("-stream_loop");
             cmd.add("-1");
             cmd.add("-i");
             cmd.add(req.bgmPath().toString());
+        }
+        int ttsInputIndex = -1;
+        if (req.ttsAudioPath() != null) {
+            ttsInputIndex = nextInputIdx++;
+            cmd.add("-i");
+            cmd.add(req.ttsAudioPath().toString());
         }
 
         StringBuilder filter = new StringBuilder();
@@ -206,7 +213,14 @@ public class FfmpegVideoComposerService {
                     prevAudio = outAudio;
                 }
             }
-            if (bgmInputIndex >= 0) {
+            if (ttsInputIndex >= 0 && bgmInputIndex >= 0) {
+                filter.append(";[").append(ttsInputIndex).append(":a]volume=1.0[atts];")
+                        .append("[").append(bgmInputIndex).append(":a]volume=0.22[abgm];")
+                        .append("[avoice][atts][abgm]amix=inputs=3:duration=first:dropout_transition=2:normalize=0[aout]");
+            } else if (ttsInputIndex >= 0) {
+                filter.append(";[").append(ttsInputIndex).append(":a]volume=1.0[atts];")
+                        .append("[avoice][atts]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
+            } else if (bgmInputIndex >= 0) {
                 filter.append(";[").append(bgmInputIndex).append(":a]volume=0.22[abgm];")
                         .append("[avoice][abgm]amix=inputs=2:duration=first:dropout_transition=2[aout]");
             } else {
@@ -511,12 +525,30 @@ public class FfmpegVideoComposerService {
             AspectRatioCode aspectRatio,
             BgmPresetCode bgmPreset,
             Path bgmPath,
+            Path ttsAudioPath,
             SubtitleStyleCode subtitleStyle,
             boolean showAiWatermark,
             String aiWatermarkText,
             List<ClipInput> clips,
             List<SubtitleCueDto> cues
-    ) {}
+    ) {
+        public ComposeRequest(
+                Long requestId,
+                int version,
+                VideoResolution resolution,
+                AspectRatioCode aspectRatio,
+                BgmPresetCode bgmPreset,
+                Path bgmPath,
+                SubtitleStyleCode subtitleStyle,
+                boolean showAiWatermark,
+                String aiWatermarkText,
+                List<ClipInput> clips,
+                List<SubtitleCueDto> cues
+        ) {
+            this(requestId, version, resolution, aspectRatio, bgmPreset, bgmPath, null,
+                    subtitleStyle, showAiWatermark, aiWatermarkText, clips, cues);
+        }
+    }
 
     public record ComposeResult(
             String videoStorageKey,

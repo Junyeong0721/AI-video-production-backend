@@ -77,6 +77,30 @@ class MediaAndFfmpegPipelineTests {
         var diag = composer.inspectRuntime();
         assertThat(diag.binary()).isEqualTo("ffmpeg");
         assertThat(diag.fontPath()).isNotBlank();
+
+        // TTS 내레이션 트랙 + BGM 3-입력 amix(normalize=0) 명령 생성 검증
+        List<String> ttsMixCmd = composer.buildComposeCommand(
+                new FfmpegVideoComposerService.ComposeRequest(
+                        77L, 1,
+                        kr.cnsu.shortsapi.common.enums.VideoResolution.P720,
+                        kr.cnsu.shortsapi.common.enums.AspectRatioCode.PORTRAIT_9_16,
+                        BgmPresetCode.CAMPUS_BRIGHT,
+                        tempDir.resolve("bgm.wav"),
+                        tempDir.resolve("tts.mp3"),
+                        SubtitleStyleCode.CLEAN_WHITE,
+                        true, "AI 제작 표기",
+                        List.of(new FfmpegVideoComposerService.ClipInput(tempDir.resolve("c1.mp4"), 5, false)),
+                        List.of(new SubtitleCueDto(1, 0, 5, "1컷", "안내 자막"))
+                ),
+                tempDir.resolve("sub.srt"),
+                tempDir.resolve("wm.txt"),
+                tempDir.resolve("out.mp4")
+        );
+        String filterArg = ttsMixCmd.get(ttsMixCmd.indexOf("-filter_complex") + 1);
+        assertThat(ttsMixCmd).contains(tempDir.resolve("tts.mp3").toString());
+        assertThat(filterArg).contains("[2:a]volume=1.0[atts]");
+        assertThat(filterArg).contains("[1:a]volume=0.22[abgm]");
+        assertThat(filterArg).contains("amix=inputs=3:duration=first:dropout_transition=2:normalize=0[aout]");
     }
 
     @Test
