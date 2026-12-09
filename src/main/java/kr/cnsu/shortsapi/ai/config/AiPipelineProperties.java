@@ -6,8 +6,8 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 /**
- * AI 파이프라인 · Gemini · Kling · Google Cloud TTS · FFmpeg · BGM 외부화 설정 (app.ai.*).
- * - 모델명·키·립싱크 방식은 프롬프트나 코드에 하드코딩하지 않고 이 설정에서 주입합니다.
+ * AI 파이프라인 · 로컬 GPU LLM(Ollama / OpenAI 호환) · Kling 네이티브 음성/영상 · FFmpeg · BGM 외부화 설정 (app.ai.*).
+ * - 모델명·엔드포인트·키는 프롬프트나 코드에 하드코딩하지 않고 환경변수·설정으로 주입합니다 (v2.13).
  */
 @Getter
 @Setter
@@ -15,31 +15,37 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "app.ai")
 public class AiPipelineProperties {
 
-    /** stub (키 없이 전체 E2E 동작) | live (실외부 API 호출) */
+    /** stub (GPU/외부 키 없이 로컬·CI E2E 동작) | live (로컬 GPU Ollama + Kling API 실연동) */
     private String mode = "stub";
 
-    /** kling-native | tts-lipsync */
+    /** kling-native 단일 확정 (별도 유료 외부 TTS 미사용) */
     private String lipsyncMode = "kling-native";
 
-    private GeminiProperties gemini = new GeminiProperties();
+    private LlmProperties llm = new LlmProperties();
     private KlingProperties kling = new KlingProperties();
-    private TtsProperties tts = new TtsProperties();
     private FfmpegProperties ffmpeg = new FfmpegProperties();
     private BgmProperties bgm = new BgmProperties();
 
     @Getter
     @Setter
-    public static class GeminiProperties {
+    public static class LlmProperties {
+        /** ollama (로컬 GPU 무료 기본값) | openai-compatible (vLLM / LM Studio / OpenAI 호환) */
+        private String provider = "ollama";
+        /** 기본값 127.0.0.1:11434/v1 — 외부 노출 금지, 로컬호스트 전용 바인딩 권장 */
+        private String baseUrl = "http://127.0.0.1:11434/v1";
+        /** VRAM 8GB: qwen2.5:7b 또는 qwen3:8b | VRAM 12~16GB: qwen2.5:14b */
+        private String model = "qwen2.5:7b";
+        /** Ollama 로컬 실행 시 공란 가능, 외부 OpenAI 호환 서버 사용 시 Bearer 키 입력 */
         private String apiKey = "";
-        private String baseUrl = "https://generativelanguage.googleapis.com";
-        private String model = "gemini-2.5-flash";
-        private int timeoutSeconds = 45;
+        private int timeoutSeconds = 60;
+        /** 프롬프트 보완 인터뷰 최대 질문 턴 수 (무한 루프 방지) */
+        private int maxInterviewTurns = 5;
     }
 
     @Getter
     @Setter
     public static class KlingProperties {
-        /** Bearer 토큰 또는 프록시/fal.ai 키 */
+        /** Bearer 토큰 또는 프록시 키 */
         private String apiKey = "";
         /** Kling 공식 API Access Key / Secret Key (HS256 JWT 서명용, 설정 시 우선 사용) */
         private String accessKey = "";
@@ -51,15 +57,6 @@ public class AiPipelineProperties {
         private int timeoutSeconds = 60;
         /** SSRF 방어: 운영에서는 반드시 false. 로컬 Mock HTTP 테스트에서만 true 허용 */
         private boolean allowPrivateDownloadUrls = false;
-    }
-
-    @Getter
-    @Setter
-    public static class TtsProperties {
-        /** Google Cloud TTS API 키 (비워두면 gemini.apiKey 공용 폴백) */
-        private String apiKey = "";
-        private String baseUrl = "https://texttospeech.googleapis.com";
-        private int timeoutSeconds = 30;
     }
 
     @Getter

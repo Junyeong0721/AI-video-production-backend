@@ -75,6 +75,7 @@ import kr.cnsu.shortsapi.request.dto.UpdateProposalSceneItemDto;
 import kr.cnsu.shortsapi.request.dto.UpdateSubtitlesRequestDto;
 import kr.cnsu.shortsapi.request.dto.VideoVersionDto;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
+import kr.cnsu.shortsapi.storage.service.MediaUrlSigner;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
@@ -130,6 +131,7 @@ public class ContentRequestService {
     private final AuditLogService auditLogService;
     private final NotificationService notificationService;
     private final MediaStorageService storageService;
+    private final MediaUrlSigner mediaUrlSigner;
     private final ScriptPlannerAdapter scriptPlannerAdapter;
     private final SubtitleSrtService subtitleSrtService;
     private final FfmpegVideoComposerService composerService;
@@ -753,57 +755,98 @@ public class ContentRequestService {
     // S03 Step 2~3 AI 보충 질문 · 3안 시안 생성 (ScriptPlannerAdapter 위임)
     // =========================================================================
 
-    @Transactional(readOnly = true)
     public ClarifyResponseDto clarify(Long actorId, Long requestId, ClarifyRequestDto dto) {
-        User actor = loadActiveUser(actorId);
-        requireCreatorRole(actor);
-        RequestRow row = loadRequestRow(requestId);
-        enforceCanEdit(actor, row);
+        // 1단계(짧은 읽기 TX): 권한·문서·사진 수량만 조회해 로컬 GPU LLM 추론 중 DB 커넥션 점유 0ms 보장 (v2.13)
+        TransactionTemplate readTx = new TransactionTemplate(transactionManager);
+        readTx.setReadOnly(true);
+        ClarifyContext ctx = readTx.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            requireCreatorRole(actor);
+            RequestRow row = loadRequestRow(requestId);
+            enforceCanEdit(actor, row);
 
-        int durationSec = dto.durationSec() == null ? row.durationSec() : dto.durationSec();
-        if (!ALLOWED_DURATIONS.contains(durationSec)) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
-                    "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
-        }
-
-        List<Map<String, Object>> docs = jdbcTemplate.queryForList(
-                "SELECT id, extracted_text, facts_json::text AS facts FROM request_documents "
-                        + "WHERE request_id = ? ORDER BY created_at ASC, id ASC",
-                requestId);
-        Set<String> filterIds = dto.documentIds() == null || dto.documentIds().isEmpty()
-                ? Set.of() : new HashSet<>(dto.documentIds());
-
-        List<String> facts = new ArrayList<>();
-        StringBuilder combinedText = new StringBuilder();
-        for (Map<String, Object> doc : docs) {
-            String docId = (String) doc.get("id");
-            if (!filterIds.isEmpty() && !filterIds.contains(docId)) {
-                continue;
+            int durationSec = dto.durationSec() == null ? row.durationSec() : dto.durationSec();
+            if (!ALLOWED_DURATIONS.contains(durationSec)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
+                        "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
             }
-            for (String f : parseStringList((String) doc.get("facts"))) {
-                if (!facts.contains(f)) {
-                    facts.add(f);
+
+            List<Map<String, Object>> docs = jdbcTemplate.queryForList(
+                    "SELECT id, extracted_text, facts_json::text AS facts FROM request_documents "
+                            + "WHERE request_id = ? ORDER BY created_at ASC, id ASC",
+                    requestId);
+            Set<String> filterIds = dto.documentIds() == null || dto.documentIds().isEmpty()
+                    ? Set.of() : new HashSet<>(dto.documentIds());
+
+            List<String> facts = new ArrayList<>();
+            StringBuilder combinedText = new StringBuilder();
+            for (Map<String, Object> doc : docs) {
+                String docId = (String) doc.get("id");
+                if (!filterIds.isEmpty() && !filterIds.contains(docId)) {
+                    continue;
+                }
+                for (String f : parseStringList((String) doc.get("facts"))) {
+                    if (!facts.contains(f)) {
+                        facts.add(f);
+                    }
+                }
+                String txt = (String) doc.get("extracted_text");
+                if (txt != null && !txt.isBlank()) {
+                    if (!combinedText.isEmpty()) {
+                        combinedText.append("\n---\n");
+                    }
+                    combinedText.append(txt);
                 }
             }
-            String txt = (String) doc.get("extracted_text");
-            if (txt != null && !txt.isBlank()) {
-                if (!combinedText.isEmpty()) {
-                    combinedText.append("\n---\n");
-                }
-                combinedText.append(txt);
-            }
-        }
+            Integer dbPhotoCount = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM request_assets WHERE request_id = ?", Integer.class, requestId);
+            int photoCount = dto.photoCount() != null
+                    ? Math.max(0, dto.photoCount())
+                    : (dbPhotoCount == null ? 0 : dbPhotoCount);
 
+            return new ClarifyContext(
+                    durationSec,
+                    facts,
+                    combinedText.toString(),
+                    dto.aspectRatio() != null && !dto.aspectRatio().isBlank() ? dto.aspectRatio().trim() : row.aspectRatio().getCode(),
+                    dto.resolution() != null && !dto.resolution().isBlank() ? dto.resolution().trim() : row.resolution().getCode(),
+                    dto.bgmPreset() != null && !dto.bgmPreset().isBlank() ? dto.bgmPreset().trim() : row.bgmPreset().getCode(),
+                    dto.subtitleStyle() != null && !dto.subtitleStyle().isBlank() ? dto.subtitleStyle().trim() : row.subtitleStyle().getCode(),
+                    photoCount
+            );
+        });
+
+        // 2단계(트랜잭션 밖): 로컬 GPU LLM(Ollama) 또는 스텁 다중 턴 프롬프트 보완 코치 실행
         return scriptPlannerAdapter.buildClarifyQuestions(new ScriptPlannerAdapter.ClarifyCommand(
                 requestId,
                 dto.title().trim(),
                 dto.dept().trim(),
                 dto.purpose() == null ? "" : dto.purpose().trim(),
-                durationSec,
-                facts,
-                combinedText.toString()
+                ctx.durationSec(),
+                ctx.facts(),
+                ctx.combinedText(),
+                dto.draftPrompt() == null ? "" : dto.draftPrompt().trim(),
+                ctx.aspectRatio(),
+                ctx.resolution(),
+                ctx.bgmPreset(),
+                ctx.subtitleStyle(),
+                ctx.photoCount(),
+                Boolean.TRUE.equals(dto.autoFillRemaining()),
+                dto.currentSlots() == null ? Map.of() : dto.currentSlots(),
+                dto.conversation() == null ? List.of() : dto.conversation()
         ));
     }
+
+    private record ClarifyContext(
+            int durationSec,
+            List<String> facts,
+            String combinedText,
+            String aspectRatio,
+            String resolution,
+            String bgmPreset,
+            String subtitleStyle,
+            int photoCount
+    ) {}
 
     public GenerateProposalsResponseDto generateProposals(
             Long actorId,
@@ -1508,7 +1551,9 @@ public class ContentRequestService {
                     "해당 버전(v" + version + ")의 완성 영상 파일이 아직 준비되지 않았습니다.");
         }
         String safeTitle = row.title().replaceAll("[\\\\/:*?\"<>|\\s]+", "_");
-        return new DownloadUrlResponseDto(urls.get(0), safeTitle + "_v" + version + ".mp4");
+        return new DownloadUrlResponseDto(
+                mediaUrlSigner.signUrl(urls.get(0), MediaUrlSigner.DOWNLOAD_TTL_SECONDS),
+                safeTitle + "_v" + version + ".mp4");
     }
 
     // =========================================================================
@@ -1832,10 +1877,11 @@ public class ContentRequestService {
             if (photo == null) {
                 continue;
             }
-            String imageUrl = photo.imageUrl() == null ? "" : photo.imageUrl().trim();
-            if (imageUrl.isEmpty() || imageUrl.startsWith("blob:")) {
+            String rawUrl = photo.imageUrl() == null ? "" : photo.imageUrl().trim();
+            if (rawUrl.isEmpty() || rawUrl.startsWith("blob:")) {
                 continue;
             }
+            String imageUrl = MediaUrlSigner.stripSignatureQuery(rawUrl);
             if (!isSafeImageUrl(imageUrl)) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE_URL",
                         "허용되지 않은 사진 URL 형식입니다.");
@@ -1974,8 +2020,10 @@ public class ContentRequestService {
                     if (mappedPhotoId != null && !validPhotoIds.contains(mappedPhotoId)) {
                         mappedPhotoId = null;
                     }
-                    String safeSceneImg = (sc.imageUrl() != null && isSafeImageUrl(sc.imageUrl().trim()))
-                            ? sc.imageUrl().trim()
+                    String strippedSceneImg = sc.imageUrl() == null
+                            ? null : MediaUrlSigner.stripSignatureQuery(sc.imageUrl().trim());
+                    String safeSceneImg = (strippedSceneImg != null && isSafeImageUrl(strippedSceneImg))
+                            ? strippedSceneImg
                             : null;
                     String safePrompt = sc.visualPromptEn() == null
                             ? ""
@@ -2211,7 +2259,7 @@ public class ContentRequestService {
                 row.currentVersion(),
                 row.totalCostUsd().setScale(2, RoundingMode.HALF_UP),
                 row.thumbColor(),
-                row.thumbImageUrl(),
+                mediaUrlSigner.signUrl(row.thumbImageUrl(), MediaUrlSigner.PORTAL_TTL_SECONDS),
                 formatInstant(row.createdAt()),
                 formatInstant(row.updatedAt()),
                 loadDocuments(row.id()),
@@ -2254,7 +2302,7 @@ public class ContentRequestService {
                             rs.getString("id"),
                             rs.getString("name"),
                             rs.getString("color"),
-                            resolvedUrl,
+                            mediaUrlSigner.signUrl(resolvedUrl, MediaUrlSigner.PORTAL_TTL_SECONDS),
                             PhotoRole.valueOf(rs.getString("role")));
                 },
                 requestId);
@@ -2293,7 +2341,7 @@ public class ContentRequestService {
                                 rs.getString("time_range_label"),
                                 rs.getString("label"),
                                 rs.getString("bg"),
-                                rs.getString("image_url"),
+                                mediaUrlSigner.signUrl(rs.getString("image_url"), MediaUrlSigner.PORTAL_TTL_SECONDS),
                                 rs.getString("narration_ko"),
                                 rs.getString("visual_prompt_en"),
                                 rs.getString("photo_id")));
@@ -2325,7 +2373,7 @@ public class ContentRequestService {
                             durBoxed,
                             rs.getString("log"),
                             rs.getString("preview_text"),
-                            rs.getString("audio_preview_url"),
+                            mediaUrlSigner.signUrl(rs.getString("audio_preview_url"), MediaUrlSigner.PORTAL_TTL_SECONDS),
                             rs.getString("error_message")));
                 },
                 requestId);
@@ -2351,8 +2399,8 @@ public class ContentRequestService {
                     return new VideoVersionDto(
                             rs.getInt("version"),
                             formatTimestamp(rs.getTimestamp("created_at")),
-                            rs.getString("video_url"),
-                            thumbUrl,
+                            mediaUrlSigner.signUrl(rs.getString("video_url"), MediaUrlSigner.PORTAL_TTL_SECONDS),
+                            mediaUrlSigner.signUrl(thumbUrl, MediaUrlSigner.PORTAL_TTL_SECONDS),
                             VideoResolution.from(rs.getString("resolution")),
                             parseCueList(rs.getString("cues")),
                             rs.getString("note"));
@@ -2476,7 +2524,7 @@ public class ContentRequestService {
         if (photos != null) {
             for (RequestPhotoDto p : photos) {
                 if (p != null && p.imageUrl() != null && !p.imageUrl().isBlank() && !p.imageUrl().startsWith("blob:")) {
-                    String candidate = p.imageUrl().trim();
+                    String candidate = MediaUrlSigner.stripSignatureQuery(p.imageUrl().trim());
                     if (isSafeImageUrl(candidate)) {
                         return candidate;
                     }

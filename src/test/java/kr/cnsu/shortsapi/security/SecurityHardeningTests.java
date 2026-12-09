@@ -1,0 +1,183 @@
+package kr.cnsu.shortsapi.security;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.SecretKeySpec;
+import kr.cnsu.shortsapi.common.config.ApiRateLimitFilter;
+import kr.cnsu.shortsapi.storage.service.ImageMetadataStripper;
+import kr.cnsu.shortsapi.storage.service.MediaUrlSigner;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockFilterChain;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import tools.jackson.databind.ObjectMapper;
+
+/**
+ * v2.13 보안 3종(HMAC-SHA256 만료 서명 URL · 무손실 EXIF/XMP 바이너리 제거 · 메모리 바운드 API Rate Limiter) 단위 테스트.
+ */
+class SecurityHardeningTests {
+
+    @Test
+    void mediaUrlSignerSignsVerifiesRejectsTamperingAndStripsQueryCleanly() {
+        SecretKey key = new SecretKeySpec(
+                "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8), "HmacSHA256");
+        MediaUrlSigner signer = new MediaUrlSigner(key);
+
+        String signed = signer.signUrl("/api/v1/files/videos/req-1-v1.mp4", 600L);
+        assertThat(signed).startsWith("/api/v1/files/videos/req-1-v1.mp4?exp=").contains("&sig=");
+
+        String query = signed.substring(signed.indexOf('?') + 1);
+        long exp = Long.parseLong(query.split("&")[0].split("=")[1]);
+        String sig = query.split("&")[1].split("=")[1];
+
+        // 1) 정상 검증 통과
+        assertThat(signer.verify("videos", "req-1-v1.mp4", exp, sig)).isTrue();
+        // 2) 파일명/카테고리 변조 차단
+        assertThat(signer.verify("videos", "req-2-v1.mp4", exp, sig)).isFalse();
+        assertThat(signer.verify("photos", "req-1-v1.mp4", exp, sig)).isFalse();
+        // 3) 서명 변조 차단
+        assertThat(signer.verify("videos", "req-1-v1.mp4", exp, sig + "x")).isFalse();
+        // 4) 만료 시각 과거 차단
+        assertThat(signer.verify("videos", "req-1-v1.mp4", Instant.now().getEpochSecond() - 10L, sig)).isFalse();
+        // 5) 외부/정적 경로는 서명 없이 원형 반환
+        assertThat(signer.signUrl("/samples/campus-main.jpg", 600L)).isEqualTo("/samples/campus-main.jpg");
+        // 6) DB 저장 전 쿼리 스트립
+        assertThat(MediaUrlSigner.stripSignatureQuery(signed)).isEqualTo("/api/v1/files/videos/req-1-v1.mp4");
+        assertThat(MediaUrlSigner.stripSignatureQuery("https://example.com/a?keep=1"))
+                .isEqualTo("https://example.com/a?keep=1");
+    }
+
+    @Test
+    void imageMetadataStripperRemovesJpegExifComPngExifTextAndWebpExifXmpLosslessly() throws Exception {
+        // 1) JPEG: SOI + APP0(JFIF) + APP1(GPS EXIF) + COM(secret) + SOS(pixel payload) + EOI
+        ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+        jpeg.write(new byte[] { (byte) 0xFF, (byte) 0xD8 }); // SOI
+        writeJpegSegment(jpeg, 0xE0, "JFIF\0\1\1".getBytes(StandardCharsets.ISO_8859_1)); // APP0 (보존)
+        writeJpegSegment(jpeg, 0xE1, "Exif\0\0GPS_36.45_126.80".getBytes(StandardCharsets.UTF_8)); // APP1 (제거)
+        writeJpegSegment(jpeg, 0xFE, "CAMERA_SERIAL_999".getBytes(StandardCharsets.UTF_8)); // COM (제거)
+        jpeg.write(new byte[] { (byte) 0xFF, (byte) 0xDA, 0x00, 0x02, 0x11, 0x22, (byte) 0xFF, (byte) 0xD9 });
+
+        byte[] cleanJpeg = ImageMetadataStripper.strip(jpeg.toByteArray(), "image/jpeg");
+        String cleanJpegStr = new String(cleanJpeg, StandardCharsets.ISO_8859_1);
+        assertThat(cleanJpeg[0] & 0xFF).isEqualTo(0xFF);
+        assertThat(cleanJpeg[1] & 0xFF).isEqualTo(0xD8);
+        assertThat(cleanJpegStr).contains("JFIF");
+        assertThat(cleanJpegStr).doesNotContain("GPS_36.45_126.80");
+        assertThat(cleanJpegStr).doesNotContain("CAMERA_SERIAL_999");
+
+        // 2) PNG: signature + IHDR + eXIf + tEXt + IDAT + IEND
+        ByteArrayOutputStream png = new ByteArrayOutputStream();
+        png.write(new byte[] { (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A });
+        writePngChunk(png, "IHDR", new byte[13]);
+        writePngChunk(png, "eXIf", "GPS_LAT_36".getBytes(StandardCharsets.UTF_8));
+        writePngChunk(png, "tEXt", "Author\0Student".getBytes(StandardCharsets.UTF_8));
+        writePngChunk(png, "IDAT", new byte[] { 1, 2, 3, 4 });
+        writePngChunk(png, "IEND", new byte[0]);
+
+        byte[] cleanPng = ImageMetadataStripper.strip(png.toByteArray(), "image/png");
+        String cleanPngStr = new String(cleanPng, StandardCharsets.ISO_8859_1);
+        assertThat(cleanPngStr).contains("IHDR").contains("IDAT").contains("IEND");
+        assertThat(cleanPngStr).doesNotContain("eXIf").doesNotContain("GPS_LAT_36").doesNotContain("Author");
+
+        // 3) WebP: RIFF + WEBP + VP8X(EXIF|XMP flags=0x0C) + VP8 + EXIF + XMP
+        ByteArrayOutputStream webpBody = new ByteArrayOutputStream();
+        webpBody.write("WEBP".getBytes(StandardCharsets.US_ASCII));
+        byte[] vp8x = new byte[10];
+        vp8x[0] = 0x0C; // EXIF(0x08) + XMP(0x04)
+        writeRiffChunk(webpBody, "VP8X", vp8x);
+        writeRiffChunk(webpBody, "VP8 ", new byte[] { 9, 8, 7, 6 });
+        writeRiffChunk(webpBody, "EXIF", "GPS_SECRET".getBytes(StandardCharsets.UTF_8));
+        writeRiffChunk(webpBody, "XMP ", "<xmp>secret</xmp>".getBytes(StandardCharsets.UTF_8));
+        byte[] webpBytes = wrapRiff(webpBody.toByteArray());
+
+        byte[] cleanWebp = ImageMetadataStripper.strip(webpBytes, "image/webp");
+        String cleanWebpStr = new String(cleanWebp, StandardCharsets.ISO_8859_1);
+        assertThat(cleanWebpStr).startsWith("RIFF").contains("WEBP").contains("VP8X").contains("VP8 ");
+        assertThat(cleanWebpStr).doesNotContain("GPS_SECRET").doesNotContain("<xmp>secret</xmp>");
+        // VP8X flags bit 0x0C cleared (byte at offset 12 + 8 = 20)
+        assertThat(cleanWebp[20] & 0x0C).isZero();
+        int declaredRiffSize = (cleanWebp[4] & 0xFF)
+                | ((cleanWebp[5] & 0xFF) << 8)
+                | ((cleanWebp[6] & 0xFF) << 16)
+                | ((cleanWebp[7] & 0xFF) << 24);
+        assertThat(declaredRiffSize).isEqualTo(cleanWebp.length - 8);
+    }
+
+    @Test
+    void apiRateLimitFilterReturns429WithRetryAfterWhenLimitExceeded() throws Exception {
+        ApiRateLimitFilter filter = new ApiRateLimitFilter(true, 3, 2, 2, 5, new ObjectMapper());
+
+        for (int i = 1; i <= 3; i++) {
+            MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/v1/auth/login");
+            req.setRemoteAddr("192.0.2.50");
+            MockHttpServletResponse res = new MockHttpServletResponse();
+            filter.doFilter(req, res, new MockFilterChain());
+            assertThat(res.getStatus()).isEqualTo(200);
+        }
+
+        // 4번째 요청은 429 TOO_MANY_REQUESTS + Retry-After 차단
+        MockHttpServletRequest blockedReq = new MockHttpServletRequest("POST", "/api/v1/auth/login");
+        blockedReq.setRemoteAddr("192.0.2.50");
+        MockHttpServletResponse blockedRes = new MockHttpServletResponse();
+        filter.doFilter(blockedReq, blockedRes, new MockFilterChain());
+        assertThat(blockedRes.getStatus()).isEqualTo(429);
+        assertThat(blockedRes.getHeader("Retry-After")).isNotBlank();
+        assertThat(blockedRes.getContentAsString()).contains("TOO_MANY_REQUESTS");
+
+        // 다른 IP는 독립 버킷으로 정상 통과
+        MockHttpServletRequest otherIpReq = new MockHttpServletRequest("POST", "/api/v1/auth/login");
+        otherIpReq.setRemoteAddr("192.0.2.51");
+        MockHttpServletResponse otherIpRes = new MockHttpServletResponse();
+        filter.doFilter(otherIpReq, otherIpRes, new MockFilterChain());
+        assertThat(otherIpRes.getStatus()).isEqualTo(200);
+    }
+
+    private static void writeJpegSegment(ByteArrayOutputStream out, int marker, byte[] payload) throws Exception {
+        int len = payload.length + 2;
+        out.write(0xFF);
+        out.write(marker);
+        out.write((len >>> 8) & 0xFF);
+        out.write(len & 0xFF);
+        out.write(payload);
+    }
+
+    private static void writePngChunk(ByteArrayOutputStream out, String type, byte[] payload) throws Exception {
+        int len = payload.length;
+        out.write((len >>> 24) & 0xFF);
+        out.write((len >>> 16) & 0xFF);
+        out.write((len >>> 8) & 0xFF);
+        out.write(len & 0xFF);
+        out.write(type.getBytes(StandardCharsets.US_ASCII));
+        out.write(payload);
+        out.write(new byte[4]); // dummy CRC
+    }
+
+    private static void writeRiffChunk(ByteArrayOutputStream out, String fourCc, byte[] payload) throws Exception {
+        out.write(fourCc.getBytes(StandardCharsets.US_ASCII));
+        int len = payload.length;
+        out.write(len & 0xFF);
+        out.write((len >>> 8) & 0xFF);
+        out.write((len >>> 16) & 0xFF);
+        out.write((len >>> 24) & 0xFF);
+        out.write(payload);
+        if ((len & 1) == 1) {
+            out.write(0);
+        }
+    }
+
+    private static byte[] wrapRiff(byte[] body) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(body.length + 8);
+        out.write("RIFF".getBytes(StandardCharsets.US_ASCII));
+        int len = body.length;
+        out.write(len & 0xFF);
+        out.write((len >>> 8) & 0xFF);
+        out.write((len >>> 16) & 0xFF);
+        out.write((len >>> 24) & 0xFF);
+        out.write(body);
+        return out.toByteArray();
+    }
+}

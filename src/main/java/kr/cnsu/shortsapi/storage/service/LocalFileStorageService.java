@@ -210,6 +210,12 @@ public class LocalFileStorageService implements MediaStorageService {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE_CONTENT",
                         "유효한 JPG · PNG · WebP 이미지 파일이 아닙니다.");
             }
+            // 업로드 이미지에서 EXIF GPS · 촬영기기 · XMP · 주석 메타데이터를 무손실 제거 (v2.13)
+            byte[] rawBytes = Files.readAllBytes(tempFile);
+            byte[] sanitized = ImageMetadataStripper.strip(rawBytes, pending.contentType());
+            if (sanitized != rawBytes && sanitized.length > 0) {
+                Files.write(tempFile, sanitized);
+            }
             Files.move(tempFile, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             tempFile = null;
         } catch (ApiException e) {

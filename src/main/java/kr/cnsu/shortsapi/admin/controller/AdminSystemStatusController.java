@@ -1,9 +1,15 @@
 package kr.cnsu.shortsapi.admin.controller;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import kr.cnsu.shortsapi.admin.dto.SystemStatusResponseDto;
 import kr.cnsu.shortsapi.admin.service.AdminGuard;
@@ -16,24 +22,27 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * S08 관리자 전용 AI · FFmpeg · 스토리지 · 스케줄러 런타임 진단 API.
+ * S08 관리자 전용 AI · 로컬 GPU LLM(Ollama) · Kling · FFmpeg · 스토리지 · 스케줄러 런타임 진단 API (v2.13).
  * - GET /api/v1/admin/system-status (ADMIN 전용)
- * - 시크릿 키 값은 절대 노출하지 않고 설정 여부(boolean)만 제공합니다.
+ * - 시크릿 키 값은 절대 노출하지 않고 연결/설정 여부(boolean)만 제공합니다.
  */
 @RestController
 @RequestMapping("/api/v1/admin/system-status")
 @RequiredArgsConstructor
 public class AdminSystemStatusController {
 
-    private static final String APP_VERSION = "v2.12";
+    private static final String APP_VERSION = "v2.13";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
+    private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofMillis(900))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
 
     private final AdminGuard adminGuard;
     private final AiPipelineProperties aiProperties;
@@ -46,28 +55,33 @@ public class AdminSystemStatusController {
     private boolean schedulerEnabled;
 
     /**
-     * FFmpeg 서브프로세스·파일시스템 점검 중 DB 커넥션을 점유하지 않도록 @Transactional을 제거 (QA10 P2-3).
+     * FFmpeg 서브프로세스·로컬 Ollama 점검·파일시스템 점검 중 DB 커넥션을 점유하지 않도록 @Transactional을 사용하지 않습니다.
      */
     @GetMapping
     public SystemStatusResponseDto getSystemStatus(@AuthenticationPrincipal Jwt jwt) {
         Long actorId = Long.valueOf(jwt.getSubject());
         adminGuard.requireActiveAdmin(actorId);
 
-        boolean geminiConfigured = isPresent(aiProperties.getGemini().getApiKey());
+        String llmProvider = blankToDefault(aiProperties.getLlm().getProvider(), "ollama").toLowerCase(Locale.ROOT);
+        String llmModel = blankToDefault(aiProperties.getLlm().getModel(), "qwen2.5:7b");
+        boolean llmConfigured = "ollama".equals(llmProvider)
+                ? probeLocalOllama(aiProperties.getLlm().getBaseUrl())
+                : isPresent(aiProperties.getLlm().getApiKey());
+
         boolean klingJwt = isPresent(aiProperties.getKling().getAccessKey())
                 && isPresent(aiProperties.getKling().getSecretKey());
         boolean klingBearer = isPresent(aiProperties.getKling().getApiKey());
         boolean klingConfigured = klingJwt || klingBearer;
         String klingAuthMode = klingJwt ? "jwt" : (klingBearer ? "bearer" : "none");
-        boolean ttsConfigured = isPresent(aiProperties.getTts().getApiKey()) || geminiConfigured;
 
         var providers = new SystemStatusResponseDto.ProviderStatus(
-                geminiConfigured,
-                blankToDefault(aiProperties.getGemini().getModel(), "gemini-2.5-flash"),
+                llmProvider,
+                llmModel,
+                llmConfigured,
                 klingConfigured,
                 klingAuthMode,
                 blankToDefault(aiProperties.getKling().getModel(), "kling-v2-master"),
-                ttsConfigured
+                blankToDefault(aiProperties.getLipsyncMode(), "kling-native")
         );
 
         var ff = composerService.inspectRuntime();
@@ -114,6 +128,30 @@ public class AdminSystemStatusController {
                 storageStatus,
                 schedulerStatus
         );
+    }
+
+    /** 로컬 Ollama(127.0.0.1/localhost) /models 경량 응답 확인 — 외부 호스트로는 임의 프로브를 보내지 않음 */
+    private static boolean probeLocalOllama(String baseUrl) {
+        if (!isPresent(baseUrl)) {
+            return false;
+        }
+        try {
+            String normalized = baseUrl.trim().replaceAll("/+$", "");
+            URI parsed = URI.create(normalized);
+            String host = parsed.getHost() == null ? "" : parsed.getHost().toLowerCase(Locale.ROOT);
+            if (!"127.0.0.1".equals(host) && !"localhost".equals(host) && !"::1".equals(host)) {
+                return true; // 원격 사내 GPU 서버는 설정 존재로 간주(불필요한 지연/SSRF 회피)
+            }
+            URI modelsUri = URI.create(normalized + "/models");
+            HttpRequest req = HttpRequest.newBuilder(modelsUri)
+                    .timeout(Duration.ofMillis(900))
+                    .GET()
+                    .build();
+            HttpResponse<Void> resp = PROBE_CLIENT.send(req, HttpResponse.BodyHandlers.discarding());
+            return resp.statusCode() >= 200 && resp.statusCode() < 300;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static boolean isPresent(String s) {

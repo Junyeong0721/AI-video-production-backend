@@ -1,8 +1,8 @@
 package kr.cnsu.shortsapi.admin.dto;
 
 /**
- * S08 관리자 시스템 런타임 진단 응답 DTO.
- * - API 키 원문·접두사 등 민감 시크릿은 절대 포함하지 않고 boolean 설정 여부만 반환합니다.
+ * S08 관리자 시스템 런타임 진단 응답 DTO (v2.13).
+ * - API 키 원문·접두사 등 민감 시크릿은 절대 포함하지 않고 연결/설정 여부만 반환합니다.
  */
 public record SystemStatusResponseDto(
         String appVersion,
@@ -16,12 +16,13 @@ public record SystemStatusResponseDto(
         SchedulerStatus scheduler
 ) {
     public record ProviderStatus(
-            boolean geminiConfigured,
-            String geminiModel,
+            String llmProvider,
+            String llmModel,
+            boolean llmConfigured,
             boolean klingConfigured,
             String klingAuthMode,
             String klingModel,
-            boolean ttsConfigured
+            String nativeAudioMode
     ) {}
 
     public record FfmpegStatus(

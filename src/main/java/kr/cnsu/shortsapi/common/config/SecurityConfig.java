@@ -10,6 +10,7 @@ import kr.cnsu.shortsapi.auth.service.JwtTokenService;
 import kr.cnsu.shortsapi.auth.service.TokenRevocationService;
 import kr.cnsu.shortsapi.common.dto.ErrorResponseDto;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -84,7 +85,12 @@ public class SecurityConfig {
             ObjectMapper objectMapper,
             JwtDecoder jwtDecoder,
             UserRepository userRepository,
-            TokenRevocationService tokenRevocationService
+            TokenRevocationService tokenRevocationService,
+            @Value("${app.security.rate-limit.enabled:true}") boolean rateLimitEnabled,
+            @Value("${app.security.rate-limit.login-per-minute:30}") int loginPerMin,
+            @Value("${app.security.rate-limit.reset-per-minute:10}") int resetPerMin,
+            @Value("${app.security.rate-limit.clarify-per-minute:20}") int clarifyPerMin,
+            @Value("${app.security.rate-limit.public-per-minute:120}") int publicPerMin
     ) throws Exception {
         AuthenticationEntryPoint unauthorized = (request, response, authException) ->
                 writeError(response, objectMapper, HttpServletResponse.SC_UNAUTHORIZED,
@@ -122,6 +128,9 @@ public class SecurityConfig {
                         .authenticationEntryPoint(unauthorized)
                         .accessDeniedHandler(forbidden)
                 )
+                .addFilterBefore(
+                        new ApiRateLimitFilter(rateLimitEnabled, loginPerMin, resetPerMin, clarifyPerMin, publicPerMin, objectMapper),
+                        BearerTokenAuthenticationFilter.class)
                 .addFilterAfter(new AccountEnforcementFilter(userRepository, tokenRevocationService, objectMapper),
                         BearerTokenAuthenticationFilter.class)
                 .build();

@@ -158,6 +158,12 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(header().string("X-Content-Type-Options", "nosniff"));
 
+        // 서명 쿼리가 빠진 /api/v1/files/... 직접 접근은 403 차단 (v2.13 HMAC 서명 URL)
+        String unsignedPublicUrl = publicUrl.substring(0, publicUrl.indexOf('?'));
+        mockMvc.perform(get(unsignedPublicUrl))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("MEDIA_URL_INVALID_OR_EXPIRED"));
+
         // Attach uploaded PNG to request -> verify storage_key / mime_type / size_bytes populated in request_assets
         String updateWithPhoto = """
                 {
@@ -180,27 +186,32 @@ class ContentRequestApiTests extends ApiTestSupport {
                   "status": "DRAFT"
                 }
                 """.formatted(publicUrl);
-        mockMvc.perform(put("/api/v1/requests/" + reqId)
+        MvcResult updatedPhotoRes = mockMvc.perform(put("/api/v1/requests/" + reqId)
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(updateWithPhoto))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.photos[0].imageUrl").value(publicUrl));
+                .andReturn();
+        String hydratedPhotoUrl = JsonPath.read(updatedPhotoRes.getResponse().getContentAsString(), "$.photos[0].imageUrl");
+        assertThat(hydratedPhotoUrl).startsWith(unsignedPublicUrl + "?exp=").contains("&sig=");
 
         var assetMeta = jdbcTemplate.queryForMap(
-                "SELECT storage_key, mime_type, size_bytes FROM request_assets WHERE request_id = ?", reqId);
+                "SELECT storage_key, mime_type, size_bytes, image_url FROM request_assets WHERE request_id = ?", reqId);
         assertThat((String) assetMeta.get("storage_key")).startsWith("photos/");
+        assertThat((String) assetMeta.get("image_url")).isEqualTo(unsignedPublicUrl);
         assertThat(assetMeta.get("mime_type")).isEqualTo("image/png");
         assertThat(((Number) assetMeta.get("size_bytes")).longValue()).isEqualTo(12L);
 
-        // Verify storage_key-only row (image_url IS NULL) resolves to /api/v1/files/{storage_key}
+        // Verify storage_key-only row (image_url IS NULL) resolves to signed /api/v1/files/{storage_key}?exp=...&sig=...
         jdbcTemplate.update(
                 "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, sort_order) "
                         + "VALUES ('ph-null-url', ?, 'manual.jpg', '#1B365D', 'photos/manual.jpg', NULL, 'image/jpeg', 2048, 'I2V_REF', 1)",
                 reqId);
-        mockMvc.perform(get("/api/v1/requests/" + reqId).header("Authorization", bearer(requester)))
+        MvcResult afterManual = mockMvc.perform(get("/api/v1/requests/" + reqId).header("Authorization", bearer(requester)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.photos[1].imageUrl").value("/api/v1/files/photos/manual.jpg"));
+                .andReturn();
+        String manualUrl = JsonPath.read(afterManual.getResponse().getContentAsString(), "$.photos[1].imageUrl");
+        assertThat(manualUrl).startsWith("/api/v1/files/photos/manual.jpg?exp=").contains("&sig=");
     }
 
     @Test
@@ -302,11 +313,13 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.versions[0].cues[0].text").value("교정된 자막입니다."));
 
-        // GET download URL
-        mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
+        // GET download URL (v2.13: HMAC 만료 서명 URL 발급)
+        MvcResult dlRes = mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
                         .header("Authorization", bearer(requester)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.downloadUrl").value("/api/v1/files/videos/demo.mp4"));
+                .andReturn();
+        String dlUrl = JsonPath.read(dlRes.getResponse().getContentAsString(), "$.downloadUrl");
+        assertThat(dlUrl).startsWith("/api/v1/files/videos/demo.mp4?exp=").contains("&sig=");
 
         // POST review APPROVED -> PUBLISH_PENDING + notification sent
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")

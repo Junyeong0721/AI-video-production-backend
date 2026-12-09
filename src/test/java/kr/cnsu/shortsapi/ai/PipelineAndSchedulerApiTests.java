@@ -108,7 +108,7 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.facts[0]").value("CNSU 2027 Full Scholarship Admission Guide"));
 
-        // 4) POST /clarify → 5개 노션 정렬 질문 + DOCX/PDF 추출 팩트 모두 포함 확인
+        // 4) POST /clarify → v2.13 10개 항목 다중 턴 프롬프트 코치 + DOCX/PDF 추출 팩트 + 자동 완성 검증
         MvcResult clarifyRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/clarify")
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -116,8 +116,9 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                                 {"title":"컴퓨터공학과 2027 수시 홍보","dept":"컴퓨터공학과","purpose":"전액장학금","durationSec":15,"documentIds":[]}
                                 """))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.questions.length()").value(5))
-                .andExpect(jsonPath("$.questions[0].maxSelect").value(3))
+                .andExpect(jsonPath("$.slots.length()").value(10))
+                .andExpect(jsonPath("$.turn").value(1))
+                .andExpect(jsonPath("$.refinedPromptPreview").isNotEmpty())
                 .andReturn();
         java.util.List<String> extractedFacts = JsonPath.read(
                 clarifyRes.getResponse().getContentAsString(), "$.extractedFacts");
@@ -125,6 +126,17 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 "2027 수시 1차 전액장학금 전원 지원",
                 "CNSU 2027 Full Scholarship Admission Guide"
         );
+        // 2턴 자동 완성(autoFillRemaining=true) -> 100% 완성 & readyForGeneration=true
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/clarify")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"title":"컴퓨터공학과 2027 수시 홍보","dept":"컴퓨터공학과","purpose":"전액장학금","durationSec":15,"documentIds":[],"autoFillRemaining":true}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.completionScore").value(100))
+                .andExpect(jsonPath("$.readyForGeneration").value(true))
+                .andExpect(jsonPath("$.questions.length()").value(0));
 
         // 5) POST /proposals → 3안(A/B/C) 생성 + 남학생 동적 화자(He) + 1번 드론 컷 레퍼런스 제외 + 9:16 반영 확인
         MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
@@ -180,11 +192,13 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.versions[0].cues.length()").value(3))
                 .andReturn();
         String v1VideoUrl = JsonPath.read(afterV1.getResponse().getContentAsString(), "$.versions[0].videoUrl");
-        assertThat(v1VideoUrl).startsWith("/api/v1/files/videos/");
+        assertThat(v1VideoUrl).startsWith("/api/v1/files/videos/").contains("?exp=").contains("&sig=");
 
-        // 실제 생성된 v1 MP4 서빙 검증
+        // 실제 생성된 v1 MP4 서명 URL 200 OK · 미서명 URL 403 차단 검증
         mockMvc.perform(get(v1VideoUrl))
                 .andExpect(status().isOk());
+        mockMvc.perform(get(v1VideoUrl.substring(0, v1VideoUrl.indexOf('?'))))
+                .andExpect(status().isForbidden());
 
         String v1Cut1Interaction = jdbcTemplate.queryForObject(
                 "SELECT interaction_id FROM job_cut_tasks WHERE request_id = ? AND version = 1 AND scene_no = 1",

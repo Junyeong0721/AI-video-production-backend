@@ -46,20 +46,21 @@ app:
       - https://admission-shorts-studio.vercel.app
     # 추가 허용 Origin(학교 커스텀 도메인 등)은 쉼표로 구분해 환경변수로 주입합니다.
     extra-origins: ${APP_CORS_ALLOWED_ORIGINS:}
-  gemini:
-    api-key: ${GEMINI_API_KEY:}
   ai:
-    # stub: 외부 API 키 없이 로컬/CI에서 전체 파이프라인 E2E 동작 | live: 실제 외부 AI 호출 전환용
+    # stub: GPU/외부 API 키 없이 로컬·CI에서 전체 파이프라인 E2E 동작 | live: 로컬 GPU LLM(Ollama) + Kling 실연동
     mode: ${APP_AI_MODE:stub}
-    # kling-native | tts-lipsync (2번 노션 가이드 립싱크 모드 스위치)
+    # Kling 네이티브 음성·립싱크 단일 확정 (외부 유료 TTS 미사용)
     lipsync-mode: ${APP_AI_LIPSYNC_MODE:kling-native}
-    gemini:
-      api-key: ${GEMINI_API_KEY:}
-      base-url: ${GEMINI_BASE_URL:https://generativelanguage.googleapis.com}
-      model: ${GEMINI_MODEL:gemini-2.5-flash}
-      timeout-seconds: ${GEMINI_TIMEOUT_SECONDS:45}
+    llm:
+      # ollama (로컬 GPU $0 무료 기본값) | openai-compatible (vLLM / LM Studio / OpenAI 호환)
+      provider: ${APP_LLM_PROVIDER:ollama}
+      base-url: ${APP_LLM_BASE_URL:http://127.0.0.1:11434/v1}
+      model: ${APP_LLM_MODEL:qwen2.5:7b}
+      api-key: ${APP_LLM_API_KEY:}
+      timeout-seconds: ${APP_LLM_TIMEOUT_SECONDS:60}
+      max-interview-turns: ${APP_LLM_MAX_INTERVIEW_TURNS:5}
     kling:
-      # Kling 모델명은 프롬프트/코드에 하드코딩하지 않고 환경변수·설정으로 주입합니다 (v2.6).
+      # Kling 모델명은 프롬프트/코드에 하드코딩하지 않고 환경변수·설정으로 주입합니다.
       api-key: ${KLING_API_KEY:}
       access-key: ${KLING_ACCESS_KEY:}
       secret-key: ${KLING_SECRET_KEY:}
@@ -69,15 +70,18 @@ app:
       max-poll-attempts: ${KLING_MAX_POLL_ATTEMPTS:72}
       timeout-seconds: ${KLING_TIMEOUT_SECONDS:60}
       allow-private-download-urls: ${KLING_ALLOW_PRIVATE_DOWNLOAD_URLS:false}
-    tts:
-      api-key: ${GOOGLE_TTS_API_KEY:}
-      base-url: ${GOOGLE_TTS_BASE_URL:https://texttospeech.googleapis.com}
-      timeout-seconds: ${GOOGLE_TTS_TIMEOUT_SECONDS:30}
     ffmpeg:
       binary: ${APP_FFMPEG_BINARY:ffmpeg}
       font-path: ${APP_FFMPEG_FONT_PATH:}
     bgm:
       dir: ${APP_BGM_DIR:}
+  security:
+    rate-limit:
+      enabled: ${APP_RATE_LIMIT_ENABLED:true}
+      login-per-minute: ${APP_RATE_LIMIT_LOGIN_PER_MIN:30}
+      reset-per-minute: ${APP_RATE_LIMIT_RESET_PER_MIN:10}
+      clarify-per-minute: ${APP_RATE_LIMIT_CLARIFY_PER_MIN:20}
+      public-per-minute: ${APP_RATE_LIMIT_PUBLIC_PER_MIN:120}
   scheduler:
     enabled: ${APP_SCHEDULER_ENABLED:true}
     pipeline-poll-ms: ${APP_PIPELINE_POLL_MS:3000}

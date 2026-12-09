@@ -5,10 +5,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
-import kr.cnsu.shortsapi.common.enums.ClarifyMode;
 import kr.cnsu.shortsapi.common.enums.ProposalCode;
 import kr.cnsu.shortsapi.common.enums.ScriptMode;
-import kr.cnsu.shortsapi.request.dto.ClarifyQuestionDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyResponseDto;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.ProposalVariantDto;
@@ -16,9 +14,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
- * 기본 로컬 기획 어댑터 (app.ai.mode=stub).
- * - 노션 1·2번 가이드의 5구간 고정 구조(① 전경→② 학교소개→③ 학과소개→④ 학생생활→⑤ 마무리),
- *   공백 제외 초당 4.2자 대사, 화면비율 동적 치환, 과잠 허용·교복 금지, 드론 컷 레퍼런스 분리 규칙을 준수합니다.
+ * 기본 로컬 프롬프트 코치 · 3안 기획 어댑터 (app.ai.mode=stub, v2.13).
+ * - GPU/외부 API 키 없이도 10개 세부 항목 다중 턴 인터뷰와 Kling 네이티브 음성 규격 3안을 생성합니다.
  */
 @Component("stubScriptPlannerAdapter")
 @ConditionalOnProperty(prefix = "app.ai", name = "mode", havingValue = "stub", matchIfMissing = true)
@@ -28,54 +25,8 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
 
     @Override
     public ClarifyResponseDto buildClarifyQuestions(ClarifyCommand cmd) {
-        List<String> facts = cmd.documentFacts() == null ? List.of() : cmd.documentFacts();
-        String summary = facts.isEmpty()
-                ? cmd.dept() + "의 '" + cmd.title() + "'(" + cmd.durationSec() + "초) 홍보영상 기획을 위한 5가지 보충 질문입니다."
-                : "첨부 문서에서 핵심 정보 " + facts.size() + "건을 추출했습니다. 강조할 강점과 연출 방식을 선택해 주세요.";
-
-        List<ClarifyQuestionDto> questions = List.of(
-                new ClarifyQuestionDto(
-                        "q1",
-                        "1. 가장 강조할 핵심 강점은 무엇인가요?",
-                        ClarifyMode.MULTI,
-                        3,
-                        "최대 3개 선택",
-                        List.of("등록금 0원 (전액장학금)", "공직·취업 높은 합격률", "최신 실습실·기숙사", "면접 중심 선발")
-                ),
-                new ClarifyQuestionDto(
-                        "q2",
-                        "2. 영상 분위기는 어느 쪽이 좋을까요?",
-                        ClarifyMode.SINGLE,
-                        1,
-                        "1개 선택",
-                        List.of("신뢰감 있는 공식 안내", "빠르고 경쾌한 숏폼", "따뜻한 캠퍼스 감성")
-                ),
-                new ClarifyQuestionDto(
-                        "q3",
-                        "3. 마무리 행동 유도(CTA)는 무엇인가요?",
-                        ClarifyMode.SINGLE,
-                        1,
-                        "1개 선택",
-                        List.of("입학처 홈페이지 확인", "수시 원서접수 일정 강조", "입시설명회 신청")
-                ),
-                new ClarifyQuestionDto(
-                        "q4",
-                        "4. 인물이 직접 말하는 영상으로 제작할까요?",
-                        ClarifyMode.SINGLE,
-                        1,
-                        "1개 선택",
-                        List.of("아니오 · 성우 내레이션 + 자막 중심 (권장)", "예 · 주인공이 직접 말하는 영상")
-                ),
-                new ClarifyQuestionDto(
-                        "q5",
-                        "5. 영상 주인공은 어떻게 설정할까요?",
-                        ClarifyMode.SINGLE,
-                        1,
-                        "1개 선택",
-                        List.of("AI 자동 추천", "대학생(여)", "대학생(남)", "고3 수험생(여)", "고3 수험생(남)")
-                )
-        );
-        return new ClarifyResponseDto(summary, facts, questions);
+        Map<String, String> slots = PromptChecklistSupport.inferBaseSlots(cmd);
+        return PromptChecklistSupport.buildResponse(cmd, slots, null, null, 5);
     }
 
     @Override
@@ -84,25 +35,27 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         AspectRatioCode ratio = cmd.aspectRatio() == null ? AspectRatioCode.LANDSCAPE_16_9 : cmd.aspectRatio();
         Map<String, List<String>> qa = cmd.clarifyAnswers() == null ? Map.of() : cmd.clarifyAnswers();
 
-        String q1First = firstNonBlank(qa, "q1");
-        String q2First = firstNonBlank(qa, "q2");
-        String q3First = firstNonBlank(qa, "q3");
-        String q4First = firstNonBlank(qa, "q4");
-        String q5First = firstNonBlank(qa, "q5");
+        String strengthAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_KEY_STRENGTHS, "q1");
+        String moodAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_LIGHTING_MOOD, "q2");
+        String ctaAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_CALL_TO_ACTION, "q3");
+        String voiceAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_VOICE_DIALOGUE, "q4");
+        String charAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_CHARACTERS_OUTFIT, "q5");
+        String cameraAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_CAMERA_WORK);
         String firstFact = firstNonBlank(cmd.selectedFacts());
 
         String dept = cmd.dept() == null || cmd.dept().isBlank() ? "충남도립대학교" : cmd.dept().trim();
-        String primaryStrength = q1First != null ? q1First
+        String primaryStrength = strengthAns != null ? truncate(strengthAns, 18)
                 : (firstFact != null ? truncate(firstFact, 14) : "전액장학금 혜택");
-        String ctaLine = (q3First != null && q3First.contains("설명회"))
+        String ctaLine = (ctaAns != null && ctaAns.contains("설명회"))
                 ? "지금 입시설명회를 신청해 보세요."
-                : (q3First != null && q3First.contains("원서접수"))
+                : (ctaAns != null && ctaAns.contains("원서접수"))
                         ? "2027 수시 원서접수, 지금 지원하세요."
                         : "2027 모집요강, 입학처에서 확인하세요.";
-        String toneTag = q2First == null ? "" : " (" + q2First + ")";
+        String toneTag = moodAns == null ? "" : " (" + truncate(moodAns, 16) + ")";
 
-        boolean isTalking = q4First != null && q4First.startsWith("예");
-        String protagonist = q5First == null ? "AI 자동 추천" : q5First;
+        boolean isTalking = voiceAns == null
+                || (!voiceAns.startsWith("아니오") && !voiceAns.contains("대사 최소화"));
+        String protagonist = charAns == null ? "대학생(여)" : charAns;
         boolean isMale = protagonist.contains("남");
         boolean isHighSchool = protagonist.contains("고3");
         String pronoun = isMale ? "He" : "She";
@@ -110,13 +63,25 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                 ? "young Korean male voice, warm and clear tenor, standard Seoul accent"
                 : "young Korean female voice, bright and clear tone, standard Seoul accent";
 
+        String outfitDirective = (charAns != null && charAns.contains("실습복"))
+                ? "college students wearing authentic department lab or uniform attire, no high school uniforms"
+                : "college students in casual clothes or college varsity jackets, no high school uniforms";
+        String lightingDirective = (moodAns != null && moodAns.contains("저녁"))
+                ? "warm campus evening string lights"
+                : (moodAns != null && moodAns.contains("모던"))
+                        ? "clean modern bright studio indoor lighting"
+                        : "warm golden-hour sunlight";
+        String cameraNote = (cameraAns != null && cameraAns.contains("클로즈업"))
+                ? "eye-level medium shot and crisp close-up framing, "
+                : "";
+
         String aspectDesc = ratio == AspectRatioCode.PORTRAIT_9_16 ? "vertical 9:16" : "widescreen 16:9";
-        String droneSuffix = "Korean university campus, " + aspectDesc
-                + ", warm golden-hour sunlight, cinematic, photorealistic, no high school uniforms, "
+        String droneSuffix = "Korean university campus, " + aspectDesc + ", " + lightingDirective
+                + ", cinematic, photorealistic, no high school uniforms, "
                 + "no text on screen, no letters, no numbers on screens or signs, no logos, no watermark.";
-        String characterSuffix = "Korean university campus, " + aspectDesc
-                + ", college students in casual clothes or college varsity jackets, no high school uniforms, "
-                + "warm golden-hour sunlight, cinematic, photorealistic, same character as the reference image, "
+        String characterSuffix = "Korean university campus, " + aspectDesc + ", " + cameraNote
+                + outfitDirective + ", " + lightingDirective
+                + ", cinematic, photorealistic, same character as the reference image, "
                 + "no text on screen, no letters, no numbers on screens or signs, no logos, no watermark.";
 
         List<String> manualParts = cmd.scriptMode() == ScriptMode.MANUAL
@@ -164,19 +129,19 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         List<ProposalVariantDto> variants = List.of(
                 buildVariant(cmd.requestId(), ProposalCode.A,
                         manualParts.isEmpty() ? "공식 · 신뢰형" : "입력 대본 반영 · 공식형",
-                        "5초 × " + cutCount + "컷 · 명확하고 차분한 안내" + toneTag,
-                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.lipsyncMode()),
+                        "5초 × " + cutCount + "컷 · Kling 네이티브 음성 · 공식 안내" + toneTag,
+                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile),
                 buildVariant(cmd.requestId(), ProposalCode.B,
                         "핵심 혜택 · 임팩트",
-                        "5초 × " + cutCount + "컷 · 첫 5초 시선 집중" + toneTag,
-                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.lipsyncMode()),
+                        "5초 × " + cutCount + "컷 · Kling 네이티브 음성 · 시선 집중" + toneTag,
+                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile),
                 buildVariant(cmd.requestId(), ProposalCode.C,
                         "캠퍼스 감성 · 스토리",
-                        "5초 × " + cutCount + "컷 · 따뜻한 대학 일상" + toneTag,
-                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.lipsyncMode())
+                        "5초 × " + cutCount + "컷 · Kling 네이티브 음성 · 따뜻한 일상" + toneTag,
+                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile)
         );
 
-        return new ProposalPlanResult(variants, new BigDecimal("0.01"));
+        return new ProposalPlanResult(variants, BigDecimal.ZERO.setScale(2));
     }
 
     private ProposalVariantDto buildVariant(
@@ -191,8 +156,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
             boolean isMale,
             boolean isHighSchool,
             String pronoun,
-            String voiceProfile,
-            String lipsyncMode
+            String voiceProfile
     ) {
         List<ProposalSceneDto> scenes = new ArrayList<>();
         for (int i = 0; i < selectedIndices.length; i++) {
@@ -210,16 +174,12 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
             String narration = i < manualParts.size() ? manualParts.get(i) : defaultKo;
             String promptEn = bp.en();
             if (isTalking && bp.hasCharacter() && !narration.isBlank()) {
-                if ("tts-lipsync".equalsIgnoreCase(lipsyncMode)) {
-                    promptEn = promptEn + " " + pronoun + " is speaking naturally to the camera, mouth moving, face clearly visible, no audio.";
-                } else {
-                    String persona = isHighSchool
-                            ? "Korean high school senior (" + (isMale ? "male" : "female") + ")"
-                            : "Korean university student (" + (isMale ? "male" : "female") + ")";
-                    promptEn = promptEn + " " + pronoun + " (" + persona + ") says in Korean, friendly tone: \""
-                            + narration + "\" / " + voiceProfile
-                            + " / clear Korean speech, precise lip sync, one speaker only, no subtitles, no background music, quiet room tone.";
-                }
+                String persona = isHighSchool
+                        ? "Korean high school senior (" + (isMale ? "male" : "female") + ")"
+                        : "Korean university student (" + (isMale ? "male" : "female") + ")";
+                promptEn = promptEn + " " + pronoun + " (" + persona + ") says in Korean, friendly tone: \""
+                        + narration + "\" / " + voiceProfile
+                        + " / clear Korean speech, precise lip sync, one speaker only, no subtitles, no background music, quiet room tone.";
             }
             String range = String.format("00:%02d~00:%02d", i * CUT_SEC, (i + 1) * CUT_SEC);
             scenes.add(new ProposalSceneDto(
@@ -253,11 +213,17 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         return parts;
     }
 
-    private static String firstNonBlank(Map<String, List<String>> qa, String key) {
+    private static String firstNonBlank(Map<String, List<String>> qa, String... keys) {
         if (qa == null) {
             return null;
         }
-        return firstNonBlank(qa.get(key));
+        for (String key : keys) {
+            String v = firstNonBlank(qa.get(key));
+            if (v != null) {
+                return v;
+            }
+        }
+        return null;
     }
 
     private static String firstNonBlank(List<String> values) {

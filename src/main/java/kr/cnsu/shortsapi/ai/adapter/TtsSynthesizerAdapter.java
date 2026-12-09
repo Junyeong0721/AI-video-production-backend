@@ -3,7 +3,7 @@ package kr.cnsu.shortsapi.ai.adapter;
 import java.math.BigDecimal;
 
 /**
- * STEP 2: 한국어 TTS 음성 합성 어댑터 인터페이스 (Google Cloud TTS Chirp 3 HD 등).
+ * STEP 2: 음성·발화 구성 어댑터 인터페이스 (v2.13 — Kling 네이티브 한국어 음성 단일 확정).
  */
 public interface TtsSynthesizerAdapter {
 

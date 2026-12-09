@@ -143,13 +143,17 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
         assertThat(body).doesNotContain("totalCostUsd");
         assertThat(body).doesNotContain("visualPromptEn");
 
-        // HEAD /api/v1/public/publications/{id} 및 HEAD /api/v1/files/videos/...mp4 비인증 200 OK 검증 (P2-1)
+        // HEAD /api/v1/public/publications/{id} 및 서명된 MP4 200 OK · 미서명 MP4 403 차단 검증
         mockMvc.perform(head("/api/v1/public/publications/" + reqId))
                 .andExpect(status().isOk());
         String videoUrl = objectMapper.readTree(body).path("videoUrl").asText();
-        assertThat(videoUrl).startsWith("/api/v1/files/videos/");
+        assertThat(videoUrl).startsWith("/api/v1/files/videos/").contains("?exp=").contains("&sig=");
         mockMvc.perform(head(videoUrl))
                 .andExpect(status().isOk());
+        String unsignedVideoUrl = videoUrl.substring(0, videoUrl.indexOf('?'));
+        mockMvc.perform(get(unsignedVideoUrl))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("MEDIA_URL_INVALID_OR_EXPIRED"));
     }
 
     @Test
@@ -170,15 +174,18 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                         .header("Authorization", bearer(reviewer)))
                 .andExpect(status().isForbidden());
 
-        // 4) 관리자 -> 200 OK + 진단 메타 확인
+        // 4) 관리자 -> 200 OK + v2.13 진단 메타 확인 (Ollama 로컬 LLM + Kling 네이티브 음성)
         User admin = createUser(UserRole.ADMIN);
         MvcResult res = mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", bearer(admin)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.12"))
+                .andExpect(jsonPath("$.appVersion").value("v2.13"))
                 .andExpect(jsonPath("$.aiMode").value("stub"))
-                .andExpect(jsonPath("$.providers.geminiConfigured").isBoolean())
+                .andExpect(jsonPath("$.providers.llmProvider").value("ollama"))
+                .andExpect(jsonPath("$.providers.llmModel").value("qwen2.5:7b"))
+                .andExpect(jsonPath("$.providers.llmConfigured").isBoolean())
                 .andExpect(jsonPath("$.providers.klingConfigured").isBoolean())
+                .andExpect(jsonPath("$.providers.nativeAudioMode").value("kling-native"))
                 .andExpect(jsonPath("$.storage.backend").value("local"))
                 .andExpect(jsonPath("$.storage.bgmReadyCount").value(3))
                 .andExpect(jsonPath("$.scheduler.enabled").isBoolean())

@@ -15,6 +15,7 @@ import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.publication.dto.PublicPublicationResponseDto;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
+import kr.cnsu.shortsapi.storage.service.MediaUrlSigner;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -43,6 +44,7 @@ public class PublicPublicationController {
     private final JdbcTemplate jdbcTemplate;
     private final AdminPolicyService policyService;
     private final MediaStorageService storageService;
+    private final MediaUrlSigner mediaUrlSigner;
     private final ObjectMapper objectMapper;
 
     @GetMapping("/{requestId}")
@@ -104,10 +106,10 @@ public class PublicPublicationController {
         }
         VersionRow ver = versions.isEmpty() ? null : versions.get(0);
 
-        String videoUrl = ver == null ? null : ver.videoUrl();
+        String videoUrl = ver == null ? null : mediaUrlSigner.signUrl(ver.videoUrl(), MediaUrlSigner.PUBLIC_TTL_SECONDS);
         String thumbKey = ver == null ? null : FfmpegVideoComposerService.extractThumbnailKey(ver.videoS3Key());
         String thumbUrl = (thumbKey != null && storageService.exists(thumbKey))
-                ? "/api/v1/files/" + thumbKey : null;
+                ? mediaUrlSigner.signUrl("/api/v1/files/" + thumbKey, MediaUrlSigner.PUBLIC_TTL_SECONDS) : null;
         List<SubtitleCueDto> cues = ver == null ? List.of() : parseCues(ver.cuesJson());
 
         SystemPolicyDto policy = policyService.get();

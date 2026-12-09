@@ -269,12 +269,12 @@ public class PipelineJobWorker {
                     "장면별 대본 나누기 완료", preview, null));
         }
 
-        // STEP 2: TTS
+        // STEP 2: TTS (v2.13 — Kling 네이티브 한국어 음성 구성 · 별도 외부 유료 TTS 미사용)
         String ttsAudioKey = null;
         if (startIdx <= 1) {
             activeStep.set(PipelineStep.TTS);
             txTemplate.executeWithoutResult(s -> markStepRunning(
-                    job.requestId(), job.id(), PipelineStep.TTS, "한국어 안내 음성을 생성 중입니다."));
+                    job.requestId(), job.id(), PipelineStep.TTS, "Kling 네이티브 한국어 음성·대사 규칙을 구성 중입니다."));
             String fullNarration = scenes.stream()
                     .map(s -> s.narrationKo() == null ? "" : s.narrationKo().trim())
                     .filter(s -> !s.isEmpty())
@@ -294,8 +294,8 @@ public class PipelineJobWorker {
                     String oldKey = (!prevUrls.isEmpty() && prevUrls.get(0) != null
                             && prevUrls.get(0).trim().startsWith("/api/v1/files/"))
                             ? prevUrls.get(0).trim().substring("/api/v1/files/".length()) : null;
-                    markStepDone(job.requestId(), job.id(), PipelineStep.TTS, ttsCost, 2,
-                            "안내 목소리 녹음 완료", tts.summaryLog(), tts.audioPublicUrl());
+                    markStepDone(job.requestId(), job.id(), PipelineStep.TTS, ttsCost, 1,
+                            "Kling 네이티브 음성 설정 완료", tts.summaryLog(), tts.audioPublicUrl());
                     if (ttsCost.compareTo(BigDecimal.ZERO) > 0) {
                         jdbcTemplate.update(
                                 "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",

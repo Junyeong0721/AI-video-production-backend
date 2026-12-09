@@ -17,11 +17,11 @@ import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.request.dto.PresignUploadRequestDto;
 import kr.cnsu.shortsapi.request.dto.PresignUploadResponseDto;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
+import kr.cnsu.shortsapi.storage.service.MediaUrlSigner;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
@@ -38,6 +38,7 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
@@ -55,6 +56,7 @@ public class UploadController {
     private static final long MAX_RANGE_CHUNK_BYTES = 2L * 1024 * 1024;
 
     private final MediaStorageService storageService;
+    private final MediaUrlSigner mediaUrlSigner;
     private final UserRepository userRepository;
 
     @Value("${app.storage.public-origin:}")
@@ -75,7 +77,13 @@ public class UploadController {
         String baseOrigin = (configuredPublicOrigin != null && !configuredPublicOrigin.isBlank())
                 ? configuredPublicOrigin.trim()
                 : ServletUriComponentsBuilder.fromCurrentContextPath().build().toUriString();
-        return storageService.createPhotoPresign(actor.getId(), request, baseOrigin);
+        PresignUploadResponseDto raw = storageService.createPhotoPresign(actor.getId(), request, baseOrigin);
+        return new PresignUploadResponseDto(
+                raw.uploadUrl(),
+                mediaUrlSigner.signUrl(raw.publicUrl(), MediaUrlSigner.PORTAL_TTL_SECONDS),
+                raw.fileKey(),
+                raw.headers()
+        );
     }
 
     @PutMapping("/uploads/direct/{token}")
@@ -91,8 +99,27 @@ public class UploadController {
     public ResponseEntity<Resource> serveFile(
             @PathVariable String category,
             @PathVariable String fileName,
+            @RequestParam(required = false) Long exp,
+            @RequestParam(required = false) String sig,
             @RequestHeader HttpHeaders requestHeaders
     ) throws IOException {
+        // 1) 허용되지 않은 카테고리(docs 등) · 확장자(.srt 등)는 존재 은닉을 위해 404 즉시 차단
+        if (!"photos".equals(category) && !"videos".equals(category)) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
+        }
+        String lowerName = fileName == null ? "" : fileName.toLowerCase(java.util.Locale.ROOT);
+        boolean allowedExt = "photos".equals(category)
+                ? (lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || lowerName.endsWith(".png") || lowerName.endsWith(".webp"))
+                : (lowerName.endsWith(".mp4") || lowerName.endsWith(".webm") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || lowerName.endsWith(".mp3"));
+        if (!allowedExt) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
+        }
+        // 2) 디스크 조회 전 HMAC 만료 서명 검증 (미서명·위변조·만료 링크 403 차단 — v2.13)
+        if (!mediaUrlSigner.verify(category, fileName, exp, sig)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "MEDIA_URL_INVALID_OR_EXPIRED",
+                    "유효하지 않거나 만료된 미디어 접근 링크입니다. 페이지를 새로고침해 주세요.");
+        }
+
         MediaStorageService.LoadedFile loaded = storageService.loadFile(category, fileName);
         ContentDisposition disposition = loaded.inline()
                 ? ContentDisposition.inline().filename(loaded.fileName(), StandardCharsets.UTF_8).build()
@@ -100,7 +127,7 @@ public class UploadController {
 
         long contentLength = loaded.resource().contentLength();
         long lastModified = loaded.resource().lastModified();
-        CacheControl cacheControl = CacheControl.maxAge(30, TimeUnit.DAYS).cachePrivate();
+        CacheControl cacheControl = CacheControl.maxAge(10, TimeUnit.MINUTES).cachePrivate();
 
         List<HttpRange> ranges;
         try {
