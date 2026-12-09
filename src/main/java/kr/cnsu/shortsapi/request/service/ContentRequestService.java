@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import kr.cnsu.shortsapi.admin.dto.RolePermissionsDto;
 import kr.cnsu.shortsapi.admin.dto.SystemPolicyDto;
 import kr.cnsu.shortsapi.admin.service.AdminGuard;
 import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
@@ -1088,8 +1089,13 @@ public class ContentRequestService {
 
     @Transactional
     public ContentRequestResponseDto retryFailed(Long actorId, Long requestId) {
-        User admin = adminGuard.requireActiveAdmin(actorId);
+        User admin = loadActiveUser(actorId);
+        if (!policyService.hasPermission(admin.getRole(), RolePermissionsDto.FEATURE_RETRY_FAILED)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
+                    "실패 단계 수동 재시도 권한이 없습니다.");
+        }
         RequestRow row = loadRequestRowForUpdate(requestId);
+        enforceCanView(admin, row);
         if (row.status() != RequestStatus.FAILED) {
             throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_FAILED",
                     "실패(FAILED) 상태의 요청만 재시도할 수 있습니다.");
@@ -1474,9 +1480,61 @@ public class ContentRequestService {
         }
 
         int nextVersion = row.currentVersion() + 1;
-        String comment = dto.comment() == null || dto.comment().isBlank()
-                ? targetStep.name() + (targetScenes.isEmpty() ? "" : " " + targetScenes + "컷") + " 부분 재생성 요청"
-                : dto.comment().trim();
+        List<String> cutPromptLog = new ArrayList<>();
+        if (targetStep == PipelineStep.CLIPS && dto.cutPrompts() != null && !dto.cutPrompts().isEmpty()
+                && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
+            // S06 플레이어 연동 5초 컷별 수정 프롬프트 반영 (소유 요청 시안 조인 검증 + 안전 정규화 — v2.14)
+            Set<Integer> allowedScenes = targetScenes.isEmpty() ? null : new HashSet<>(targetScenes);
+            for (Map.Entry<Integer, String> entry : dto.cutPrompts().entrySet()) {
+                Integer sceneNo = entry.getKey();
+                String rawDir = entry.getValue();
+                if (sceneNo == null || sceneNo < 1 || sceneNo > cutCount
+                        || rawDir == null || rawDir.isBlank()) {
+                    continue;
+                }
+                if (allowedScenes != null && !allowedScenes.contains(sceneNo)) {
+                    continue;
+                }
+                String cleanedDir = rawDir.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
+                if (cleanedDir.isEmpty()) {
+                    continue;
+                }
+                List<String> existingPrompts = jdbcTemplate.queryForList(
+                        "SELECT ps.visual_prompt_en FROM proposal_scenes ps "
+                                + "JOIN request_proposals rp ON rp.id = ps.proposal_id "
+                                + "WHERE rp.request_id = ? AND ps.proposal_id = ? AND ps.scene_no = ?",
+                        String.class, requestId, row.selectedProposalId(), sceneNo);
+                if (existingPrompts.isEmpty()) {
+                    continue;
+                }
+                String existing = existingPrompts.get(0) == null ? "" : existingPrompts.get(0).trim();
+                // 이전 [Revision directive: ...] 꼬리표가 누적되지 않도록 교체
+                String basePrompt = existing.replaceAll("\\s*\\[Revision directive:[^\\]]*\\]", "").trim();
+                String merged = basePrompt.isEmpty()
+                        ? cleanedDir
+                        : basePrompt + " [Revision directive: " + cleanedDir + "]";
+                String safeUpdated = enforceVisualPromptSafety(merged, row.aspectRatio());
+                jdbcTemplate.update(
+                        "UPDATE proposal_scenes ps SET visual_prompt_en = ? "
+                                + "FROM request_proposals rp "
+                                + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? "
+                                + "AND ps.proposal_id = ? AND ps.scene_no = ?",
+                        safeUpdated, requestId, row.selectedProposalId(), sceneNo);
+                cutPromptLog.add(sceneNo + "컷: " + truncate(cleanedDir, 120));
+            }
+        }
+
+        String comment;
+        if (dto.comment() != null && !dto.comment().isBlank()) {
+            comment = dto.comment().trim();
+            if (!cutPromptLog.isEmpty()) {
+                comment = truncate(comment + "\n[컷 수정 지시] " + String.join(" / ", cutPromptLog), 2000);
+            }
+        } else if (!cutPromptLog.isEmpty()) {
+            comment = truncate("[컷 수정 지시] " + String.join(" / ", cutPromptLog), 2000);
+        } else {
+            comment = targetStep.name() + (targetScenes.isEmpty() ? "" : " " + targetScenes + "컷") + " 부분 재생성 요청";
+        }
 
         String reviewId = "rv-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         jdbcTemplate.update(
@@ -1537,9 +1595,13 @@ public class ContentRequestService {
         return targetStep == PipelineStep.SCRIPT ? clipCost.add(new BigDecimal("0.01")) : clipCost;
     }
 
-    @Transactional(readOnly = true)
+    @Transactional
     public DownloadUrlResponseDto getDownloadUrl(Long actorId, Long requestId, int version) {
         User actor = loadActiveUser(actorId);
+        if (!policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_DOWNLOAD_MP4)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "MP4_DOWNLOAD_FORBIDDEN",
+                    "영상 파일(MP4) 로컬 다운로드는 입학홍보처 관리자(또는 인가된 역할)만 수행할 수 있습니다.");
+        }
         RequestRow row = loadRequestRow(requestId);
         enforceCanView(actor, row);
 
@@ -1551,9 +1613,12 @@ public class ContentRequestService {
                     "해당 버전(v" + version + ")의 완성 영상 파일이 아직 준비되지 않았습니다.");
         }
         String safeTitle = row.title().replaceAll("[\\\\/:*?\"<>|\\s]+", "_");
+        String logicalFileName = safeTitle + "_v" + version + ".mp4";
+        auditLogService.record(actor.getId(), actor.getName(), "MP4 파일 다운로드",
+                "#" + requestId + " v" + version + " " + row.title());
         return new DownloadUrlResponseDto(
                 mediaUrlSigner.signUrl(urls.get(0), MediaUrlSigner.DOWNLOAD_TTL_SECONDS),
-                safeTitle + "_v" + version + ".mp4");
+                logicalFileName);
     }
 
     // =========================================================================
@@ -1567,17 +1632,17 @@ public class ContentRequestService {
                         "로그인이 필요합니다."));
     }
 
-    private static void requireCreatorRole(User actor) {
-        if (actor.getRole() == UserRole.REVIEWER) {
+    private void requireCreatorRole(User actor) {
+        if (!policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_CREATE_REQUEST)) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
-                    "검수자 계정은 영상 요청을 생성하거나 수정할 수 없습니다.");
+                    "현재 역할에는 영상 요청을 생성하거나 수정할 권한이 없습니다.");
         }
     }
 
-    private static void requireReviewerOrAdmin(User actor) {
-        if (actor.getRole() != UserRole.REVIEWER && actor.getRole() != UserRole.ADMIN) {
+    private void requireReviewerOrAdmin(User actor) {
+        if (!policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_REVIEW_VIDEO)) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
-                    "검수자 또는 관리자 계정만 검수 작업을 수행할 수 있습니다.");
+                    "현재 역할에는 검수 작업을 수행할 권한이 없습니다.");
         }
     }
 

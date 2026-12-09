@@ -12,7 +12,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import kr.cnsu.shortsapi.common.enums.UserRole;
+import kr.cnsu.shortsapi.admin.dto.RolePermissionsDto;
+import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.request.dto.PresignUploadRequestDto;
 import kr.cnsu.shortsapi.request.dto.PresignUploadResponseDto;
@@ -58,6 +59,7 @@ public class UploadController {
     private final MediaStorageService storageService;
     private final MediaUrlSigner mediaUrlSigner;
     private final UserRepository userRepository;
+    private final AdminPolicyService policyService;
 
     @Value("${app.storage.public-origin:}")
     private String configuredPublicOrigin;
@@ -71,8 +73,8 @@ public class UploadController {
         User actor = userRepository.findById(actorId)
                 .filter(User::isActive)
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED", "로그인이 필요합니다."));
-        if (actor.getRole() == UserRole.REVIEWER) {
-            throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "검수자 계정은 파일을 업로드할 수 없습니다.");
+        if (!policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_CREATE_REQUEST)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "현재 역할에는 영상 제작 파일 업로드 권한이 없습니다.");
         }
         String baseOrigin = (configuredPublicOrigin != null && !configuredPublicOrigin.isBlank())
                 ? configuredPublicOrigin.trim()

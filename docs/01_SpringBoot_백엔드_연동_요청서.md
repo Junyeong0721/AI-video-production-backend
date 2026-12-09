@@ -1,6 +1,6 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-09 *(v2.13 — Google TTS 영구 제거·Kling 네이티브 한국어 음성 단일화 · 로컬 GPU LLM(`Ollama`) 10항목 다중 턴 프롬프트 코치 · 보안 3종(HMAC-SHA256 서명 미디어 URL · 무손실 EXIF/XMP 제거 · API Rate Limiter) + 백엔드 테스트 87/87 · 프론트 20/20 통과)*
+- **최종 개정일**: 2026-12-09 *(v2.14 — 12/9 교수님 회의 반영: MP4 다운로드 관리자 전용 및 S08 체크박스 권한(`V2` `role_permissions_json`) · S06 5초 컷 수정 프롬프트(`cutPrompts`) · 타임스탬프+UUID 병행 파일명 · 백엔드 88/88 · 프론트 24/24 통과)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
@@ -175,7 +175,7 @@ dependencies {
 | `POST` | `/admin/users/{id}/reset-password` | ADMIN | ✅ 구현 완료 — 1회용 임시 비밀번호 발급 (`mustChangePassword=true`, 본인 계정 초기화 `400 CANNOT_RESET_OWN_PASSWORD` 차단) |
 | `GET` | `/admin/schedules`, `/admin/policy` | 로그인 전체 (`authenticated`) | ✅ 구현 완료 — 스튜디오·규칙 화면에서 입시 일정 및 AI 워터마크·비용 정책 조회 |
 | `POST` / `PUT` / `DELETE` | `/admin/schedules`, `/admin/schedules/{id}` | ADMIN | ✅ 구현 완료 — 입시 일정 마스터 CUD (연결된 자동 규칙 존재 시 삭제 차단) |
-| `PUT` | `/admin/policy` | ADMIN | ✅ 구현 완료 — `costLimitUsd`, `monthlyBudgetUsd`, `aiWatermarkEnabled`, `enforceAiWatermark`, `aiWatermarkText` 수정 |
+| `PUT` | `/admin/policy` | ADMIN | ✅ 구현 완료 — `costLimitUsd`, `monthlyBudgetUsd`, `aiWatermarkEnabled`, `enforceAiWatermark`, `aiWatermarkText`, **`rolePermissions` (`v2.14` 체크박스 권한 · `ADMIN` 고정 및 비관리자 권한상승 자동 차단)** 수정 |
 | `GET` | `/admin/audit-logs` | ADMIN | ✅ 구현 완료 — 감사 로그 조회 (`q`, `page`, `size`) |
 | `GET` | `/admin/system-status` | ADMIN | ✅ 구현 완료 — AI 모드(`stub/live`)·API 키 설정 여부(값 미노출)·FFmpeg/폰트/BGM 상태·스토리지 여유 공간·스케줄러 큐 실시간 진단 |
 

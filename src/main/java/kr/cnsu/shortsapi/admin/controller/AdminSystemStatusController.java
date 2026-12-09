@@ -36,7 +36,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RequiredArgsConstructor
 public class AdminSystemStatusController {
 
-    private static final String APP_VERSION = "v2.13";
+    private static final String APP_VERSION = "v2.14";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
     private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()

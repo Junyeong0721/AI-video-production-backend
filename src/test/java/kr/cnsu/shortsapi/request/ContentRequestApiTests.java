@@ -313,9 +313,18 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.versions[0].cues[0].text").value("교정된 자막입니다."));
 
-        // GET download URL (v2.13: HMAC 만료 서명 URL 발급)
-        MvcResult dlRes = mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
+        // GET download URL (v2.14: 기본값 ADMIN 전용 보안 통제 — 요청자/검수자 403, 관리자 200 HMAC 서명 URL 발급)
+        mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
                         .header("Authorization", bearer(requester)))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("MP4_DOWNLOAD_FORBIDDEN"));
+        mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
+                        .header("Authorization", bearer(reviewer)))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("MP4_DOWNLOAD_FORBIDDEN"));
+
+        MvcResult dlRes = mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
+                        .header("Authorization", bearer(admin)))
                 .andExpect(status().isOk())
                 .andReturn();
         String dlUrl = JsonPath.read(dlRes.getResponse().getContentAsString(), "$.downloadUrl");
@@ -746,6 +755,138 @@ class ContentRequestApiTests extends ApiTestSupport {
                         .header("Authorization", bearer(requester)))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_DOCUMENT_CONTENT"));
+    }
+
+    @Test
+    void v214RolePermissionToggleGuardrailsAndCutPromptRevisionWorkEndToEnd() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+        User reviewer = createUser(UserRole.REVIEWER);
+        User admin = createUser(UserRole.ADMIN);
+
+        // 1) 요청 생성 + 3컷 시안 생성 + 선택 + REVIEW_PENDING 모의 상태
+        String reqBody = """
+                {
+                  "title": "v2.14 권한 및 컷 수정 검증",
+                  "dept": "컴퓨터공학과",
+                  "purpose": "2027 수시 홍보",
+                  "durationSec": 15,
+                  "resolution": "720p",
+                  "aspectRatio": "9:16",
+                  "bgmPreset": "campus_bright",
+                  "scriptMode": "AI",
+                  "scriptText": "",
+                  "ttsVoice": "ko_female_bright",
+                  "subtitleStyle": "clean_white",
+                  "showAiWatermark": true,
+                  "desiredPublishDate": "2026-12-20",
+                  "proposals": [
+                    {
+                      "id": "prop-v214",
+                      "code": "A",
+                      "name": "표준형",
+                      "tone": "밝은 안내",
+                      "scenes": [
+                        {"sceneNo": 1, "durationSec": 5, "timeRangeLabel": "00:00~00:05", "label": "오프닝", "bg": "#1B365D", "narrationKo": "충남도립대입니다.", "visualPromptEn": "Campus entrance vertical 9:16"},
+                        {"sceneNo": 2, "durationSec": 5, "timeRangeLabel": "00:05~00:10", "label": "실습실", "bg": "#1B365D", "narrationKo": "실습 중심 교육입니다.", "visualPromptEn": "Computer lab students coding vertical 9:16"},
+                        {"sceneNo": 3, "durationSec": 5, "timeRangeLabel": "00:10~00:15", "label": "마무리", "bg": "#1B365D", "narrationKo": "지금 지원하세요.", "visualPromptEn": "Campus lawn smile vertical 9:16"}
+                      ]
+                    }
+                  ],
+                  "status": "PROPOSAL_READY"
+                }
+                """;
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(reqBody))
+                .andExpect(status().isCreated())
+                .andReturn();
+        Long reqId = ((Number) JsonPath.read(created.getResponse().getContentAsString(), "$.id")).longValue();
+        String propId = JsonPath.read(created.getResponse().getContentAsString(), "$.proposals[0].id");
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals/" + propId + "/select")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"resolution\":\"720p\"}"))
+                .andExpect(status().isOk());
+
+        // 완료 상태로 전환
+        jdbcTemplate.update("UPDATE pipeline_jobs SET status = 'DONE' WHERE request_id = ?", reqId);
+        jdbcTemplate.update("UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = 1 WHERE id = ?", reqId);
+        jdbcTemplate.update(
+                "INSERT INTO video_versions (request_id, version, resolution, video_url, cues_json) "
+                        + "VALUES (?, 1, '720p', '/api/v1/files/videos/20261209180000_0123456789abcdef.mp4', '[]'::jsonb)",
+                reqId);
+
+        // 2) 기본 보안 정책: REVIEWER는 MP4 다운로드 403 차단
+        mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
+                        .header("Authorization", bearer(reviewer)))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("MP4_DOWNLOAD_FORBIDDEN"));
+
+        // 3) 관리자가 REVIEWER에게 MP4 다운로드 인가 + 비관리자 권한 상승 시도(manageSettings=true) 자동 차단 검증
+        String grantPolicyBody = """
+                {
+                  "costLimitUsd": 10.0,
+                  "monthlyBudgetUsd": 150.0,
+                  "aiWatermarkEnabled": true,
+                  "enforceAiWatermark": true,
+                  "aiWatermarkText": "본 영상은 AI 기술을 활용하여 제작되었습니다",
+                  "rolePermissions": {
+                    "REQUESTER": {"createRequest": true, "downloadMp4": false, "manageTriggers": true, "retryFailed": false, "reviewVideo": false, "publishVideo": true, "manageSettings": true},
+                    "REVIEWER": {"createRequest": false, "downloadMp4": true, "manageTriggers": false, "retryFailed": false, "reviewVideo": true, "publishVideo": false, "manageSettings": false},
+                    "ADMIN": {"createRequest": false, "downloadMp4": false, "manageTriggers": false, "retryFailed": false, "reviewVideo": false, "publishVideo": false, "manageSettings": false}
+                  }
+                }
+                """;
+        mockMvc.perform(put("/api/v1/admin/policy")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(grantPolicyBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rolePermissions.REVIEWER.downloadMp4").value(true))
+                .andExpect(jsonPath("$.rolePermissions.REQUESTER.manageSettings").value(false))
+                .andExpect(jsonPath("$.rolePermissions.REQUESTER.publishVideo").value(false))
+                .andExpect(jsonPath("$.rolePermissions.REQUESTER.manageTriggers").value(false))
+                .andExpect(jsonPath("$.rolePermissions.ADMIN.downloadMp4").value(true))
+                .andExpect(jsonPath("$.rolePermissions.ADMIN.manageSettings").value(true));
+
+        // 인가된 REVIEWER는 다운로드 200 OK
+        mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
+                        .header("Authorization", bearer(reviewer)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.filename").value("v2.14_권한_및_컷_수정_검증_v1.mp4"));
+
+        // 4) S06 플레이어 연동 5초 컷별 수정 프롬프트(cutPrompts) 전달 시 선택 컷(2컷)만 안전 정규화 갱신
+        String regenPayload = """
+                {
+                  "target": "CLIPS",
+                  "sceneNos": [2],
+                  "comment": "[00:05] 2컷 화면 밝기 개선 요청",
+                  "cutPrompts": {
+                    "2": "Bright sunlit campus computer lab widescreen 16:9 smiling college students"
+                  }
+                }
+                """;
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(regenPayload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("QUEUED"))
+                .andExpect(jsonPath("$.currentVersion").value(2));
+
+        String updatedScene2 = jdbcTemplate.queryForObject(
+                "SELECT visual_prompt_en FROM proposal_scenes WHERE proposal_id = ? AND scene_no = 2",
+                String.class, propId);
+        String untouchedScene1 = jdbcTemplate.queryForObject(
+                "SELECT visual_prompt_en FROM proposal_scenes WHERE proposal_id = ? AND scene_no = 1",
+                String.class, propId);
+        assertThat(updatedScene2).contains("[Revision directive: Bright sunlit campus computer lab vertical 9:16");
+        assertThat(updatedScene2).doesNotContain("16:9");
+        assertThat(updatedScene2).contains("no high school uniforms");
+        assertThat(updatedScene2).contains("no watermark");
+        assertThat(untouchedScene1).doesNotContain("Revision directive");
     }
 
     private static byte[] buildSampleHwpx(String... paragraphs) throws Exception {

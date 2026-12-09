@@ -53,6 +53,8 @@ class MediaAndFfmpegPipelineTests {
         SubtitleSrtService srtService = new SubtitleSrtService();
         FfmpegVideoComposerService composer = new FfmpegVideoComposerService(props, srtService, storage);
 
+        assertThat(FfmpegVideoComposerService.newPhysicalMediaToken())
+                .matches("^\\d{14}_[0-9a-f]{16}$");
         assertThat(FfmpegVideoComposerService.extractThumbnailKey("videos/abc123.mp4"))
                 .isEqualTo("videos/abc123.jpg");
         assertThat(FfmpegVideoComposerService.extractThumbnailKey("videos/abc123.srt"))

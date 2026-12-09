@@ -15,6 +15,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -46,6 +48,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     private static final long MAX_JSON_BYTES = 10L * 1024 * 1024;
     private static final int MAX_REDIRECTS = 3;
     private static final int MAX_CONSECUTIVE_POLL_ERRORS = 3;
+    private static final DateTimeFormatter PHYSICAL_TS_FMT =
+            DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneId.of("Asia/Seoul"));
     private static final String NEGATIVE_PROMPT =
             "high school uniform, school uniform, text on screen, subtitle, watermark, logo, distorted hands, extra fingers";
 
@@ -111,11 +115,15 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String taskId = submitTask(submitUri, authHeader, payload);
         String encodedTaskId = URLEncoder.encode(taskId, StandardCharsets.UTF_8);
         String videoDownloadUrl = pollUntilDone(baseUrl + endpointPath + "/" + encodedTaskId, taskId);
+        String originalApiFileName = extractOriginalFileName(videoDownloadUrl);
         byte[] mp4Bytes = downloadVideoBytes(videoDownloadUrl);
 
-        String token = UUID.randomUUID().toString().replace("-", "");
+        String ts = PHYSICAL_TS_FMT.format(Instant.now());
+        String token = ts + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         String clipKey = "videos/" + token + ".mp4";
         storageService.storeBytes(clipKey, mp4Bytes);
+        log.info("Stored Kling clip req={} v{} cut={} physical={} original={}",
+                command.requestId(), command.version(), command.sceneNo(), clipKey, originalApiFileName);
 
         BigDecimal ratePerSec = command.resolution() == VideoResolution.P1080
                 ? new BigDecimal("0.118")
@@ -129,7 +137,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 "/api/v1/files/" + clipKey,
                 cost,
                 "kling-live(" + model.trim() + ", " + (effectiveI2v ? "i2v" : "t2v") + ", "
-                        + command.resolution().getCode() + ", lipsync=" + command.lipsyncMode() + ")"
+                        + command.resolution().getCode() + ", lipsync=" + command.lipsyncMode()
+                        + (originalApiFileName != null ? ", orig=" + originalApiFileName : "") + ")"
         );
     }
 
@@ -448,6 +457,24 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             return signingInput + "." + sig;
         } catch (Exception e) {
             throw new IllegalStateException("Kling JWT 서명에 실패했습니다.", e);
+        }
+    }
+
+    private static String extractOriginalFileName(String videoDownloadUrl) {
+        if (videoDownloadUrl == null || videoDownloadUrl.isBlank()) {
+            return null;
+        }
+        try {
+            String path = URI.create(videoDownloadUrl.trim()).getPath();
+            if (path == null || path.isBlank()) {
+                return null;
+            }
+            int slash = path.lastIndexOf('/');
+            String base = slash >= 0 ? path.substring(slash + 1) : path;
+            String cleaned = base.replaceAll("[^A-Za-z0-9._-]", "");
+            return cleaned.isBlank() ? null : (cleaned.length() > 80 ? cleaned.substring(0, 80) : cleaned);
+        } catch (Exception ignored) {
+            return null;
         }
     }
 

@@ -7,6 +7,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -39,6 +42,8 @@ public class FfmpegVideoComposerService {
     private static final String AUDIO_NORM_FILTER = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo";
     private static final String DEFAULT_LINUX_CJK_FONT =
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+    private static final DateTimeFormatter PHYSICAL_TS_FMT =
+            DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneId.of("Asia/Seoul"));
 
     /** Stub/CI 환경에서 실제 MP4 바이트가 없을 때 서빙 검증용 최소 유효 ISO-BMFF(ftypisom) 헤더 */
     private static final byte[] MINIMAL_MP4_PLACEHOLDER = new byte[] {
@@ -51,8 +56,15 @@ public class FfmpegVideoComposerService {
     private final SubtitleSrtService subtitleSrtService;
     private final MediaStorageService storageService;
 
+    /** 서버 물리 파일명 토큰: KST 타임스탬프 + 16자리 난수 UUID (충돌·한글 깨짐·순차 열거 동시 차단 — v2.14) */
+    public static String newPhysicalMediaToken() {
+        String ts = PHYSICAL_TS_FMT.format(Instant.now());
+        String rand = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        return ts + "_" + rand;
+    }
+
     public ComposeResult compose(ComposeRequest req) throws IOException {
-        String token = UUID.randomUUID().toString().replace("-", "");
+        String token = newPhysicalMediaToken();
         String srtKey = "videos/req-" + req.requestId() + "-v" + req.version() + ".srt";
         String tempSrtKey = "videos/" + token + ".srt";
         String wmKey = "videos/" + token + ".wm.txt";
