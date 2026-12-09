@@ -52,6 +52,8 @@ app:
     # Kling 네이티브 음성·립싱크 단일 확정 (외부 유료 TTS 미사용)
     lipsync-mode: ${APP_AI_LIPSYNC_MODE:kling-native}
     llm:
+      # 비워두면 app.ai.mode를 따릅니다. live로 설정하면 Kling 영상은 stub으로 두고 프롬프트 코치·3안 기획만 실제 로컬 GPU Ollama로 실행합니다.
+      mode: ${APP_LLM_MODE:}
       # ollama (로컬 GPU $0 무료 기본값) | openai-compatible (vLLM / LM Studio / OpenAI 호환)
       provider: ${APP_LLM_PROVIDER:ollama}
       base-url: ${APP_LLM_BASE_URL:http://127.0.0.1:11434/v1}

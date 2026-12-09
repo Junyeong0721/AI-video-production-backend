@@ -19,9 +19,11 @@ import kr.cnsu.shortsapi.ai.adapter.KlingNativeAudioAdapter;
 import kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter;
 import kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter;
 import kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter;
+import kr.cnsu.shortsapi.ai.adapter.StubScriptPlannerAdapter;
 import kr.cnsu.shortsapi.ai.adapter.TtsSynthesizerAdapter;
 import kr.cnsu.shortsapi.ai.adapter.VideoGeneratorAdapter;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
+import kr.cnsu.shortsapi.ai.config.ScriptPlannerConfiguration;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
 import kr.cnsu.shortsapi.common.enums.ScriptMode;
@@ -308,6 +310,117 @@ class LiveAiAdaptersTests {
         assertThat(KlingNativeAudioAdapter.toEnglishVoiceDirective("ko_male_trust")).contains("Korean male voice");
         assertThat(KlingNativeAudioAdapter.toEnglishVoiceDirective("ko_female_calm")).contains("calm");
         assertThat(KlingNativeAudioAdapter.toEnglishVoiceDirective("ko_female_bright")).contains("bright");
+    }
+
+    @Test
+    void scriptPlannerModeDecouplesFromGlobalAiModeAndFallsBackSafely() {
+        ScriptPlannerConfiguration config = new ScriptPlannerConfiguration();
+
+        // 1) Default: aiMode=stub, llmMode blank -> StubScriptPlannerAdapter
+        AiPipelineProperties defaultStub = new AiPipelineProperties();
+        assertThat(defaultStub.resolveLlmMode()).isEqualTo("stub");
+        assertThat(config.scriptPlannerAdapter(defaultStub, objectMapper))
+                .isInstanceOf(StubScriptPlannerAdapter.class);
+
+        // 2) Hybrid: aiMode=stub (Kling stub), llmMode=live (real Ollama) -> LiveScriptPlannerAdapter
+        AiPipelineProperties hybrid = new AiPipelineProperties();
+        hybrid.setMode("stub");
+        hybrid.getLlm().setMode("live");
+        assertThat(hybrid.resolveLlmMode()).isEqualTo("live");
+        assertThat(config.scriptPlannerAdapter(hybrid, objectMapper))
+                .isInstanceOf(LiveScriptPlannerAdapter.class);
+
+        // 3) Full live: aiMode=live, llmMode blank -> LiveScriptPlannerAdapter
+        AiPipelineProperties fullLive = new AiPipelineProperties();
+        fullLive.setMode("live");
+        fullLive.getLlm().setMode("   ");
+        assertThat(fullLive.resolveLlmMode()).isEqualTo("live");
+        assertThat(config.scriptPlannerAdapter(fullLive, objectMapper))
+                .isInstanceOf(LiveScriptPlannerAdapter.class);
+
+        // 4) Override stub: aiMode=live, llmMode=stub -> StubScriptPlannerAdapter
+        AiPipelineProperties overrideStub = new AiPipelineProperties();
+        overrideStub.setMode("live");
+        overrideStub.getLlm().setMode("stub");
+        assertThat(overrideStub.resolveLlmMode()).isEqualTo("stub");
+        assertThat(config.scriptPlannerAdapter(overrideStub, objectMapper))
+                .isInstanceOf(StubScriptPlannerAdapter.class);
+    }
+
+    @Test
+    void liveScriptPlannerSanitizesCamelCaseKeysDropsFilledQuestionsAndInjectsKlingNativeSpeech() throws Exception {
+        AtomicInteger callCount = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            int n = callCount.incrementAndGet();
+            String innerContent = (n == 1)
+                    ? """
+                      {
+                        "assistantMessage": "현재 'charactersAndOutfit' 항목이 채워졌습니다. 'voiceAndDialogueStyle' 항목을 채워주세요.",
+                        "updatedSlots": {"charactersAndOutfit": "과잠 입은 여대생"},
+                        "questions": [
+                          {"id": "charactersAndOutfit", "question": "이미 채워진 질문", "mode": "SINGLE", "maxSelect": 1, "hint": "1개 선택", "options": ["A"]},
+                          {"id": "voiceAndDialogueStyle", "question": "말투는 어떤 톤이 좋을까요?", "mode": "SINGLE", "maxSelect": 1, "hint": "1개 선택", "options": ["밝은 선배 톤", "차분한 안내 톤", "专业的表达方式"]}
+                        ]
+                      }
+                      """
+                    : """
+                      {"proposals":[
+                        {"code":"A","name":"ALL CAPS ENGLISH","tone":"ENGLISH TONE","scenes":[
+                          {"sceneNo":1,"label":"CAMPUS DRONE","narrationKo":"충남도립대 컴공과 등록금 0원!","visualPromptEn":"Aerial drone shot over sunny campus."},
+                          {"sceneNo":2,"label":"AI LAB","narrationKo":"최신 GPU 실습실로 취업까지 직행!","visualPromptEn":"Young Korean female student smiling in modern AI lab."},
+                          {"sceneNo":3,"label":"ENDING","narrationKo":"2027 수시 지금 지원하세요!","visualPromptEn":"Smiling college student waving on green campus lawn."}
+                        ]}
+                      ]}
+                      """;
+            String openAiResp = objectMapper.writeValueAsString(Map.of(
+                    "choices", List.of(Map.of("message", Map.of("role", "assistant", "content", innerContent)))
+            ));
+            sendJson(exchange, 200, openAiResp);
+        });
+        server.start();
+
+        try {
+            AiPipelineProperties props = new AiPipelineProperties();
+            props.setMode("stub");
+            props.getLlm().setMode("live");
+            props.getLlm().setProvider("ollama");
+            props.getLlm().setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
+            LiveScriptPlannerAdapter adapter = new LiveScriptPlannerAdapter(props, objectMapper);
+
+            var clarify = adapter.buildClarifyQuestions(new ScriptPlannerAdapter.ClarifyCommand(
+                    2L, "컴공과 홍보", "컴퓨터공학과", "수시 모집", 15, List.of(), "간단한 초안"
+            ));
+            assertThat(clarify.assistantMessage())
+                    .doesNotContain("charactersAndOutfit")
+                    .doesNotContain("voiceAndDialogueStyle")
+                    .contains("등장인물·복장")
+                    .contains("말하는 방식·대사 톤");
+            assertThat(clarify.questions()).hasSize(1);
+            assertThat(clarify.questions().get(0).id()).isEqualTo("voiceAndDialogueStyle");
+            assertThat(clarify.questions().get(0).chips()).containsExactly("밝은 선배 톤", "차분한 안내 톤");
+
+            var plan = adapter.generateProposals(new ScriptPlannerAdapter.ProposalCommand(
+                    2L, "컴공과 홍보", "컴퓨터공학과", "수시 모집", 15,
+                    VideoResolution.P720, AspectRatioCode.PORTRAIT_9_16, BgmPresetCode.CAMPUS_BRIGHT,
+                    ScriptMode.AI, "", List.of("등록금 0원"),
+                    Map.of("voiceAndDialogueStyle", List.of("주인공 직접 말하기"), "charactersAndOutfit", List.of("대학생(여)")),
+                    "kling-native"
+            ));
+            var variantA = plan.proposals().get(0);
+            assertThat(variantA.name()).contains("컴퓨터공학과");
+            assertThat(variantA.tone()).contains("톤");
+            assertThat(variantA.scenes().get(0).label()).isEqualTo("캠퍼스 오프닝");
+            assertThat(variantA.scenes().get(0).visualPromptEn()).doesNotContain("speaks clearly in Korean");
+            assertThat(variantA.scenes().get(1).visualPromptEn())
+                    .contains("speaks clearly in Korean")
+                    .contains("최신 GPU 실습실로 취업까지 직행!");
+            assertThat(variantA.scenes().get(2).visualPromptEn())
+                    .contains("speaks clearly in Korean")
+                    .contains("2027 수시 지금 지원하세요!");
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static void sendJson(com.sun.net.httpserver.HttpExchange ex, int status, String json) throws IOException {

@@ -78,6 +78,7 @@ public class AdminSystemStatusController {
                 llmProvider,
                 llmModel,
                 llmConfigured,
+                aiProperties.resolveLlmMode(),
                 klingConfigured,
                 klingAuthMode,
                 blankToDefault(aiProperties.getKling().getModel(), "kling-v2-master"),

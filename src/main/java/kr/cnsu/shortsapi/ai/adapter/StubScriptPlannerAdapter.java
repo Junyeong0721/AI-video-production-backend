@@ -10,15 +10,11 @@ import kr.cnsu.shortsapi.common.enums.ScriptMode;
 import kr.cnsu.shortsapi.request.dto.ClarifyResponseDto;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.ProposalVariantDto;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.stereotype.Component;
 
 /**
- * 기본 로컬 프롬프트 코치 · 3안 기획 어댑터 (app.ai.mode=stub, v2.13).
+ * 기본 로컬 프롬프트 코치 · 3안 기획 어댑터 (app.ai.llm.mode=stub).
  * - GPU/외부 API 키 없이도 10개 세부 항목 다중 턴 인터뷰와 Kling 네이티브 음성 규격 3안을 생성합니다.
  */
-@Component("stubScriptPlannerAdapter")
-@ConditionalOnProperty(prefix = "app.ai", name = "mode", havingValue = "stub", matchIfMissing = true)
 public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
 
     private static final int CUT_SEC = 5;

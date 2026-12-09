@@ -19,6 +19,7 @@ public record SystemStatusResponseDto(
             String llmProvider,
             String llmModel,
             boolean llmConfigured,
+            String llmMode,
             boolean klingConfigured,
             String klingAuthMode,
             String klingModel,
