@@ -52,7 +52,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         boolean isTalking = voiceAns == null
                 || (!voiceAns.startsWith("아니오") && !voiceAns.contains("대사 최소화"));
         String protagonist = charAns == null ? "대학생(여)" : charAns;
-        boolean isMale = protagonist.contains("남");
+        boolean isMale = LiveScriptPlannerAdapter.isMaleProtagonist(protagonist);
         boolean isHighSchool = protagonist.contains("고3");
         String pronoun = isMale ? "He" : "She";
         String voiceProfile = isMale

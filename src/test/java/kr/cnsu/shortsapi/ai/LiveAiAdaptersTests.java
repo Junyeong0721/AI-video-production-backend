@@ -426,6 +426,17 @@ class LiveAiAdaptersTests {
             assertThat(LiveScriptPlannerAdapter.clampKoreanNarration(
                     "등록금 0원 전액장학금으로 컴퓨터공학과를 지금 만나보세요", 24))
                     .isEqualTo("등록금 0원 전액장학금으로 컴퓨터공학과를 지금");
+
+            // '남색 과잠'·'충남' 오인 방지 및 'Chungnam National University' 오번역 자동 교정 검증
+            assertThat(LiveScriptPlannerAdapter.isMaleProtagonist("남색 과잠 입은 밝은 한국 여대생 선배")).isFalse();
+            assertThat(LiveScriptPlannerAdapter.isMaleProtagonist("충남도립대 남학생 선배")).isTrue();
+            assertThat(LiveScriptPlannerAdapter.enforceVisualPromptSafety(
+                    "Aerial shot of Chungnam National University campus, no logos or watermarks.",
+                    AspectRatioCode.LANDSCAPE_16_9, false))
+                    .contains("Chungnam State University")
+                    .doesNotContain("Chungnam National University")
+                    .doesNotContain("., ")
+                    .doesNotContain("no watermark, no watermark");
         } finally {
             server.stop(0);
         }

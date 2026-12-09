@@ -280,7 +280,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         boolean isNoCharacter = charAns != null && (charAns.contains("인물 없") || charAns.contains("장비 중심"));
         boolean isTalking = !isNoCharacter && (voiceAns == null
                 || (!voiceAns.startsWith("아니오") && !voiceAns.contains("대사 최소화")));
-        boolean isMale = charAns != null && charAns.contains("남");
+        boolean isMale = isMaleProtagonist(charAns);
         String pronoun = isMale ? "He" : "She";
         String voiceProfile = isMale
                 ? "young Korean male voice, warm and clear tenor, standard Seoul accent"
@@ -566,7 +566,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         }
     }
 
-    static String enforceVisualPromptSafety(String rawPrompt, AspectRatioCode ratio, boolean includeCharacterRef) {
+    public static String enforceVisualPromptSafety(String rawPrompt, AspectRatioCode ratio, boolean includeCharacterRef) {
         return enforceVisualPromptSafety(rawPrompt, ratio, includeCharacterRef, false, "She", "", "");
     }
 
@@ -580,6 +580,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             String narrationKo
     ) {
         String p = rawPrompt == null ? "" : rawPrompt.trim();
+        // 충남도립대학교(Chungnam State University)를 충남대학교(Chungnam National University)로 오번역하는 현상 자동 교정
+        p = p.replaceAll("(?i)Chungnam\\s+National\\s+University", "Chungnam State University");
         // 말미 마침표/쉼표 정리로 후속 가드 태그 연결 시 "., " 형태 방지
         p = p.replaceAll("[\\s.,]+$", "");
         String expectedRatio = ratio == AspectRatioCode.PORTRAIT_9_16 ? "9:16" : "16:9";
@@ -607,7 +609,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         if (!lower.contains("no logos") && !lower.contains("no logo")) {
             sb.append(", no logos");
         }
-        if (!lower.contains("no watermark")) {
+        if (!lower.contains("watermark")) {
             sb.append(", no watermark");
         }
         if (!includeCharacterRef) {
@@ -645,6 +647,18 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
 
     private static boolean containsHanzi(String text) {
         return text != null && HANZI_PATTERN.matcher(text).find();
+    }
+
+    /** '남색 과잠'·'충남' 등의 '남' 글자를 남성으로 오인하지 않도록 명확한 성별 키워드만 판별합니다. */
+    public static boolean isMaleProtagonist(String charAns) {
+        if (charAns == null || charAns.isBlank()) {
+            return false;
+        }
+        String s = charAns.trim();
+        if (s.contains("여대생") || s.contains("여학생") || s.contains("여성") || s.contains("여자") || s.contains("(여)")) {
+            return false;
+        }
+        return s.contains("(남)") || s.contains("남학생") || s.contains("남대생") || s.contains("남성") || s.contains("남자");
     }
 
     private static String defaultCutLabel(int sceneNo, int cutCount) {
