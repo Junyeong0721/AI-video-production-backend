@@ -1,15 +1,15 @@
 # PostgreSQL Flyway DDL(`V1__init.sql`) 및 Spring Boot 4.2 Java 21 DTO 가이드
 
-- **최종 개정일**: 2026-12-05 *(12/4 백엔드 PR #1 패키지·`*Dto` 명명 통일, PostgreSQL `16.16` 통일, 영상 AI `Kling(울트라+)` 확정 반영)*
+- **최종 개정일**: 2026-12-09 *(v2.13 — PostgreSQL `16.16` Flyway `V1__init.sql` 무변경 유지 · `Kling 4.0 Omni` 네이티브 한국어 음성 단일화 · 로컬 GPU `Ollama` 10항목 다중 턴 프롬프트 코치 · 보안 3종(HMAC 서명 URL·무손실 EXIF 제거·Rate Limit) · 백엔드 테스트 87/87 통과 반영)*
 - **전달 대상**: 백엔드 개발 담당 (`https://github.com/Junyeong0721/AI-video-production-backend`, `kr.cnsu.shortsapi`)
 - **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway · Jackson 3 / Spring WebMVC
-- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql`, 공통 Enum 19종, Record `*Dto` 37종, S01 인증/S08 사용자 관리 API, PostgreSQL 16 CI 테스트 26개 반영 완료)*
+- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` · 체크섬 `88FD3F0FF71878AACC1FD7B376A23D759FD2E95736B4E92604CAB6D04E4B9AB1` 100% 보존 · S01~S08 전 API · 공개 뷰어 · AI 워커 · 보안 3종 · PostgreSQL 16 CI 테스트 87/87 통과)*
 - **연계 문서**:
   - [00. 문서 변경 이력 (패치노트)](./00_문서_변경이력_패치노트.md)
   - [01. Spring Boot 4.2.0 백엔드 연동 요청서](./01_SpringBoot_백엔드_연동_요청서.md)
   - [03. AI 영상생성 모델 비교 및 파이프라인 가이드](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
 
-> **프론트엔드 1:1 정합성 보장**: 아래 모든 `enum` 코드값과 Java `record` 필드명은 프론트엔드 [`src/types/domain.ts`](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/types/domain.ts) 및 [`src/lib/api/types.ts`](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/lib/api/types.ts)와 **단 한 글자도 틀리지 않게 대조 완료**되었습니다.
+> **프론트엔드 1:1 정합성 보장**: 아래 모든 `enum` 코드값과 Java `record` 필드명은 프론트엔드 [`src/types/domain.ts`](../src/types/domain.ts) 및 [`src/lib/api/types.ts`](../src/lib/api/types.ts)와 **단 한 글자도 틀리지 않게 대조 완료**되었습니다.
 
 ---
 
@@ -21,10 +21,10 @@
 2. 프로젝트 폴더에 `.env.example`을 복사해 `.env` 파일 작성 (`DB_PASSWORD`, `JWT_SECRET` 등 — `spring.config.import`로 자동 로드, Git 커밋 금지)
 3. 백엔드 레포에 이미 추가된 **`flyway-database-postgresql`** 이 앱 시작 시 `src/main/resources/db/migration/V1__init.sql`을 자동 실행하므로 **모든 팀원·배포 환경에 17개 테이블이 똑같이 생성**됩니다.
 
-### 1.2 영상·사진 파일 저장소 원칙 (DB 용량 보호 · 12/9 회의 규칙 확정)
-- 생성된 MP4 영상, 썸네일, 참조 사진, PDF 문서는 **PostgreSQL(`BYTEA`)에 직접 저장하지 않습니다.**
-- 파일 원본은 **지정 파일 저장소(초기 백엔드 로컬 파일시스템 또는 Cloudflare R2 / Supabase Storage / MinIO 등 S3 호환 스토리지)**에 저장하고, DB 테이블(`request_assets`, `request_documents`, `job_cut_tasks`, `video_versions`)에는 **`storage_key`와 `url` 문자열만 저장**합니다.
-- 자막은 기본으로 `video_versions.cues_json`에 보관하며, `.srt` 파일 병행 여부는 12/9 회의에서 최종 확정합니다.
+### 1.2 영상·사진·자막 파일 저장소 원칙 (DB 용량 보호 · 12/9 최종 확정)
+- 생성된 MP4 영상, 썸네일, 참조 사진, 참고 문서(PDF/DOCX/HWPX/TXT), 자막(`.srt`)은 **PostgreSQL(`BYTEA`)에 직접 저장하지 않습니다.**
+- 파일 원본은 **백엔드 서버 파일시스템(`uploads/{photos,docs,videos,bgm}` · `MediaStorageService` 추상화로 추후 R2/S3 즉시 교체 가능)**에 저장하고, DB 테이블(`request_assets`, `request_documents`, `job_cut_tasks`, `video_versions`)에는 서명 없는 원본 `storage_key`와 `url`만 저장합니다.
+- 자막은 DB `video_versions.cues_json`과 서버 파일시스템 `.srt`를 함께 관리하며(`.srt`·`docs/` 직접 웹 접근 `404` 차단), 사진·영상 URL은 API 응답 시점에만 **HMAC-SHA256 만료 서명(`?exp=&sig=`)**을 부착해 보호합니다.
 
 ### 1.3 `application.yaml` 권장 핵심 설정
 ```yaml
@@ -94,25 +94,26 @@ app:
 
 ---
 
-## 3. 실제 백엔드 패키지 구조 (`kr.cnsu.shortsapi` · 2026-12-05 기준)
+## 3. 실제 백엔드 패키지 구조 (`kr.cnsu.shortsapi` · `v2.13` · 2026-12-09 기준)
 
 ```text
 src/main/java/kr/cnsu/shortsapi/
 ├── common/
-│   ├── config/         # SecurityConfig (JWT · CORS), AccountEnforcementFilter, CorsProperties ✅
-│   ├── controller/     # HealthController (/api/v1/health)
+│   ├── config/         # SecurityConfig (JWT · CORS), AccountEnforcementFilter, ApiRateLimitFilter(429), CorsProperties ✅
+│   ├── controller/     # HealthController (/api/v1/health) ✅
 │   ├── enums/          # 공통 Enum 19종 + converter/ (JPA @Converter(autoApply=true) 5종) ✅
-│   ├── dto/            # ErrorResponseDto
-│   └── exception/      # ApiException, GlobalExceptionHandler (400/404/405/409/413/500) ✅
-├── auth/               # S01 인증 (AuthController, AuthService, JwtTokenService, JwtConfig, *Dto) ✅
-├── admin/              # S08 관리자 (사용자 · 입시 일정 · 시스템 정책 · 감사 로그 API) ✅
+│   ├── dto/            # ErrorResponseDto ✅
+│   └── exception/      # ApiException, GlobalExceptionHandler (400/403/404/405/409/413/415/429/500) ✅
+├── auth/               # S01 인증 (AuthController, AuthService, JwtTokenService, TokenRevocationService) ✅
+├── admin/              # S08 관리자 (사용자 · 입시 일정 · 정책 · 감사 로그 · AdminSystemStatusController 런타임 진단) ✅
+├── ai/                 # Live/StubScriptPlannerAdapter(Ollama/OpenAI 10항목 코치), PromptChecklistSupport, KlingNativeAudioAdapter($0), Live/StubVideoGeneratorAdapter(Kling SSRF 방어), BgmAssetResolver, SubtitleSrtService, FfmpegVideoComposerService, PipelineJobWorker ✅
 ├── notification/       # S02 알림 API (DB 실시간 역할 기준 필터링) ✅
-├── trigger/            # S04 자동 생성 규칙 API ✅
-├── user/               # User 엔티티, UserRepository, DevSeedUsersInitializer ✅
+├── trigger/            # S04 자동 생성 규칙 API + AutoTriggerScheduler ✅
+├── user/               # User 엔티티, UserRepository(행 락), DevSeedUsersInitializer ✅
 ├── audit/              # AuditLogService (감사 로그 기록/조회) ✅
-├── storage/            # LocalFileStorageService, UploadController (/uploads/presign, /files/**) ✅
-├── request/            # S02~S06 대시보드 · 요청 · 문서 · 시안선택 · 진행 · 검수 API + *Dto ✅
-└── publication/        # S07 배포 관리 API (PublicationController, PublicationService, *Dto) ✅
+├── storage/            # MediaStorageService, LocalFileStorageService, MediaUrlSigner(HMAC), ImageMetadataStripper(무손실 EXIF 제거), UploadController(Range 206·HEAD·미서명 403) ✅
+├── request/            # S02~S06 대시보드 · 요청 · 문서(PDF/DOCX/HWPX) · 10항목 코치(/clarify) · 3안 시안 · 진행 · 검수 · 부분 재생성 API + *Dto ✅
+└── publication/        # S07 배포 관리 API + PublicationScheduler + PublicPublicationController(비인증 /public/publications/{id}) ✅
 ```
 
 > **DTO 클래스 명명 규칙 (12/4 반영 완료)**: 백엔드 저장소의 모든 DTO 클래스는 끝에 `Dto`를 붙이는 규칙(`LoginRequestDto`, `UserSummaryResponseDto`, `ErrorResponseDto` 등 37종)으로 통일되었습니다. 아래 명세의 JSON 필드명·타입은 백엔드 `*Dto` 클래스와 100% 동일합니다.
