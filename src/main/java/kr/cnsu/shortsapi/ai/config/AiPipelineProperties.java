@@ -48,11 +48,11 @@ public class AiPipelineProperties {
         private String provider = "ollama";
         /** 기본값 127.0.0.1:11434/v1 — 외부 노출 금지, 로컬호스트 전용 바인딩 권장 */
         private String baseUrl = "http://127.0.0.1:11434/v1";
-        /** VRAM 8GB: qwen2.5:7b 또는 qwen3:8b | VRAM 12~16GB: qwen2.5:14b */
-        private String model = "qwen2.5:7b";
+        /** VRAM 8GB 기본 선정: LG 한국어 특화 exaone3.5:7.8b (대안: qwen2.5:7b / VRAM 16GB+: exaone3.5:32b·qwen2.5:14b) */
+        private String model = "exaone3.5:7.8b";
         /** Ollama 로컬 실행 시 공란 가능, 외부 OpenAI 호환 서버 사용 시 Bearer 키 입력 */
         private String apiKey = "";
-        private int timeoutSeconds = 60;
+        private int timeoutSeconds = 120;
         /** 프롬프트 보완 인터뷰 최대 질문 턴 수 (무한 루프 방지) */
         private int maxInterviewTurns = 5;
     }

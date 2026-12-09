@@ -28,7 +28,7 @@ Kling 4.0 네이티브 한국어 음성으로 생성된 MP4 영상에서 **실�
 ### 1.2 결론 및 Spring Boot 연동 설계안
 
 - **최종 추천**: **교내 RTX 4090 GPU PC에 `faster-whisper (large-v3-turbo)` 로컬 마이크로서비스(OpenAI 호환 `/v1/audio/transcriptions`) 구축 — 추가 API 비용 $0!**
-  - 이미 프롬프트 코치용 `Ollama`(`qwen2.5:7b`, VRAM 약 5.5GB)를 RTX 4090(VRAM 24GB)에서 돌리므로, `faster-whisper large-v3-turbo`(VRAM 약 2.5GB)를 함께 상주시켜도 **총 VRAM 8GB/24GB로 여유가 충분**합니다.
+  - 이미 프롬프트 코치용 `Ollama`(기본 선정 `exaone3.5:7.8b`, VRAM 약 5.2GB)를 RTX 4090(VRAM 24GB)에서 돌리므로, `faster-whisper large-v3-turbo`(VRAM 약 2.5GB)를 함께 상주시켜도 **총 VRAM ~7.7GB/24GB로 여유가 충분**합니다.
   - 고유명사 보정: `initial_prompt="충남도립대학교, 수시 1차, 정시 모집, 전액장학금, 자치행정학과, 컴퓨터공학과"`를 전달하면 대학·학과명 오인식을 거의 0%로 낮출 수 있습니다.
 - **연동 흐름 (`STEP 4: SUBTITLE` 확장 — 추후 적용 시 1~2일 소요)**:
   1. `PipelineJobWorker`가 Kling 생성 MP4에서 `FFmpeg`로 16kHz 모노 WAV 추출 (`ffmpeg -i clip.mp4 -vn -ac 1 -ar 16000 audio.wav`)
@@ -47,7 +47,7 @@ Kling 4.0 네이티브 한국어 음성으로 생성된 MP4 영상에서 **실�
 | :--- | :--- | :---: | :---: |
 | **① 키프레임 추출** | 이미 설치된 `FFmpeg`로 5초 컷당 2장(총 6~12장, 512px JPEG) 추출 | CPU 경량 | 약 0.5초 |
 | **② 멀티모달 영상 진단** | `Ollama` 로컬 **`qwen2.5vl:7b`** (OpenAI 호환 `image_url` base64 입력) | VRAM ~6.0 GB | 약 3 ~ 5초 |
-| **③ 프롬프트 개선안 제안** | 진단 결과(교복 오출력·화면 깨진 글자·어두운 조명·인물 불일치) → 수정 프롬프트 자동 생성 | `qwen2.5:7b` 공존 가능 | 약 1 ~ 2초 |
+| **③ 프롬프트 개선안 제안** | 진단 결과(교복 오출력·화면 깨진 글자·어두운 조명·인물 불일치) → 수정 프롬프트 자동 생성 | `exaone3.5:7.8b` 공존 가능 | 약 1 ~ 2초 |
 
 ### 2.2 실무 적용 전략
 - **1차 마감(`12/24`) 범위**: S06 검수실에서 **사람이 왼쪽 플레이어 타임라인을 보면서 5초 컷 선택 + 수정 프롬프트 입력 → 해당 컷만 Kling 부분 재생성**(`v2.14` 구현 완료).

@@ -63,7 +63,7 @@ public class AdminSystemStatusController {
         adminGuard.requireActiveAdmin(actorId);
 
         String llmProvider = blankToDefault(aiProperties.getLlm().getProvider(), "ollama").toLowerCase(Locale.ROOT);
-        String llmModel = blankToDefault(aiProperties.getLlm().getModel(), "qwen2.5:7b");
+        String llmModel = blankToDefault(aiProperties.getLlm().getModel(), "exaone3.5:7.8b");
         boolean llmConfigured = "ollama".equals(llmProvider)
                 ? probeLocalOllama(aiProperties.getLlm().getBaseUrl())
                 : isPresent(aiProperties.getLlm().getApiKey());

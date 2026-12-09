@@ -84,7 +84,7 @@ class LiveAiAdaptersTests {
             props.setMode("live");
             props.getLlm().setProvider("ollama");
             props.getLlm().setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
-            props.getLlm().setModel("qwen2.5:7b");
+            props.getLlm().setModel("exaone3.5:7.8b");
             props.getLlm().setApiKey("");
 
             LiveScriptPlannerAdapter adapter = new LiveScriptPlannerAdapter(props, objectMapper);
@@ -418,6 +418,14 @@ class LiveAiAdaptersTests {
             assertThat(variantA.scenes().get(2).visualPromptEn())
                     .contains("speaks clearly in Korean")
                     .contains("2027 수시 지금 지원하세요!");
+
+            // 문장 경계·어절 경계 깔끔 절단 검증 (단어 중간 잘림 방지)
+            assertThat(LiveScriptPlannerAdapter.clampKoreanNarration(
+                    "높은 IT 취업률로 당신의 미래를 열어드립니다. 2027 수시 지금 시작하세요!", 24))
+                    .isEqualTo("높은 IT 취업률로 당신의 미래를 열어드립니다.");
+            assertThat(LiveScriptPlannerAdapter.clampKoreanNarration(
+                    "등록금 0원 전액장학금으로 컴퓨터공학과를 지금 만나보세요", 24))
+                    .isEqualTo("등록금 0원 전액장학금으로 컴퓨터공학과를 지금");
         } finally {
             server.stop(0);
         }

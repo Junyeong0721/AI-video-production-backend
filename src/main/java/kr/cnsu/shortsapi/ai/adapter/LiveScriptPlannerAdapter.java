@@ -31,8 +31,8 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 로컬 GPU LLM(Ollama · 기본 $0 무료) 및 OpenAI 호환 프롬프트 보완·기획 어댑터 (app.ai.llm.mode=live 또는 app.ai.mode=live).
- * - OpenAI 호환 `/chat/completions` 표준을 사용하므로 Ollama(qwen2.5:7b/14b, qwen3:8b/14b), vLLM, LM Studio 등
+ * 로컬 GPU LLM(Ollama · 기본 $0 무료 · LG 한국어 특화 exaone3.5:7.8b) 및 OpenAI 호환 프롬프트 보완·기획 어댑터.
+ * - OpenAI 호환 `/chat/completions` 표준을 사용하므로 Ollama(exaone3.5:7.8b, qwen2.5:7b 등), vLLM, LM Studio 등
  *   GPU 로컬 모델과 외부 OpenAI 호환 엔드포인트를 환경변수만으로 자유롭게 전환합니다.
  * - <user_request> XML 격리 + JSON 강제 + 10개 항목 체크리스트 병합 + 영문 안전 가드를 이중 적용합니다.
  */
@@ -253,18 +253,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         String rawAssistantMessage = root.path("assistantMessage").asText("").trim();
         String assistantMessage = containsHanzi(rawAssistantMessage) ? "" : sanitizeKoreanCoachText(rawAssistantMessage);
         if (remainingMissing.isEmpty()) {
-            // 모든 10개 항목 완성 시 7B 모델이 예시 문구("정해주시면 완성됩니다" 등)를 관성 출력하는 현상을 원천 차단
-            boolean looksIncomplete = assistantMessage.isBlank()
-                    || assistantMessage.contains("비어")
-                    || assistantMessage.contains("채워")
-                    || assistantMessage.contains("정해주")
-                    || assistantMessage.contains("알려주")
-                    || assistantMessage.contains("선택해")
-                    || assistantMessage.contains("?");
-            if (looksIncomplete) {
-                String deptLabel = (command.dept() == null || command.dept().isBlank()) ? "입시홍보" : command.dept().trim();
-                assistantMessage = deptLabel + " 홍보영상의 10개 핵심 항목이 모두 완성되었습니다! 아래 통합 프롬프트 초안을 확인하고 바로 3안 시안을 생성해 보세요.";
-            }
+            // 모든 10개 항목이 100% 완성된 상태에서는 7~8B 모델의 모순/추가 질문 관성 문구를 원천 차단하고 명확한 완료 안내를 반환합니다.
+            String deptLabel = (command.dept() == null || command.dept().isBlank()) ? "입시홍보" : command.dept().trim();
+            assistantMessage = deptLabel + " 홍보영상의 10개 핵심 항목이 모두 완성되었습니다! 아래 통합 프롬프트 초안을 확인하고 바로 3안 시안을 생성해 보세요.";
             return PromptChecklistSupport.buildResponse(
                     command, mergedSlots, assistantMessage, List.of(), maxTurns);
         }
@@ -308,7 +299,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                    - C안: 시네마틱 미래비전형 (현장감·전문성·성장 스토리 중심)
                    각 시안은 정확히 %d개의 5초 컷(scenes)을 포함하며, A·B·C안의 대사와 장면 연출이 서로 다르게 작성되어야 합니다.
                 2) name(시안명), tone(톤 설명), label(장면명 4~10자), narrationKo(한국어 대사)는 반드시 자연스러운 한국어로 작성하세요. 영어 대문자 제목이나 단어 파편(예: "실습실에서")은 절대 금지합니다!
-                3) narrationKo는 각 컷마다 공백 제외 12~%d자의 완결된 한국어 홍보 문장으로 작성하고, 반드시 <user_request>의 학과명·선택팩트·마무리 CTA를 반영하세요(예시의 학과명/내용을 복사하지 마세요!).
+                3) narrationKo는 각 컷마다 공백 제외 12~%d자 이내의 **짧고 완결된 한 문장**(두 문장 이상·21자 초과 금지!)으로 작성하고, 반드시 <user_request>의 학과명·선택팩트·마무리 CTA를 반영하세요(예시의 학과명/내용을 복사하지 마세요!).
                 4) visualPromptEn은 35~60 단어의 구체적인 영문 시네마틱 Kling 디렉팅 프롬프트로 작성하세요:
                    - 화면비율(%s), 카메라 구도·움직임, 조명·색감, 해당 학과에 맞는 실제 대학 캠퍼스/실습실 배경과 동작을 모두 포함
                    - 대학생 사복/과잠 또는 학과 실습복 착용, 고교 교복 금지(no high school uniforms), 화면 문자·로고·워터마크 금지(no text on screen, no logos, no watermark)
@@ -489,7 +480,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 ? "http://127.0.0.1:11434/v1"
                 : aiProperties.getLlm().getBaseUrl().trim().replaceAll("/+$", "");
         String model = (aiProperties.getLlm().getModel() == null || aiProperties.getLlm().getModel().isBlank())
-                ? "qwen2.5:7b" : aiProperties.getLlm().getModel().trim();
+                ? "exaone3.5:7.8b" : aiProperties.getLlm().getModel().trim();
         URI uri = URI.create(baseUrl + "/chat/completions");
 
         Map<String, Object> body = new LinkedHashMap<>();
@@ -589,6 +580,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             String narrationKo
     ) {
         String p = rawPrompt == null ? "" : rawPrompt.trim();
+        // 말미 마침표/쉼표 정리로 후속 가드 태그 연결 시 "., " 형태 방지
+        p = p.replaceAll("[\\s.,]+$", "");
         String expectedRatio = ratio == AspectRatioCode.PORTRAIT_9_16 ? "9:16" : "16:9";
         p = RATIO_TOKEN_PATTERN.matcher(p).replaceAll(expectedRatio);
         String lower = p.toLowerCase(Locale.ROOT);
@@ -673,23 +666,48 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return code.name() + "안 · " + (stripped.isBlank() ? name : stripped);
     }
 
-    private static String clampKoreanNarration(String text, int maxNonSpaceChars) {
+    public static String clampKoreanNarration(String text, int maxNonSpaceChars) {
         if (text == null) {
             return "";
         }
+        String trimmed = text.trim();
+        int totalNonSpace = 0;
+        for (int i = 0; i < trimmed.length(); i++) {
+            if (!Character.isWhitespace(trimmed.charAt(i))) {
+                totalNonSpace++;
+            }
+        }
+        if (totalNonSpace <= maxNonSpaceChars) {
+            return trimmed;
+        }
         int nonSpace = 0;
-        StringBuilder out = new StringBuilder();
-        for (int i = 0; i < text.length(); i++) {
-            char ch = text.charAt(i);
-            if (!Character.isWhitespace(ch)) {
+        int cutIdx = trimmed.length();
+        int lastSentenceEnd = -1;
+        int lastSpaceIdx = -1;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (Character.isWhitespace(ch)) {
+                lastSpaceIdx = i;
+            } else {
                 if (nonSpace >= maxNonSpaceChars) {
+                    cutIdx = i;
                     break;
                 }
                 nonSpace++;
+                if ((ch == '.' || ch == '!' || ch == '?') && nonSpace >= 8) {
+                    lastSentenceEnd = i + 1;
+                }
             }
-            out.append(ch);
         }
-        return out.toString().trim();
+        // 문장 종결 부호(.!?)가 상한 이내에 있으면 완전한 첫 문장만 유지해 단어 중간 잘림을 방지
+        if (lastSentenceEnd > 0) {
+            return trimmed.substring(0, lastSentenceEnd).trim();
+        }
+        // 공백 경계가 절반 이상 지점에 있으면 어절 단위로 깔끔하게 절단
+        if (lastSpaceIdx > cutIdx / 2) {
+            return trimmed.substring(0, lastSpaceIdx).trim();
+        }
+        return trimmed.substring(0, cutIdx).trim();
     }
 
     private static List<String> readStringList(JsonNode node) {

@@ -57,9 +57,10 @@ app:
       # ollama (로컬 GPU $0 무료 기본값) | openai-compatible (vLLM / LM Studio / OpenAI 호환)
       provider: ${APP_LLM_PROVIDER:ollama}
       base-url: ${APP_LLM_BASE_URL:http://127.0.0.1:11434/v1}
-      model: ${APP_LLM_MODEL:qwen2.5:7b}
+      # RTX 4070(8GB VRAM) 1:1 벤치마크 최종 선정: LG 한국어 특화 exaone3.5:7.8b (대안: qwen2.5:7b)
+      model: ${APP_LLM_MODEL:exaone3.5:7.8b}
       api-key: ${APP_LLM_API_KEY:}
-      timeout-seconds: ${APP_LLM_TIMEOUT_SECONDS:60}
+      timeout-seconds: ${APP_LLM_TIMEOUT_SECONDS:120}
       max-interview-turns: ${APP_LLM_MAX_INTERVIEW_TURNS:5}
     kling:
       # Kling 모델명은 프롬프트/코드에 하드코딩하지 않고 환경변수·설정으로 주입합니다.
