@@ -382,6 +382,22 @@ public class PipelineJobWorker {
                         touchJobHeartbeat(job.id());
                     });
                     String refPhotoKey = (photoKeys == null || sc.photoId() == null) ? null : photoKeys.get(sc.photoId());
+                    // 이전 시도에서 제출만 하고 결과를 못 받은 같은 컷 작업이 있으면 재제출 대신 이어받습니다 (이중 과금 방지)
+                    String resumableTaskId = txTemplate.execute(s -> findResumableCutTask(job, ctx, sc, cutDur));
+                    VideoGeneratorAdapter.CutTaskTracker cutTracker = new VideoGeneratorAdapter.CutTaskTracker() {
+                        @Override
+                        public String resumableTaskId() {
+                            return resumableTaskId;
+                        }
+
+                        @Override
+                        public void onTaskSubmitted(String taskId) {
+                            txTemplate.executeWithoutResult(s -> {
+                                markCutTaskSubmitted(job, ctx, sc, cutDur, taskId);
+                                touchJobHeartbeat(job.id());
+                            });
+                        }
+                    };
                     VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateCut(
                             new VideoGeneratorAdapter.CutGenerationCommand(
                                     job.requestId(), job.targetVersion(), sc.sceneNo(), cutDur,
@@ -389,7 +405,7 @@ public class PipelineJobWorker {
                                     sc.visualPromptEn() == null ? "" : sc.visualPromptEn(),
                                     sc.narrationKo() == null ? "" : sc.narrationKo(),
                                     refPhotoKey, aiProperties.getLipsyncMode(), talking
-                            ));
+                            ), cutTracker);
                     BigDecimal cutCost = generated.costUsd() == null
                             ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);
                     // 중간 컷 실패/선점 해제 시 고아 클립 정리 + 덮어쓰기 이전 클립 정리 + 하트비트 갱신 (QA10 P1-6, P1-8)
@@ -602,6 +618,43 @@ public class PipelineJobWorker {
                 sc.photoId(), cutDur + "s", job.resolution().getCode(), ctx.aspectRatio().getCode(),
                 clipKey, clipUrl, costUsd.setScale(4, RoundingMode.HALF_UP));
         return oldKey;
+    }
+
+    /**
+     * 같은 요청·버전·컷에 대해 이미 외부 작업을 제출해 두었고(RUNNING), 프롬프트·참조 사진·해상도·비율·길이가 그대로이면
+     * 그 작업 ID를 돌려줍니다. 하루가 지난 작업은 외부 보관 기간을 고려해 이어받지 않습니다.
+     */
+    private String findResumableCutTask(QueuedJob job, RequestContext ctx, ProposalSceneDto sc, int cutDur) {
+        List<String> ids = jdbcTemplate.queryForList(
+                "SELECT interaction_id FROM job_cut_tasks "
+                        + "WHERE request_id = ? AND version = ? AND scene_no = ? AND status = 'RUNNING' "
+                        + "AND interaction_id IS NOT NULL AND interaction_id <> '' "
+                        + "AND prompt_en = ? AND ref_photo_id IS NOT DISTINCT FROM ? "
+                        + "AND resolution = ? AND aspect_ratio = ? AND duration_str = ? "
+                        + "AND updated_at > NOW() - INTERVAL '24 hours'",
+                String.class,
+                job.requestId(), job.targetVersion(), sc.sceneNo(),
+                sc.visualPromptEn() == null ? "" : sc.visualPromptEn(),
+                sc.photoId(), job.resolution().getCode(), ctx.aspectRatio().getCode(), cutDur + "s");
+        return ids.isEmpty() ? null : ids.get(0);
+    }
+
+    /** 외부 작업 제출 직후 작업 ID를 RUNNING으로 기록합니다. 이미 완료(DONE)된 컷 행은 건드리지 않습니다. */
+    private void markCutTaskSubmitted(QueuedJob job, RequestContext ctx, ProposalSceneDto sc, int cutDur, String taskId) {
+        jdbcTemplate.update(
+                "INSERT INTO job_cut_tasks ("
+                        + "request_id, job_id, version, scene_no, interaction_id, prompt_en, ref_photo_id, "
+                        + "duration_str, resolution, aspect_ratio, status, attempts"
+                        + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', 0) "
+                        + "ON CONFLICT (request_id, version, scene_no) DO UPDATE SET "
+                        + "job_id = EXCLUDED.job_id, interaction_id = EXCLUDED.interaction_id, "
+                        + "prompt_en = EXCLUDED.prompt_en, ref_photo_id = EXCLUDED.ref_photo_id, "
+                        + "duration_str = EXCLUDED.duration_str, resolution = EXCLUDED.resolution, "
+                        + "aspect_ratio = EXCLUDED.aspect_ratio, status = 'RUNNING', error_message = NULL, updated_at = NOW() "
+                        + "WHERE job_cut_tasks.status <> 'DONE'",
+                job.requestId(), job.id(), job.targetVersion(), sc.sceneNo(), taskId,
+                sc.visualPromptEn() == null ? "" : sc.visualPromptEn(),
+                sc.photoId(), cutDur + "s", job.resolution().getCode(), ctx.aspectRatio().getCode());
     }
 
     private void touchJobHeartbeat(Long jobId) {

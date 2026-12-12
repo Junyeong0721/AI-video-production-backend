@@ -16,7 +16,8 @@ import tools.jackson.databind.ObjectMapper;
 /**
  * 경량 메모리 바운드 API 속도 제한(Rate Limiter) 필터 (v2.13).
  * - 로그인 무차별 대입, 비밀번호 초기화 남용, 로컬 GPU LLM(/clarify) 과부하, 공개 뷰어 크롤링을 방어합니다.
- * - server.forward-headers-strategy=framework에 의해 정제된 request.getRemoteAddr()만 사용합니다.
+ * - server.forward-headers-strategy=native(Tomcat RemoteIpValve)가 신뢰 프록시 기준으로 정제한 request.getRemoteAddr()만 사용합니다.
+ *   (클라이언트가 직접 넣은 X-Forwarded-For 맨 왼쪽 값으로는 IP를 바꿀 수 없습니다.)
  */
 public class ApiRateLimitFilter extends OncePerRequestFilter {
 

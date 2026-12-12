@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.admin.dto.CreateUserRequestDto;
+import kr.cnsu.shortsapi.admin.dto.CreatedUserResponseDto;
 import kr.cnsu.shortsapi.admin.dto.TempPasswordResponseDto;
 import kr.cnsu.shortsapi.admin.dto.UpdateUserRequestDto;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
@@ -15,7 +16,6 @@ import kr.cnsu.shortsapi.common.enums.UserStatus;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -40,7 +40,6 @@ public class AdminUserService {
     private final AuditLogService auditLogService;
     private final AdminGuard adminGuard;
     private final TokenRevocationService tokenRevocationService;
-    private final String initialPassword;
     private final SecureRandom random = new SecureRandom();
 
     public AdminUserService(
@@ -48,17 +47,13 @@ public class AdminUserService {
             PasswordEncoder passwordEncoder,
             AuditLogService auditLogService,
             AdminGuard adminGuard,
-            TokenRevocationService tokenRevocationService,
-            @Value("${app.user.initial-password:cnsu2027!}") String initialPassword
+            TokenRevocationService tokenRevocationService
     ) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.auditLogService = auditLogService;
         this.adminGuard = adminGuard;
         this.tokenRevocationService = tokenRevocationService;
-        this.initialPassword = (initialPassword == null || initialPassword.isBlank())
-                ? "cnsu2027!"
-                : initialPassword.trim();
     }
 
     @Transactional(readOnly = true)
@@ -69,9 +64,12 @@ public class AdminUserService {
                 .toList();
     }
 
-    /** 새 사용자는 초기 비밀번호(app.user.initial-password)로 만들고, 첫 로그인 때 변경을 강제합니다. */
+    /**
+     * 새 사용자는 계정마다 다른 1회용 임시 비밀번호로 만들고, 첫 로그인 때 변경을 강제합니다.
+     * (예전에는 모든 계정이 같은 초기 비밀번호를 써서, 공개 저장소에 적힌 값으로 첫 로그인을 가로챌 수 있었습니다.)
+     */
     @Transactional
-    public UserSummaryResponseDto createUser(Long actorId, CreateUserRequestDto request) {
+    public CreatedUserResponseDto createUser(Long actorId, CreateUserRequestDto request) {
         User actor = adminGuard.requireActiveAdmin(actorId);
         String email = request.email().trim().toLowerCase(Locale.ROOT);
 
@@ -84,17 +82,18 @@ public class AdminUserService {
                     "이미 등록된 이메일 주소입니다.");
         }
 
+        String tempPassword = generateTempPassword();
         User user = userRepository.save(User.create(
                 request.name().trim(),
                 request.dept().trim(),
                 email,
-                passwordEncoder.encode(initialPassword),
+                passwordEncoder.encode(tempPassword),
                 request.role(),
                 UserStatus.ACTIVE,
                 true
         ));
         audit(actor, "사용자 추가", user);
-        return UserSummaryResponseDto.from(user);
+        return CreatedUserResponseDto.of(UserSummaryResponseDto.from(user), tempPassword);
     }
 
     @Transactional

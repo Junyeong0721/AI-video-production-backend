@@ -3,6 +3,7 @@ package kr.cnsu.shortsapi.admin.controller;
 import jakarta.validation.Valid;
 import java.util.List;
 import kr.cnsu.shortsapi.admin.dto.CreateUserRequestDto;
+import kr.cnsu.shortsapi.admin.dto.CreatedUserResponseDto;
 import kr.cnsu.shortsapi.admin.dto.TempPasswordResponseDto;
 import kr.cnsu.shortsapi.admin.dto.UpdateUserRequestDto;
 import kr.cnsu.shortsapi.admin.dto.UpdateUserStatusRequestDto;
@@ -38,7 +39,7 @@ public class AdminUserController {
     }
 
     @PostMapping
-    public ResponseEntity<UserSummaryResponseDto> create(
+    public ResponseEntity<CreatedUserResponseDto> create(
             @AuthenticationPrincipal Jwt jwt,
             @Valid @RequestBody CreateUserRequestDto request
     ) {

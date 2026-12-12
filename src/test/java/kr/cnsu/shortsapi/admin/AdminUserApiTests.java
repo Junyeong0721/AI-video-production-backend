@@ -103,6 +103,35 @@ class AdminUserApiTests {
     }
 
     @Test
+    void createdUsersGetDistinctOneTimePasswordsInsteadOfSharedDefault() throws Exception {
+        String emailA = "new-a-" + UUID.randomUUID().toString().substring(0, 8) + "@cnsu.ac.kr";
+        String emailB = "new-b-" + UUID.randomUUID().toString().substring(0, 8) + "@cnsu.ac.kr";
+
+        String bodyA = mockMvc.perform(post("/api/v1/admin/users").header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createJson("임시A", emailA, "REQUESTER")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.mustChangePassword").value(true))
+                .andReturn().getResponse().getContentAsString();
+        String bodyB = mockMvc.perform(post("/api/v1/admin/users").header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createJson("임시B", emailB, "REQUESTER")))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+
+        String pwA = JsonPath.read(bodyA, "$.tempPassword");
+        String pwB = JsonPath.read(bodyB, "$.tempPassword");
+        assertThat(pwA).matches("^Cnsu![A-Za-z2-9]{8}$");
+        assertThat(pwB).matches("^Cnsu![A-Za-z2-9]{8}$");
+        assertThat(pwA).isNotEqualTo(pwB);
+
+        User createdA = userRepository.findByEmailIgnoreCase(emailA).orElseThrow();
+        assertThat(passwordEncoder.matches(pwA, createdA.getPasswordHash())).isTrue();
+        // 예전 공용 초기 비밀번호로는 더 이상 로그인할 수 없음
+        assertThat(passwordEncoder.matches("cnsu2027!", createdA.getPasswordHash())).isFalse();
+    }
+
+    @Test
     void cannotChangeOwnRole() throws Exception {
         mockMvc.perform(patch("/api/v1/admin/users/" + admin.getId()).header("Authorization", adminToken)
                         .contentType(MediaType.APPLICATION_JSON)

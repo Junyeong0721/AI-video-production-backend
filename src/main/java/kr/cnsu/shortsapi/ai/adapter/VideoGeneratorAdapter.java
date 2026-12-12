@@ -12,6 +12,31 @@ public interface VideoGeneratorAdapter {
 
     CutGenerationResult generateCut(CutGenerationCommand command);
 
+    /**
+     * 작업 ID 추적기와 함께 컷을 생성합니다.
+     * - 외부 작업을 제출한 직후 {@link CutTaskTracker#onTaskSubmitted(String)}로 작업 ID를 알려 DB에 먼저 기록하게 합니다.
+     * - {@link CutTaskTracker#resumableTaskId()}가 있으면 새로 제출하지 않고 그 작업의 결과를 이어받습니다.
+     *   (대기 시간 초과·네트워크 오류 후 재시도할 때 같은 컷이 두 번 과금되는 것을 막습니다.)
+     * 외부 작업 ID가 없는 어댑터(stub 등)는 추적기를 무시하고 기존 방식으로 동작합니다.
+     */
+    default CutGenerationResult generateCut(CutGenerationCommand command, CutTaskTracker tracker) {
+        return generateCut(command);
+    }
+
+    /** 컷별 외부 작업 ID 기록·재개 추적기 */
+    interface CutTaskTracker {
+        CutTaskTracker NONE = new CutTaskTracker() { };
+
+        /** 이전 시도에서 이미 제출해 둔, 이어받을 수 있는 외부 작업 ID (없으면 null) */
+        default String resumableTaskId() {
+            return null;
+        }
+
+        /** 외부 작업을 새로 제출한 직후 호출됩니다. */
+        default void onTaskSubmitted(String taskId) {
+        }
+    }
+
     record CutGenerationCommand(
             Long requestId,
             int version,

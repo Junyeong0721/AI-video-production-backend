@@ -1,7 +1,10 @@
 server:
   port: ${PORT:8080}
-  # Cloudflare Tunnel / Nginx 등 HTTPS 리버스 프록시 뒤에서 X-Forwarded-Proto/Host 반영
-  forward-headers-strategy: framework
+  # Cloudflare Tunnel / Nginx 등 HTTPS 리버스 프록시 뒤에서 X-Forwarded-For/Proto/Host 반영.
+  # native(Tomcat RemoteIpValve): 같은 컴퓨터·사설망(127.x, 10.x, 172.16~31.x, 192.168.x)에서 온 프록시의 헤더만 믿고,
+  # X-Forwarded-For는 오른쪽(프록시가 덧붙인 값)부터 읽습니다. 클라이언트가 직접 넣은 가짜 IP로 로그인 횟수 제한을 피하지 못하게 합니다.
+  # (framework 방식은 누가 보냈든 맨 왼쪽 값을 그대로 믿어 IP 위조가 가능했습니다.)
+  forward-headers-strategy: native
 
 spring:
   application:
@@ -98,13 +101,11 @@ app:
     issuer: shortsapi
     session-ttl: 12h   # '로그인 유지' 해제 시
     remember-ttl: 7d   # '로그인 유지' 선택 시
-  user:
-    # 관리자가 S08에서 새 사용자를 등록할 때의 초기 비밀번호 (첫 로그인 시 변경 강제)
-    initial-password: ${APP_INITIAL_PASSWORD:cnsu2027!}
   seed:
     # 사용자 테이블이 비어 있을 때만 개발용 계정 4개를 만듭니다. 기본값 false(운영 안전), 로컬 개발 시 APP_SEED_ENABLED=true로 활성화하세요.
     enabled: ${APP_SEED_ENABLED:false}
-    password: ${APP_SEED_PASSWORD:cnsu2027!}
+    # 비워 두면(또는 예전 공개 기본값이면) 이번 시딩에만 쓰는 임의 비밀번호를 만들어 서버 로그에 한 번 표시합니다.
+    password: ${APP_SEED_PASSWORD:}
   storage:
     # 로컬 파일 저장 디렉터리 (운영 전환 시 S3/R2 어댑터로 교체)
     local-dir: ${APP_STORAGE_LOCAL_DIR:./uploads}
