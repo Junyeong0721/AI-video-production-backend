@@ -1,127 +1,359 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL** 백엔드 API 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.16`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
-## 연동 저장소 및 배포 현황
+> **처음 내려받는 팀원·개발자라면?**
+> GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
+
+---
+
+## 연동 저장소 및 기술 스택
 
 | 영역 | 저장소 / URL | 기술 스택 |
 | --- | --- | --- |
-| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle, PostgreSQL 16, Flyway, Spring Security, `com.google.genai:google-genai:2.6.0` |
-| **Frontend** | `https://github.com/tjgksmf1012/admission-shorts-studio` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4 |
+| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V5`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), `Kling 4.0 / 4.0 Flash` (네이티브 한국어 음성·립싱크), `FFmpeg` |
+| **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest |
 | **Frontend 미리보기** | https://admission-shorts-studio.vercel.app | Vercel 자동 배포 |
 
-## 최근 변경 사항
+---
 
-| 날짜 | 브랜치 / PR | 내용 |
+## 최근 주요 변경 사항 (`v2.16` 기준)
+
+| 날짜 | 버전 / PR | 핵심 내용 |
 | --- | --- | --- |
-| 2026-12-04 | `JJY` → PR #1 | **S08 사용자 관리 API**: 목록·등록·수정·활성/비활성·잠금 해제·임시 비밀번호 발급, `/api/v1/admin/**` 관리자 전용, 모든 작업 감사 로그 기록(`AuditLogService`) |
-| 2026-12-04 | `main` | **S01 로그인 API + JWT 인증**: 로그인·내 정보·비밀번호 변경·초기화 요청·로그아웃, 5회 실패 잠금, 개발용 시드 계정 |
-| 2026-12-04 | `main` | **구조 정리**: 기능별 `controller / service / dto` 패키지 분리, 모든 DTO 이름 끝에 `Dto` 추가(37개, 예: `LoginRequest` → `LoginRequestDto`) |
-| 2026-12-04 | `main` | **`.env` 자동 로드**: DB 비밀번호·JWT 키를 프로젝트 폴더 `.env`에 적으면 서버가 읽음(`spring.config.import`) |
+| 2026-12-12 | **`v2.16`** + PR #6·#7 통합 | **30초(6컷) 기본화 · 충남도립대 공식 실사 4장 내장 · Kling 4.0 다중 참조(`@ref_1` 장소 + `@ref_2` 인물)** · `V5` 사진 역할/설명 코치 연동 · **컷 3병렬 생성 · Kling 작업 ID 이어받기(이중 과금 방지) · S08 `/kling-quota` 남은 유닛 조회 · 90초 Cloudflare 타임아웃 가드 · `V3` 15분 잠금 자동해제 · `V4` 토큰 무효화 영속화 · 1회용 임시 비밀번호** |
+| 2026-12-12 | `v2.15` ~ `v2.15.2` | **Kling 4.0 / 4.0 Flash 공식 글로벌 API(`api-singapore.klingai.com`, Bearer 키, `/omni-video`, `GET /tasks`) 전환** · Kling 4.0 Flash 풀 E2E 실연동 검증 · 11차 풀스택 QA 22건 전수 패치 (HMAC 서명 오라클·`-raw.mp4` 차단, 초상권 서버 강제, 게시 내리기 `unpublish`, 테스트 `.env` 완전 격리) |
+| 2026-12-10 | `v2.14.1` | RTX 4070(8GB) 1:1 실측 벤치마크로 **LG 한국어 특화 `exaone3.5:7.8b` 기본 로컬 LLM 확정** · `APP_LLM_MODE` 독립 스위치 분리 |
+| 2026-12-09 | `v2.13` ~ `v2.14` | Google TTS 영구 제거(`Kling` 네이티브 음성 단일화) · 10항목 다중 턴 AI 프롬프트 코치 · HMAC 서명 미디어 URL · 무손실 EXIF/GPS 자동 제거 · MP4 관리자 전용 통제 & `V2` 역할별 체크박스 권한 매트릭스 · S06 컷별 수정 프롬프트(`cutPrompts`) |
+| 2026-12-04 ~ 12-07 | `v2.0` ~ `v2.12` | S01~S08 전체 REST API 100% 완성 · `PipelineJobWorker` 비동기 워커 · D-n 자동 트리거/예약 배포 스케줄러 · PDF/DOCX/HWPX 텍스트 추출 · FFmpeg 클린 마스터(`-raw.mp4`) `$0` 자막 재합성 · Docker Compose 배포 패키지 |
 
-CI(GitHub Actions)에서 실제 PostgreSQL로 테스트 26개 통과 (로그인 11 · 사용자 관리 11 · 기존 4).
+- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **115/115 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
 
-## 기본 세팅 완료 항목
+---
 
-- **PostgreSQL Flyway 스키마**: [`src/main/resources/db/migration/V1__init.sql`](./src/main/resources/db/migration/V1__init.sql) (17개 테이블 + 인덱스 + 초기 정책/2027 입시 일정 시드)
-- **공통 Enum (19종)**: `kr.cnsu.shortsapi.common.enums` (프론트엔드 JSON 코드값 1:1 일치, `@JsonValue`/`@JsonCreator` 적용)
-- **도메인별 Java 21 `record` DTO 전체** (이름 규칙: 끝에 `Dto`):
-  - `kr.cnsu.shortsapi.common.dto` (`ErrorResponseDto`)
-  - `kr.cnsu.shortsapi.auth.dto` (로그인·비밀번호 변경/초기화·사용자 요약)
-  - `kr.cnsu.shortsapi.request.dto` (대시보드·요청 CRUD·3단계 스마트 제작·5초 컷 편집·진행 폴링·검수·컷 단위 부분 재생성·자동 규칙)
-  - `kr.cnsu.shortsapi.publication.dto` (즉시/예약 배포)
-  - `kr.cnsu.shortsapi.admin.dto` (알림·사용자/일정/정책/감사로그)
-- **CORS · Security · Health 체크**: `http://localhost:3000` 및 `https://admission-shorts-studio.vercel.app` CORS 허용, JWT(Bearer) 인증, `GET /api/v1/health`
-- **공통 오류 응답**: `{ "code": "...", "message": "...", "fieldErrors": {...} }` (`ApiException`, `GlobalExceptionHandler`)
-- **GitHub Actions CI**: PostgreSQL 16 컨테이너로 Flyway 마이그레이션·스프링 컨텍스트 부팅·API 테스트 자동 검증
+## 로컬 테스트 빠른 시작 가이드 (처음부터 실행하기)
 
-## 패키지 구조
+### 0. 사전 준비물 체크리스트
 
+| 도구 | 필수 여부 | 권장 버전 | 용도 |
+| --- | :---: | --- | --- |
+| **Java (JDK)** | **필수** | **JDK 21** (Temurin / Corretto / Oracle) | Spring Boot 4.2 백엔드 실행 |
+| **PostgreSQL** | **필수** | **16.x** (팀 통일 `16.16`, 16~18 호환) | DB 저장 *(Docker Desktop이 있으면 컨테이너로 1줄 실행 가능)* |
+| **Ollama (로컬 GPU LLM)** | 선택 *(추천)* | 최신 버전 + `exaone3.5:7.8b` | `$0` 무료 프롬프트 코치·3안 6컷 기획 실연동 *(미설치 시 `stub` 모드로 무료 테스트 가능)* |
+| **FFmpeg + 한글 폰트** | 선택 *(실합성 시 필수)* | FFmpeg 7+ (`malgun.ttf` / `Noto Sans CJK`) | 컷 연결(`xfade`)·BGM 믹싱·한글 자막·AI 표기 워터마크 합성 |
+| **Node.js** | 프론트 연동 시 | **Node.js 20 LTS** 이상 | Next.js 16 프론트엔드 실행 |
+
+---
+
+### 1단계: 로컬 GPU LLM (`Ollama` + `exaone3.5:7.8b`) 설치 및 실행
+
+> GPU가 없거나 가볍게 UI/API만 먼저 보고 싶다면 이 단계를 건너뛰고 [4단계 모드 A(`stub`)](#4단계-env-작성-테스트-목적별-3가지-모드-중-선택)로 바로 실행해도 됩니다.
+
+#### 1) Ollama 설치
+- **Windows (PowerShell)**:
+  ```powershell
+  winget install Ollama.Ollama
+  ```
+  *(또는 https://ollama.com/download 에서 설치 프로그램 다운로드)*
+- **macOS (Apple Silicon 권장)**:
+  ```bash
+  brew install ollama
+  ```
+- **Ubuntu / Linux**:
+  ```bash
+  curl -fsSL https://ollama.com/install.sh | sh
+  ```
+
+#### 2) 한국어 특화 기본 모델(`exaone3.5:7.8b`) 다운로드
+RTX 4070(VRAM 8GB) 실측 벤치마크에서 한국어 코칭·3안 차별화·한자 미혼입 1위로 선정된 모델입니다(약 4.8 GB).
+```bash
+ollama pull exaone3.5:7.8b
 ```
-kr.cnsu.shortsapi
-├─ auth/       controller · service(AuthService, JwtTokenService) · dto · config(JwtConfig)
-├─ admin/      controller(AdminUserController) · service(AdminUserService) · dto
-├─ user/       entity(User) · repository(UserRepository) · config(개발용 시드 계정)
-├─ audit/      service(AuditLogService) — 감사 로그 기록
-├─ request/    dto
-├─ publication/dto
-└─ common/     config(SecurityConfig, CORS) · controller(Health) · dto · enums · exception
+- **하드웨어별 권장 모델 가이드**:
+  - **NVIDIA GPU VRAM 8GB 이상 / Apple Silicon RAM 16GB 이상 (권장)**: `exaone3.5:7.8b` *(기본값 · 턴당 7~10초, 3안 생성 25~40초)*
+  - **2순위 대안 모델**: `ollama pull qwen2.5:7b` 후 `.env`에 `APP_LLM_MODEL=qwen2.5:7b` 지정
+  - **외장 GPU가 없는 저사양 노트북**: CPU 추론은 90초 타임아웃을 넘길 수 있으므로 `.env`에 `APP_LLM_MODE=stub`으로 테스트하거나, 가벼운 모델(`ollama pull exaone3.5:2.4b` + `APP_LLM_MODEL=exaone3.5:2.4b`)을 사용하세요.
+
+#### 3) 로컬호스트 전용 안전 실행 및 동작 확인
+보안상 Ollama가 외부 네트워크에 열리지 않도록 반드시 **`127.0.0.1:11434`**에 바인딩해 실행합니다.
+- **Windows (PowerShell)**:
+  ```powershell
+  $env:OLLAMA_HOST = "127.0.0.1:11434"
+  ollama serve
+  ```
+  *(이미 Windows 트레이에 Ollama가 자동 실행 중이라면 별도로 `ollama serve`를 켜지 않아도 됩니다.)*
+- **macOS / Linux**:
+  ```bash
+  OLLAMA_HOST=127.0.0.1:11434 ollama serve
+  ```
+- **정상 작동 확인** (새 터미널에서 실행):
+  ```bash
+  curl http://127.0.0.1:11434/api/tags
+  ollama list
+  ```
+  `exaone3.5:7.8b`가 목록에 보이면 완료입니다. 추론 중 `ollama ps`를 치면 `100% GPU` 적재 여부도 확인할 수 있습니다.
+
+---
+
+### 2단계: FFmpeg & 한글 폰트 설치 (선택 · 실영상/자막 합성용)
+
+자막 소각(`libass`), 컷 연결(`xfade`), 썸네일 추출을 실제로 테스트하려면 FFmpeg를 설치합니다.
+- **Windows (PowerShell)**:
+  ```powershell
+  winget install Gyan.FFmpeg
+  ```
+  설치 후 새 터미널에서 `ffmpeg -version`을 확인하고, `.env`에 Windows 기본 한글 폰트를 지정하세요:
+  ```env
+  APP_FFMPEG_BINARY=ffmpeg
+  APP_FFMPEG_FONT_PATH=C:/Windows/Fonts/malgun.ttf
+  ```
+  *(PATH에 바로 안 잡히면 `where.exe ffmpeg`로 나온 전체 경로를 `APP_FFMPEG_BINARY`에 입력)*
+- **macOS**:
+  ```bash
+  brew install ffmpeg
+  ```
+- **Ubuntu / Debian**:
+  ```bash
+  sudo apt update && sudo apt install -y ffmpeg fonts-noto-cjk
+  ```
+
+---
+
+### 3단계: PostgreSQL 데이터베이스 준비
+
+테이블(`V1`~`V5`, 17개 테이블 + 확장 컬럼)은 서버 실행 시 **Flyway가 자동으로 생성**합니다. 빈 데이터베이스(`shortsapi`)만 만들어 두면 됩니다.
+
+- **방법 1) 로컬 PostgreSQL 16 직접 사용**:
+  ```sql
+  CREATE DATABASE shortsapi;
+  ```
+- **방법 2) Docker로 PostgreSQL만 10초 만에 띄우기 (설치 없이 깔끔하게 테스트)**:
+  ```bash
+  docker run -d --name cnsu-postgres \
+    -e POSTGRES_DB=shortsapi \
+    -e POSTGRES_USER=postgres \
+    -e POSTGRES_PASSWORD=postgres \
+    -p 127.0.0.1:5432:5432 \
+    postgres:16.16-alpine
+  ```
+
+---
+
+### 4단계: `.env` 작성 (테스트 목적별 3가지 모드 중 선택)
+
+프로젝트 루트의 [`.env.example`](./.env.example)을 `.env`로 복사한 뒤 목적에 맞게 채웁니다. (`.env`는 `.gitignore` 처리되어 Git에 절대 올라가지 않습니다.)
+
+```bash
+cp .env.example .env
 ```
 
-## 빠른 실행 방법
+#### 테스트 모드 비교표
 
-1. PostgreSQL 16을 설치하고 데이터베이스를 하나 만듭니다. 테이블은 서버가 자동으로 만듭니다.
-   ```sql
-   CREATE DATABASE shortsapi;
-   ```
-   - 팀 공용 개발 DB는 **Neon** 또는 **Supabase** 무료 PostgreSQL 인스턴스를 연결하면 각자 별도 설치 없이 동일한 스키마로 협업할 수 있습니다.
-2. `.env.example`을 복사해 프로젝트 폴더에 `.env`를 만들고 값을 채웁니다. `.env`는 Git에 올라가지 않습니다.
-   ```
-   DB_PASSWORD=내 PostgreSQL 비밀번호
-   JWT_SECRET=32자 이상 랜덤 문자열
-   PORT=8080   # 8080을 다른 프로그램이 쓰면 8081 등으로 변경
-   ```
-3. 서버를 실행하면 Flyway가 `V1__init.sql`을 적용하고, users 테이블이 비어 있으면 개발용 계정 4개를 만듭니다.
-   ```bash
-   ./gradlew bootRun
-   ```
-4. 상태 확인:
-   ```bash
-   curl http://localhost:8080/api/v1/health
-   ```
+| 모드 | `APP_AI_MODE` | `APP_LLM_MODE` | 필요한 것 | Kling 과금 | 추천 대상 |
+| --- | :---: | :---: | --- | :---: | --- |
+| **모드 A (완전 무료 스텁)** | `stub` | `stub` | Java 21 + PostgreSQL | **`0원`** | GPU·Ollama 없이 화면·권한·CRUD·배포 흐름만 빠르게 확인 |
+| **모드 B (로컬 LLM 실연동 · ⭐ 추천)** | `stub` | `live` | + Ollama(`exaone3.5:7.8b`) | **`0원`** | **팀원 로컬 개발/QA 표준** — 실제 AI 프롬프트 코치·30초 6컷 3안 생성 검증 + 과금 0원 |
+| **모드 C (풀 실연동 · Kling 실영상)** | `live` | `live` | + `KLING_API_KEY` + FFmpeg | **실제 유닛 차감** | 최종 실영상 품질 확인 *(테스트 시 `KLING_MODEL=kling-4.0-flash` 권장)* |
 
-## 로그인 (S01) API
+#### 복붙용 `.env` 예시 (⭐ 팀원 로컬 QA 추천: 모드 B — 로컬 Ollama 실연동 + 0원 안전 모드)
 
-| 메서드 | 주소 | 설명 |
-| --- | --- | --- |
-| `POST` | `/api/v1/auth/login` | `{ email, password, remember }` → `{ user, accessToken }` (JWT, 로그인 유지 7일 / 해제 12시간) |
-| `GET` | `/api/v1/auth/me` | `Authorization: Bearer <accessToken>` → 현재 사용자 |
-| `POST` | `/api/v1/auth/change-password` | `{ currentPassword, newPassword }` → `204`, `mustChangePassword=false` |
-| `POST` | `/api/v1/auth/password-reset-request` | `{ email }` → `204` (실제 계정일 때만 관리자 알림 생성) |
-| `POST` | `/api/v1/auth/logout` | `204` (토큰은 프론트가 삭제) |
+```env
+PORT=8080
+DB_URL=jdbc:postgresql://localhost:5432/shortsapi
+DB_USERNAME=postgres
+DB_PASSWORD=postgres
 
-- 비밀번호 5회 연속 실패 시 계정 잠금 → `423 { code: "ACCOUNT_LOCKED" }`, 감사 로그 기록. 15분(`app.security.lockout-minutes`) 뒤 다음 로그인 때 자동 해제 (관리자가 직접 잠근 계정은 자동 해제 안 됨, V3 `users.locked_until`)
-- 없는 계정·틀린 비밀번호는 같은 응답 `401 { code: "INVALID_CREDENTIALS" }`
-- **개발용 시드 계정**: users 테이블이 비어 있으면 `admin@cnsu.ac.kr`, `requester@cnsu.ac.kr`, `reviewer@cnsu.ac.kr`, `daeun@cnsu.ac.kr`(잠김)을 비밀번호 `APP_SEED_PASSWORD`로 만듭니다. 비워 두면 공개 기본값 대신 임의 비밀번호를 만들어 **서버 시작 로그에 한 번** 보여 줍니다. **운영 서버는 `APP_SEED_ENABLED=false`**
-- `JWT_SECRET`을 비워두면 서버를 켤 때마다 임의 키가 생겨 재시작 시 로그인이 풀립니다. 팀 공용 서버는 같은 값을 넣으세요.
+# 반드시 32자 이상의 임의 문자열 입력 (비우면 서버 재시작 시 로그인 풀림)
+JWT_SECRET=local-dev-jwt-secret-please-replace-with-32plus-chars-2026
 
-## 사용자 관리 (S08) API — 관리자 전용
+# 최초 1회 개발용 계정 4개 자동 생성 (운영 서버에서는 반드시 false!)
+# APP_SEED_PASSWORD를 비워두면 안전한 임의 비밀번호가 서버 콘솔에 1회 출력됩니다.
+APP_SEED_ENABLED=true
+APP_SEED_PASSWORD=MyLocalDevPass2027!
 
-| 메서드 | 주소 | 설명 |
-| --- | --- | --- |
-| `GET` | `/api/v1/admin/users` | 사용자 목록 |
-| `POST` | `/api/v1/admin/users` | `{ name, dept, email, role }` → `201` 사용자. `@cnsu.ac.kr`만 허용(`400 INVALID_EMAIL_DOMAIN`), 중복 `409 EMAIL_ALREADY_EXISTS` |
-| `PATCH` | `/api/v1/admin/users/{id}` | `{ name, dept, role }` 수정. 본인 역할 변경 `400 CANNOT_CHANGE_OWN_ROLE` |
-| `PATCH` | `/api/v1/admin/users/{id}/status` | `{ status: "ACTIVE" \| "INACTIVE" }`. 본인 비활성화 `400 CANNOT_DEACTIVATE_SELF` |
-| `POST` | `/api/v1/admin/users/{id}/unlock` | 5회 실패 잠금 해제 |
-| `POST` | `/api/v1/admin/users/{id}/reset-password` | `{ tempPassword, name, email }` — 임시 비밀번호는 응답으로 1회만 반환, 다음 로그인 때 변경 강제 |
+# AI 모드: 영상은 무료 스텁(0 Units), 프롬프트 코치·3안 기획만 실제 로컬 Ollama 사용
+APP_AI_MODE=stub
+APP_LLM_MODE=live
+APP_LLM_PROVIDER=ollama
+APP_LLM_BASE_URL=http://127.0.0.1:11434/v1
+APP_LLM_MODEL=exaone3.5:7.8b
+APP_LLM_TIMEOUT_SECONDS=90
 
-- 활성 관리자는 항상 1명 이상 유지(`409 LAST_ACTIVE_ADMIN`)
-- 비활성화·강등된 관리자는 토큰이 남아 있어도 `403`
-- 비밀번호 변경·관리자 비밀번호 초기화·비활성화로 무효화한 이전 토큰은 서버를 다시 켜도 계속 거절 (V4 `users.tokens_revoked_before_ms`). 개별 로그아웃 토큰 목록은 메모리에만 보관
-- 새 사용자 초기 비밀번호: 계정마다 1회용 임시 비밀번호 자동 발급(추가 응답 `tempPassword`로 한 번만 표시), 첫 로그인 때 변경 강제
-- 등록·수정·상태 변경·잠금 해제·임시 비밀번호 발급은 모두 `audit_logs`에 기록
+# (선택) 모드 C 실영상 생성 시에만 APP_AI_MODE=live 로 바꾸고 아래 키 입력
+KLING_API_KEY=
+KLING_BASE_URL=https://api-singapore.klingai.com
+# 저비용 QA: kling-4.0-flash (720p 0.6 Units/초) | 본제작: kling-4.0 (720p 1.0 / 1080p 1.5 Units/초)
+KLING_MODEL=kling-4.0-flash
 
-## 프론트엔드 연결
-
-프론트 폴더의 `.env.local`:
+# Windows에서 FFmpeg 한글 자막 합성 시 주석 해제
+# APP_FFMPEG_BINARY=ffmpeg
+# APP_FFMPEG_FONT_PATH=C:/Windows/Fonts/malgun.ttf
 ```
+
+> **주의 (시드 비밀번호 보안 규칙)**: `APP_SEED_PASSWORD`를 비워 두거나 공개 기본값(`cnsu2027!`)을 그대로 쓰면 보안 정책에 따라 **일회성 무작위 비밀번호가 자동 생성되어 서버 시작 로그에 1회 표시**됩니다. 로컬에서 원하는 비밀번호로 고정하려면 위 예시처럼 `APP_SEED_PASSWORD`에 다른 8자 이상 비밀번호를 직접 지정하세요.
+
+---
+
+### 5단계: 백엔드 서버 실행 및 헬스체크
+
+- **macOS / Linux**:
+  ```bash
+  ./gradlew bootRun
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  .\gradlew.bat bootRun
+  ```
+- **정상 기동 확인**:
+  ```bash
+  curl http://localhost:8080/api/v1/health
+  # {"status":"UP"} 응답이 나오면 성공!
+  ```
+- **최초 시드 계정 4개** (`users` 테이블이 비어 있고 `APP_SEED_ENABLED=true`일 때 자동 생성):
+  - 관리자(`ADMIN`): `admin@cnsu.ac.kr`
+  - 요청자(`REQUESTER`): `requester@cnsu.ac.kr`
+  - 검수자(`REVIEWER`): `reviewer@cnsu.ac.kr`
+  - 잠김 테스트 계정(`LOCKED`): `daeun@cnsu.ac.kr`
+  *(비밀번호는 `.env`의 `APP_SEED_PASSWORD` 또는 서버 시작 로그에 1회 출력된 랜덤 비밀번호)*
+
+### 6단계: 프론트엔드 연결해서 브라우저로 테스트하기
+
+별도 터미널에서 프론트엔드 저장소(`AI-video-production-frontend`)를 클론해 실행합니다:
+```bash
+git clone https://github.com/tjgksmf1012/AI-video-production-frontend.git
+cd AI-video-production-frontend
+cp .env.example .env.local
+npm install
+npm run dev
+```
+프론트 `.env.local` 확인:
+```env
 NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api/v1
 NEXT_PUBLIC_USE_MOCK=false
 ```
-`NEXT_PUBLIC_USE_MOCK=false`이면 실제 백엔드를 사용합니다. 아직 백엔드에 없는 API(요청, 알림, 일정 등)의 화면은 비어 보입니다.
+브라우저에서 **`http://localhost:3000`**에 접속 → 관리자 로그인 → **S08 설정 (`비용·정책·권한` 탭)**에서 `AI · 서버 런타임 진단` 카드의 `LLM 연결됨` · `v2.16` · `FFmpeg` 상태를 확인한 뒤, **S03 새 영상 만들기**에서 **30초(6컷) + 충남도립대 공식 실사 4장 + 로컬 Ollama 프롬프트 코치**를 바로 체험해 볼 수 있습니다!
 
-## 문서 목록
+---
 
-### 공식 프로젝트 산출물 (원본 6종 최신화 · 2026-12-03)
-- [3주 개발계획서 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_시스템_3주_개발계획서.docx) · [3주 개발계획서 (PDF)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템__3주_개발계획서.pdf)
+### Docker Compose로 한 번에 실행하기 (학교 서버 / Docker 사용자)
+
+PostgreSQL 16.16 + Spring Boot + FFmpeg + Noto Sans CJK 한글 폰트가 컨테이너에 모두 내장되어 있습니다.
+```bash
+cp .env.example .env
+# .env에 DB_PASSWORD, JWT_SECRET 등 필수값 입력
+# 호스트 PC에서 돌고 있는 Ollama에 연결하려면 Docker용으로 아래 주소 사용:
+# APP_LLM_BASE_URL=http://host.docker.internal:11434/v1
+
+docker compose up -d --build
+```
+자세한 학교 상시 PC 운영·Cloudflare Tunnel 연결 절차는 [`docs/05_학교서버_배포_및_운영_가이드.md`](./docs/05_학교서버_배포_및_운영_가이드.md)를 참고하세요.
+
+---
+
+## 자동 테스트 & 빌드 검증
+
+통합 테스트(`ApiTestSupport`)는 `app.ai.mode=stub`, `app.ai.llm.mode=stub`, 임시 업로드 폴더로 **`.env`와 완전 격리**되어 실행되므로, `.env`에 실제 `KLING_API_KEY`가 들어 있어도 테스트 중 유료 크레딧이 절대 소모되지 않습니다.
+
+```bash
+# macOS / Linux
+./gradlew test bootJar --no-daemon
+
+# Windows (PowerShell)
+.\gradlew.bat test bootJar --no-daemon
+```
+
+---
+
+## 자주 겪는 문제 해결 (Troubleshooting)
+
+| 증상 | 원인 | 해결 방법 |
+| --- | --- | --- |
+| `JAVA_HOME is not set` 또는 Java 버전 오류 | 시스템 기본 JDK가 21이 아님 | JDK 21 설치 후 `$env:JAVA_HOME="C:\...\jdk-21"` 지정 또는 IntelliJ Project SDK를 21로 설정 |
+| `504 AI_PROVIDER_TIMEOUT` 또는 2단계 코치 연결 실패 | Ollama 미실행 또는 모델 미다운로드 / CPU 추론 지연 | `ollama list`로 `exaone3.5:7.8b` 확인 → `ollama serve` 실행 → GPU가 없으면 `APP_LLM_MODE=stub` 또는 `exaone3.5:2.4b` 사용 |
+| `cnsu2027!`로 개발용 계정이 로그인 안 됨 | `APP_SEED_PASSWORD`를 비우거나 공개 기본값을 넣으면 임의 비밀번호가 발급됨 | 서버 최초 시작 로그의 1회 표시 비밀번호를 확인하거나, 로컬 개발용으로 다른 비밀번호를 `APP_SEED_PASSWORD`에 지정 |
+| `Port 8080 was already in use` | 8080 포트를 다른 프로세스가 점유 중 | 기존 Java 프로세스를 종료하거나 `.env`에서 `PORT=8081`로 변경(프론트 `.env.local`의 `NEXT_PUBLIC_API_BASE_URL`도 함께 변경) |
+| 영상 자막이 네모(□□)로 깨짐 | Windows/Linux 한글 폰트 경로 미지정 | Windows는 `APP_FFMPEG_FONT_PATH=C:/Windows/Fonts/malgun.ttf`, Linux는 `fonts-noto-cjk` 설치 |
+| Kling 호출 시 `KLING_API_KEY` 오류 | Kling 4.0에 구버전 AK/SK만 입력함 | Kling 개발자 콘솔(`kling.ai/dev`)에서 발급한 신규 Bearer API Key를 `KLING_API_KEY`에 입력 |
+
+---
+
+## 패키지 구조 & Flyway 마이그레이션
+
+```text
+kr.cnsu.shortsapi
+├─ auth/         로그인·JWT 인증·비밀번호 변경·토큰 영구 무효화(TokenRevocationService)
+├─ admin/        사용자 관리·입시 일정·정책/역할 권한·감사 로그·시스템 런타임 진단 & Kling 잔여 유닛 조회
+├─ ai/           Ollama/OpenAI 호환 프롬프트 코치(10항목)·Kling 4.0 다중 참조(@ref_1+@ref_2)·Kling 네이티브 음성·FFmpeg 합성·3병렬 파이프라인 워커
+├─ request/      S02 대시보드 · S03 3단계 스마트 제작(30초 6컷 · 공식 실사 4장 · 문서 추출) · S05 진행 · S06 검수·자막 교정·부분 재생성
+├─ publication/  S07 즉시/예약 배포·게시 내리기(unpublish)·비인증 공개 뷰어(/api/v1/public/publications/{id})
+├─ trigger/      S04 입시 일정 D-n 자동 요청 생성 규칙 & 스케줄러
+├─ notification/ 역할/사용자별 실시간 알림
+├─ storage/      파일시스템 스토리지 추상화·클래스패스 공식 사진 로더·무손실 EXIF 제거·HMAC-SHA256 만료 서명 URL·HTTP 206 Range 스트리밍
+├─ audit/        전 도메인 감사 로그 기록
+├─ user/         User 엔티티·Repository·개발용 시드 초기화(DevSeedUsersInitializer)
+└─ common/       SecurityConfig·AccountEnforcementFilter·ApiRateLimitFilter(429)·Enum 19종·전역 예외 처리
+```
+
+- **Flyway 마이그레이션 (`src/main/resources/db/migration/`, `V1` 17테이블 원형 불변)**:
+  - `V1__init.sql` — 17개 기본 테이블 + 인덱스 + 초기 정책/2027 입시 일정 시드
+  - `V2__system_policy_role_permissions.sql` — `system_policies.role_permissions_json` (S08 실시간 역할 권한 매트릭스)
+  - `V3__users_locked_until.sql` — `users.locked_until` (5회 로그인 실패 15분 자동 잠금 해제)
+  - `V4__users_token_cutoff.sql` — `users.tokens_revoked_before_ms` (서버 재시작 후에도 유지되는 토큰 무효화)
+  - `V5__request_assets_scene_meta.sql` — `request_assets.scene_tag`, `description` (사진별 역할 태그·한 줄 설명 영속화)
+
+---
+
+## 주요 API 요약 (S01 ~ S08 전체 100% 구현)
+
+### 인증 (S01)
+| 메서드 | 경로 | 설명 |
+| --- | --- | --- |
+| `POST` | `/api/v1/auth/login` | `{ email, password, remember }` → `{ user, accessToken }` (7일 / 12시간, 5회 실패 시 15분 자동 잠금 `423 ACCOUNT_LOCKED`) |
+| `GET` | `/api/v1/auth/me` | 현재 로그인 사용자 정보 |
+| `POST` | `/api/v1/auth/change-password` | 비밀번호 변경 (`mustChangePassword=false`, 이전 토큰 영구 무효화 `V4`) |
+| `POST` | `/api/v1/auth/password-reset-request` | 비밀번호 초기화 요청 (실제 계정일 때만 관리자 알림) |
+| `POST` | `/api/v1/auth/logout` | 현재 세션 토큰 즉시 폐기 |
+
+### 제작·코치·파이프라인·검수·배포 (S02 ~ S07)
+| 영역 | 주요 엔드포인트 |
+| --- | --- |
+| **대시보드 · 알림** | `GET /api/v1/dashboard/summary`, `GET/PATCH /api/v1/notifications/**` |
+| **요청 · 첨부** | `GET/POST/PUT /api/v1/requests`, `POST /{id}/duplicate`, `DELETE /bulk`, `POST /{id}/documents`, `POST /api/v1/uploads/presign`(초상권 동의 강제 + 무손실 EXIF 제거) |
+| **AI 코치 · 3안 · 진행** | `POST /{id}/clarify`(10항목 코치 + 사진 동기화), `POST /{id}/proposals`(30초 6컷 자동 실사 매핑), `PATCH/POST /{id}/proposals/{pid}/select`, `GET /{id}/progress`, `POST /{id}/retry`, `POST /{id}/cancel` |
+| **검수 · 자막 · 재생성** | `PATCH /{id}/versions/{v}/subtitles`(`$0` 클린 마스터 재합성), `POST /{id}/review`(승인/반려 · 자가 승인 금지), `POST /{id}/regenerate`(컷별 `cutPrompts` 부분 재생성), `GET /{id}/versions/{v}/download`(기본 `ADMIN` 전용) |
+| **배포 · 공개 뷰어 · 규칙** | `GET/POST /api/v1/publications`, `POST /{id}/unpublish`, `GET /api/v1/public/publications/{requestId}`(비인증 공개 뷰어), `/api/v1/triggers/**` |
+
+### 시스템 관리 (S08 — 관리자 전용)
+| 메서드 | 경로 | 설명 |
+| --- | --- | --- |
+| `GET/POST/PATCH` | `/api/v1/admin/users/**` | 사용자 관리 (`@cnsu.ac.kr` 전용, 계정별 1회용 `tempPassword` 자동 발급, 잠금 해제, 마지막 활성 관리자 보호 `409`) |
+| `GET/PUT` | `/api/v1/admin/policy`, `/api/v1/admin/schedules/**`, `/api/v1/admin/audit-logs` | 비용 가드레일·AI 표기·역할별 체크박스 권한, 입시 일정, 감사 로그 |
+| `GET` | `/api/v1/admin/system-status` | 서버·로컬 Ollama LLM·Kling·FFmpeg·스토리지·워커 실시간 런타임 진단 |
+| `GET` | `/api/v1/admin/system-status/kling-quota` | Kling 공식 `/account/costs` 기반 잔여 유닛 실시간 조회 (5분 캐시, `?refresh=true`) |
+
+---
+
+## 문서 목록 (총 22종 · 양쪽 저장소 동기화)
+
+### 문서 변경 이력 (패치노트)
+- [00. 문서 변경 이력 · 패치노트 (`v1.0` ~ `v2.16`)](./docs/00_문서_변경이력_패치노트.md)
+
+### 공식 프로젝트 산출물 (9종 · `v2.13` 최신화)
+- **[인쇄용 기능명세 및 추진 현황 보고서 — A4 5장 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.docx)** · **[PDF](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.pdf)**
+- **[기능명세서 Excel — 48개 기능 · 10항목 코치 · 보안 매트릭스 (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세서_v2.13.xlsx)**
+- [3주 개발계획서 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_시스템_3주_개발계획서.docx) · [PDF](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템__3주_개발계획서.pdf)
 - [개발 일정표 WBS (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_개발%20일정표(WBS)_20251202.xlsx)
 - [화면설계서 상세문서 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_상세문서_20261202.docx)
 - [화면설계서 화면목록 · 항목정의 (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_화면목록_항목정의_20261202.xlsx)
 - [화면설계서 와이어프레임 (PPTX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_와이어프레임_20261202.pptx)
 
-### 개발 · 연동 기술 문서
-- [01. Spring Boot 4.2.0 백엔드 연동 요청서 (API 명세 · Gemini Omni 1.2 Flash 구현 주의사항)](./docs/01_SpringBoot_백엔드_연동_요청서.md)
+### 개발 · 연동 · 운영 기술 문서 (12종)
+- [01. Spring Boot 4.2.0 백엔드 연동 요청서 (전체 REST API 명세)](./docs/01_SpringBoot_백엔드_연동_요청서.md)
 - [02. PostgreSQL Flyway DDL 및 Java 21 DTO 가이드](./docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
-- [03. AI 영상생성 모델 비교 및 파이프라인 가이드](./docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
-- [PostgreSQL Flyway 초기 DDL (`V1__init.sql`, 17개 테이블)](./docs/sql/V1__init.sql) *(실행용 원본: [`src/main/resources/db/migration/V1__init.sql`](./src/main/resources/db/migration/V1__init.sql))*
+- [03. AI 영상생성 모델 비교 및 파이프라인 가이드 (`Kling 4.0` · `Ollama exaone3.5:7.8b`)](./docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
+- [04. 프롬프트 · 영상 변화 이력 로그](./docs/04_프롬프트_및_영상_변화이력_로그.md)
+- [05. 학교 상시 가동 서버 PC 배포 및 운영 가이드](./docs/05_학교서버_배포_및_운영_가이드.md)
+- [06. PostgreSQL 17개 테이블 1장 요약 치트시트](./docs/06_DB_17개_테이블_1장_요약_치트시트.md)
+- [07. 자막 STT · 로컬 VLM 검수 · BM 과금 및 확장 아이디어 조사보고서](./docs/07_자막STT_VLM검수_및_BM확장_조사보고서.md)
+- **PostgreSQL Flyway DDL (`V1`~`V5`)**:
+  - [`V1__init.sql`](./docs/sql/V1__init.sql) · [`V2__system_policy_role_permissions.sql`](./docs/sql/V2__system_policy_role_permissions.sql) · [`V3__users_locked_until.sql`](./docs/sql/V3__users_locked_until.sql) · [`V4__users_token_cutoff.sql`](./docs/sql/V4__users_token_cutoff.sql) · [`V5__request_assets_scene_meta.sql`](./docs/sql/V5__request_assets_scene_meta.sql)
