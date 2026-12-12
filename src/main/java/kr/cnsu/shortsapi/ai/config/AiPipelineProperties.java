@@ -72,7 +72,8 @@ public class AiPipelineProperties {
         /** 기본 kling-4.0 (720p/1080p 풀지원) | 저비용 테스트 kling-4.0-flash (720p 전용 · 0.6 Units/초) | 레거시 kling-v2-master */
         private String model = "kling-4.0";
         private long pollIntervalMs = 5000L;
-        private int maxPollAttempts = 72;
+        /** 5초 × 120회 = 최대 10분 대기 (1080p·혼잡 시간대 대비, 좀비 잡 판정 15분보다 짧게 유지) */
+        private int maxPollAttempts = 120;
         private int timeoutSeconds = 60;
         /** SSRF 방어: 운영에서는 반드시 false. 로컬 Mock HTTP 테스트에서만 true 허용 */
         private boolean allowPrivateDownloadUrls = false;
