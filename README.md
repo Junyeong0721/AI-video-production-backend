@@ -80,7 +80,7 @@ kr.cnsu.shortsapi
 | `POST` | `/api/v1/auth/password-reset-request` | `{ email }` → `204` (실제 계정일 때만 관리자 알림 생성) |
 | `POST` | `/api/v1/auth/logout` | `204` (토큰은 프론트가 삭제) |
 
-- 비밀번호 5회 연속 실패 시 계정 잠금 → `423 { code: "ACCOUNT_LOCKED" }`, 감사 로그 기록
+- 비밀번호 5회 연속 실패 시 계정 잠금 → `423 { code: "ACCOUNT_LOCKED" }`, 감사 로그 기록. 15분(`app.security.lockout-minutes`) 뒤 다음 로그인 때 자동 해제 (관리자가 직접 잠근 계정은 자동 해제 안 됨, V3 `users.locked_until`)
 - 없는 계정·틀린 비밀번호는 같은 응답 `401 { code: "INVALID_CREDENTIALS" }`
 - **개발용 시드 계정**: users 테이블이 비어 있으면 `admin@cnsu.ac.kr`, `requester@cnsu.ac.kr`, `reviewer@cnsu.ac.kr`, `daeun@cnsu.ac.kr`(잠김)을 비밀번호 `APP_SEED_PASSWORD`로 만듭니다. 비워 두면 공개 기본값 대신 임의 비밀번호를 만들어 **서버 시작 로그에 한 번** 보여 줍니다. **운영 서버는 `APP_SEED_ENABLED=false`**
 - `JWT_SECRET`을 비워두면 서버를 켤 때마다 임의 키가 생겨 재시작 시 로그인이 풀립니다. 팀 공용 서버는 같은 값을 넣으세요.
