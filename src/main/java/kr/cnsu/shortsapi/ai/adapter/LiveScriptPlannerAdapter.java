@@ -60,6 +60,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     private static final Pattern THINK_BLOCK_PATTERN =
             Pattern.compile("<think>[\\s\\S]*?</think>", Pattern.CASE_INSENSITIVE);
     private static final Pattern HANGUL_PATTERN = Pattern.compile("[가-힣]");
+    private static final Pattern WRONG_SCHOOL_NAME_PATTERN = Pattern.compile("충남대(학교)?");
     /** Qwen 등 다국어 7B 모델이 간헐적으로 중국어(한자)를 혼입하는 현상을 차단하기 위한 필터 */
     private static final Pattern HANZI_PATTERN = Pattern.compile("[\\u3400-\\u4DBF\\u4E00-\\u9FFF]");
     private static final Map<String, String> SLOT_LABELS_KO = createSlotLabelsKo();
@@ -319,6 +320,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 3) narrationKo는 각 컷마다 공백 제외 12~%d자 이내의 **짧고 완결된 한 문장**(두 문장 이상·21자 초과 금지!)으로 작성하고, 반드시 <user_request>의 학과명·선택팩트·마무리 CTA를 반영하세요(예시의 학과명/내용을 복사하지 마세요!).
                    - 각 컷 대사는 그 컷만 들어도 뜻이 통해야 합니다. 다음 컷으로 이어지는 문장(예: "…공부하고", "…할 수", "…취하며")은 금지이며, 반드시 "~요", "~다", "!"처럼 문장을 끝내세요.
                    - 21자를 넘으면 프로그램이 문장 중간을 잘라 버립니다. 길면 수식어를 빼고 핵심만 남기세요.
+                   - 학교 이름은 반드시 정식 이름 "충남도립대학교"(줄여 쓸 때는 "충남도립대")로 쓰세요. "충남대", "충남대학교"는 다른 대학이므로 절대 쓰지 마세요.
                 4) visualPromptEn은 35~60 단어의 구체적인 영문 시네마틱 Kling 디렉팅 프롬프트로 작성하세요:
                    - 화면비율(%s), 카메라 구도·움직임, 조명·색감, 해당 학과에 맞는 실제 대학 캠퍼스/실습실 배경과 동작을 모두 포함
                    - <user_request>에 [첨부된 실제 캠퍼스·강의실 사진]이 있으면 각 컷에 가장 어울리는 사진의 id를 scenes[].photoId에 정확히 지정하고, 해당 사진의 공간 특징(설명)을 visualPromptEn에 자연스럽게 녹이세요. 특히 강의실·실습실 사진 컷에는 배경 현수막·모니터 글자 왜곡을 막기 위해 shallow depth of field를 포함하세요.
@@ -451,9 +453,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             for (int c = 0; c < cutCount; c++) {
                 JsonNode sc = (scenesNode.isArray() && c < scenesNode.size()) ? scenesNode.get(c) : null;
                 String rawNarration = sc != null ? sc.path("narrationKo").asText("").trim() : "";
-                narrations[i][c] = (!rawNarration.isBlank() && !containsHanzi(rawNarration))
+                narrations[i][c] = normalizeSchoolName((!rawNarration.isBlank() && !containsHanzi(rawNarration))
                         ? rawNarration
-                        : command.dept() + "에서 미래를 시작하세요.";
+                        : command.dept() + "에서 미래를 시작하세요.");
             }
         }
         BigDecimal rewriteCostUsd = fitNarrationsToCutLength(narrations, expectedCodes, command.dept(), startedNanos);
@@ -585,7 +587,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 int c = Integer.parseInt(e.getKey().substring(dash + 1)) - 1;
                 for (int i = 0; i < codes.length; i++) {
                     if (codes[i].name().equals(codeName)) {
-                        narrations[i][c] = candidate.trim().replaceAll("\\s+", " ");
+                        narrations[i][c] = normalizeSchoolName(candidate.trim().replaceAll("\\s+", " "));
                     }
                 }
             }
@@ -600,7 +602,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 각 대사는 5초짜리 컷 하나에 들어갑니다. 뜻은 그대로 두고 다음 규칙에 맞게 다시 쓰세요.
                 1) 공백 제외 %d자 이내의 짧은 한 문장으로 쓰세요. 길면 수식어를 빼고 핵심만 남기세요.
                 2) 그 대사만 들어도 뜻이 통하게 문장을 끝내세요("~요", "~다", "!"). "…하고", "…할 수", "…하며"처럼 끝내면 안 됩니다.
-                3) 숫자, 학교명, 학과명은 바꾸지 마세요.
+                3) 숫자, 학교명, 학과명은 바꾸지 마세요. 학교 이름은 반드시 "충남도립대학교" 또는 "충남도립대"로 쓰세요("충남대"는 다른 대학).
                 4) 반드시 {"lines":[{"id":"A-1","text":"다시 쓴 대사"}]} 형식의 순수 JSON만 출력하고, 받은 id를 모두 포함하세요.
                 """.formatted(MAX_NARRATION_NON_SPACE);
         StringBuilder payload = new StringBuilder("<user_request>\n학과: ")
@@ -759,6 +761,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         String p = rawPrompt == null ? "" : rawPrompt.trim();
         // 충남도립대학교(Chungnam State University)를 충남대학교(Chungnam National University)로 오번역하는 현상 자동 교정
         p = p.replaceAll("(?i)Chungnam\\s+National\\s+University", "Chungnam State University");
+        p = normalizeSchoolName(p);
         // 말미 마침표/쉼표 정리로 후속 가드 태그 연결 시 "., " 형태 방지
         p = p.replaceAll("[\\s.,]+$", "");
         String expectedRatio = ratio == AspectRatioCode.PORTRAIT_9_16 ? "9:16" : "16:9";
@@ -855,6 +858,11 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     private static String normalizeProposalPrefix(String name, ProposalCode code) {
         String stripped = name.replaceFirst("^[ABC]안\\s*[·\\-:]\\s*", "").trim();
         return code.name() + "안 · " + (stripped.isBlank() ? name : stripped);
+    }
+
+    /** 다른 대학인 "충남대(학교)"를 정식 이름 "충남도립대(학교)"로 바로잡습니다. "충남도립대"는 그대로 둡니다. */
+    public static String normalizeSchoolName(String text) {
+        return text == null ? null : WRONG_SCHOOL_NAME_PATTERN.matcher(text).replaceAll("충남도립대$1");
     }
 
     /**

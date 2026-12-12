@@ -1,0 +1,104 @@
+package kr.cnsu.shortsapi.ai.adapter;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
+import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
+import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
+import kr.cnsu.shortsapi.common.enums.ScriptMode;
+import kr.cnsu.shortsapi.common.enums.VideoResolution;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.ObjectMapper;
+
+/**
+ * 대본·영상에 다른 학교인 "충남대(학교)"가 나오지 않도록,
+ * 정식 이름(충남도립대학교 / 충남도립대)을 LLM과 Kling 지시에 강조하는지 검증합니다.
+ */
+class SchoolNameGuardTests {
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @Test
+    void normalizesWrongSchoolNameToOfficialName() {
+        assertThat(LiveScriptPlannerAdapter.normalizeSchoolName("충남대 컴퓨터공학과 학생입니다!"))
+                .isEqualTo("충남도립대 컴퓨터공학과 학생입니다!");
+        assertThat(LiveScriptPlannerAdapter.normalizeSchoolName("충남대학교 입학정보센터"))
+                .isEqualTo("충남도립대학교 입학정보센터");
+        assertThat(LiveScriptPlannerAdapter.normalizeSchoolName("충남도립대학교 컴퓨터공학과"))
+                .isEqualTo("충남도립대학교 컴퓨터공학과");
+        assertThat(LiveScriptPlannerAdapter.normalizeSchoolName("충남도립대에서 만나요!"))
+                .isEqualTo("충남도립대에서 만나요!");
+    }
+
+    @Test
+    void scriptPromptStressesOfficialNameAndNarrationIsCorrected() throws Exception {
+        List<String> bodies = new CopyOnWriteArrayList<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", ex -> {
+            bodies.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            String content = """
+                    {"proposals":[{"code":"A","name":"A안 · 직구형","tone":"밝은 톤","scenes":[
+                      {"sceneNo":1,"label":"캠퍼스 오프닝","narrationKo":"충남대 컴퓨터공학과 학생이에요!","visualPromptEn":"Aerial drone shot."},
+                      {"sceneNo":2,"label":"실습실","narrationKo":"RTX 4090 컴퓨터로 직접 실습해요","visualPromptEn":"Student in lab."},
+                      {"sceneNo":3,"label":"엔딩","narrationKo":"충남대학교에서 만나요!","visualPromptEn":"Student waving."}
+                    ]}]}
+                    """;
+            sendJson(ex, objectMapper.writeValueAsString(Map.of(
+                    "choices", List.of(Map.of("message", Map.of("role", "assistant", "content", content))))));
+        });
+        server.start();
+        try {
+            AiPipelineProperties props = new AiPipelineProperties();
+            props.setMode("stub");
+            props.getLlm().setMode("live");
+            props.getLlm().setProvider("ollama");
+            props.getLlm().setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
+            var plan = new LiveScriptPlannerAdapter(props, objectMapper).generateProposals(
+                    new ScriptPlannerAdapter.ProposalCommand(
+                            3L, "컴공과 홍보", "컴퓨터공학과", "입시 홍보", 15,
+                            VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9, BgmPresetCode.CAMPUS_BRIGHT,
+                            ScriptMode.AI, "", List.of(),
+                            Map.of("voiceAndDialogueStyle", List.of("주인공이 직접 말하기")),
+                            "kling-native"));
+
+            assertThat(bodies.get(0)).contains("충남도립대학교").contains("충남도립대").contains("충남대");
+            var scenes = plan.proposals().get(0).scenes();
+            assertThat(scenes.get(0).narrationKo()).isEqualTo("충남도립대 컴퓨터공학과 학생이에요!");
+            assertThat(scenes.get(2).narrationKo()).isEqualTo("충남도립대학교에서 만나요!");
+            assertThat(scenes.get(2).visualPromptEn()).doesNotContain("충남대");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void klingPromptSpellsOfficialSchoolNameForSigns() {
+        String prompt = LiveVideoGeneratorAdapter.buildKling4Prompt(
+                "Smiling student at the 충남대학교 admissions tent, speaks in Korean: \"충남대에서 만나요!\"",
+                false, false, null, null);
+        assertThat(prompt).doesNotContain("충남대");
+        assertThat(prompt).contains("\"충남도립대학교\"");
+        assertThat(prompt).contains("충남도립대에서 만나요!");
+
+        String plain = LiveVideoGeneratorAdapter.buildKling4Prompt("Aerial drone shot of campus", true, false, "CAMPUS_AERIAL", null);
+        assertThat(plain).contains("\"충남도립대학교\"");
+    }
+
+    private static void sendJson(HttpExchange ex, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().add("Content-Type", "application/json; charset=UTF-8");
+        ex.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+}

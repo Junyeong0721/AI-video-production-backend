@@ -311,6 +311,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         if (p.isBlank()) {
             p = "Cinematic shot of Chungnam State University campus in golden hour";
         }
+        // 다른 대학인 "충남대(학교)"가 대사·간판에 그려지지 않도록 정식 이름으로 바로잡습니다(화면에서 고친 지시 포함).
+        p = LiveScriptPlannerAdapter.normalizeSchoolName(p);
         String lower = p.toLowerCase(Locale.ROOT);
         String tag = refSceneTag == null ? "" : refSceneTag.trim().toUpperCase(Locale.ROOT);
         StringBuilder sb = new StringBuilder();
@@ -345,6 +347,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         // 빠지면 컷마다 서로 다른 음악이 생성되어 합친 영상에서 노래가 계속 바뀝니다. BGM은 FFmpeg에서 한 곡으로 깝니다.
         if (!lower.contains("no background music") && !lower.contains("no music")) {
             sb.append(", no background music");
+        }
+        if (!p.contains("\"충남도립대학교\"")) {
+            sb.append(", if the university name appears on any sign, banner or tent, write it exactly as \"충남도립대학교\" (Chungnam State University)");
         }
         return sb.toString().trim();
     }
