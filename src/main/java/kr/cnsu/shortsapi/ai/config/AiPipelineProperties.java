@@ -75,6 +75,8 @@ public class AiPipelineProperties {
         /** 5초 × 120회 = 최대 10분 대기 (1080p·혼잡 시간대 대비, 좀비 잡 판정 15분보다 짧게 유지) */
         private int maxPollAttempts = 120;
         private int timeoutSeconds = 60;
+        /** 한 요청에서 동시에 생성할 컷 수 (Kling 계정 동시 생성 한도 5건보다 작게, 1이면 순서대로 생성) */
+        private int maxParallelCuts = 3;
         /** SSRF 방어: 운영에서는 반드시 false. 로컬 Mock HTTP 테스트에서만 true 허용 */
         private boolean allowPrivateDownloadUrls = false;
 

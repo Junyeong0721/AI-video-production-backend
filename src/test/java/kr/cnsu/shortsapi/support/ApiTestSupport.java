@@ -29,6 +29,8 @@ import org.springframework.web.context.WebApplicationContext;
         "app.ai.kling.api-key=",
         "app.ai.kling.access-key=",
         "app.ai.kling.secret-key=",
+        // 테스트 트랜잭션(롤백) 안의 데이터는 다른 스레드에서 보이지 않으므로 컷은 순서대로 생성
+        "app.ai.kling.max-parallel-cuts=1",
         "app.storage.local-dir=${java.io.tmpdir}/cnsu-shortsapi-test-uploads",
         "app.security.rate-limit.login-per-minute=500",
         "app.security.rate-limit.reset-per-minute=500",
