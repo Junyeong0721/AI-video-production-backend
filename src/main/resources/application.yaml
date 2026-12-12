@@ -101,7 +101,8 @@ app:
   seed:
     # 사용자 테이블이 비어 있을 때만 개발용 계정 4개를 만듭니다. 기본값 false(운영 안전), 로컬 개발 시 APP_SEED_ENABLED=true로 활성화하세요.
     enabled: ${APP_SEED_ENABLED:false}
-    password: ${APP_SEED_PASSWORD:cnsu2027!}
+    # 비워 두면(또는 예전 공개 기본값이면) 이번 시딩에만 쓰는 임의 비밀번호를 만들어 서버 로그에 한 번 표시합니다.
+    password: ${APP_SEED_PASSWORD:}
   storage:
     # 로컬 파일 저장 디렉터리 (운영 전환 시 S3/R2 어댑터로 교체)
     local-dir: ${APP_STORAGE_LOCAL_DIR:./uploads}
