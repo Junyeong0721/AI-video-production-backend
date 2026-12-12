@@ -672,8 +672,8 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 "SELECT total_cost_usd FROM content_requests WHERE id = ?", BigDecimal.class, reqId);
         assertThat(v3Cut1Id).isEqualTo(v2Cut1Id);
         assertThat(v3Cut2Id).isEqualTo("v3-cut2-already-done");
-        // 3번 컷 1개분($0.42)만 추가 과금되었는지 확인
-        assertThat(costAfterRetry.subtract(costBeforeRetry)).isEqualByComparingTo(new BigDecimal("0.4200"));
+        // 3번 컷 1개분(Kling 4.0 720p 5초 = $0.7850)만 추가 과금되었는지 확인
+        assertThat(costAfterRetry.subtract(costBeforeRetry)).isEqualByComparingTo(new BigDecimal("0.7850"));
     }
 
     private static byte[] buildSampleDocx(String... lines) throws Exception {

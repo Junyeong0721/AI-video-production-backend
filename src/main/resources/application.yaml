@@ -63,12 +63,14 @@ app:
       timeout-seconds: ${APP_LLM_TIMEOUT_SECONDS:120}
       max-interview-turns: ${APP_LLM_MAX_INTERVIEW_TURNS:5}
     kling:
-      # Kling 모델명은 프롬프트/코드에 하드코딩하지 않고 환경변수·설정으로 주입합니다.
+      # Kling 4.0 / 4.0 Flash 공식 글로벌 API (Trial-Video-Flagship-637Units 패키지 전용 · Bearer KLING_API_KEY 필수)
       api-key: ${KLING_API_KEY:}
+      # 레거시 /v1/ 경로 호환용 (Kling 4.0에는 위 api-key 사용)
       access-key: ${KLING_ACCESS_KEY:}
       secret-key: ${KLING_SECRET_KEY:}
-      base-url: ${KLING_BASE_URL:https://api.klingai.com}
-      model: ${KLING_MODEL:kling-v2-master}
+      base-url: ${KLING_BASE_URL:https://api-singapore.klingai.com}
+      # 본제작: kling-4.0 (720p/1080p) | 저비용 테스트: kling-4.0-flash (720p 전용 · 0.6 Units/초)
+      model: ${KLING_MODEL:kling-4.0}
       poll-interval-ms: ${KLING_POLL_INTERVAL_MS:5000}
       max-poll-attempts: ${KLING_MAX_POLL_ATTEMPTS:72}
       timeout-seconds: ${KLING_TIMEOUT_SECONDS:60}

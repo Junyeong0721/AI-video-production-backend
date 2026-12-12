@@ -1,6 +1,8 @@
 package kr.cnsu.shortsapi.ai.config;
 
+import java.math.BigDecimal;
 import java.util.Locale;
+import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import lombok.Getter;
 import lombok.Setter;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -60,18 +62,68 @@ public class AiPipelineProperties {
     @Getter
     @Setter
     public static class KlingProperties {
-        /** Bearer 토큰 또는 프록시 키 */
+        /** 신규 Kling API Key (Authorization: Bearer <key> — Kling 4.0 / 4.0 Flash 및 전 모델 공식 인증) */
         private String apiKey = "";
-        /** Kling 공식 API Access Key / Secret Key (HS256 JWT 서명용, 설정 시 우선 사용) */
+        /** 레거시 Access Key / Secret Key (구 /v1/ 경로 전용 HS256 JWT 서명용) */
         private String accessKey = "";
         private String secretKey = "";
-        private String baseUrl = "https://api.klingai.com";
-        private String model = "kling-v2-master";
+        /** 중국 외 글로벌 공식 엔드포인트 (api.klingai.com → api-singapore.klingai.com 이전 완료) */
+        private String baseUrl = "https://api-singapore.klingai.com";
+        /** 기본 kling-4.0 (720p/1080p 풀지원) | 저비용 테스트 kling-4.0-flash (720p 전용 · 0.6 Units/초) | 레거시 kling-v2-master */
+        private String model = "kling-4.0";
         private long pollIntervalMs = 5000L;
         private int maxPollAttempts = 72;
         private int timeoutSeconds = 60;
         /** SSRF 방어: 운영에서는 반드시 false. 로컬 Mock HTTP 테스트에서만 true 허용 */
         private boolean allowPrivateDownloadUrls = false;
+
+        /** 신규 경로 기반 모델(/text-to-video/{model}, /omni-video/{model}, GET /tasks) 여부 판별 */
+        public static boolean isPathBasedModel(String modelName) {
+            if (modelName == null || modelName.isBlank()) {
+                return true;
+            }
+            String m = modelName.trim().toLowerCase(Locale.ROOT);
+            return m.startsWith("kling-4.")
+                    || m.startsWith("kling-3.")
+                    || m.startsWith("kling-2.");
+        }
+
+        public static boolean isFlashModel(String modelName) {
+            return modelName != null && modelName.trim().toLowerCase(Locale.ROOT).contains("flash");
+        }
+
+        /**
+         * 요청 해상도를 반영한 실제 호출 모델명을 결정합니다.
+         * - kling-4.0-flash는 720p 전용이므로 1080p 요청 시 자동으로 kling-4.0으로 승격해 400 오류를 방지합니다.
+         */
+        public String resolveEffectiveModel(VideoResolution resolution) {
+            String raw = (model == null || model.isBlank()) ? "kling-4.0" : model.trim();
+            if (isFlashModel(raw) && resolution == VideoResolution.P1080) {
+                return "kling-4.0";
+            }
+            return raw;
+        }
+
+        /**
+         * Kling 공식 API 단가표(2026-12 실측) 기준 초당 USD 단가를 반환합니다.
+         * - kling-4.0-flash (720p): 0.6 Units/s ($0.094/s)
+         * - kling-4.0 (720p): 1.0 Unit/s ($0.157/s) | (1080p): 1.5 Units/s ($0.235/s)
+         * - 레거시 kling-v*: 720p $0.084/s | 1080p $0.118/s
+         */
+        public BigDecimal ratePerSecUsd(VideoResolution resolution) {
+            String effective = resolveEffectiveModel(resolution);
+            if (!isPathBasedModel(effective)) {
+                return resolution == VideoResolution.P1080
+                        ? new BigDecimal("0.118")
+                        : new BigDecimal("0.084");
+            }
+            if (isFlashModel(effective)) {
+                return new BigDecimal("0.094");
+            }
+            return resolution == VideoResolution.P1080
+                    ? new BigDecimal("0.235")
+                    : new BigDecimal("0.157");
+        }
     }
 
     @Getter

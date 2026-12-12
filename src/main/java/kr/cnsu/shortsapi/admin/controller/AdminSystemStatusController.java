@@ -36,7 +36,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RequiredArgsConstructor
 public class AdminSystemStatusController {
 
-    private static final String APP_VERSION = "v2.14";
+    private static final String APP_VERSION = "v2.15";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
     private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()
@@ -68,11 +68,18 @@ public class AdminSystemStatusController {
                 ? probeLocalOllama(aiProperties.getLlm().getBaseUrl())
                 : isPresent(aiProperties.getLlm().getApiKey());
 
+        String klingModel = blankToDefault(aiProperties.getKling().getModel(), "kling-4.0");
+        boolean klingPathBased = AiPipelineProperties.KlingProperties.isPathBasedModel(klingModel);
         boolean klingJwt = isPresent(aiProperties.getKling().getAccessKey())
                 && isPresent(aiProperties.getKling().getSecretKey());
         boolean klingBearer = isPresent(aiProperties.getKling().getApiKey());
-        boolean klingConfigured = klingJwt || klingBearer;
-        String klingAuthMode = klingJwt ? "jwt" : (klingBearer ? "bearer" : "none");
+        boolean klingConfigured = klingPathBased ? klingBearer : (klingJwt || klingBearer);
+        String klingAuthMode;
+        if (klingPathBased) {
+            klingAuthMode = klingBearer ? "bearer" : (klingJwt ? "legacy-jwt-unsupported" : "none");
+        } else {
+            klingAuthMode = klingJwt ? "jwt" : (klingBearer ? "bearer" : "none");
+        }
 
         var providers = new SystemStatusResponseDto.ProviderStatus(
                 llmProvider,
@@ -81,7 +88,7 @@ public class AdminSystemStatusController {
                 aiProperties.resolveLlmMode(),
                 klingConfigured,
                 klingAuthMode,
-                blankToDefault(aiProperties.getKling().getModel(), "kling-v2-master"),
+                klingModel,
                 blankToDefault(aiProperties.getLipsyncMode(), "kling-native")
         );
 

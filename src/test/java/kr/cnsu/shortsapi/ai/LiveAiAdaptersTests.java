@@ -227,14 +227,13 @@ class LiveAiAdaptersTests {
         int port = server.getAddress().getPort();
 
         AtomicReference<String> returnedVideoUrl = new AtomicReference<>("http://127.0.0.1:" + port + "/secret.mp4");
-        server.createContext("/v1/videos/text2video", exchange -> {
-            if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-                sendJson(exchange, 200, "{\"data\":{\"task_id\":\"ssrf-task\"}}");
-                return;
-            }
+        server.createContext("/text-to-video/kling-4.0", exchange -> {
+            sendJson(exchange, 200, "{\"code\":0,\"message\":\"ok\",\"data\":{\"id\":\"ssrf-task\",\"status\":\"submitted\"}}");
+        });
+        server.createContext("/tasks", exchange -> {
             sendJson(exchange, 200,
-                    "{\"data\":{\"task_status\":\"succeed\",\"task_result\":{\"videos\":[{\"url\":\""
-                            + returnedVideoUrl.get() + "\"}]}}}");
+                    "{\"code\":0,\"message\":\"ok\",\"data\":[{\"id\":\"ssrf-task\",\"status\":\"succeeded\","
+                            + "\"outputs\":[{\"type\":\"video\",\"url\":\"" + returnedVideoUrl.get() + "\"}]}]}");
         });
         server.createContext("/secret.mp4", exchange -> {
             byte[] secret = "INTERNAL-SECRET".getBytes(StandardCharsets.UTF_8);
@@ -290,6 +289,141 @@ class LiveAiAdaptersTests {
                     new java.io.ByteArrayInputStream(oversized), 64L, "테스트 응답"))
                     .isInstanceOf(IOException.class)
                     .hasMessageContaining("상한");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void liveVideoGeneratorSupportsKling4AndFlashPathBasedApiBillingAndRetries(@TempDir Path tempDir) throws Exception {
+        LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
+        byte[] fakePng = new byte[] { (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01 };
+        storage.storeBytes("photos/ref-campus.png", fakePng);
+        byte[] fakeWebp = new byte[] { 'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'E', 'B', 'P' };
+        storage.storeBytes("photos/ref-campus.webp", fakeWebp);
+
+        byte[] fakeMp4 = new byte[512];
+        fakeMp4[4] = 'f'; fakeMp4[5] = 't'; fakeMp4[6] = 'y'; fakeMp4[7] = 'p';
+
+        AtomicReference<String> lastPath = new AtomicReference<>();
+        AtomicReference<String> lastAuth = new AtomicReference<>();
+        AtomicReference<String> lastBody = new AtomicReference<>();
+        AtomicReference<String> lastQuery = new AtomicReference<>();
+        AtomicInteger omniSubmitCalls = new AtomicInteger();
+        AtomicInteger taskPollCalls = new AtomicInteger();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        int port = server.getAddress().getPort();
+
+        server.createContext("/text-to-video/kling-4.0-flash", exchange -> {
+            lastPath.set(exchange.getRequestURI().getPath());
+            lastAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            lastBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            sendJson(exchange, 200, "{\"code\":0,\"message\":\"ok\",\"data\":{\"id\":\"k4-flash-1\",\"status\":\"submitted\"}}");
+        });
+        server.createContext("/text-to-video/kling-4.0", exchange -> {
+            lastPath.set(exchange.getRequestURI().getPath());
+            lastBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            sendJson(exchange, 200, "{\"code\":0,\"message\":\"ok\",\"data\":{\"id\":\"k4-t2v-1\",\"status\":\"submitted\"}}");
+        });
+        server.createContext("/omni-video/kling-4.0", exchange -> {
+            lastPath.set(exchange.getRequestURI().getPath());
+            lastAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            lastBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            if (omniSubmitCalls.incrementAndGet() == 1) {
+                // 1차 시도는 동시 생성 한도(5건, code=1303) 초과 시뮬레이션 → 자동 재시도 검증
+                sendJson(exchange, 429, "{\"code\":1303,\"message\":\"parallel task over limit\"}");
+                return;
+            }
+            sendJson(exchange, 200, "{\"code\":0,\"message\":\"ok\",\"data\":{\"id\":\"k4-omni-1\",\"status\":\"submitted\"}}");
+        });
+        server.createContext("/tasks", exchange -> {
+            lastQuery.set(exchange.getRequestURI().getQuery());
+            int n = taskPollCalls.incrementAndGet();
+            String q = exchange.getRequestURI().getQuery();
+            String tid = (q != null && q.contains("task_ids=")) ? q.substring(q.indexOf("task_ids=") + 9) : "k4-flash-1";
+            if (n == 1) {
+                sendJson(exchange, 200, "{\"code\":0,\"data\":[{\"id\":\"" + tid + "\",\"status\":\"processing\"}]}");
+                return;
+            }
+            String units = tid.contains("flash") ? "3" : "7.5";
+            sendJson(exchange, 200,
+                    "{\"code\":0,\"data\":[{\"id\":\"" + tid + "\",\"status\":\"succeeded\","
+                            + "\"outputs\":[{\"type\":\"video\",\"url\":\"http://127.0.0.1:" + port + "/cdn/kling4_out.mp4\"}],"
+                            + "\"billing\":[{\"charge_type\":\"unit\",\"amount\":\"" + units + "\",\"package_type\":\"video\"}]}]}");
+        });
+        server.createContext("/cdn/kling4_out.mp4", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "video/mp4");
+            exchange.sendResponseHeaders(200, fakeMp4.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(fakeMp4);
+            }
+        });
+        server.start();
+
+        try {
+            AiPipelineProperties props = new AiPipelineProperties();
+            props.setMode("live");
+            props.getKling().setApiKey("kling-4-new-bearer-key");
+            props.getKling().setBaseUrl("http://127.0.0.1:" + port);
+            props.getKling().setModel("kling-4.0-flash");
+            props.getKling().setPollIntervalMs(15L);
+            props.getKling().setMaxPollAttempts(5);
+            props.getKling().setAllowPrivateDownloadUrls(true);
+
+            LiveVideoGeneratorAdapter adapter = new LiveVideoGeneratorAdapter(props, storage, objectMapper);
+
+            // 1) Kling 4.0 Flash T2V (720p · 5s · 3 Units -> $0.4710, dynamic_range 미포함, GET /tasks?task_ids=...)
+            var flashRes = adapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
+                    31L, 1, 1, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                    "Aerial shot of Chungnam State University campus", "충남도립대 컴공과", null, "kling-native", false
+            ));
+            assertThat(lastPath.get()).isEqualTo("/text-to-video/kling-4.0-flash");
+            assertThat(lastAuth.get()).isEqualTo("Bearer kling-4-new-bearer-key");
+            assertThat(lastBody.get()).contains("\"resolution\":\"720p\"");
+            assertThat(lastBody.get()).contains("\"duration\":5");
+            assertThat(lastBody.get()).doesNotContain("dynamic_range");
+            assertThat(lastBody.get()).contains("\"enabled\":false");
+            assertThat(lastQuery.get()).isEqualTo("task_ids=k4-flash-1");
+            assertThat(flashRes.costUsd()).isEqualByComparingTo(new BigDecimal("0.4710"));
+            assertThat(flashRes.providerSummary()).contains("kling-4.0-flash").contains("units=3").contains("orig=kling4_out.mp4");
+
+            // 2) Flash 설정에서 1080p + 참조 사진 요청 시 kling-4.0 자동 승격 + /omni-video/kling-4.0 + 1303 재시도 + audio=native
+            var omniRes = adapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
+                    31L, 1, 2, 5, VideoResolution.P1080, AspectRatioCode.PORTRAIT_9_16,
+                    "Smiling college student in modern lab", "최신 실습실!", "photos/ref-campus.png", "kling-native", true
+            ));
+            assertThat(lastPath.get()).isEqualTo("/omni-video/kling-4.0");
+            assertThat(omniSubmitCalls.get()).isEqualTo(2);
+            assertThat(lastBody.get()).contains("\"type\":\"refer_image\"");
+            assertThat(lastBody.get()).contains("@ref_1");
+            assertThat(lastBody.get()).contains("\"audio\":\"native\"");
+            assertThat(lastBody.get()).contains("\"aspect_ratio\":\"9:16\"");
+            assertThat(lastBody.get()).contains("\"resolution\":\"1080p\"");
+            assertThat(lastBody.get()).contains("\"dynamic_range\":\"sdr\"");
+            assertThat(omniRes.costUsd()).isEqualByComparingTo(new BigDecimal("1.1775"));
+            assertThat(omniRes.providerSummary()).contains("kling-4.0").contains("omni-ref").contains("units=7.5");
+
+            // 3) 미지원 WebP 참조 사진은 400 크래시 대신 T2V로 안전 폴백
+            props.getKling().setModel("kling-4.0");
+            adapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
+                    31L, 1, 3, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                    "Campus lawn ending", "수시 지원!", "photos/ref-campus.webp", "kling-native", true
+            ));
+            assertThat(lastPath.get()).isEqualTo("/text-to-video/kling-4.0");
+
+            // 4) Kling 4.0에 레거시 AK/SK만 설정하고 KLING_API_KEY가 비어 있으면 명확한 안내로 즉시 차단
+            AiPipelineProperties legacyOnly = new AiPipelineProperties();
+            legacyOnly.getKling().setModel("kling-4.0");
+            legacyOnly.getKling().setAccessKey("ak-old");
+            legacyOnly.getKling().setSecretKey("sk-old");
+            legacyOnly.getKling().setApiKey("");
+            LiveVideoGeneratorAdapter legacyOnlyAdapter = new LiveVideoGeneratorAdapter(legacyOnly, storage, objectMapper);
+            assertThatThrownBy(() -> legacyOnlyAdapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
+                    31L, 1, 1, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                    "Test", "안녕", null, "kling-native", false
+            ))).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("KLING_API_KEY");
         } finally {
             server.stop(0);
         }

@@ -174,18 +174,19 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                         .header("Authorization", bearer(reviewer)))
                 .andExpect(status().isForbidden());
 
-        // 4) 관리자 -> 200 OK + v2.14 진단 메타 확인 (Ollama 로컬 LLM + Kling 네이티브 음성)
+        // 4) 관리자 -> 200 OK + v2.15 진단 메타 확인 (Ollama exaone3.5:7.8b + Kling 4.0 네이티브 음성)
         User admin = createUser(UserRole.ADMIN);
         MvcResult res = mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", bearer(admin)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.14"))
+                .andExpect(jsonPath("$.appVersion").value("v2.15"))
                 .andExpect(jsonPath("$.aiMode").value("stub"))
                 .andExpect(jsonPath("$.providers.llmProvider").value("ollama"))
                 .andExpect(jsonPath("$.providers.llmModel").value("exaone3.5:7.8b"))
                 .andExpect(jsonPath("$.providers.llmMode").value("stub"))
                 .andExpect(jsonPath("$.providers.llmConfigured").isBoolean())
                 .andExpect(jsonPath("$.providers.klingConfigured").isBoolean())
+                .andExpect(jsonPath("$.providers.klingModel").value("kling-4.0"))
                 .andExpect(jsonPath("$.providers.nativeAudioMode").value("kling-native"))
                 .andExpect(jsonPath("$.storage.backend").value("local"))
                 .andExpect(jsonPath("$.storage.bgmReadyCount").value(3))

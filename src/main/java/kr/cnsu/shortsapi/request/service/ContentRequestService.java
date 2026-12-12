@@ -1173,8 +1173,7 @@ public class ContentRequestService {
                 }
                 remainingCuts = Math.max(0, activeCutCount - doneInRange);
             }
-            BigDecimal ratePerSec = retryRes == VideoResolution.P1080
-                    ? new BigDecimal("0.118") : new BigDecimal("0.084");
+            BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(retryRes);
             BigDecimal clipCost = ratePerSec.multiply(BigDecimal.valueOf(remainingCuts * 5L))
                     .setScale(2, RoundingMode.HALF_UP);
             projectedRetryCost = retryTargetStep == PipelineStep.SCRIPT
@@ -1575,7 +1574,7 @@ public class ContentRequestService {
         return hydrateOne(loadRequestRow(requestId));
     }
 
-    private static BigDecimal calculatePartialRegenCost(
+    private BigDecimal calculatePartialRegenCost(
             PipelineStep targetStep,
             int totalDurationSec,
             List<Integer> targetScenes,
@@ -1586,8 +1585,7 @@ public class ContentRequestService {
                 || targetStep == PipelineStep.COMPOSE) {
             return BigDecimal.ZERO;
         }
-        BigDecimal ratePerSec = resolution == VideoResolution.P1080
-                ? new BigDecimal("0.118") : new BigDecimal("0.084");
+        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(resolution);
         int regenSec = (targetStep == PipelineStep.CLIPS && !targetScenes.isEmpty())
                 ? targetScenes.size() * 5
                 : totalDurationSec;
@@ -1742,8 +1740,7 @@ public class ContentRequestService {
             int durationSec,
             SystemPolicyDto policy
     ) {
-        BigDecimal ratePerSec = resolution == VideoResolution.P1080
-                ? new BigDecimal("0.118") : new BigDecimal("0.084");
+        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(resolution);
         BigDecimal estClipCost = ratePerSec.multiply(BigDecimal.valueOf(durationSec))
                 .setScale(2, RoundingMode.HALF_UP);
         enforceBudgetDelta(currentRequestCost, estClipCost, policy);
@@ -1874,8 +1871,7 @@ public class ContentRequestService {
                     || PipelineStep.COMPOSE.name().equals(targetStepRaw))) {
                 estimated = BigDecimal.ZERO;
             } else {
-                BigDecimal rate = res == VideoResolution.P1080
-                        ? new BigDecimal("0.118") : new BigDecimal("0.084");
+                BigDecimal rate = aiProperties.getKling().ratePerSecUsd(res);
                 estimated = rate.multiply(BigDecimal.valueOf(durationSec)).setScale(2, RoundingMode.HALF_UP);
             }
             BigDecimal remaining = estimated.subtract(alreadyBilled);

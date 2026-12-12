@@ -1,5 +1,8 @@
 package kr.cnsu.shortsapi.ai.adapter;
 
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -17,13 +20,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import javax.imageio.ImageIO;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
@@ -35,8 +41,12 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 실외부 Kling 영상 생성·립싱크 비동기 어댑터 (app.ai.mode=live).
- * - KLING_ACCESS_KEY + KLING_SECRET_KEY 설정 시 공식 HS256 JWT(폴링마다 재서명), 미설정 시 Bearer 인증을 사용합니다.
+ * 실외부 Kling 영상 생성·네이티브 음성 비동기 어댑터 (app.ai.mode=live, v2.15).
+ * - Kling 4.0 / Kling 4.0 Flash 공식 경로 기반 API(`https://api-singapore.klingai.com`, Bearer `KLING_API_KEY`):
+ *   - 텍스트 전용: `POST /text-to-video/{model}` (`prompt` + `settings` + `options`)
+ *   - 캠퍼스/인물 참조 사진 포함: `POST /omni-video/{model}` (`contents` `refer_image` Base64 + `settings.aspect_ratio` + `settings.audio="native"`)
+ *   - 상태·과금 조회: `GET /tasks?task_ids={id}` (`data[0].status`, `outputs[0].url`, `billing[]`)
+ * - 레거시 모델(`kling-v2-*` 등) 지정 시 기존 `/v1/videos/*` + HS256 JWT(AK/SK) 프로토콜도 하위 호환 유지합니다.
  * - 외부 MP4 다운로드 시 Redirect.NEVER + 수동 홉(최대 3회) 사설 IP/루프백/메타데이터 SSRF 검증 + 100MB 스트리밍 상한을 강제합니다.
  */
 @Component("liveVideoGeneratorAdapter")
@@ -46,8 +56,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     private static final Logger log = LoggerFactory.getLogger(LiveVideoGeneratorAdapter.class);
     private static final long MAX_DOWNLOAD_BYTES = 100L * 1024 * 1024;
     private static final long MAX_JSON_BYTES = 10L * 1024 * 1024;
+    private static final long MAX_REF_IMAGE_BYTES = 30L * 1024 * 1024;
+    private static final int MIN_REF_IMAGE_PX = 300;
     private static final int MAX_REDIRECTS = 3;
     private static final int MAX_CONSECUTIVE_POLL_ERRORS = 3;
+    private static final int MAX_SUBMIT_CONCURRENCY_RETRIES = 3;
+    private static final BigDecimal FLAGSHIP_TRIAL_UNIT_USD = new BigDecimal("0.157");
     private static final DateTimeFormatter PHYSICAL_TS_FMT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneId.of("Asia/Seoul"));
     private static final String NEGATIVE_PROMPT =
@@ -76,108 +90,318 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
     @Override
     public CutGenerationResult generateCut(CutGenerationCommand command) {
-        String authHeader = resolveAuthHeader();
-        String baseUrl = aiProperties.getKling().getBaseUrl().replaceAll("/+$", "");
-        String model = aiProperties.getKling().getModel();
-        if (model == null || model.isBlank()) {
-            model = "kling-v2-master";
+        VideoResolution resolution = command.resolution() == null ? VideoResolution.P720 : command.resolution();
+        String baseUrl = aiProperties.getKling().getBaseUrl();
+        if (baseUrl == null || baseUrl.isBlank()) {
+            baseUrl = "https://api-singapore.klingai.com";
+        }
+        baseUrl = baseUrl.trim().replaceAll("/+$", "");
+
+        String configuredModel = aiProperties.getKling().getModel();
+        String effectiveModel = aiProperties.getKling().resolveEffectiveModel(resolution);
+        if (configuredModel != null && !configuredModel.trim().equalsIgnoreCase(effectiveModel)) {
+            log.info("Kling model auto-promoted from {} to {} for {} request (req={} cut={})",
+                    configuredModel.trim(), effectiveModel, resolution.getCode(), command.requestId(), command.sceneNo());
+        }
+        boolean pathBased = AiPipelineProperties.KlingProperties.isPathBasedModel(effectiveModel);
+        boolean isFlash = AiPipelineProperties.KlingProperties.isFlashModel(effectiveModel);
+
+        String authHeader = resolveAuthHeader(pathBased);
+        String refBase64 = prepareReferenceImageBase64(command.refPhotoStorageKey(), pathBased);
+        boolean effectiveRefImage = refBase64 != null;
+
+        String submitPath;
+        Map<String, Object> payload;
+        if (pathBased) {
+            payload = buildKling4Payload(command, effectiveModel, isFlash, resolution, refBase64);
+            submitPath = effectiveRefImage
+                    ? "/omni-video/" + effectiveModel
+                    : "/text-to-video/" + effectiveModel;
+        } else {
+            payload = buildLegacyV1Payload(command, effectiveModel, resolution, refBase64);
+            submitPath = effectiveRefImage ? "/v1/videos/image2video" : "/v1/videos/text2video";
         }
 
-        boolean effectiveI2v = command.refPhotoStorageKey() != null
-                && !command.refPhotoStorageKey().isBlank()
-                && storageService.exists(command.refPhotoStorageKey());
-        String endpointPath = effectiveI2v ? "/v1/videos/image2video" : "/v1/videos/text2video";
-
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("model_name", model.trim());
-        payload.put("prompt", command.visualPromptEn());
-        payload.put("negative_prompt", NEGATIVE_PROMPT);
-        payload.put("duration", String.valueOf(Math.max(5, command.durationSec())));
-        payload.put("aspect_ratio", command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode());
-        payload.put("mode", command.resolution() == VideoResolution.P1080 ? "pro" : "std");
-        if (command.talkingScene() && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
-            payload.put("sound", "on");
-        }
-        if (effectiveI2v) {
-            try {
-                Path photoPath = storageService.resolveManagedPath(command.refPhotoStorageKey());
-                byte[] imgBytes = Files.readAllBytes(photoPath);
-                payload.put("image", Base64.getEncoder().encodeToString(imgBytes));
-            } catch (Exception e) {
-                log.warn("Failed to read ref photo {} for I2V, falling back to T2V: {}",
-                        command.refPhotoStorageKey(), e.getMessage());
-                effectiveI2v = false;
-                endpointPath = "/v1/videos/text2video";
-            }
-        }
-
-        URI submitUri = parseUriSafe(baseUrl + endpointPath, "Kling API 엔드포인트");
-        String taskId = submitTask(submitUri, authHeader, payload);
+        URI submitUri = parseUriSafe(baseUrl + submitPath, "Kling API 엔드포인트");
+        String taskId = submitTask(submitUri, authHeader, payload, pathBased);
         String encodedTaskId = URLEncoder.encode(taskId, StandardCharsets.UTF_8);
-        String videoDownloadUrl = pollUntilDone(baseUrl + endpointPath + "/" + encodedTaskId, taskId);
-        String originalApiFileName = extractOriginalFileName(videoDownloadUrl);
-        byte[] mp4Bytes = downloadVideoBytes(videoDownloadUrl);
+        String pollUrl = pathBased
+                ? baseUrl + "/tasks?task_ids=" + encodedTaskId
+                : baseUrl + submitPath + "/" + encodedTaskId;
+
+        PollResult pollResult = pollUntilDone(pollUrl, taskId, pathBased);
+        String originalApiFileName = extractOriginalFileName(pollResult.videoUrl());
+        byte[] mp4Bytes = downloadVideoBytes(pollResult.videoUrl());
 
         String ts = PHYSICAL_TS_FMT.format(Instant.now());
         String token = ts + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         String clipKey = "videos/" + token + ".mp4";
         storageService.storeBytes(clipKey, mp4Bytes);
-        log.info("Stored Kling clip req={} v{} cut={} physical={} original={}",
-                command.requestId(), command.version(), command.sceneNo(), clipKey, originalApiFileName);
+        log.info("Stored Kling clip req={} v{} cut={} model={} mode={} physical={} original={} billing={}",
+                command.requestId(), command.version(), command.sceneNo(), effectiveModel,
+                effectiveRefImage ? (pathBased ? "omni-ref" : "i2v") : "t2v",
+                clipKey, originalApiFileName, pollResult.billingSummary());
 
-        BigDecimal ratePerSec = command.resolution() == VideoResolution.P1080
-                ? new BigDecimal("0.118")
-                : new BigDecimal("0.084");
-        BigDecimal cost = ratePerSec.multiply(BigDecimal.valueOf(Math.max(5, command.durationSec())))
+        int billedDuration = clampDurationSec(command.durationSec(), pathBased, isFlash);
+        BigDecimal fallbackCost = aiProperties.getKling().ratePerSecUsd(resolution)
+                .multiply(BigDecimal.valueOf(billedDuration))
                 .setScale(4, RoundingMode.HALF_UP);
+        BigDecimal finalCost = pollResult.actualCostUsd() != null
+                ? pollResult.actualCostUsd().setScale(4, RoundingMode.HALF_UP)
+                : fallbackCost;
+
+        StringBuilder summary = new StringBuilder();
+        summary.append("kling-live(").append(effectiveModel)
+                .append(", ").append(effectiveRefImage ? (pathBased ? "omni-ref" : "i2v") : "t2v")
+                .append(", ").append(resolution.getCode())
+                .append(", ").append(billedDuration).append("s")
+                .append(", lipsync=").append(command.lipsyncMode());
+        if (pollResult.billingSummary() != null && !pollResult.billingSummary().isBlank()) {
+            summary.append(", ").append(pollResult.billingSummary());
+        }
+        if (originalApiFileName != null) {
+            summary.append(", orig=").append(originalApiFileName);
+        }
+        summary.append(")");
 
         return new CutGenerationResult(
                 taskId,
                 clipKey,
                 "/api/v1/files/" + clipKey,
-                cost,
-                "kling-live(" + model.trim() + ", " + (effectiveI2v ? "i2v" : "t2v") + ", "
-                        + command.resolution().getCode() + ", lipsync=" + command.lipsyncMode()
-                        + (originalApiFileName != null ? ", orig=" + originalApiFileName : "") + ")"
+                finalCost,
+                summary.toString()
         );
     }
 
-    private String submitTask(URI submitUri, String authHeader, Map<String, Object> payload) {
+    /** Kling 4.0 / Kling 4.0 Flash 공식 요청 JSON 구성 (`contents`+`settings`+`options` 또는 `prompt`+`settings`+`options`). */
+    private Map<String, Object> buildKling4Payload(
+            CutGenerationCommand command,
+            String effectiveModel,
+            boolean isFlash,
+            VideoResolution resolution,
+            String refBase64
+    ) {
+        int duration = clampDurationSec(command.durationSec(), true, isFlash);
+        String ratio = command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode();
+        String resCode = isFlash ? "720p" : (resolution == VideoResolution.P1080 ? "1080p" : "720p");
+        String promptText = buildKling4Prompt(command.visualPromptEn(), refBase64 != null);
+
+        Map<String, Object> settings = new LinkedHashMap<>();
+        if (refBase64 != null) {
+            // /omni-video/kling-4.0* 공식 오디오 설정 (기본 "native": 영상과 함께 스테레오 한국어 음성·환경음 동시 생성)
+            settings.put("audio", "native");
+        }
+        settings.put("resolution", resCode);
+        if (!isFlash && effectiveModel.toLowerCase(Locale.ROOT).startsWith("kling-4.0")) {
+            settings.put("dynamic_range", "sdr");
+        }
+        settings.put("aspect_ratio", ratio);
+        settings.put("duration", duration);
+
+        String externalTaskId = "cnsu-r" + command.requestId() + "-v" + command.version()
+                + "-c" + command.sceneNo() + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        Map<String, Object> options = new LinkedHashMap<>();
+        options.put("external_task_id", externalTaskId);
+        options.put("watermark_info", Map.of("enabled", false));
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        if (refBase64 != null) {
+            List<Map<String, Object>> contents = new ArrayList<>();
+            contents.add(Map.of("type", "prompt", "text", promptText));
+            Map<String, Object> refItem = new LinkedHashMap<>();
+            refItem.put("type", "refer_image");
+            refItem.put("url", refBase64);
+            refItem.put("id", "ref_1");
+            contents.add(refItem);
+            payload.put("contents", contents);
+        } else {
+            payload.put("prompt", promptText);
+        }
+        payload.put("settings", settings);
+        payload.put("options", options);
+        return payload;
+    }
+
+    /** 레거시 `/v1/videos/text2video` · `/v1/videos/image2video` 하위 호환 페이로드 구성. */
+    private Map<String, Object> buildLegacyV1Payload(
+            CutGenerationCommand command,
+            String effectiveModel,
+            VideoResolution resolution,
+            String refBase64
+    ) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("model_name", effectiveModel);
+        payload.put("prompt", command.visualPromptEn());
+        payload.put("negative_prompt", NEGATIVE_PROMPT);
+        payload.put("duration", String.valueOf(Math.max(5, command.durationSec())));
+        payload.put("aspect_ratio", command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode());
+        payload.put("mode", resolution == VideoResolution.P1080 ? "pro" : "std");
+        if (command.talkingScene() && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
+            payload.put("sound", "on");
+        }
+        if (refBase64 != null) {
+            payload.put("image", refBase64);
+        }
+        return payload;
+    }
+
+    private static String buildKling4Prompt(String rawVisualPrompt, boolean hasRefImage) {
+        String p = rawVisualPrompt == null ? "" : rawVisualPrompt.trim();
+        if (p.isBlank()) {
+            p = "Cinematic shot of Chungnam State University campus in golden hour";
+        }
+        String lower = p.toLowerCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder();
+        if (hasRefImage && !lower.contains("@ref_1")) {
+            sb.append("Using @ref_1 as visual reference for the authentic campus environment/subject, ");
+        }
+        sb.append(p.replaceAll("[\\s.,]+$", ""));
+        // Kling 4.0은 별도 negative_prompt 필드가 없으므로 필수 금지 항목이 누락된 경우 본문에 자연스럽게 보강
+        if (!lower.contains("no high school uniforms") && !lower.contains("no school uniforms")) {
+            sb.append(", no high school uniforms");
+        }
+        if (!lower.contains("no text") && !lower.contains("no watermark")) {
+            sb.append(", no text on screen, no logos, no watermark");
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * Kling 참조 이미지 전처리 (raw Base64 반환, data:image/... 접두사 금지).
+     * - Kling 4.0 규격: `.jpg`/`.jpeg`/`.png`만 허용(`.webp` 불가), 30MB 이하, 가로·세로 300px 이상.
+     * - JPEG/PNG는 무손실 그대로 인코딩하고, 기타 포맷(WebP 등)은 ImageIO로 PNG 변환을 시도하며, 규격 미달 시 T2V로 안전 폴백합니다.
+     */
+    private String prepareReferenceImageBase64(String refPhotoStorageKey, boolean enforceKling4ImageSpec) {
+        if (refPhotoStorageKey == null || refPhotoStorageKey.isBlank() || !storageService.exists(refPhotoStorageKey)) {
+            return null;
+        }
+        try {
+            Path photoPath = storageService.resolveManagedPath(refPhotoStorageKey);
+            byte[] rawBytes = Files.readAllBytes(photoPath);
+            if (rawBytes.length == 0 || rawBytes.length > MAX_REF_IMAGE_BYTES) {
+                log.warn("Ref photo {} exceeds Kling 30MB limit or is empty (bytes={}), falling back to T2V",
+                        refPhotoStorageKey, rawBytes.length);
+                return null;
+            }
+            if (!enforceKling4ImageSpec) {
+                return Base64.getEncoder().encodeToString(rawBytes);
+            }
+            boolean isJpegOrPng = isJpeg(rawBytes) || isPng(rawBytes);
+            BufferedImage decoded = null;
+            try {
+                decoded = ImageIO.read(new ByteArrayInputStream(rawBytes));
+            } catch (Exception ignored) {
+                // 단위 테스트용 최소 헤더 바이트 등은 ImageIO가 null을 반환할 수 있으므로 JPEG/PNG 매직 바이트가 맞으면 그대로 통과
+            }
+            if (decoded != null && (decoded.getWidth() < MIN_REF_IMAGE_PX || decoded.getHeight() < MIN_REF_IMAGE_PX)) {
+                log.warn("Ref photo {} is smaller than Kling 4.0 minimum 300px ({}x{}), falling back to T2V",
+                        refPhotoStorageKey, decoded.getWidth(), decoded.getHeight());
+                return null;
+            }
+            if (isJpegOrPng) {
+                return Base64.getEncoder().encodeToString(rawBytes);
+            }
+            // WebP 등 비-JPEG/PNG 파일은 PNG로 변환해 Kling 4.0 400 오류 방지
+            if (decoded != null) {
+                ByteArrayOutputStream pngOut = new ByteArrayOutputStream();
+                if (ImageIO.write(decoded, "png", pngOut)) {
+                    byte[] pngBytes = pngOut.toByteArray();
+                    if (pngBytes.length <= MAX_REF_IMAGE_BYTES) {
+                        log.info("Converted non-JPEG/PNG ref photo {} to PNG ({} bytes) for Kling 4.0",
+                                refPhotoStorageKey, pngBytes.length);
+                        return Base64.getEncoder().encodeToString(pngBytes);
+                    }
+                }
+            }
+            log.warn("Ref photo {} is not JPEG/PNG (e.g. WebP) and could not be transcoded, falling back to T2V",
+                    refPhotoStorageKey);
+            return null;
+        } catch (Exception e) {
+            log.warn("Failed to prepare ref photo {} for Kling, falling back to T2V: {}",
+                    refPhotoStorageKey, e.getMessage());
+            return null;
+        }
+    }
+
+    private static boolean isJpeg(byte[] b) {
+        return b.length >= 3 && (b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8 && (b[2] & 0xFF) == 0xFF;
+    }
+
+    private static boolean isPng(byte[] b) {
+        return b.length >= 8
+                && (b[0] & 0xFF) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G'
+                && (b[4] & 0xFF) == 0x0D && (b[5] & 0xFF) == 0x0A
+                && (b[6] & 0xFF) == 0x1A && (b[7] & 0xFF) == 0x0A;
+    }
+
+    private static int clampDurationSec(int requestedSec, boolean pathBased, boolean isFlash) {
+        if (!pathBased) {
+            return Math.max(5, requestedSec);
+        }
+        int maxSec = isFlash ? 20 : 30;
+        return Math.max(3, Math.min(maxSec, requestedSec));
+    }
+
+    private String submitTask(URI submitUri, String authHeader, Map<String, Object> payload, boolean pathBased) {
+        long baseBackoffMs = Math.max(10L, Math.min(3000L, aiProperties.getKling().getPollIntervalMs()));
         try {
             String bodyJson = objectMapper.writeValueAsString(payload);
-            HttpRequest req = HttpRequest.newBuilder(submitUri)
-                    .timeout(Duration.ofSeconds(Math.max(10, aiProperties.getKling().getTimeoutSeconds())))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", authHeader)
-                    .POST(HttpRequest.BodyPublishers.ofString(bodyJson, StandardCharsets.UTF_8))
-                    .build();
+            for (int attempt = 1; attempt <= MAX_SUBMIT_CONCURRENCY_RETRIES; attempt++) {
+                HttpRequest req = HttpRequest.newBuilder(submitUri)
+                        .timeout(Duration.ofSeconds(Math.max(10, aiProperties.getKling().getTimeoutSeconds())))
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", authHeader)
+                        .POST(HttpRequest.BodyPublishers.ofString(bodyJson, StandardCharsets.UTF_8))
+                        .build();
 
-            BoundedHttpReader.BoundedResponse resp = BoundedHttpReader.sendBytes(httpClient, req, MAX_JSON_BYTES);
-            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                throw new IllegalStateException("Kling 작업 제출 실패 (HTTP " + resp.statusCode() + ")");
+                BoundedHttpReader.BoundedResponse resp = BoundedHttpReader.sendBytes(httpClient, req, MAX_JSON_BYTES);
+                String bodyStr = resp.bodyAsString();
+                JsonNode root = parseJsonQuietly(bodyStr);
+                int klingCode = root != null && root.has("code") ? root.path("code").asInt(0) : 0;
+                String klingMsg = root != null ? root.path("message").asText("").trim() : "";
+
+                // 동시 생성 한도(5건, code=1303/1302 또는 HTTP 429) 초과 시 짧은 백오프 재시도
+                boolean concurrencyHit = resp.statusCode() == 429 || klingCode == 1303 || klingCode == 1302;
+                if (concurrencyHit && attempt < MAX_SUBMIT_CONCURRENCY_RETRIES) {
+                    log.warn("Kling submit hit rate/concurrency limit (http={}, code={}, attempt={}/{}), backing off",
+                            resp.statusCode(), klingCode, attempt, MAX_SUBMIT_CONCURRENCY_RETRIES);
+                    Thread.sleep(baseBackoffMs * attempt);
+                    continue;
+                }
+
+                if (resp.statusCode() < 200 || resp.statusCode() >= 300 || (klingCode != 0)) {
+                    throw new IllegalStateException(formatKlingError(
+                            "Kling 작업 제출 실패", resp.statusCode(), klingCode, klingMsg));
+                }
+                if (root == null) {
+                    throw new IllegalStateException("Kling 작업 제출 응답을 JSON으로 파싱할 수 없습니다.");
+                }
+
+                // Kling 4.0은 data.id 반환, 레거시 /v1/은 data.task_id 반환
+                String taskId = firstNonBlank(
+                        root.path("data").path("id").asText(""),
+                        root.path("data").path("task_id").asText(""),
+                        root.path("task_id").asText(""),
+                        root.path("request_id").asText("")
+                );
+                if (taskId == null) {
+                    throw new IllegalStateException("Kling 응답에 task_id(id)가 없습니다.");
+                }
+                return taskId;
             }
-            JsonNode root = objectMapper.readTree(resp.bodyAsString());
-            String taskId = firstNonBlank(
-                    root.path("data").path("task_id").asText(""),
-                    root.path("task_id").asText(""),
-                    root.path("request_id").asText("")
-            );
-            if (taskId == null) {
-                throw new IllegalStateException("Kling 응답에 task_id가 없습니다.");
-            }
-            return taskId;
+            throw new IllegalStateException("Kling 동시 생성 한도 초과로 작업 제출에 실패했습니다. 잠시 후 다시 시도해 주세요.");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Kling 작업 제출이 중단되었습니다.", e);
         } catch (IllegalStateException e) {
             throw e;
         } catch (Exception e) {
-            log.warn("Kling task submit exception: {}", e.getMessage());
+            log.warn("Kling task submit exception (pathBased={}): {}", pathBased, e.getMessage());
             throw new IllegalStateException("Kling API 호출 중 오류가 발생했습니다.", e);
         }
     }
 
-    private String pollUntilDone(String statusUrl, String taskId) {
+    private PollResult pollUntilDone(String statusUrl, String taskId, boolean pathBased) {
         long intervalMs = Math.max(10L, aiProperties.getKling().getPollIntervalMs());
         int maxAttempts = Math.max(1, aiProperties.getKling().getMaxPollAttempts());
         URI statusUri = parseUriSafe(statusUrl, "Kling 상태 조회 URL");
@@ -189,7 +413,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             }
             try {
                 // 30분 이상 장기 렌더링 시 만료를 방지하기 위해 폴링마다 최신 인증 헤더 발급 (QA10 P2-6)
-                String freshAuth = resolveAuthHeader();
+                String freshAuth = resolveAuthHeader(pathBased);
                 HttpRequest req = HttpRequest.newBuilder(statusUri)
                         .timeout(Duration.ofSeconds(Math.max(10, aiProperties.getKling().getTimeoutSeconds())))
                         .header("Authorization", freshAuth)
@@ -207,31 +431,44 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     continue;
                 }
                 if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                    throw new IllegalStateException("Kling 상태 조회 실패 (HTTP " + resp.statusCode() + ")");
+                    JsonNode errNode = parseJsonQuietly(resp.bodyAsString());
+                    int code = errNode != null ? errNode.path("code").asInt(0) : 0;
+                    String msg = errNode != null ? errNode.path("message").asText("") : "";
+                    throw new IllegalStateException(formatKlingError("Kling 상태 조회 실패", resp.statusCode(), code, msg));
                 }
                 consecutiveTransientErrors = 0;
 
                 JsonNode root = objectMapper.readTree(resp.bodyAsString());
+                int topCode = root.has("code") ? root.path("code").asInt(0) : 0;
+                if (topCode != 0) {
+                    throw new IllegalStateException(formatKlingError(
+                            "Kling 상태 조회 실패", resp.statusCode(), topCode, root.path("message").asText("")));
+                }
+
+                // Kling 4.0 `GET /tasks?task_ids=...`는 data 배열 반환, 레거시 `/v1/`은 data 단일 객체 반환
+                JsonNode dataNode = root.path("data");
+                JsonNode taskNode = dataNode.isArray()
+                        ? findMatchingTaskNode(dataNode, taskId)
+                        : dataNode;
+
                 String status = firstNonBlank(
-                        root.path("data").path("task_status").asText(""),
+                        taskNode.path("status").asText(""),
+                        taskNode.path("task_status").asText(""),
                         root.path("status").asText("")
                 );
                 String normalized = status == null ? "" : status.trim().toLowerCase(Locale.ROOT);
                 if ("succeed".equals(normalized) || "succeeded".equals(normalized) || "completed".equals(normalized)) {
-                    String videoUrl = firstNonBlank(
-                            root.path("data").path("task_result").path("videos").path(0).path("url").asText(""),
-                            root.path("data").path("video_url").asText(""),
-                            root.path("video").path("url").asText(""),
-                            root.path("video_url").asText("")
-                    );
+                    String videoUrl = extractVideoOutputUrl(taskNode, root);
                     if (videoUrl == null) {
                         throw new IllegalStateException("Kling 완료 응답에 영상 URL이 없습니다. (taskId=" + taskId + ")");
                     }
-                    return videoUrl;
+                    BillingInfo billing = parseBillingInfo(taskNode.path("billing"));
+                    return new PollResult(videoUrl, billing.costUsd(), billing.summary());
                 }
                 if ("failed".equals(normalized) || "error".equals(normalized) || "canceled".equals(normalized)) {
                     String msg = firstNonBlank(
-                            root.path("data").path("task_status_msg").asText(""),
+                            taskNode.path("message").asText(""),
+                            taskNode.path("task_status_msg").asText(""),
                             root.path("message").asText(""),
                             "원인 미상"
                     );
@@ -266,6 +503,125 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             }
         }
         throw new IllegalStateException("Kling 영상 생성 대기 시간을 초과했습니다. (taskId=" + taskId + ")");
+    }
+
+    private static JsonNode findMatchingTaskNode(JsonNode dataArray, String taskId) {
+        if (!dataArray.isArray() || dataArray.isEmpty()) {
+            return dataArray;
+        }
+        for (JsonNode item : dataArray) {
+            if (taskId != null && taskId.equals(item.path("id").asText(""))) {
+                return item;
+            }
+        }
+        return dataArray.path(0);
+    }
+
+    private static String extractVideoOutputUrl(JsonNode taskNode, JsonNode root) {
+        // 1) Kling 4.0 공식 응답: data[0].outputs[] 중 type == "video" 의 url
+        JsonNode outputs = taskNode.path("outputs");
+        if (outputs.isArray()) {
+            for (JsonNode out : outputs) {
+                if ("video".equalsIgnoreCase(out.path("type").asText(""))) {
+                    String u = out.path("url").asText("").trim();
+                    if (!u.isBlank()) {
+                        return u;
+                    }
+                }
+            }
+            if (!outputs.isEmpty()) {
+                String u = outputs.path(0).path("url").asText("").trim();
+                if (!u.isBlank()) {
+                    return u;
+                }
+            }
+        }
+        // 2) 레거시 /v1/ 및 일반 폴백 경로
+        return firstNonBlank(
+                taskNode.path("task_result").path("videos").path(0).path("url").asText(""),
+                taskNode.path("video_url").asText(""),
+                root.path("data").path("task_result").path("videos").path(0).path("url").asText(""),
+                root.path("data").path("video_url").asText(""),
+                root.path("video").path("url").asText(""),
+                root.path("video_url").asText("")
+        );
+    }
+
+    /** Kling 4.0 `GET /tasks` 응답의 `billing[]` 배열에서 실제 소모 유닛 또는 USD 금액을 추출합니다. */
+    private static BillingInfo parseBillingInfo(JsonNode billingArray) {
+        if (billingArray == null || !billingArray.isArray() || billingArray.isEmpty()) {
+            return new BillingInfo(null, null);
+        }
+        BigDecimal totalUsd = BigDecimal.ZERO;
+        BigDecimal totalUnits = BigDecimal.ZERO;
+        boolean hasParsed = false;
+        for (JsonNode entry : billingArray) {
+            String chargeType = entry.path("charge_type").asText("").trim().toLowerCase(Locale.ROOT);
+            String amountRaw = entry.path("amount").asText("").trim();
+            if (amountRaw.isBlank()) {
+                continue;
+            }
+            try {
+                BigDecimal amt = new BigDecimal(amountRaw);
+                if (amt.compareTo(BigDecimal.ZERO) < 0) {
+                    continue;
+                }
+                if ("unit".equals(chargeType)) {
+                    totalUnits = totalUnits.add(amt);
+                    totalUsd = totalUsd.add(amt.multiply(FLAGSHIP_TRIAL_UNIT_USD));
+                    hasParsed = true;
+                } else if ("cash".equals(chargeType) && "USD".equalsIgnoreCase(entry.path("currency").asText(""))) {
+                    totalUsd = totalUsd.add(amt);
+                    hasParsed = true;
+                }
+            } catch (NumberFormatException ignored) {
+                // 비숫자 포맷은 무시하고 기본 단가 폴백
+            }
+        }
+        if (!hasParsed) {
+            return new BillingInfo(null, null);
+        }
+        String summary = totalUnits.compareTo(BigDecimal.ZERO) > 0
+                ? "units=" + totalUnits.stripTrailingZeros().toPlainString()
+                : "billed=$" + totalUsd.setScale(4, RoundingMode.HALF_UP);
+        return new BillingInfo(totalUsd.setScale(4, RoundingMode.HALF_UP), summary);
+    }
+
+    private static String formatKlingError(String prefix, int httpStatus, int klingCode, String klingMsg) {
+        String detail = switch (klingCode) {
+            case 1000, 1001, 1002, 1003, 1004 ->
+                    "Kling API 인증에 실패했습니다. 신규 API Key(KLING_API_KEY)를 확인해 주세요.";
+            case 1102 ->
+                    "Kling API 리소스 패키지(유닛)가 소진되었거나 만료되었습니다.";
+            case 1103 ->
+                    "현재 계정의 리소스 패키지에서 지원하지 않는 모델입니다. (Trial 패키지는 kling-4.0 / kling-4.0-flash 전용)";
+            case 1300, 1301 ->
+                    "Kling 콘텐츠 안전 정책에 의해 프롬프트 또는 참조 이미지가 차단되었습니다.";
+            case 1302, 1303 ->
+                    "Kling 동시 생성 한도(5건)를 초과했습니다. 잠시 후 다시 시도해 주세요.";
+            case 1305 ->
+                    "현재 서버 공인 IP가 Kling API Key 허용 목록(IP Allowlist)에 등록되어 있지 않습니다.";
+            default -> "";
+        };
+        if (!detail.isBlank()) {
+            return prefix + ": " + detail + " (HTTP " + httpStatus + ", code=" + klingCode + ")";
+        }
+        if (klingMsg != null && !klingMsg.isBlank()) {
+            return prefix + " (HTTP " + httpStatus + (klingCode != 0 ? ", code=" + klingCode : "")
+                    + ": " + klingMsg + ")";
+        }
+        return prefix + " (HTTP " + httpStatus + (klingCode != 0 ? ", code=" + klingCode : "") + ")";
+    }
+
+    private JsonNode parseJsonQuietly(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return objectMapper.readTree(raw);
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     /**
@@ -423,12 +779,25 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     }
 
     String resolveAuthHeader() {
+        return resolveAuthHeader(AiPipelineProperties.KlingProperties.isPathBasedModel(
+                aiProperties.getKling().getModel()));
+    }
+
+    String resolveAuthHeader(boolean pathBased) {
+        String apiKey = aiProperties.getKling().getApiKey();
+        if (pathBased) {
+            if (apiKey != null && !apiKey.isBlank()) {
+                return "Bearer " + apiKey.trim();
+            }
+            throw new IllegalStateException(
+                    "Kling 4.0 / 4.0 Flash API는 신규 API Key(KLING_API_KEY)가 필요합니다. "
+                            + "(구 Access Key / Secret Key는 레거시 /v1/ 경로 전용)");
+        }
         String accessKey = aiProperties.getKling().getAccessKey();
         String secretKey = aiProperties.getKling().getSecretKey();
         if (accessKey != null && !accessKey.isBlank() && secretKey != null && !secretKey.isBlank()) {
             return "Bearer " + signKlingJwt(accessKey.trim(), secretKey.trim());
         }
-        String apiKey = aiProperties.getKling().getApiKey();
         if (apiKey != null && !apiKey.isBlank()) {
             return "Bearer " + apiKey.trim();
         }
@@ -436,7 +805,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 "live 모드에서는 KLING_API_KEY 또는 KLING_ACCESS_KEY/KLING_SECRET_KEY 설정이 필요합니다.");
     }
 
-    /** Kling 공식 API 표준 HS256 JWT 발급 (30분 유효, 30초 클럭 스큐 허용, ObjectMapper JSON 직렬화 — QA10 P3-1) */
+    /** Kling 레거시 `/v1/` 공식 API 표준 HS256 JWT 발급 (30분 유효, 30초 클럭 스큐 허용, ObjectMapper JSON 직렬화) */
     String signKlingJwt(String accessKey, String secretKey) {
         try {
             long now = Instant.now().getEpochSecond();
@@ -486,4 +855,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
         return null;
     }
+
+    private record PollResult(String videoUrl, BigDecimal actualCostUsd, String billingSummary) {}
+
+    private record BillingInfo(BigDecimal costUsd, String summary) {}
 }

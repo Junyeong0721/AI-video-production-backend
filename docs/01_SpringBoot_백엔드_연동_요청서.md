@@ -47,7 +47,7 @@ dependencies {
 }
 ```
 
-- **환경변수 (`.env` 자동 로드 적용 완료)**: `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `JWT_SECRET`, `APP_AI_MODE`(`stub`/`live`), `APP_LLM_MODE`(비우면 `APP_AI_MODE` 추종 · `live` 지정 시 Kling과 독립적으로 프롬프트 LLM만 실연동), `APP_LLM_PROVIDER`(`ollama` 기본 · `$0`), `APP_LLM_BASE_URL`(`http://127.0.0.1:11434/v1`), `APP_LLM_MODEL`(`exaone3.5:7.8b` 기본 · 대안 `qwen2.5:7b`), `APP_LLM_API_KEY`(외부 OpenAI 호환 선택), `KLING_ACCESS_KEY`/`KLING_SECRET_KEY`(또는 `KLING_API_KEY`), `APP_RATE_LIMIT_*_PER_MIN` *(Google TTS·Gemini 키 영구 제거)*
+- **환경변수 (`.env` 자동 로드 적용 완료)**: `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `JWT_SECRET`, `APP_AI_MODE`(`stub`/`live`), `APP_LLM_MODE`(비우면 `APP_AI_MODE` 추종 · `live` 지정 시 Kling과 독립적으로 프롬프트 LLM만 실연동), `APP_LLM_PROVIDER`(`ollama` 기본 · `$0`), `APP_LLM_BASE_URL`(`http://127.0.0.1:11434/v1`), `APP_LLM_MODEL`(`exaone3.5:7.8b` 기본 · 대안 `qwen2.5:7b`), `APP_LLM_API_KEY`(외부 OpenAI 호환 선택), `KLING_API_KEY`(Kling 4.0 / 4.0 Flash 공식 Bearer 키 필수), `KLING_BASE_URL`(`https://api-singapore.klingai.com`), `KLING_MODEL`(`kling-4.0` 기본 · 저비용 QA `kling-4.0-flash`), `APP_RATE_LIMIT_*_PER_MIN` *(Google TTS·Gemini 키 영구 제거)*
 - **서버 컨테이너/호스트 필수 바이너리**: `ffmpeg`, `ffprobe`, 한글 폰트(`Pretendard` 또는 `Noto Sans CJK KR` — 자막·AI 워터마크 합성용)
 
 ### 1.2 필수 공통 규약 (프론트엔드 `src/lib/api/client.ts` 기준)
@@ -181,16 +181,16 @@ dependencies {
 
 ---
 
-## 4. `Kling 4.0 Omni` 네이티브 음성 · 로컬 GPU `Ollama` 파이프라인 구현 가이드 (12/10 확정 기준)
+## 4. `Kling 4.0 / 4.0 Flash` 네이티브 음성 · 로컬 GPU `Ollama` 파이프라인 구현 가이드 (12/12 실API 확정 기준)
 
-### 4.1 12/9~12/10 확정 아키텍처 요약 (`v2.14.1`)
-12/8~12/10 팀·교수님 합의 및 RTX 4070 실측 벤치마크를 거쳐 **Kling `$90` 1개월 체험 검증 후 본사업 확장**과 **Kling 네이티브 한국어 음성 단일화(Google TTS 영구 제거)**, 그리고 **학교 PC 로컬 GPU LLM(`Ollama` · LG 한국어 특화 `exaone3.5:7.8b`, `$0` 무료)** 기반 10항목 다중 턴 프롬프트 코치를 최종 확정했다.
+### 4.1 12/12 확정 아키텍처 요약 (`v2.15`)
+12/12 손우용 교수님 결제 완료(팀원 3인 각자 **`Trial-Video-Flagship-637Units-5Con-1Months`** · `Kling 4.0` / `Kling 4.0 Flash` 전용, 유효기간 `2026-12-11 ~ 2027-01-10`) 및 공식 API 문서 검증을 반영해 **Kling 4.0 글로벌 경로 기반 API(`https://api-singapore.klingai.com`, Bearer `KLING_API_KEY`)** 와 **로컬 GPU LLM(`Ollama` · `exaone3.5:7.8b`, `$0` 무료)** 파이프라인을 확정했다.
 
 | 구간 | 확정 모델 / 도구 | 비고 |
 | --- | --- | --- |
 | **프롬프트 코치 · 대본 · 장면 분할 (`SCRIPT`)** | **로컬 GPU LLM (`Ollama` · `exaone3.5:7.8b` 기본 / `qwen2.5:7b` 대안, `$0`)** | OpenAI 호환 `/chat/completions` 표준 · RTX 4070(8GB) 1:1 벤치마크 우승 · `APP_LLM_MODE=live` 단독 실행 지원 · 한글 대본(`narrationKo`) + 영문 Kling 프롬프트(`visualPromptEn`) 분리 |
 | **한국어 음성 · 립싱크 설정 (`TTS` 단계명 DB 유지)** | **`KlingNativeAudioAdapter` (`$0.00`)** | Google TTS 영구 제거 · 선택 음성 톤을 Kling 4.0 네이티브 한국어 음성 지시문으로 직결 |
-| **영상 생성 · 네이티브 음성 · 립싱크 (`CLIPS`)** | **`Kling 4.0 Omni` (`$500` Flagship 180일 공동 API)** | 영상·한국어 음성·립싱크 단일 생성 · I2V 캠퍼스 사진(EXIF 제거 완료) 투입 |
+| **영상 생성 · 네이티브 음성 · 립싱크 (`CLIPS`)** | **`Kling 4.0` (`1.0`/`1.5 Units/초`) & `Kling 4.0 Flash` (`0.6 Units/초`, 720p)** | `https://api-singapore.klingai.com` · 텍스트 전용 `POST /text-to-video/{model}`, 참조 사진 포함 `POST /omni-video/{model}`(`refer_image` + `aspect_ratio` + `audio="native"`), 조회 `GET /tasks?task_ids={id}` (`data[0].outputs[].url` + `billing[]` 실과금 반영) |
 | **자막 · 최종 합성 (`SUBTITLE` · `COMPOSE`)** | `FFmpeg` + DB `cues_json` + 로컬 파일시스템(`/uploads`) | 클립 연결(`xfade`), 통 BGM 덕킹, 한글 자막 3종, 2026 AI 기본법 워터마크, `-movflags +faststart`, **HMAC-SHA256 만료 서명 URL** 보호 |
 
 ### 4.2 백엔드 구현 시 5가지 핵심 주의사항 (Java / Spring Boot)
