@@ -157,6 +157,21 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
     }
 
     @Test
+    void klingQuotaIsAdminOnlyAndReportsNotConfiguredWithoutKey() throws Exception {
+        User requester = createUser(UserRole.REQUESTER);
+        mockMvc.perform(get("/api/v1/admin/system-status/kling-quota")
+                        .header("Authorization", bearer(requester)))
+                .andExpect(status().isForbidden());
+
+        User admin = createUser(UserRole.ADMIN);
+        mockMvc.perform(get("/api/v1/admin/system-status/kling-quota")
+                        .header("Authorization", bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.state").value("NOT_CONFIGURED"))
+                .andExpect(jsonPath("$.remainingUnits").value(0.0));
+    }
+
+    @Test
     void systemStatusRequiresAdminAndNeverLeaksSecrets() throws Exception {
         // 1) 미인증 -> 401
         mockMvc.perform(get("/api/v1/admin/system-status"))

@@ -11,11 +11,13 @@ import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import kr.cnsu.shortsapi.admin.dto.KlingQuotaResponseDto;
 import kr.cnsu.shortsapi.admin.dto.SystemStatusResponseDto;
 import kr.cnsu.shortsapi.admin.service.AdminGuard;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.ai.service.BgmAssetResolver;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
+import kr.cnsu.shortsapi.ai.service.KlingAccountService;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
@@ -24,6 +26,7 @@ import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -50,6 +53,7 @@ public class AdminSystemStatusController {
     private final BgmAssetResolver bgmAssetResolver;
     private final MediaStorageService storageService;
     private final JdbcTemplate jdbcTemplate;
+    private final KlingAccountService klingAccountService;
 
     @Value("${app.scheduler.enabled:true}")
     private boolean schedulerEnabled;
@@ -57,6 +61,18 @@ public class AdminSystemStatusController {
     /**
      * FFmpeg 서브프로세스·로컬 Ollama 점검·파일시스템 점검 중 DB 커넥션을 점유하지 않도록 @Transactional을 사용하지 않습니다.
      */
+    /**
+     * Kling 리소스 패키지 남은 유닛 (5분 캐시, refresh=true면 즉시 다시 조회). ADMIN 전용.
+     */
+    @GetMapping("/kling-quota")
+    public KlingQuotaResponseDto getKlingQuota(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestParam(defaultValue = "false") boolean refresh
+    ) {
+        adminGuard.requireActiveAdmin(Long.valueOf(jwt.getSubject()));
+        return klingAccountService.getQuota(refresh);
+    }
+
     @GetMapping
     public SystemStatusResponseDto getSystemStatus(@AuthenticationPrincipal Jwt jwt) {
         Long actorId = Long.valueOf(jwt.getSubject());

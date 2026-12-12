@@ -46,6 +46,9 @@ class AdminUserApiTests {
     private JwtTokenService jwtTokenService;
 
     @Autowired
+    private kr.cnsu.shortsapi.auth.service.TokenRevocationService tokenRevocationService;
+
+    @Autowired
     private JdbcTemplate jdbcTemplate;
 
     private MockMvc mockMvc;
@@ -100,6 +103,35 @@ class AdminUserApiTests {
                         .content(createJson("외부", "someone@gmail.com", "REQUESTER")))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_EMAIL_DOMAIN"));
+    }
+
+    @Test
+    void createdUsersGetDistinctOneTimePasswordsInsteadOfSharedDefault() throws Exception {
+        String emailA = "new-a-" + UUID.randomUUID().toString().substring(0, 8) + "@cnsu.ac.kr";
+        String emailB = "new-b-" + UUID.randomUUID().toString().substring(0, 8) + "@cnsu.ac.kr";
+
+        String bodyA = mockMvc.perform(post("/api/v1/admin/users").header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createJson("임시A", emailA, "REQUESTER")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.mustChangePassword").value(true))
+                .andReturn().getResponse().getContentAsString();
+        String bodyB = mockMvc.perform(post("/api/v1/admin/users").header("Authorization", adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(createJson("임시B", emailB, "REQUESTER")))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+
+        String pwA = JsonPath.read(bodyA, "$.tempPassword");
+        String pwB = JsonPath.read(bodyB, "$.tempPassword");
+        assertThat(pwA).matches("^Cnsu![A-Za-z2-9]{8}$");
+        assertThat(pwB).matches("^Cnsu![A-Za-z2-9]{8}$");
+        assertThat(pwA).isNotEqualTo(pwB);
+
+        User createdA = userRepository.findByEmailIgnoreCase(emailA).orElseThrow();
+        assertThat(passwordEncoder.matches(pwA, createdA.getPasswordHash())).isTrue();
+        // 예전 공용 초기 비밀번호로는 더 이상 로그인할 수 없음
+        assertThat(passwordEncoder.matches("cnsu2027!", createdA.getPasswordHash())).isFalse();
     }
 
     @Test
@@ -241,6 +273,26 @@ class AdminUserApiTests {
         mockMvc.perform(get("/api/v1/non-existent-endpoint").header("Authorization", adminToken))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("NOT_FOUND"));
+    }
+
+    @Test
+    void resetPasswordRevocationSurvivesServerRestart() throws Exception {
+        User victim = createUser(UserRole.REQUESTER, UserStatus.ACTIVE);
+        String stolenToken = bearer(victim);
+
+        mockMvc.perform(post("/api/v1/admin/users/" + victim.getId() + "/reset-password")
+                        .header("Authorization", adminToken))
+                .andExpect(status().isOk());
+
+        // 서버 재시작 직후처럼 메모리 캐시를 비워도 DB에 저장된 기준 시각으로 계속 차단
+        tokenRevocationService.clearInMemoryCache();
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", stolenToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
+
+        // 기준 시각 이후 새로 발급된 토큰은 정상
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", bearer(victim)))
+                .andExpect(status().isOk());
     }
 
     @Test

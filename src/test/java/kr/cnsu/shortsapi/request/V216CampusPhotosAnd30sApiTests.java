@@ -22,7 +22,7 @@ import tools.jackson.databind.ObjectMapper;
 
 /**
  * v2.16 통합 회귀 테스트:
- * - Flyway V3 request_assets(scene_tag, description) 저장·조회·복제 영속화
+ * - Flyway V5 request_assets(scene_tag, description) 저장·조회·복제 영속화
  * - Step 2 AI 프롬프트 코치에 사진 역할·설명 실시간 동기화 및 refinedPromptPreview 반영
  * - 30초(6컷) 3안 시안 생성 시 첨부된 충남도립대 공식 실사 4장 자동 photoId 매핑 검증
  */

@@ -15,18 +15,22 @@ import tools.jackson.databind.ObjectMapper;
 
 /**
  * 경량 메모리 바운드 API 속도 제한(Rate Limiter) 필터 (v2.13).
- * - 로그인 무차별 대입, 비밀번호 초기화 남용, 로컬 GPU LLM(/clarify) 과부하, 공개 뷰어 크롤링을 방어합니다.
- * - server.forward-headers-strategy=framework에 의해 정제된 request.getRemoteAddr()만 사용합니다.
+ * - 로그인 무차별 대입, 비밀번호 초기화 남용, 로컬 GPU LLM(/clarify, /proposals) 과부하, 공개 뷰어 크롤링을 방어합니다.
+ * - server.forward-headers-strategy=native(Tomcat RemoteIpValve)가 신뢰 프록시 기준으로 정제한 request.getRemoteAddr()만 사용합니다.
+ *   (클라이언트가 직접 넣은 X-Forwarded-For 맨 왼쪽 값으로는 IP를 바꿀 수 없습니다.)
  */
 public class ApiRateLimitFilter extends OncePerRequestFilter {
 
     private static final long WINDOW_MS = 60_000L;
     private static final int MAX_BUCKETS = 10_000;
+    /** 3안 생성은 로컬 GPU LLM을 한 번에 수십 초씩 점유하므로 코칭(분당 20회)보다 낮게 제한 */
+    static final int DEFAULT_PROPOSALS_PER_MINUTE = 10;
 
     private final boolean enabled;
     private final int loginPerMinute;
     private final int resetPerMinute;
     private final int clarifyPerMinute;
+    private final int proposalsPerMinute;
     private final int publicPerMinute;
     private final ObjectMapper objectMapper;
     private final ConcurrentHashMap<String, WindowCounter> buckets = new ConcurrentHashMap<>();
@@ -39,10 +43,24 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             int publicPerMinute,
             ObjectMapper objectMapper
     ) {
+        this(enabled, loginPerMinute, resetPerMinute, clarifyPerMinute, DEFAULT_PROPOSALS_PER_MINUTE,
+                publicPerMinute, objectMapper);
+    }
+
+    public ApiRateLimitFilter(
+            boolean enabled,
+            int loginPerMinute,
+            int resetPerMinute,
+            int clarifyPerMinute,
+            int proposalsPerMinute,
+            int publicPerMinute,
+            ObjectMapper objectMapper
+    ) {
         this.enabled = enabled;
         this.loginPerMinute = Math.max(1, loginPerMinute);
         this.resetPerMinute = Math.max(1, resetPerMinute);
         this.clarifyPerMinute = Math.max(1, clarifyPerMinute);
+        this.proposalsPerMinute = Math.max(1, proposalsPerMinute);
         this.publicPerMinute = Math.max(1, publicPerMinute);
         this.objectMapper = objectMapper;
     }
@@ -105,6 +123,10 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         if ("POST".equalsIgnoreCase(method)
                 && path.startsWith("/api/v1/requests/") && path.endsWith("/clarify")) {
             return new LimitRule("clarify", clarifyPerMinute);
+        }
+        if ("POST".equalsIgnoreCase(method)
+                && path.startsWith("/api/v1/requests/") && path.endsWith("/proposals")) {
+            return new LimitRule("proposals", proposalsPerMinute);
         }
         if (("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method))
                 && path.startsWith("/api/v1/public/publications/")) {

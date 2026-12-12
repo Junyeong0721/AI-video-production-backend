@@ -90,6 +90,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
     @Override
     public CutGenerationResult generateCut(CutGenerationCommand command) {
+        return generateCut(command, CutTaskTracker.NONE);
+    }
+
+    @Override
+    public CutGenerationResult generateCut(CutGenerationCommand command, CutTaskTracker tracker) {
+        CutTaskTracker safeTracker = tracker == null ? CutTaskTracker.NONE : tracker;
         VideoResolution resolution = command.resolution() == null ? VideoResolution.P720 : command.resolution();
         String baseUrl = aiProperties.getKling().getBaseUrl();
         if (baseUrl == null || baseUrl.isBlank()) {
@@ -139,14 +145,29 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             submitPath = effectiveRefImage ? "/v1/videos/image2video" : "/v1/videos/text2video";
         }
 
-        URI submitUri = parseUriSafe(baseUrl + submitPath, "Kling API 엔드포인트");
-        String taskId = submitTask(submitUri, authHeader, payload, pathBased);
-        String encodedTaskId = URLEncoder.encode(taskId, StandardCharsets.UTF_8);
-        String pollUrl = pathBased
-                ? baseUrl + "/tasks?task_ids=" + encodedTaskId
-                : baseUrl + submitPath + "/" + encodedTaskId;
-
-        PollResult pollResult = pollUntilDone(pollUrl, taskId, pathBased);
+        String taskId = null;
+        PollResult pollResult = null;
+        // 이전 시도에서 제출해 둔 작업이 있으면 새로 제출하지 않고 결과를 이어받아 이중 과금을 막습니다.
+        String resumeTaskId = safeTracker.resumableTaskId();
+        if (resumeTaskId != null && !resumeTaskId.isBlank()) {
+            String resumeId = resumeTaskId.trim();
+            try {
+                pollResult = pollUntilDone(buildPollUrl(baseUrl, submitPath, resumeId, pathBased), resumeId, pathBased, true);
+                taskId = resumeId;
+                log.info("Resumed existing Kling task {} without resubmitting (req={} v{} cut={})",
+                        resumeId, command.requestId(), command.version(), command.sceneNo());
+            } catch (KlingTaskNotReusableException e) {
+                log.warn("Stored Kling task {} cannot be resumed ({}); submitting a new task (req={} v{} cut={})",
+                        resumeId, e.getMessage(), command.requestId(), command.version(), command.sceneNo());
+            }
+        }
+        if (pollResult == null) {
+            URI submitUri = parseUriSafe(baseUrl + submitPath, "Kling API 엔드포인트");
+            taskId = submitTask(submitUri, authHeader, payload, pathBased);
+            // 결과를 기다리기 전에 작업 ID부터 기록해, 대기 중 실패해도 재시도 때 이어받을 수 있게 합니다.
+            safeTracker.onTaskSubmitted(taskId);
+            pollResult = pollUntilDone(buildPollUrl(baseUrl, submitPath, taskId, pathBased), taskId, pathBased, false);
+        }
         String originalApiFileName = extractOriginalFileName(pollResult.videoUrl());
         byte[] mp4Bytes = downloadVideoBytes(pollResult.videoUrl());
 
@@ -497,7 +518,20 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
-    private PollResult pollUntilDone(String statusUrl, String taskId, boolean pathBased) {
+    private static String buildPollUrl(String baseUrl, String submitPath, String taskId, boolean pathBased) {
+        String encodedTaskId = URLEncoder.encode(taskId, StandardCharsets.UTF_8);
+        return pathBased
+                ? baseUrl + "/tasks?task_ids=" + encodedTaskId
+                : baseUrl + submitPath + "/" + encodedTaskId;
+    }
+
+    /**
+     * @param resuming 이전 시도에서 저장해 둔 작업을 이어받는 중이면 true.
+     *                 이때 작업이 없거나(404·빈 목록) Kling에서 실패로 끝난 경우에만
+     *                 {@link KlingTaskNotReusableException}을 던져 새 작업 제출로 넘어가게 합니다.
+     *                 네트워크 오류·대기 시간 초과처럼 결과를 알 수 없는 경우는 새로 제출하지 않도록 일반 예외로 남깁니다.
+     */
+    private PollResult pollUntilDone(String statusUrl, String taskId, boolean pathBased, boolean resuming) {
         long intervalMs = Math.max(10L, aiProperties.getKling().getPollIntervalMs());
         int maxAttempts = Math.max(1, aiProperties.getKling().getMaxPollAttempts());
         URI statusUri = parseUriSafe(statusUrl, "Kling 상태 조회 URL");
@@ -530,6 +564,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     JsonNode errNode = parseJsonQuietly(resp.bodyAsString());
                     int code = errNode != null ? errNode.path("code").asInt(0) : 0;
                     String msg = errNode != null ? errNode.path("message").asText("") : "";
+                    if (resuming && resp.statusCode() == 404) {
+                        throw new KlingTaskNotReusableException("저장된 Kling 작업을 찾을 수 없습니다. (taskId=" + taskId + ")");
+                    }
                     throw new IllegalStateException(formatKlingError("Kling 상태 조회 실패", resp.statusCode(), code, msg));
                 }
                 consecutiveTransientErrors = 0;
@@ -543,6 +580,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
                 // Kling 4.0 `GET /tasks?task_ids=...`는 data 배열 반환, 레거시 `/v1/`은 data 단일 객체 반환
                 JsonNode dataNode = root.path("data");
+                if (resuming && dataNode.isArray() && !containsTask(dataNode, taskId)) {
+                    throw new KlingTaskNotReusableException("저장된 Kling 작업이 조회되지 않습니다. (taskId=" + taskId + ")");
+                }
                 JsonNode taskNode = dataNode.isArray()
                         ? findMatchingTaskNode(dataNode, taskId)
                         : dataNode;
@@ -568,7 +608,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                             root.path("message").asText(""),
                             "원인 미상"
                     );
-                    throw new IllegalStateException("Kling 영상 생성 실패 (" + msg + ", taskId=" + taskId + ")");
+                    String failMessage = "Kling 영상 생성 실패 (" + msg + ", taskId=" + taskId + ")";
+                    if (resuming) {
+                        // 실패로 끝난 작업은 결과가 없으므로 새로 제출해야 합니다.
+                        throw new KlingTaskNotReusableException(failMessage);
+                    }
+                    throw new IllegalStateException(failMessage);
                 }
                 if (attempt < maxAttempts) {
                     Thread.sleep(intervalMs);
@@ -599,6 +644,18 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             }
         }
         throw new IllegalStateException("Kling 영상 생성 대기 시간을 초과했습니다. (taskId=" + taskId + ")");
+    }
+
+    private static boolean containsTask(JsonNode dataArray, String taskId) {
+        if (taskId == null) {
+            return false;
+        }
+        for (JsonNode item : dataArray) {
+            if (taskId.equals(item.path("id").asText("")) || taskId.equals(item.path("task_id").asText(""))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static JsonNode findMatchingTaskNode(JsonNode dataArray, String taskId) {
@@ -953,6 +1010,13 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     }
 
     private record PollResult(String videoUrl, BigDecimal actualCostUsd, String billingSummary) {}
+
+    /** 이어받으려던 작업이 없거나 실패로 끝나 새로 제출해야 할 때만 쓰는 예외 */
+    static final class KlingTaskNotReusableException extends IllegalStateException {
+        KlingTaskNotReusableException(String message) {
+            super(message);
+        }
+    }
 
     private record BillingInfo(BigDecimal costUsd, String summary) {}
 }

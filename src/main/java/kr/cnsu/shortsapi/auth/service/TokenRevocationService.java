@@ -10,14 +10,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
 
 /**
- * 로그아웃·비밀번호 변경·관리자 비밀번호 초기화 시 기존 JWT를 즉각 무효화하는 유계(bounded) 인메모리 폐기 목록.
+ * 로그아웃·비밀번호 변경·관리자 비밀번호 초기화 시 기존 JWT를 즉각 무효화합니다.
  * - QA Round 8 보강:
  *   1. MAX_ENTRIES 도달 시 전체 clear() 대신 만료 임박 엔트리만 선별 축출 (fail-open 차단)
  *   2. 사용자 단위 기준 시각(userRevocations)으로 비밀번호 초기화/변경 이전 타 세션 탈취 토큰 일괄 차단
+ * - 사용자 단위 기준 시각은 users.tokens_revoked_before_ms / token_exempt_digest(V4)에도 저장해
+ *   서버를 다시 켜도 비밀번호 변경·초기화·비활성화로 무효화한 토큰이 되살아나지 않습니다.
+ *   (메모리 맵은 매 요청 DB 조회를 줄이는 캐시로만 씁니다.)
+ * - 개별 로그아웃 토큰 목록은 지금처럼 메모리에만 둡니다(재시작 시 초기화).
  */
 @Service
 public class TokenRevocationService {
@@ -29,6 +34,14 @@ public class TokenRevocationService {
     private final Map<String, Instant> revokedUntil = new ConcurrentHashMap<>();
     private final Map<Long, UserRevocation> userRevocations = new ConcurrentHashMap<>();
     private final AtomicLong monotonicEpochMs = new AtomicLong(0L);
+    private final JdbcTemplate jdbcTemplate;
+
+    /** DB에도 기준 시각이 없는 사용자를 캐시해 두기 위한 표시값 */
+    private static final UserRevocation NO_CUTOFF = new UserRevocation(Long.MIN_VALUE, null);
+
+    public TokenRevocationService(JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
+    }
 
     /**
      * 발급(iat_ms)과 폐기 기준 시각이 동일 밀리초 또는 NTP 시계 역행에 겹치지 않도록
@@ -64,8 +77,10 @@ public class TokenRevocationService {
         if (userId == null) {
             return;
         }
+        long cutoff = nextMonotonicEpochMs();
+        persistCutoff(userId, cutoff, null);
         trimUserRevocationsIfNeeded();
-        userRevocations.put(userId, new UserRevocation(nextMonotonicEpochMs(), null));
+        userRevocations.put(userId, new UserRevocation(cutoff, null));
     }
 
     /** 사용자 비밀번호 변경 시 현재 요청 토큰은 유지하고, 이전에 발급된 다른 모든 세션 JWT를 무효화합니다. */
@@ -73,9 +88,11 @@ public class TokenRevocationService {
         if (userId == null) {
             return;
         }
-        trimUserRevocationsIfNeeded();
         String exempt = (currentRawToken == null || currentRawToken.isBlank()) ? null : digest(currentRawToken);
-        userRevocations.put(userId, new UserRevocation(nextMonotonicEpochMs(), exempt));
+        long cutoff = nextMonotonicEpochMs();
+        persistCutoff(userId, cutoff, exempt);
+        trimUserRevocationsIfNeeded();
+        userRevocations.put(userId, new UserRevocation(cutoff, exempt));
     }
 
     public boolean isRevoked(String rawToken) {
@@ -106,6 +123,11 @@ public class TokenRevocationService {
         }
         UserRevocation cutoff = userRevocations.get(userId);
         if (cutoff == null) {
+            cutoff = loadCutoff(userId);
+            trimUserRevocationsIfNeeded();
+            userRevocations.put(userId, cutoff);
+        }
+        if (cutoff == NO_CUTOFF) {
             return false;
         }
         if (cutoff.exemptTokenDigest() != null
@@ -114,6 +136,30 @@ public class TokenRevocationService {
         }
         long tokenIssuedMs = extractIssuedAtMs(jwt);
         return tokenIssuedMs <= cutoff.revokedBeforeEpochMs();
+    }
+
+    /** JPA가 매핑하지 않는 컬럼이라 엔티티 저장 시 덮어써지지 않습니다. 호출한 쪽 트랜잭션에 함께 묶입니다. */
+    private void persistCutoff(Long userId, long cutoffMs, String exemptDigest) {
+        jdbcTemplate.update(
+                "UPDATE users SET tokens_revoked_before_ms = ?, token_exempt_digest = ? WHERE id = ?",
+                cutoffMs, exemptDigest, userId);
+    }
+
+    private UserRevocation loadCutoff(Long userId) {
+        List<UserRevocation> rows = jdbcTemplate.query(
+                "SELECT tokens_revoked_before_ms, token_exempt_digest FROM users WHERE id = ?",
+                (rs, rowNum) -> {
+                    long ms = rs.getLong("tokens_revoked_before_ms");
+                    return rs.wasNull() ? NO_CUTOFF : new UserRevocation(ms, rs.getString("token_exempt_digest"));
+                },
+                userId);
+        return rows.isEmpty() ? NO_CUTOFF : rows.get(0);
+    }
+
+    /** 테스트·운영 점검용: 메모리 캐시를 비워 서버 재시작 직후와 같은 상태로 만듭니다. */
+    public void clearInMemoryCache() {
+        userRevocations.clear();
+        revokedUntil.clear();
     }
 
     private static long extractIssuedAtMs(Jwt jwt) {

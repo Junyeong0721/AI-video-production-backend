@@ -1566,7 +1566,9 @@ public class ContentRequestService {
                 if (allowedScenes != null && !allowedScenes.contains(sceneNo)) {
                     continue;
                 }
-                String cleanedDir = rawDir.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
+                // 대괄호는 [Revision directive: ...] 꼬리표를 깨뜨려 다음 수정 때 지난 지시가 지워지지 않고 쌓이므로 소괄호로 바꿈
+                String cleanedDir = rawDir.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ")
+                        .replace('[', '(').replace(']', ')').trim();
                 if (cleanedDir.isEmpty()) {
                     continue;
                 }

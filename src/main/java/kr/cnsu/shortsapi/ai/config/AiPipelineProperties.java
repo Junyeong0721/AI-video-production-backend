@@ -54,7 +54,8 @@ public class AiPipelineProperties {
         private String model = "exaone3.5:7.8b";
         /** Ollama 로컬 실행 시 공란 가능, 외부 OpenAI 호환 서버 사용 시 Bearer 키 입력 */
         private String apiKey = "";
-        private int timeoutSeconds = 180;
+        /** Cloudflare 무료 플랜 응답 제한(약 100초)보다 먼저 끝나도록 90초 (넘기면 524 대신 안내 오류를 돌려줌) */
+        private int timeoutSeconds = 90;
         /** 프롬프트 보완 인터뷰 최대 질문 턴 수 (무한 루프 방지) */
         private int maxInterviewTurns = 5;
     }
@@ -72,8 +73,11 @@ public class AiPipelineProperties {
         /** 기본 kling-4.0 (720p/1080p 풀지원) | 저비용 테스트 kling-4.0-flash (720p 전용 · 0.6 Units/초) | 레거시 kling-v2-master */
         private String model = "kling-4.0";
         private long pollIntervalMs = 5000L;
-        private int maxPollAttempts = 72;
+        /** 5초 × 120회 = 최대 10분 대기 (1080p·혼잡 시간대 대비, 좀비 잡 판정 15분보다 짧게 유지) */
+        private int maxPollAttempts = 120;
         private int timeoutSeconds = 60;
+        /** 한 요청에서 동시에 생성할 컷 수 (Kling 계정 동시 생성 한도 5건보다 작게, 1이면 순서대로 생성) */
+        private int maxParallelCuts = 3;
         /** SSRF 방어: 운영에서는 반드시 false. 로컬 Mock HTTP 테스트에서만 true 허용 */
         private boolean allowPrivateDownloadUrls = false;
 

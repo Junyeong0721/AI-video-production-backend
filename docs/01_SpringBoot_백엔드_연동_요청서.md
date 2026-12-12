@@ -1,11 +1,11 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-12 *(v2.16 — 30초 6컷 기본화 · 충남도립대 공식 실사 4장 백엔드/프론트 내장 · `V3` `request_assets` 사진 역할(`sceneTag`)·한 줄 설명(`description`) · Step 2 코치 사진 연동 & 6컷 자동 `photoId` 매핑 · Kling 4.0 `omni-video` 다중 참조 `@ref_1`+`@ref_2` · `V1` 17테이블 무변경)*
+- **최종 개정일**: 2026-12-12 *(v2.16 — 30초 6컷 기본화 · 충남도립대 공식 실사 4장 백엔드/프론트 내장 · `V5` `request_assets` 사진 역할(`sceneTag`)·한 줄 설명(`description`) · Step 2 코치 사진 연동 & 6컷 자동 `photoId` 매핑 · Kling 4.0 `omni-video` 다중 참조 `@ref_1`+`@ref_2` · `V1` 17테이블 무변경)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
   - **문서 변경 이력 (패치노트)**: [`docs/00_문서_변경이력_패치노트.md`](./00_문서_변경이력_패치노트.md)
-  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) + [`V2`](./sql/V2__system_policy_role_permissions.sql) + [`V3`](./sql/V3__request_assets_scene_meta.sql) (`src/main/resources/db/migration/` 반영 완료)
+  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) + [`V2`](./sql/V2__system_policy_role_permissions.sql) + [`V3`](./sql/V3__users_locked_until.sql) + [`V4`](./sql/V4__users_token_cutoff.sql) + [`V5`](./sql/V5__request_assets_scene_meta.sql) (`src/main/resources/db/migration/` 반영 완료)
   - **Java 21 Enum · Record DTO 전체 명세**: [`docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md`](./02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
   - **프롬프트·영상 변화이력 로그**: [`docs/04_프롬프트_및_영상_변화이력_로그.md`](./04_프롬프트_및_영상_변화이력_로그.md)
@@ -179,6 +179,7 @@ dependencies {
 | `PUT` | `/admin/policy` | ADMIN | ✅ 구현 완료 — `costLimitUsd`, `monthlyBudgetUsd`, `aiWatermarkEnabled`, `enforceAiWatermark`, `aiWatermarkText`, **`rolePermissions` (`v2.14` 체크박스 권한 · `ADMIN` 고정 및 비관리자 권한상승 자동 차단)** 수정 |
 | `GET` | `/admin/audit-logs` | ADMIN | ✅ 구현 완료 — 감사 로그 조회 (`q`, `page`, `size`) |
 | `GET` | `/admin/system-status` | ADMIN | ✅ 구현 완료 — AI 모드(`aiMode`)·LLM 독립 모드(`providers.llmMode`)·API 키/Ollama 연결 여부(값 미노출)·FFmpeg/폰트/BGM 상태·스토리지 여유 공간·스케줄러 큐 실시간 진단 |
+| `GET` | `/admin/system-status/kling-quota` | ADMIN | ✅ 구현 완료 — Kling 리소스 패키지 남은 유닛(`GET /account/costs`, 5분 캐시, `refresh=true` 즉시 조회, 최대 12시간 반영 지연 안내) |
 
 ---
 

@@ -45,6 +45,12 @@ class AuthApiTests {
     @Autowired
     private JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    private jakarta.persistence.EntityManager entityManager;
+
+    @Autowired
+    private kr.cnsu.shortsapi.auth.service.TokenRevocationService tokenRevocationService;
+
     private MockMvc mockMvc;
 
     @BeforeEach
@@ -115,6 +121,38 @@ class AuthApiTests {
         User reloaded = userRepository.findById(user.getId()).orElseThrow();
         assertThat(reloaded.getStatus()).isEqualTo(UserStatus.LOCKED);
         assertThat(reloaded.getFailedLoginCount()).isEqualTo(AuthService.MAX_FAILED_ATTEMPTS);
+    }
+
+    @Test
+    void autoLockFromFailedLoginsExpiresButAdminLockStays() throws Exception {
+        User user = createUser(UserRole.REQUESTER, UserStatus.ACTIVE);
+        for (int i = 0; i < AuthService.MAX_FAILED_ATTEMPTS; i++) {
+            loginFrom(user.getEmail(), "wrong-password1");
+        }
+        User locked = userRepository.findById(user.getId()).orElseThrow();
+        assertThat(locked.getStatus()).isEqualTo(UserStatus.LOCKED);
+        assertThat(locked.getLockedUntil()).isNotNull();
+
+        // 잠금 시간이 남아 있으면 남은 시간을 안내하며 거절
+        loginFrom(user.getEmail(), PASSWORD)
+                .andExpect(status().isLocked())
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("분 뒤")));
+
+        // 잠금 시간이 지나면 다음 로그인 때 자동으로 풀리고 실패 횟수도 초기화
+        jdbcTemplate.update("UPDATE users SET locked_until = NOW() - INTERVAL '1 minute' WHERE id = ?", user.getId());
+        userRepository.flush();
+        entityManager.clear();
+        loginFrom(user.getEmail(), PASSWORD).andExpect(status().isOk());
+        User released = userRepository.findById(user.getId()).orElseThrow();
+        assertThat(released.getStatus()).isEqualTo(UserStatus.ACTIVE);
+        assertThat(released.getFailedLoginCount()).isZero();
+        assertThat(released.getLockedUntil()).isNull();
+
+        // 관리자가 직접 잠근 계정(locked_until 없음)은 시간이 지나도 자동으로 풀리지 않음
+        User adminLocked = createUser(UserRole.REQUESTER, UserStatus.LOCKED);
+        loginFrom(adminLocked.getEmail(), PASSWORD)
+                .andExpect(status().isLocked())
+                .andExpect(jsonPath("$.code").value("ACCOUNT_LOCKED"));
     }
 
     @Test
@@ -270,10 +308,48 @@ class AuthApiTests {
                 .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
     }
 
+    @Test
+    void changePasswordRevocationSurvivesServerRestartAndKeepsCurrentSession() throws Exception {
+        User user = createUser(UserRole.REQUESTER, UserStatus.ACTIVE);
+        String stolenToken = tokenForFrom(user.getEmail(), PASSWORD);
+        String currentToken = tokenForFrom(user.getEmail(), PASSWORD);
+
+        mockMvc.perform(post("/api/v1/auth/change-password")
+                        .header("Authorization", "Bearer " + currentToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"" + PASSWORD + "\",\"newPassword\":\"Secur3Pass!\"}"))
+                .andExpect(status().isNoContent());
+
+        // 서버 재시작 직후처럼 메모리 캐시를 비워도: 바꾼 세션은 유지, 이전 세션은 계속 차단
+        tokenRevocationService.clearInMemoryCache();
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + currentToken))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + stolenToken))
+                .andExpect(status().isUnauthorized());
+    }
+
     private ResultActions login(String email, String password) throws Exception {
         return mockMvc.perform(post("/api/v1/auth/login")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(loginJson(email, password)));
+    }
+
+    /** 다른 테스트의 로그인 횟수 제한(IP당 분당 30회)과 섞이지 않도록 별도 IP에서 로그인 */
+    private ResultActions loginFrom(String email, String password) throws Exception {
+        return mockMvc.perform(post("/api/v1/auth/login")
+                .with(req -> {
+                    req.setRemoteAddr("192.0.2.150");
+                    return req;
+                })
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(loginJson(email, password)));
+    }
+
+    private String tokenForFrom(String email, String password) throws Exception {
+        String body = loginFrom(email, password)
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        return JsonPath.read(body, "$.accessToken");
     }
 
     private String tokenFor(String email, String password) throws Exception {
