@@ -341,6 +341,11 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         if (!lower.contains("no text") && !lower.contains("no watermark")) {
             sb.append(", no text on screen, no logos, no watermark");
         }
+        // Kling 4.0은 기본으로 배경음악을 넣을 수 있고 끄는 스위치가 없어(프롬프트 지시만 가능),
+        // 빠지면 컷마다 서로 다른 음악이 생성되어 합친 영상에서 노래가 계속 바뀝니다. BGM은 FFmpeg에서 한 곡으로 깝니다.
+        if (!lower.contains("no background music") && !lower.contains("no music")) {
+            sb.append(", no background music");
+        }
         return sb.toString().trim();
     }
 
