@@ -375,7 +375,7 @@ public class FfmpegVideoComposerService {
         }
 
         Path sourcePath = storageService.resolveManagedPath(sourceKey);
-        String token = UUID.randomUUID().toString().replace("-", "");
+        String token = newPhysicalMediaToken();
         String outKey = "videos/" + token + ".mp4";
         String newRawKey = hasCleanMaster ? extractRawMasterKey(outKey) : null;
         String tempSrtKey = "videos/" + token + ".srt";

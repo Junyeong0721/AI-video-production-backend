@@ -1324,6 +1324,7 @@ public class ContentRequestService {
                 }
                 String currentKey = currentKeys.get(0);
 
+                String newThumbUrl = null;
                 if (recomposed.isPresent()) {
                     var res = recomposed.get();
                     jdbcTemplate.update(
@@ -1332,6 +1333,12 @@ public class ContentRequestService {
                             toJson(pre.cues()), res.videoStorageKey(), res.videoPublicUrl(), requestId, version);
                     if (currentKey != null && !currentKey.equals(res.videoStorageKey())) {
                         oldKeyToDelete[0] = currentKey;
+                        String oldThumbKey = FfmpegVideoComposerService.extractThumbnailKey(currentKey);
+                        String oldThumbUrl = oldThumbKey == null ? null : "/api/v1/files/" + oldThumbKey;
+                        if (res.thumbnailStorageKey() != null
+                                && (lockedRow.thumbImageUrl() == null || lockedRow.thumbImageUrl().equals(oldThumbUrl))) {
+                            newThumbUrl = "/api/v1/files/" + res.thumbnailStorageKey();
+                        }
                     }
                 } else {
                     jdbcTemplate.update(
@@ -1339,7 +1346,12 @@ public class ContentRequestService {
                                     + "WHERE request_id = ? AND version = ?",
                             toJson(pre.cues()), requestId, version);
                 }
-                jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
+                if (newThumbUrl != null) {
+                    jdbcTemplate.update("UPDATE content_requests SET thumb_image_url = ?, updated_at = NOW() WHERE id = ?",
+                            newThumbUrl, requestId);
+                } else {
+                    jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
+                }
                 auditLogService.record(actor.getId(), actor.getName(), "자막 오타 수정 ($0)",
                         "#" + requestId + " v" + version + " " + lockedRow.title());
                 return hydrateOne(loadRequestRow(requestId));
