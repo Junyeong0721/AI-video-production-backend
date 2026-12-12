@@ -1,7 +1,10 @@
 server:
   port: ${PORT:8080}
-  # Cloudflare Tunnel / Nginx 등 HTTPS 리버스 프록시 뒤에서 X-Forwarded-Proto/Host 반영
-  forward-headers-strategy: framework
+  # Cloudflare Tunnel / Nginx 등 HTTPS 리버스 프록시 뒤에서 X-Forwarded-For/Proto/Host 반영.
+  # native(Tomcat RemoteIpValve): 같은 컴퓨터·사설망(127.x, 10.x, 172.16~31.x, 192.168.x)에서 온 프록시의 헤더만 믿고,
+  # X-Forwarded-For는 오른쪽(프록시가 덧붙인 값)부터 읽습니다. 클라이언트가 직접 넣은 가짜 IP로 로그인 횟수 제한을 피하지 못하게 합니다.
+  # (framework 방식은 누가 보냈든 맨 왼쪽 값을 그대로 믿어 IP 위조가 가능했습니다.)
+  forward-headers-strategy: native
 
 spring:
   application:
