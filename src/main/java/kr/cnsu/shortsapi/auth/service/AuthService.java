@@ -1,5 +1,6 @@
 package kr.cnsu.shortsapi.auth.service;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Locale;
@@ -30,6 +31,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class AuthService {
 
     public static final int MAX_FAILED_ATTEMPTS = 5;
+    private static final int MAX_BCRYPT_PASSWORD_BYTES = 72;
 
     private static final Pattern HAS_LETTER = Pattern.compile("[A-Za-z]");
     private static final Pattern HAS_DIGIT_OR_SPECIAL = Pattern.compile("[0-9]|[^A-Za-z0-9\\s]");
@@ -76,7 +78,7 @@ public class AuthService {
         User user = userRepository.findForUpdateByEmailIgnoreCase(email).orElse(null);
 
         if (user == null) {
-            passwordEncoder.matches(request.password(), dummyPasswordHash);
+            safeMatches(request.password(), dummyPasswordHash);
             throw invalidCredentials();
         }
         Instant now = Instant.now();
@@ -85,13 +87,15 @@ public class AuthService {
                     user.getName() + " (" + user.getEmail() + ")");
         }
         if (user.getStatus() == UserStatus.LOCKED) {
+            safeMatches(request.password(), dummyPasswordHash);
             throw new ApiException(HttpStatus.LOCKED, "ACCOUNT_LOCKED", lockedMessage(user, now));
         }
         if (user.getStatus() == UserStatus.INACTIVE) {
+            safeMatches(request.password(), dummyPasswordHash);
             throw new ApiException(HttpStatus.FORBIDDEN, "ACCOUNT_INACTIVE",
                     "사용이 중지된 계정입니다. 입학홍보처 관리자에게 문의해 주세요.");
         }
-        if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
+        if (!safeMatches(request.password(), user.getPasswordHash())) {
             boolean lockedNow = user.recordLoginFailure(MAX_FAILED_ATTEMPTS, now.plus(lockoutDuration));
             if (lockedNow) {
                 auditLogService.recordSystem("계정 자동 잠금 (로그인 " + MAX_FAILED_ATTEMPTS + "회 실패, "
@@ -137,7 +141,7 @@ public class AuthService {
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
                         "로그인이 필요합니다."));
 
-        if (!passwordEncoder.matches(request.currentPassword(), user.getPasswordHash())) {
+        if (!safeMatches(request.currentPassword(), user.getPasswordHash())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CURRENT_PASSWORD",
                     "현재 비밀번호가 올바르지 않습니다.");
         }
@@ -145,6 +149,11 @@ public class AuthService {
         if (newPassword.length() < 8) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "WEAK_PASSWORD",
                     "새 비밀번호는 8자 이상으로 입력해 주세요.");
+        }
+        // Spring Security 7 BCryptPasswordEncoder 72바이트 상한 초과 시 HTTP 500 대신 명확한 400 반환 (QA14 P1-3)
+        if (newPassword.getBytes(StandardCharsets.UTF_8).length > MAX_BCRYPT_PASSWORD_BYTES) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "PASSWORD_TOO_LONG",
+                    "새 비밀번호는 영문 최대 72자(한글 포함 시 UTF-8 72바이트) 이하로 입력해 주세요.");
         }
         if (HAS_WHITESPACE.matcher(newPassword).find()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "WEAK_PASSWORD",
@@ -195,6 +204,14 @@ public class AuthService {
                     "[\"ADMIN\"]"
             );
         });
+    }
+
+    private boolean safeMatches(String rawPassword, String encodedHash) {
+        if (rawPassword == null || rawPassword.getBytes(StandardCharsets.UTF_8).length > MAX_BCRYPT_PASSWORD_BYTES) {
+            passwordEncoder.matches("bcrypt-length-guard-dummy", dummyPasswordHash);
+            return false;
+        }
+        return passwordEncoder.matches(rawPassword, encodedHash);
     }
 
     private User loadActiveUser(Long userId) {

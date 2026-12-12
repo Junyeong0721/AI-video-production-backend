@@ -91,6 +91,7 @@ public class SecurityConfig {
             @Value("${app.security.rate-limit.reset-per-minute:10}") int resetPerMin,
             @Value("${app.security.rate-limit.clarify-per-minute:20}") int clarifyPerMin,
             @Value("${app.security.rate-limit.proposals-per-minute:10}") int proposalsPerMin,
+            @Value("${app.security.rate-limit.uploads-per-minute:20}") int uploadsPerMin,
             @Value("${app.security.rate-limit.public-per-minute:120}") int publicPerMin
     ) throws Exception {
         AuthenticationEntryPoint unauthorized = (request, response, authException) ->
@@ -131,7 +132,7 @@ public class SecurityConfig {
                 )
                 .addFilterBefore(
                         new ApiRateLimitFilter(rateLimitEnabled, loginPerMin, resetPerMin, clarifyPerMin, proposalsPerMin,
-                                publicPerMin, objectMapper),
+                                uploadsPerMin, publicPerMin, objectMapper),
                         BearerTokenAuthenticationFilter.class)
                 .addFilterAfter(new AccountEnforcementFilter(userRepository, tokenRevocationService, objectMapper),
                         BearerTokenAuthenticationFilter.class)
@@ -156,7 +157,7 @@ public class SecurityConfig {
     private static BearerTokenResolver publicPathAwareTokenResolver() {
         DefaultBearerTokenResolver delegate = new DefaultBearerTokenResolver();
         return (HttpServletRequest request) -> {
-            String path = request.getRequestURI().substring(request.getContextPath().length());
+            String path = RequestPathNormalizer.resolveDecodedPath(request);
             if (PUBLIC_PATHS.contains(path)
                     || path.startsWith("/api/v1/uploads/direct/")
                     || path.startsWith("/api/v1/files/")

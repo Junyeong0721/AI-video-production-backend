@@ -92,7 +92,12 @@ public class User {
     }
 
     public boolean isActive() {
-        return status == UserStatus.ACTIVE;
+        if (status == UserStatus.ACTIVE) {
+            return true;
+        }
+        return status == UserStatus.LOCKED
+                && lockedUntil != null
+                && !Instant.now().isBefore(lockedUntil);
     }
 
     /** 로그인 성공: 실패 횟수 초기화, 마지막 로그인 시각 기록 */

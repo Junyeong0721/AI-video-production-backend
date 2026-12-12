@@ -6,6 +6,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import kr.cnsu.shortsapi.common.dto.ErrorResponseDto;
@@ -23,14 +26,17 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
 
     private static final long WINDOW_MS = 60_000L;
     private static final int MAX_BUCKETS = 10_000;
+    private static final int EVICT_BATCH = 500;
     /** 3안 생성은 로컬 GPU LLM을 한 번에 수십 초씩 점유하므로 코칭(분당 20회)보다 낮게 제한 */
     static final int DEFAULT_PROPOSALS_PER_MINUTE = 10;
+    static final int DEFAULT_UPLOADS_PER_MINUTE = 20;
 
     private final boolean enabled;
     private final int loginPerMinute;
     private final int resetPerMinute;
     private final int clarifyPerMinute;
     private final int proposalsPerMinute;
+    private final int uploadsPerMinute;
     private final int publicPerMinute;
     private final ObjectMapper objectMapper;
     private final ConcurrentHashMap<String, WindowCounter> buckets = new ConcurrentHashMap<>();
@@ -44,7 +50,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             ObjectMapper objectMapper
     ) {
         this(enabled, loginPerMinute, resetPerMinute, clarifyPerMinute, DEFAULT_PROPOSALS_PER_MINUTE,
-                publicPerMinute, objectMapper);
+                DEFAULT_UPLOADS_PER_MINUTE, publicPerMinute, objectMapper);
     }
 
     public ApiRateLimitFilter(
@@ -56,11 +62,26 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             int publicPerMinute,
             ObjectMapper objectMapper
     ) {
+        this(enabled, loginPerMinute, resetPerMinute, clarifyPerMinute, proposalsPerMinute,
+                DEFAULT_UPLOADS_PER_MINUTE, publicPerMinute, objectMapper);
+    }
+
+    public ApiRateLimitFilter(
+            boolean enabled,
+            int loginPerMinute,
+            int resetPerMinute,
+            int clarifyPerMinute,
+            int proposalsPerMinute,
+            int uploadsPerMinute,
+            int publicPerMinute,
+            ObjectMapper objectMapper
+    ) {
         this.enabled = enabled;
         this.loginPerMinute = Math.max(1, loginPerMinute);
         this.resetPerMinute = Math.max(1, resetPerMinute);
         this.clarifyPerMinute = Math.max(1, clarifyPerMinute);
         this.proposalsPerMinute = Math.max(1, proposalsPerMinute);
+        this.uploadsPerMinute = Math.max(1, uploadsPerMinute);
         this.publicPerMinute = Math.max(1, publicPerMinute);
         this.objectMapper = objectMapper;
     }
@@ -77,7 +98,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         }
 
         String method = request.getMethod();
-        String path = request.getRequestURI().substring(request.getContextPath().length());
+        String path = RequestPathNormalizer.resolveDecodedPath(request);
         LimitRule rule = matchRule(method, path);
         if (rule == null) {
             filterChain.doFilter(request, response);
@@ -128,6 +149,9 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
                 && path.startsWith("/api/v1/requests/") && path.endsWith("/proposals")) {
             return new LimitRule("proposals", proposalsPerMinute);
         }
+        if ("POST".equalsIgnoreCase(method) && "/api/v1/uploads/presign".equals(path)) {
+            return new LimitRule("uploads", uploadsPerMinute);
+        }
         if (("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method))
                 && path.startsWith("/api/v1/public/publications/")) {
             return new LimitRule("public", publicPerMinute);
@@ -146,7 +170,13 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         }
         buckets.entrySet().removeIf(e -> now - e.getValue().windowStartMs() >= WINDOW_MS);
         if (buckets.size() >= MAX_BUCKETS) {
-            buckets.clear();
+            // 전체 clear() 대신 가장 오래된 소수 버킷만 선별 축출해 fail-open 속도제한 리셋 차단 (QA13 P1-2)
+            List<String> oldestKeys = buckets.entrySet().stream()
+                    .sorted(Comparator.comparingLong(e -> e.getValue().windowStartMs()))
+                    .limit(EVICT_BATCH)
+                    .map(Map.Entry::getKey)
+                    .toList();
+            oldestKeys.forEach(buckets::remove);
         }
     }
 

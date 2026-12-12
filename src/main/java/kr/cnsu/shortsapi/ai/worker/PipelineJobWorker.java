@@ -2,7 +2,9 @@ package kr.cnsu.shortsapi.ai.worker;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -163,7 +165,33 @@ public class PipelineJobWorker {
             }
             return count;
         });
+        cleanupStaleAutoRefFrames();
         return recovered == null ? 0 : recovered;
+    }
+
+    /** 프로세스 비정상 종료 등으로 남은 1시간 경과 내부 주인공 참조 프레임(tmp/autoref_*)을 자동 정리합니다 (QA13 P2-8). */
+    private void cleanupStaleAutoRefFrames() {
+        try {
+            Path tmpDir = storageService.rootDirectory().resolve("tmp");
+            if (!Files.isDirectory(tmpDir)) {
+                return;
+            }
+            Instant cutoff = Instant.now().minusSeconds(3600);
+            try (var stream = Files.list(tmpDir)) {
+                stream.filter(p -> {
+                    String name = p.getFileName() == null ? "" : p.getFileName().toString();
+                    return name.startsWith("autoref_") && name.endsWith(".jpg") && Files.isRegularFile(p);
+                }).forEach(p -> {
+                    try {
+                        if (Files.getLastModifiedTime(p).toInstant().isBefore(cutoff)) {
+                            Files.deleteIfExists(p);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     /**
@@ -309,6 +337,9 @@ public class PipelineJobWorker {
                         jdbcTemplate.update(
                                 "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
                                 ttsCost, job.requestId());
+                        jdbcTemplate.update(
+                                "INSERT INTO ai_cost_ledger (request_id, source, cost_usd) VALUES (?, 'TTS', ?)",
+                                job.requestId(), ttsCost);
                     }
                     return (oldKey != null && !oldKey.equals(tts.audioStorageKey())) ? oldKey : null;
                 });
@@ -613,7 +644,8 @@ public class PipelineJobWorker {
         if (explicitCharRefKey != null || autoProtagonistFrameRef.get() != null || !talking || sceneNo <= 1 || clipPath == null) {
             return;
         }
-        String candidateKey = "photos/autoref_" + job.requestId() + "_v" + job.targetVersion() + "_"
+        // 외부 HTTP 서빙이 불가능한 내부 tmp/ 경로에 보관해 타 사용자 URL 노출·삭제 위험 원천 차단 (QA13 P0-1 · P2-8)
+        String candidateKey = "tmp/autoref_" + job.requestId() + "_v" + job.targetVersion() + "_"
                 + UUID.randomUUID().toString().replace("-", "").substring(0, 8) + ".jpg";
         String extracted = composerService.extractReferenceFrameKey(clipPath, candidateKey, "00:00:02");
         if (extracted != null && !autoProtagonistFrameRef.compareAndSet(null, extracted)) {
@@ -624,8 +656,9 @@ public class PipelineJobWorker {
     /**
      * 생성이 필요한 컷들을 app.ai.kling.max-parallel-cuts(기본 3) 범위에서 함께 생성합니다.
      * - 1이면(또는 컷이 1개면) 예전처럼 순서대로 생성하고 첫 실패에서 멈춥니다.
-     * - 여러 개면 동시에 제출하되, 하나가 실패하면 아직 시작하지 않은 컷은 건너뛰고
-     *   이미 진행 중인 컷은 끝까지 받아 저장한 뒤 첫 실패를 다시 던집니다.
+     * - live 모드에서 명시적 인물 사진(CHARACTER)이 없고 말하는 인물 컷이 2개 이상이면,
+     *   첫 말하는 인물 컷이 포함된 앞 배치(Wave 0)를 먼저 완료해 @ref_2 주인공 프레임을 확보한 뒤 나머지 컷을 병렬 실행합니다 (QA13 P2-8).
+     * - 하나가 실패하면 아직 시작하지 않은 컷은 건너뛰고 이미 진행 중인 컷은 끝까지 받아 저장한 뒤 첫 실패를 다시 던집니다.
      */
     private List<GeneratedCut> generatePendingCuts(
             QueuedJob job,
@@ -639,9 +672,57 @@ public class PipelineJobWorker {
             return List.of();
         }
         int parallel = Math.max(1, Math.min(aiProperties.getKling().getMaxParallelCuts(), pendingCuts.size()));
-        List<GeneratedCut> results = new ArrayList<>();
         if (parallel == 1) {
+            List<GeneratedCut> results = new ArrayList<>();
             for (PendingCut pending : pendingCuts) {
+                results.add(generateAndStoreCut(job, ctx, photoRefs, explicitCharRefKey, autoProtagonistFrameRef, pending));
+            }
+            return results;
+        }
+
+        // live 모드 + 명시적 CHARACTER 사진 미첨부 시 첫 등장 말하는 컷 완료 후 후속 컷에 @ref_2 일관 체이닝
+        if ("live".equalsIgnoreCase(aiProperties.getMode())
+                && explicitCharRefKey == null
+                && autoProtagonistFrameRef.get() == null) {
+            int firstTalkingIdx = -1;
+            int talkingCount = 0;
+            for (int i = 0; i < pendingCuts.size(); i++) {
+                PendingCut pc = pendingCuts.get(i);
+                if (pc.talking() && pc.scene().sceneNo() > 1) {
+                    if (firstTalkingIdx < 0) {
+                        firstTalkingIdx = i;
+                    }
+                    talkingCount++;
+                }
+            }
+            if (firstTalkingIdx >= 0 && talkingCount >= 2 && firstTalkingIdx < pendingCuts.size() - 1) {
+                List<PendingCut> anchorWave = pendingCuts.subList(0, firstTalkingIdx + 1);
+                List<PendingCut> followWave = pendingCuts.subList(firstTalkingIdx + 1, pendingCuts.size());
+                List<GeneratedCut> combined = new ArrayList<>(pendingCuts.size());
+                combined.addAll(runParallelWave(job, ctx, photoRefs, explicitCharRefKey, autoProtagonistFrameRef, anchorWave, parallel));
+                combined.addAll(runParallelWave(job, ctx, photoRefs, explicitCharRefKey, autoProtagonistFrameRef, followWave, parallel));
+                return combined;
+            }
+        }
+        return runParallelWave(job, ctx, photoRefs, explicitCharRefKey, autoProtagonistFrameRef, pendingCuts, parallel);
+    }
+
+    private List<GeneratedCut> runParallelWave(
+            QueuedJob job,
+            RequestContext ctx,
+            Map<String, RequestPhotoRef> photoRefs,
+            String explicitCharRefKey,
+            AtomicReference<String> autoProtagonistFrameRef,
+            List<PendingCut> batch,
+            int maxParallel
+    ) {
+        if (batch.isEmpty()) {
+            return List.of();
+        }
+        int threads = Math.max(1, Math.min(maxParallel, batch.size()));
+        List<GeneratedCut> results = new ArrayList<>();
+        if (threads == 1) {
+            for (PendingCut pending : batch) {
                 results.add(generateAndStoreCut(job, ctx, photoRefs, explicitCharRefKey, autoProtagonistFrameRef, pending));
             }
             return results;
@@ -649,14 +730,14 @@ public class PipelineJobWorker {
 
         AtomicBoolean abort = new AtomicBoolean(false);
         AtomicInteger threadSeq = new AtomicInteger();
-        ExecutorService pool = Executors.newFixedThreadPool(parallel, r -> {
+        ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
             Thread t = new Thread(r, "kling-cut-" + job.id() + "-" + threadSeq.incrementAndGet());
             t.setDaemon(true);
             return t;
         });
         try {
             List<Future<GeneratedCut>> futures = new ArrayList<>();
-            for (PendingCut pending : pendingCuts) {
+            for (PendingCut pending : batch) {
                 futures.add(pool.submit(() -> {
                     if (abort.get()) {
                         return null;
@@ -741,6 +822,11 @@ public class PipelineJobWorker {
                     touchJobHeartbeat(job.id());
                 });
             }
+
+            @Override
+            public void onPollHeartbeat() {
+                txTemplate.executeWithoutResult(s -> touchJobHeartbeat(job.id()));
+            }
         };
         VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateCut(
                 new VideoGeneratorAdapter.CutGenerationCommand(
@@ -765,6 +851,9 @@ public class PipelineJobWorker {
                     jdbcTemplate.update(
                             "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
                             cutCost, job.requestId());
+                    jdbcTemplate.update(
+                            "INSERT INTO ai_cost_ledger (request_id, source, cost_usd) VALUES (?, 'CUT', ?)",
+                            job.requestId(), cutCost);
                 }
                 return oldClip;
             });

@@ -164,7 +164,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         if (resumeTaskId != null && !resumeTaskId.isBlank()) {
             String resumeId = resumeTaskId.trim();
             try {
-                pollResult = pollUntilDone(buildPollUrl(baseUrl, submitPath, resumeId, pathBased), resumeId, pathBased, true);
+                pollResult = pollUntilDone(
+                        buildPollUrl(baseUrl, submitPath, resumeId, pathBased), resumeId, pathBased, true, safeTracker);
                 taskId = resumeId;
                 log.info("Resumed existing Kling task {} without resubmitting (req={} v{} cut={})",
                         resumeId, command.requestId(), command.version(), command.sceneNo());
@@ -178,15 +179,14 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             taskId = submitTask(submitUri, authHeader, payload, pathBased);
             // 결과를 기다리기 전에 작업 ID부터 기록해, 대기 중 실패해도 재시도 때 이어받을 수 있게 합니다.
             safeTracker.onTaskSubmitted(taskId);
-            pollResult = pollUntilDone(buildPollUrl(baseUrl, submitPath, taskId, pathBased), taskId, pathBased, false);
+            pollResult = pollUntilDone(
+                    buildPollUrl(baseUrl, submitPath, taskId, pathBased), taskId, pathBased, false, safeTracker);
         }
         String originalApiFileName = extractOriginalFileName(pollResult.videoUrl());
-        byte[] mp4Bytes = downloadVideoBytes(pollResult.videoUrl());
-
         String ts = PHYSICAL_TS_FMT.format(Instant.now());
         String token = ts + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         String clipKey = "videos/" + token + ".mp4";
-        storageService.storeBytes(clipKey, mp4Bytes);
+        downloadVideoToStorage(pollResult.videoUrl(), clipKey);
         String modeLabel = hasMultiRef ? "omni-multi-ref"
                 : (effectiveRefImage ? (pathBased ? "omni-ref" : "i2v") : "t2v");
         log.info("Stored Kling clip req={} v{} cut={} model={} mode={} physical={} original={} billing={}",
@@ -440,8 +440,11 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         if (!lower.contains("no high school uniforms") && !lower.contains("no school uniforms")) {
             sb.append(", no high school uniforms");
         }
-        if (!lower.contains("no text") && !lower.contains("no watermark")) {
-            sb.append(", no text on screen, no logos, no watermark");
+        if (!lower.contains("no text")) {
+            sb.append(", no text on screen");
+        }
+        if (!lower.contains("watermark")) {
+            sb.append(", no logos, no watermark");
         }
         // Kling 4.0은 기본으로 배경음악을 넣을 수 있고 끄는 스위치가 없어(프롬프트 지시만 가능),
         // 빠지면 컷마다 서로 다른 음악이 생성되어 합친 영상에서 노래가 계속 바뀝니다. BGM은 FFmpeg에서 한 곡으로 깝니다.
@@ -641,15 +644,25 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
      *                 {@link KlingTaskNotReusableException}을 던져 새 작업 제출로 넘어가게 합니다.
      *                 네트워크 오류·대기 시간 초과처럼 결과를 알 수 없는 경우는 새로 제출하지 않도록 일반 예외로 남깁니다.
      */
-    private PollResult pollUntilDone(String statusUrl, String taskId, boolean pathBased, boolean resuming) {
+    private PollResult pollUntilDone(
+            String statusUrl, String taskId, boolean pathBased, boolean resuming, CutTaskTracker tracker) {
         long intervalMs = Math.max(10L, aiProperties.getKling().getPollIntervalMs());
         int maxAttempts = Math.max(1, aiProperties.getKling().getMaxPollAttempts());
         URI statusUri = parseUriSafe(statusUrl, "Kling 상태 조회 URL");
         int consecutiveTransientErrors = 0;
+        long lastHeartbeatMs = System.currentTimeMillis();
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             if (Thread.currentThread().isInterrupted()) {
                 throw new IllegalStateException("Kling 폴링이 취소/중단되었습니다. (taskId=" + taskId + ")");
+            }
+            long nowMs = System.currentTimeMillis();
+            if (tracker != null && nowMs - lastHeartbeatMs >= 60_000L) {
+                try {
+                    tracker.onPollHeartbeat();
+                    lastHeartbeatMs = nowMs;
+                } catch (Exception ignored) {
+                }
             }
             try {
                 // 30분 이상 장기 렌더링 시 만료를 방지하기 위해 폴링마다 최신 인증 헤더 발급 (QA10 P2-6)
@@ -674,8 +687,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     JsonNode errNode = parseJsonQuietly(resp.bodyAsString());
                     int code = errNode != null ? errNode.path("code").asInt(0) : 0;
                     String msg = errNode != null ? errNode.path("message").asText("") : "";
-                    if (resuming && resp.statusCode() == 404) {
-                        throw new KlingTaskNotReusableException("저장된 Kling 작업을 찾을 수 없습니다. (taskId=" + taskId + ")");
+                    if (resuming && (resp.statusCode() == 400 || resp.statusCode() == 404 || resp.statusCode() == 410)) {
+                        throw new KlingTaskNotReusableException("저장된 Kling 작업을 이어받을 수 없습니다. (HTTP " + resp.statusCode() + ", taskId=" + taskId + ")");
                     }
                     throw new IllegalStateException(formatKlingError("Kling 상태 조회 실패", resp.statusCode(), code, msg));
                 }
@@ -684,6 +697,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 JsonNode root = objectMapper.readTree(resp.bodyAsString());
                 int topCode = root.has("code") ? root.path("code").asInt(0) : 0;
                 if (topCode != 0) {
+                    // 허용 목록(명시적 작업 없음·만료 코드 1200~1203)일 때만 새 작업 제출 허용 — 미확인 오류 코드로 인한 이중 과금 차단 (QA14 P1-1)
+                    if (resuming && (topCode == 1200 || topCode == 1201 || topCode == 1202 || topCode == 1203)) {
+                        throw new KlingTaskNotReusableException("저장된 Kling 작업이 만료되었거나 존재하지 않습니다.(code=" + topCode + ", taskId=" + taskId + ")");
+                    }
                     throw new IllegalStateException(formatKlingError(
                             "Kling 상태 조회 실패", resp.statusCode(), topCode, root.path("message").asText("")));
                 }
@@ -884,6 +901,65 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             return objectMapper.readTree(raw);
         } catch (Exception ignored) {
             return null;
+        }
+    }
+
+    /**
+     * 외부 MP4를 힙에 전체 적재하지 않고 임시 파일로 직접 스트리밍 저장합니다 (QA13 P2-13 OOM 방어 + SSRF 방어).
+     */
+    void downloadVideoToStorage(String videoUrl, String clipKey) {
+        URI currentUri = parseUriSafe(videoUrl, "영상 다운로드 URL");
+        Path target = storageService.resolveManagedPath(clipKey);
+        Path tmp = null;
+        try {
+            Files.createDirectories(target.getParent());
+            tmp = Files.createTempFile(target.getParent(), "kling-dl-", ".tmp");
+            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                validateDownloadUri(currentUri);
+                HttpRequest req = HttpRequest.newBuilder(currentUri)
+                        .timeout(Duration.ofSeconds(Math.max(15, aiProperties.getKling().getTimeoutSeconds())))
+                        .GET()
+                        .build();
+                BoundedHttpReader.BoundedFileResponse resp =
+                        BoundedHttpReader.sendToFile(httpClient, req, tmp, MAX_DOWNLOAD_BYTES);
+                int status = resp.statusCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    if (hop >= MAX_REDIRECTS) {
+                        throw new IllegalStateException("영상 다운로드 리다이렉트 횟수 상한(3회)을 초과했습니다.");
+                    }
+                    String location = resp.headers().firstValue("Location").orElse("");
+                    if (location.isBlank()) {
+                        throw new IllegalStateException("영상 다운로드 리다이렉트 대상이 비어 있습니다.");
+                    }
+                    currentUri = currentUri.resolve(location.trim());
+                    continue;
+                }
+                if (status < 200 || status >= 300) {
+                    throw new IllegalStateException("생성 영상 다운로드 실패 (HTTP " + status + ")");
+                }
+                if (resp.bytesWritten() <= 0) {
+                    throw new IllegalStateException("다운로드된 생성 영상이 비어 있습니다.");
+                }
+                Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                tmp = null;
+                return;
+            }
+            throw new IllegalStateException("영상 다운로드 리다이렉트 처리에 실패했습니다.");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("영상 다운로드가 중단되었습니다.", e);
+        } catch (IllegalStateException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("Video download error: {}", e.getMessage());
+            throw new IllegalStateException("영상 다운로드 중 오류가 발생했습니다.", e);
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 
