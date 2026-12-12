@@ -302,9 +302,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 3) narrationKo는 각 컷마다 공백 제외 12~%d자 이내의 **짧고 완결된 한 문장**(두 문장 이상·21자 초과 금지!)으로 작성하고, 반드시 <user_request>의 학과명·선택팩트·마무리 CTA를 반영하세요(예시의 학과명/내용을 복사하지 마세요!).
                 4) visualPromptEn은 35~60 단어의 구체적인 영문 시네마틱 Kling 디렉팅 프롬프트로 작성하세요:
                    - 화면비율(%s), 카메라 구도·움직임, 조명·색감, 해당 학과에 맞는 실제 대학 캠퍼스/실습실 배경과 동작을 모두 포함
-                   - 대학생 사복/과잠 또는 학과 실습복 착용, 고교 교복 금지(no high school uniforms), 화면 문자·로고·워터마크 금지(no text on screen, no logos, no watermark)
+                   - 대학생 사복/과잠 또는 학과에 맞는 실제 복장 착용(컴퓨터·경영·행정 등 비실험 학과에는 실험가운/lab coat 금지), 고교 교복 금지(no high school uniforms), 화면 문자·텍스트 페이드·로고·워터마크·배경음악 지시 금지(no text on screen, no logos, no watermark, no background music)
                    - 1번 컷(캠퍼스 드론 전경)에는 "same character as the reference image"를 넣지 마세요.
-                   - 말하는 영상(%s)이면 2번 컷 이후 대사 씬에 Kling 네이티브 한국어 음성 지시(%s speaks clearly in Korean with a %s: "해당 컷의 narrationKo")를 반드시 포함하세요.
+                   - 말하는 영상(%s)이면 2번 컷 이후 대사 씬에 Kling 네이티브 한국어 음성 지시(%s speaks clearly in Korean with a %s, natural ambience, no background music: "해당 컷의 narrationKo")를 반드시 포함하세요.
                 5) 특정 모델 ID 문자열을 프롬프트에 하드코딩하지 마세요.
                 6) 반드시 순수 JSON 객체만 출력하세요.
 

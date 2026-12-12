@@ -167,4 +167,37 @@ class SubtitleAndFfmpegUnitTests {
         assertThat(result.proposals().get(0).scenes().get(1).visualPromptEn())
                 .contains("He (Korean university student (male))");
     }
+
+    @Test
+    void detectsWindowsMalgunSubtitleFontAndKlingNativeSpeechDirective() {
+        AiPipelineProperties winProps = new AiPipelineProperties();
+        winProps.getFfmpeg().setFontPath("C:/Windows/Fonts/malgun.ttf");
+        FfmpegVideoComposerService composer = new FfmpegVideoComposerService(
+                winProps, srtService, new LocalFileStorageService("./uploads"));
+        List<String> subCmd = composer.buildSubtitleOnlyRecomposeCommand(
+                Path.of("in.mp4"), Path.of("sub.srt"),
+                SubtitleStyleCode.CLEAN_WHITE, true, "AI 제작", Path.of("out.mp4"));
+        assertThat(String.join(" ", subCmd)).contains("FontName=Malgun Gothic");
+
+        assertThat(kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.hasExplicitSpeechDirective(
+                "Medium shot, she looks warmly into the camera and speaks clearly in Korean: \"안녕하세요!\""))
+                .isTrue();
+        assertThat(kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.hasExplicitSpeechDirective(
+                "Aerial drone shot rising over sunlit Korean university campus in golden hour"))
+                .isFalse();
+
+        // 10슬롯 LLM 코칭(voiceAndDialogueStyle/charactersAndOutfit) + 레거시 q4 판별 일관성 검증
+        assertThat(kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.isTalkingVideoFromClarifyMap(
+                Map.of("voiceAndDialogueStyle", List.of("선배가 카메라를 보며 친근하게 직접 설명"),
+                        "charactersAndOutfit", List.of("과잠 입은 밝은 여대생 선배")))).isTrue();
+        assertThat(kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.isTalkingVideoFromClarifyMap(
+                Map.of("voiceAndDialogueStyle", List.of("대사 최소화 · BGM 중심")))).isFalse();
+        assertThat(kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.isTalkingVideoFromClarifyMap(
+                Map.of("voiceAndDialogueStyle", List.of("직접 설명"),
+                        "charactersAndOutfit", List.of("인물 없이 캠퍼스·장비 중심")))).isFalse();
+        assertThat(kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.isTalkingVideoFromClarifyMap(
+                Map.of("q4", List.of("예 · 주인공이 직접 말하는 영상")))).isTrue();
+        assertThat(kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.isTalkingVideoFromClarifyMap(
+                Map.of("q4", List.of("아니오 · BGM과 자막 중심")))).isFalse();
+    }
 }

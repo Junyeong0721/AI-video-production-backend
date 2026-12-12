@@ -370,6 +370,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 }
 
                 if (resp.statusCode() < 200 || resp.statusCode() >= 300 || (klingCode != 0)) {
+                    String previewBody = bodyStr == null ? "" : (bodyStr.length() > 400 ? bodyStr.substring(0, 400) : bodyStr);
+                    log.warn("Kling submit error uri={} http={} code={} msg={} body={}",
+                            submitUri.getPath(), resp.statusCode(), klingCode, klingMsg, previewBody);
                     throw new IllegalStateException(formatKlingError(
                             "Kling 작업 제출 실패", resp.statusCode(), klingCode, klingMsg));
                 }

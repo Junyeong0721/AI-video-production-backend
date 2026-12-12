@@ -199,6 +199,10 @@ public class FfmpegVideoComposerService {
                 : (req.resolution() == VideoResolution.P1080 ? 1080 : 720);
 
         if (!clips.isEmpty()) {
+            double[] clipDurations = new double[clips.size()];
+            for (int i = 0; i < clips.size(); i++) {
+                clipDurations[i] = probeClipDurationSec(clips.get(i).clipPath(), clips.get(i).durationSec());
+            }
             if (clips.size() == 1) {
                 filter.append("[0:v]scale=").append(width).append(":").append(height)
                         .append(":force_original_aspect_ratio=decrease,pad=")
@@ -210,14 +214,14 @@ public class FfmpegVideoComposerService {
                             .append(width).append(":").append(height).append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v")
                             .append(i).append("];");
                 }
-                double offset = Math.max(0.5, clips.get(0).durationSec() - 0.3);
+                double offset = Math.max(0.5, clipDurations[0] - 0.3);
                 String prev = "[v0]";
                 for (int i = 1; i < clips.size(); i++) {
                     String outLabel = (i == clips.size() - 1) ? "[vbase]" : "[vx" + i + "]";
                     filter.append(prev).append("[v").append(i).append("]xfade=transition=fade:duration=0.3:offset=")
                             .append(String.format(java.util.Locale.US, "%.2f", offset)).append(outLabel).append(";");
                     prev = outLabel;
-                    offset += Math.max(0.5, clips.get(i).durationSec() - 0.3);
+                    offset += Math.max(0.5, clipDurations[i] - 0.3);
                 }
             }
 
@@ -225,7 +229,7 @@ public class FfmpegVideoComposerService {
                 // 자막 burn-in (3가지 스타일) + AI 기본법 워터마크(textfile + expansion=none으로 필터 인젝션 원천 차단)
                 String escapedSrt = escapeFilterPath(srtPath);
                 String subtitleFilter = "subtitles=filename='" + escapedSrt + "':force_style='"
-                        + forceStyleFor(req.subtitleStyle()) + "'";
+                        + forceStyleFor(req.subtitleStyle(), aiProperties.getFfmpeg().getFontPath()) + "'";
                 String videoChain = "[vbase]" + subtitleFilter;
                 if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank() && watermarkFilePath != null) {
                     String fontArg = resolveFontArg();
@@ -246,8 +250,10 @@ public class FfmpegVideoComposerService {
                             .append(",volume=").append(String.format(java.util.Locale.US, "%.1f", vol))
                             .append("[a").append(i).append("];");
                 } else {
-                    int dur = Math.max(1, clip.durationSec());
-                    filter.append("aevalsrc=0:c=stereo:s=44100:d=").append(dur)
+                    String durStr = clipDurations[i] == Math.rint(clipDurations[i])
+                            ? String.valueOf((int) clipDurations[i])
+                            : String.format(java.util.Locale.US, "%.2f", clipDurations[i]);
+                    filter.append("aevalsrc=0:c=stereo:s=44100:d=").append(durStr)
                             .append(",").append(AUDIO_NORM_FILTER)
                             .append("[a").append(i).append("];");
                 }
@@ -325,7 +331,8 @@ public class FfmpegVideoComposerService {
             Path watermarkFilePath,
             Path outputPath
     ) {
-        String vf = "subtitles=filename='" + escapeFilterPath(srtPath) + "':force_style='" + forceStyleFor(style) + "'";
+        String vf = "subtitles=filename='" + escapeFilterPath(srtPath) + "':force_style='"
+                + forceStyleFor(style, aiProperties.getFfmpeg().getFontPath()) + "'";
         if (showWatermark && watermarkText != null && !watermarkText.isBlank() && watermarkFilePath != null) {
             vf += ",drawtext=" + resolveFontArg() + "textfile='" + escapeFilterPath(watermarkFilePath)
                     + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
@@ -516,6 +523,38 @@ public class FfmpegVideoComposerService {
         return !res.output().trim().isEmpty();
     }
 
+    /** 실클립(>256B)의 정확한 재생 길이(초)를 ffprobe로 측정해 xfade ↔ acrossfade 프레임 드리프트를 방지합니다. */
+    private double probeClipDurationSec(Path clipPath, int fallbackSec) {
+        double fallback = Math.max(1.0, fallbackSec);
+        if (clipPath == null || !Files.isRegularFile(clipPath)) {
+            return fallback;
+        }
+        try {
+            if (Files.size(clipPath) <= 256L) {
+                return fallback;
+            }
+        } catch (IOException e) {
+            return fallback;
+        }
+        String ffprobe = ffmpegBinary().replaceAll("(?i)ffmpeg(\\.exe)?$", "ffprobe$1");
+        ProcessResult res = runProcessCapture(List.of(
+                ffprobe, "-v", "error", "-show_entries", "format=duration",
+                "-of", "csv=p=0", clipPath.toAbsolutePath().toString()
+        ), 5L, 4096);
+        if (!res.completed() || res.exitCode() != 0) {
+            return fallback;
+        }
+        try {
+            double probed = Double.parseDouble(res.output().trim());
+            if (Double.isFinite(probed) && probed >= 1.0 && probed <= 60.0) {
+                return probed;
+            }
+        } catch (NumberFormatException ignored) {
+            // fallback
+        }
+        return fallback;
+    }
+
     private ProcessResult runProcessCapture(List<String> command, long timeoutSeconds, int maxOutputBytes) {
         Process p = null;
         try {
@@ -566,44 +605,37 @@ public class FfmpegVideoComposerService {
     }
 
     private boolean executeFfmpeg(List<String> command) {
-        Process p = null;
-        try {
-            // 64KB 파이프 버퍼 데드락 방지: stderr 통합 스트림을 반드시 DISCARD 처리
-            p = new ProcessBuilder(command)
-                    .redirectErrorStream(true)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .start();
-            boolean finished = p.waitFor(FFMPEG_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            if (!finished) {
-                p.destroyForcibly();
-                log.warn("FFmpeg compose timed out after {}s", FFMPEG_TIMEOUT_SECONDS);
-                return false;
-            }
-            return p.exitValue() == 0;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            if (p != null) {
-                p.destroyForcibly();
-            }
-            return false;
-        } catch (Exception e) {
-            if (p != null) {
-                p.destroyForcibly();
-            }
-            log.warn("FFmpeg compose execution failed: {}", e.getMessage());
+        // 비동기 바운드 드레인(64KB)으로 파이프 데드락을 방지하면서도 실패 시 FFmpeg 오류 원인을 로그로 보존
+        ProcessResult res = runProcessCapture(command, FFMPEG_TIMEOUT_SECONDS, 65_536);
+        if (!res.completed()) {
+            log.warn("FFmpeg compose timed out after {}s", FFMPEG_TIMEOUT_SECONDS);
             return false;
         }
+        if (res.exitCode() != 0) {
+            String out = res.output() == null ? "" : res.output().trim();
+            String tail = out.length() > 1200 ? out.substring(out.length() - 1200) : out;
+            log.warn("FFmpeg compose failed (exit={}): {}", res.exitCode(), tail);
+            return false;
+        }
+        return true;
     }
 
     static String forceStyleFor(SubtitleStyleCode style) {
+        return forceStyleFor(style, null);
+    }
+
+    static String forceStyleFor(SubtitleStyleCode style, String fontPath) {
         SubtitleStyleCode safe = style == null ? SubtitleStyleCode.CLEAN_WHITE : style;
+        String fontName = (fontPath != null && fontPath.toLowerCase(java.util.Locale.ROOT).contains("malgun"))
+                ? "Malgun Gothic"
+                : "Noto Sans CJK KR";
         return switch (safe) {
             case HIGHLIGHT_YELLOW ->
-                    "FontName=Noto Sans CJK KR,FontSize=20,PrimaryColour=&H0000E5FF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36";
+                    "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H0000E5FF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36";
             case NAVY_BAR ->
-                    "FontName=Noto Sans CJK KR,FontSize=20,PrimaryColour=&H00FFFFFF,BackColour=&HBF753D0F,BorderStyle=4,Outline=0,Alignment=2,MarginV=36";
+                    "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00FFFFFF,BackColour=&HBF753D0F,BorderStyle=4,Outline=0,Alignment=2,MarginV=36";
             case CLEAN_WHITE ->
-                    "FontName=Noto Sans CJK KR,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36";
+                    "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36";
         };
     }
 

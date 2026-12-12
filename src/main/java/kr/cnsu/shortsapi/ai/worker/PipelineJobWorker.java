@@ -352,7 +352,8 @@ public class PipelineJobWorker {
 
             for (ProposalSceneDto sc : scenes) {
                 int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
-                boolean talking = ctx.talkingVideo() && sc.sceneNo() > 1;
+                boolean talking = (ctx.talkingVideo() && sc.sceneNo() > 1)
+                        || hasExplicitSpeechDirective(sc.visualPromptEn());
                 // 동일 버전에서 이미 DONE 처리·과금 완료된 컷은 재시도 시 중복 생성·이중 과금 없이 그대로 재사용
                 PreviousCut alreadyDone = targetVersionDoneCuts == null ? null : targetVersionDoneCuts.get(sc.sceneNo());
                 if (alreadyDone != null) {
@@ -444,7 +445,8 @@ public class PipelineJobWorker {
                 }
                 clipInputs.add(new FfmpegVideoComposerService.ClipInput(
                         prev == null ? null : safePathOrNull(prev.clipS3Key()),
-                        cutDur, ctx.talkingVideo() && sc.sceneNo() > 1));
+                        cutDur,
+                        (ctx.talkingVideo() && sc.sceneNo() > 1) || hasExplicitSpeechDirective(sc.visualPromptEn())));
             }
         }
 
@@ -679,29 +681,60 @@ public class PipelineJobWorker {
         return list.isEmpty() ? null : list.get(0);
     }
 
-    private boolean isTalkingVideoFromClarifyJson(String qaRaw) {
+    public boolean isTalkingVideoFromClarifyJson(String qaRaw) {
         if (qaRaw == null || qaRaw.isBlank()) {
             return false;
         }
         try {
             Map<String, List<String>> qa = objectMapper.readValue(
                     qaRaw, new TypeReference<Map<String, List<String>>>() {});
-            if (qa == null) {
-                return false;
-            }
-            List<String> q4 = qa.get("q4");
-            if (q4 == null) {
-                return false;
-            }
-            for (String item : q4) {
-                if (item != null && !item.isBlank()) {
-                    return item.trim().startsWith("예");
-                }
-            }
-            return false;
+            return isTalkingVideoFromClarifyMap(qa);
         } catch (Exception ignored) {
             return qaRaw.contains("예 · 주인공이 직접 말하는 영상");
         }
+    }
+
+    public static boolean isTalkingVideoFromClarifyMap(Map<String, List<String>> qa) {
+        if (qa == null || qa.isEmpty()) {
+            return false;
+        }
+        String charAns = firstNonBlankAnswer(qa, "charactersAndOutfit", "q5");
+        if (charAns != null && (charAns.contains("인물 없") || charAns.contains("장비 중심"))) {
+            return false;
+        }
+        String voiceAns = firstNonBlankAnswer(qa, "voiceAndDialogueStyle", "q4");
+        if (voiceAns == null) {
+            return false;
+        }
+        return !voiceAns.startsWith("아니오")
+                && !voiceAns.contains("대사 최소화")
+                && !voiceAns.contains("무음")
+                && !voiceAns.contains("BGM만");
+    }
+
+    public static boolean hasExplicitSpeechDirective(String visualPromptEn) {
+        if (visualPromptEn == null || visualPromptEn.isBlank()) {
+            return false;
+        }
+        String lower = visualPromptEn.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("in korean")
+                || lower.contains("speaks clearly")
+                || lower.contains("voiceover")
+                || lower.contains("narration:");
+    }
+
+    private static String firstNonBlankAnswer(Map<String, List<String>> qa, String... keys) {
+        for (String key : keys) {
+            List<String> values = qa.get(key);
+            if (values != null) {
+                for (String item : values) {
+                    if (item != null && !item.isBlank()) {
+                        return item.trim();
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private List<ProposalSceneDto> loadActiveScenes(RequestContext ctx) {
