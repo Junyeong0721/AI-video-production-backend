@@ -51,7 +51,8 @@ import org.springframework.web.context.WebApplicationContext;
         "app.ai.kling.max-parallel-cuts=3",
         "app.storage.local-dir=${java.io.tmpdir}/cnsu-shortsapi-test-uploads",
         "app.security.rate-limit.login-per-minute=500",
-        "app.security.rate-limit.clarify-per-minute=500"
+        "app.security.rate-limit.clarify-per-minute=500",
+        "app.security.rate-limit.proposals-per-minute=500"
 })
 class ParallelCutGenerationTests {
 

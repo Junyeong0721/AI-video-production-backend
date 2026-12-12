@@ -93,6 +93,8 @@ app:
       login-per-minute: ${APP_RATE_LIMIT_LOGIN_PER_MIN:30}
       reset-per-minute: ${APP_RATE_LIMIT_RESET_PER_MIN:10}
       clarify-per-minute: ${APP_RATE_LIMIT_CLARIFY_PER_MIN:20}
+      # 3안 생성은 로컬 GPU LLM을 한 번에 수십 초씩 점유하므로 코칭보다 낮게
+      proposals-per-minute: ${APP_RATE_LIMIT_PROPOSALS_PER_MIN:10}
       public-per-minute: ${APP_RATE_LIMIT_PUBLIC_PER_MIN:120}
   scheduler:
     enabled: ${APP_SCHEDULER_ENABLED:true}
