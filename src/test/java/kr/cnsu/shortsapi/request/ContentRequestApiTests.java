@@ -887,6 +887,33 @@ class ContentRequestApiTests extends ApiTestSupport {
         assertThat(updatedScene2).contains("no high school uniforms");
         assertThat(updatedScene2).contains("no watermark");
         assertThat(untouchedScene1).doesNotContain("Revision directive");
+
+        // 5) 같은 컷을 다시 고칠 때 지시에 대괄호가 있어도 지난 지시는 지워지고 꼬리표는 하나만 남음
+        jdbcTemplate.update("UPDATE pipeline_jobs SET status = 'DONE' WHERE request_id = ?", reqId);
+        jdbcTemplate.update("UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = 2 WHERE id = ?", reqId);
+        jdbcTemplate.update(
+                "INSERT INTO video_versions (request_id, version, resolution, video_url, cues_json) "
+                        + "VALUES (?, 2, '720p', '/api/v1/files/videos/20261209190000_0123456789abcdef.mp4', '[]'::jsonb)",
+                reqId);
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "target": "CLIPS",
+                                  "sceneNos": [2],
+                                  "comment": "2컷 재수정",
+                                  "cutPrompts": { "2": "Warm sunset light [keep] same students] calm mood" }
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.currentVersion").value(3));
+        String revisedAgain = jdbcTemplate.queryForObject(
+                "SELECT visual_prompt_en FROM proposal_scenes WHERE proposal_id = ? AND scene_no = 2",
+                String.class, propId);
+        assertThat(revisedAgain.split("\\[Revision directive:", -1)).hasSize(2);
+        assertThat(revisedAgain).contains("Warm sunset light (keep) same students) calm mood");
+        assertThat(revisedAgain).doesNotContain("Bright sunlit campus computer lab");
     }
 
     private static byte[] buildSampleHwpx(String... paragraphs) throws Exception {
