@@ -27,6 +27,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.imageio.ImageIO;
@@ -66,6 +68,16 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneId.of("Asia/Seoul"));
     private static final String NEGATIVE_PROMPT =
             "high school uniform, school uniform, text on screen, subtitle, watermark, logo, distorted hands, extra fingers";
+    /** LLM·이전 단계가 붙인 대사 지시(… speaks/says … "대사") 한 덩어리. 앞 구분자(쉼표 등)는 group(1)로 보존합니다. */
+    private static final Pattern SPEECH_CLAUSE_PATTERN = Pattern.compile(
+            "(?i)(^|[,.;]\\s*)[^,.;]*?\\b(speaks?|says?|narrat\\w*|voice-?over)\\b[^\"\u201C]*[\"\u201C][^\"\u201D]*[\"\u201D]");
+    private static final Pattern VOICE_PROFILE_PATTERN =
+            Pattern.compile("\\(([^()]*\\bvoice\\b[^()]*)\\)", Pattern.CASE_INSENSITIVE);
+    private static final String DEFAULT_SPEECH_VOICE = "young Korean voice, clear standard Seoul accent";
+    private static final Pattern PERSON_WORD_PATTERN = Pattern.compile(
+            "(?i)\\b(students?|person|people|man|men|woman|women|boy|girl|backpack|character|protagonist)\\b");
+    private static final String OPENING_CAMPUS_ONLY_GUARD =
+            "empty campus scenery only with no people in the foreground, no person seen from behind, nobody standing in front of the camera";
 
     private final AiPipelineProperties aiProperties;
     private final MediaStorageService storageService;
@@ -227,7 +239,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String resCode = isFlash ? "720p" : (resolution == VideoResolution.P1080 ? "1080p" : "720p");
         String effectiveTag = promotedCharToRef1 ? "CHARACTER" : command.refSceneTag();
         String promptText = buildKling4Prompt(
-                command.visualPromptEn(),
+                syncSpeechDirective(enforceOpeningCampusOnly(command.visualPromptEn(), command.sceneNo()),
+                        command.narrationKo(), command.talkingScene(), command.sceneNo(), command.lipsyncMode()),
                 primaryRefBase64 != null,
                 secondaryRefBase64 != null,
                 effectiveTag,
@@ -286,7 +299,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     ) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("model_name", effectiveModel);
-        payload.put("prompt", command.visualPromptEn());
+        payload.put("prompt", syncSpeechDirective(enforceOpeningCampusOnly(command.visualPromptEn(), command.sceneNo()),
+                command.narrationKo(), command.talkingScene(), command.sceneNo(), command.lipsyncMode()));
         payload.put("negative_prompt", NEGATIVE_PROMPT);
         payload.put("duration", String.valueOf(Math.max(5, command.durationSec())));
         payload.put("aspect_ratio", command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode());
@@ -300,6 +314,92 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return payload;
     }
 
+    /**
+     * 말하는 컷의 대사 지시를 Kling 요청 직전에 다시 씁니다.
+     * - 기존 대사 지시(끝에 붙어 있어 Kling이 B-roll을 먼저 보여 주고 중간부터 말하게 되던 문장)를 지우고,
+     *   현재 자막 대사로 "첫 1초부터, 컷 전환 없이" 말하는 지시를 프롬프트 맨 앞에 둡니다.
+     *   화면에서 대사를 고쳐도 영문 지시 속 옛 대사가 남아 목소리와 자막이 달라지는 문제도 함께 막습니다.
+     * - 1컷(드론 오프닝 등 말하는 인물이 없는 장면)은 화면 밖 내레이션으로 말하게 합니다.
+     */
+    static String syncSpeechDirective(
+            String visualPrompt, String narrationKo, boolean talkingScene, int sceneNo, String lipsyncMode) {
+        if (!talkingScene || narrationKo == null || narrationKo.isBlank()
+                || !"kling-native".equalsIgnoreCase(lipsyncMode)) {
+            return visualPrompt;
+        }
+        String base = visualPrompt == null ? "" : visualPrompt.trim();
+        Matcher voiceMatcher = VOICE_PROFILE_PATTERN.matcher(base);
+        String voice = voiceMatcher.find() ? voiceMatcher.group(1).trim() : DEFAULT_SPEECH_VOICE;
+        String scene = SPEECH_CLAUSE_PATTERN.matcher(base).replaceAll("$1")
+                .replaceAll("\\s*([,.;])(\\s*[,.;])+", "$1")
+                .replaceAll("^[\\s,.;]+", "")
+                .replaceAll("[\\s,.;]+$", "");
+        String line = narrationKo.trim().replaceAll("\\s+", " ").replace("\"", "'");
+        String directive = sceneNo <= 1
+                ? "An off-screen narrator (" + voice + ") speaks in Korean from the very first second: \""
+                        + line + "\", while nobody on screen talks."
+                : "One continuous shot with no cutaways or scene changes: from the very first second the student is on screen, "
+                        + "faces the camera and speaks in Korean (" + voice + "): \"" + line + "\".";
+        return scene.isEmpty() ? directive : directive + " " + scene;
+    }
+
+    /**
+     * 1컷(오프닝)은 사람 없이 캠퍼스 전경만 보여 줍니다.
+     * LLM이 쓴 "a student with a backpack …", "college students in casual clothes …" 같은 인물 묘사 구절을 빼고
+     * 사람 금지 지시를 붙입니다(대사·괄호 안 목소리 설명이 든 구절은 건드리지 않음). 대사는 화면 밖 내레이션으로 나갑니다.
+     */
+    static String enforceOpeningCampusOnly(String prompt, int sceneNo) {
+        if (sceneNo > 1 || prompt == null || prompt.isBlank()) {
+            return prompt;
+        }
+        List<String> kept = new ArrayList<>();
+        for (String segment : splitPromptClauses(prompt)) {
+            String s = segment.trim();
+            if (s.isEmpty()) {
+                continue;
+            }
+            boolean hasQuoteOrParen = s.indexOf('"') >= 0 || s.indexOf('(') >= 0 || s.indexOf('“') >= 0;
+            if (!hasQuoteOrParen && PERSON_WORD_PATTERN.matcher(s).find()) {
+                continue;
+            }
+            kept.add(s);
+        }
+        String base = String.join(", ", kept).replaceAll("[\\s,.;]+$", "");
+        return base.isEmpty() ? OPENING_CAMPUS_ONLY_GUARD : base + ", " + OPENING_CAMPUS_ONLY_GUARD;
+    }
+
+    /** 쉼표·마침표·세미콜론(+공백) 기준으로 나누되, 따옴표·괄호 안은 나누지 않습니다. */
+    private static List<String> splitPromptClauses(String prompt) {
+        List<String> out = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        boolean inQuote = false;
+        int parenDepth = 0;
+        for (int i = 0; i < prompt.length(); i++) {
+            char ch = prompt.charAt(i);
+            if (ch == '"' || ch == '“' || ch == '”') {
+                inQuote = ch == '“' || (ch == '"' && !inQuote);
+                if (ch == '”') {
+                    inQuote = false;
+                }
+            } else if (!inQuote && ch == '(') {
+                parenDepth++;
+            } else if (!inQuote && ch == ')' && parenDepth > 0) {
+                parenDepth--;
+            }
+            boolean separator = (ch == ',' || ch == '.' || ch == ';')
+                    && !inQuote && parenDepth == 0
+                    && (i + 1 >= prompt.length() || Character.isWhitespace(prompt.charAt(i + 1)));
+            if (separator) {
+                out.add(cur.toString());
+                cur.setLength(0);
+            } else {
+                cur.append(ch);
+            }
+        }
+        out.add(cur.toString());
+        return out;
+    }
+
     static String buildKling4Prompt(
             String rawVisualPrompt,
             boolean hasRef1,
@@ -311,6 +411,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         if (p.isBlank()) {
             p = "Cinematic shot of Chungnam State University campus in golden hour";
         }
+        // 다른 대학인 "충남대(학교)"가 대사·간판에 그려지지 않도록 정식 이름으로 바로잡습니다(화면에서 고친 지시 포함).
+        p = LiveScriptPlannerAdapter.normalizeSchoolName(p);
         String lower = p.toLowerCase(Locale.ROOT);
         String tag = refSceneTag == null ? "" : refSceneTag.trim().toUpperCase(Locale.ROOT);
         StringBuilder sb = new StringBuilder();
@@ -340,6 +442,14 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
         if (!lower.contains("no text") && !lower.contains("no watermark")) {
             sb.append(", no text on screen, no logos, no watermark");
+        }
+        // Kling 4.0은 기본으로 배경음악을 넣을 수 있고 끄는 스위치가 없어(프롬프트 지시만 가능),
+        // 빠지면 컷마다 서로 다른 음악이 생성되어 합친 영상에서 노래가 계속 바뀝니다. BGM은 FFmpeg에서 한 곡으로 깝니다.
+        if (!lower.contains("no background music") && !lower.contains("no music")) {
+            sb.append(", no background music");
+        }
+        if (!p.contains("\"충남도립대학교\"")) {
+            sb.append(", if the university name appears on any sign, banner or tent, write it exactly as \"충남도립대학교\" (Chungnam State University)");
         }
         return sb.toString().trim();
     }
