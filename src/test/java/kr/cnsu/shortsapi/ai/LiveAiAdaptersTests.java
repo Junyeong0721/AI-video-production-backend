@@ -430,6 +430,110 @@ class LiveAiAdaptersTests {
     }
 
     @Test
+    void liveVideoGeneratorResumesStoredTaskInsteadOfResubmittingAndNeverResubmitsOnUnknownOutcome(@TempDir Path tempDir) throws Exception {
+        LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
+        byte[] fakeMp4 = new byte[512];
+        fakeMp4[4] = 'f'; fakeMp4[5] = 't'; fakeMp4[6] = 'y'; fakeMp4[7] = 'p';
+
+        AtomicInteger submitCalls = new AtomicInteger();
+        AtomicReference<String> submittedBeforeFirstPoll = new AtomicReference<>();
+        List<String> submittedIds = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        int port = server.getAddress().getPort();
+        server.createContext("/text-to-video/kling-4.0", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            String id = "k4-new-" + submitCalls.incrementAndGet();
+            sendJson(exchange, 200, "{\"code\":0,\"data\":{\"id\":\"" + id + "\",\"status\":\"submitted\"}}");
+        });
+        server.createContext("/tasks", exchange -> {
+            String q = exchange.getRequestURI().getQuery();
+            String tid = q.substring(q.indexOf("task_ids=") + 9);
+            if (tid.startsWith("k4-new-")) {
+                // 새 작업은 결과를 기다리기 전에 이미 DB 기록 콜백이 호출되어 있어야 함
+                submittedBeforeFirstPoll.compareAndSet(null, submittedIds.contains(tid) ? "recorded" : "missing");
+            }
+            switch (tid) {
+                case "k4-old-failed" -> sendJson(exchange, 200,
+                        "{\"code\":0,\"data\":[{\"id\":\"k4-old-failed\",\"status\":\"failed\",\"message\":\"risk control\"}]}");
+                case "k4-missing" -> sendJson(exchange, 200, "{\"code\":0,\"data\":[]}");
+                case "k4-flaky" -> sendJson(exchange, 503, "{\"code\":5000,\"message\":\"busy\"}");
+                default -> sendJson(exchange, 200,
+                        "{\"code\":0,\"data\":[{\"id\":\"" + tid + "\",\"status\":\"succeeded\","
+                                + "\"outputs\":[{\"type\":\"video\",\"url\":\"http://127.0.0.1:" + port + "/cdn/out.mp4\"}],"
+                                + "\"billing\":[{\"charge_type\":\"unit\",\"amount\":\"5\"}]}]}");
+            }
+        });
+        server.createContext("/cdn/out.mp4", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "video/mp4");
+            exchange.sendResponseHeaders(200, fakeMp4.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(fakeMp4);
+            }
+        });
+        server.start();
+
+        try {
+            AiPipelineProperties props = new AiPipelineProperties();
+            props.setMode("live");
+            props.getKling().setApiKey("kling-key");
+            props.getKling().setBaseUrl("http://127.0.0.1:" + port);
+            props.getKling().setModel("kling-4.0");
+            props.getKling().setPollIntervalMs(10L);
+            props.getKling().setMaxPollAttempts(5);
+            props.getKling().setAllowPrivateDownloadUrls(true);
+            LiveVideoGeneratorAdapter adapter = new LiveVideoGeneratorAdapter(props, storage, objectMapper);
+            var command = new VideoGeneratorAdapter.CutGenerationCommand(
+                    41L, 1, 2, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                    "Students in a modern lab", "실습실 소개", null, "kling-native", false);
+
+            // 1) 저장된 작업이 성공 상태면 새로 제출하지 않고 결과만 받아옴 (추가 과금 없음)
+            var resumed = adapter.generateCut(command, tracker("k4-old-done", submittedIds));
+            assertThat(resumed.interactionId()).isEqualTo("k4-old-done");
+            assertThat(submitCalls.get()).isZero();
+            assertThat(submittedIds).isEmpty();
+
+            // 2) 저장된 작업이 Kling에서 실패로 끝났으면 새 작업을 제출하고, 결과를 기다리기 전에 작업 ID를 기록
+            var afterFailed = adapter.generateCut(command, tracker("k4-old-failed", submittedIds));
+            assertThat(afterFailed.interactionId()).isEqualTo("k4-new-1");
+            assertThat(submitCalls.get()).isEqualTo(1);
+            assertThat(submittedIds).containsExactly("k4-new-1");
+            assertThat(submittedBeforeFirstPoll.get()).isEqualTo("recorded");
+
+            // 3) 저장된 작업이 조회되지 않으면(만료·삭제) 새 작업 제출
+            var afterMissing = adapter.generateCut(command, tracker("k4-missing", submittedIds));
+            assertThat(afterMissing.interactionId()).isEqualTo("k4-new-2");
+            assertThat(submitCalls.get()).isEqualTo(2);
+
+            // 4) 결과를 알 수 없는 일시 오류(503 반복)면 새로 제출하지 않고 실패 처리 → 다음 재시도에서 다시 이어받기
+            assertThatThrownBy(() -> adapter.generateCut(command, tracker("k4-flaky", submittedIds)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("일시 오류");
+            assertThat(submitCalls.get()).isEqualTo(2);
+
+            // 5) 추적기 없이 호출하는 기존 방식도 그대로 동작
+            var plain = adapter.generateCut(command);
+            assertThat(plain.interactionId()).isEqualTo("k4-new-3");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static VideoGeneratorAdapter.CutTaskTracker tracker(String resumableId, List<String> submittedIds) {
+        return new VideoGeneratorAdapter.CutTaskTracker() {
+            @Override
+            public String resumableTaskId() {
+                return resumableId;
+            }
+
+            @Override
+            public void onTaskSubmitted(String taskId) {
+                submittedIds.add(taskId);
+            }
+        };
+    }
+
+    @Test
     void klingNativeAudioAdapterReturnsZeroCostWithoutExternalTts() {
         KlingNativeAudioAdapter adapter = new KlingNativeAudioAdapter();
         var res = adapter.synthesize(new TtsSynthesizerAdapter.TtsCommand(
