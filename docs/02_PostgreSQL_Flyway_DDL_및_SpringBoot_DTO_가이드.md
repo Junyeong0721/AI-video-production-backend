@@ -69,7 +69,7 @@ app:
 
 | # | 테이블명 | 역할 | 핵심 특징 |
 | :-: | :--- | :--- | :--- |
-| 1 | `users` | 교내 사용자 계정 | `failed_login_count`(5회 잠금), `locked_until`(V3, 15분 뒤 자동 해제), `must_change_password` |
+| 1 | `users` | 교내 사용자 계정 | `failed_login_count`(5회 잠금), `locked_until`(V3, 15분 뒤 자동 해제), `tokens_revoked_before_ms`·`token_exempt_digest`(V4, 비밀번호 변경·초기화 후 이전 토큰 무효), `must_change_password` |
 | 2 | `system_policies` | 전역 비용·AI 표기 정책 | `id = 1` 싱글톤 행, 기본값 자동 INSERT |
 | 3 | `admission_schedules` | 2027 입시 일정 마스터 | 4개 기본 일정 자동 INSERT |
 | 4 | `auto_triggers` | D-n 자동 생성 규칙 | `schedule_id` `ON DELETE RESTRICT` (연결 일정 삭제 차단) |

@@ -48,6 +48,9 @@ class AuthApiTests {
     @Autowired
     private jakarta.persistence.EntityManager entityManager;
 
+    @Autowired
+    private kr.cnsu.shortsapi.auth.service.TokenRevocationService tokenRevocationService;
+
     private MockMvc mockMvc;
 
     @BeforeEach
@@ -305,6 +308,26 @@ class AuthApiTests {
                 .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
     }
 
+    @Test
+    void changePasswordRevocationSurvivesServerRestartAndKeepsCurrentSession() throws Exception {
+        User user = createUser(UserRole.REQUESTER, UserStatus.ACTIVE);
+        String stolenToken = tokenForFrom(user.getEmail(), PASSWORD);
+        String currentToken = tokenForFrom(user.getEmail(), PASSWORD);
+
+        mockMvc.perform(post("/api/v1/auth/change-password")
+                        .header("Authorization", "Bearer " + currentToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"" + PASSWORD + "\",\"newPassword\":\"Secur3Pass!\"}"))
+                .andExpect(status().isNoContent());
+
+        // 서버 재시작 직후처럼 메모리 캐시를 비워도: 바꾼 세션은 유지, 이전 세션은 계속 차단
+        tokenRevocationService.clearInMemoryCache();
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + currentToken))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + stolenToken))
+                .andExpect(status().isUnauthorized());
+    }
+
     private ResultActions login(String email, String password) throws Exception {
         return mockMvc.perform(post("/api/v1/auth/login")
                 .contentType(MediaType.APPLICATION_JSON)
@@ -320,6 +343,13 @@ class AuthApiTests {
                 })
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(loginJson(email, password)));
+    }
+
+    private String tokenForFrom(String email, String password) throws Exception {
+        String body = loginFrom(email, password)
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        return JsonPath.read(body, "$.accessToken");
     }
 
     private String tokenFor(String email, String password) throws Exception {
