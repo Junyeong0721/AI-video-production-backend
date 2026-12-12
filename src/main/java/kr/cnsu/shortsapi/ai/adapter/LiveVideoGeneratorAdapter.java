@@ -27,6 +27,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import javax.imageio.ImageIO;
@@ -66,6 +68,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneId.of("Asia/Seoul"));
     private static final String NEGATIVE_PROMPT =
             "high school uniform, school uniform, text on screen, subtitle, watermark, logo, distorted hands, extra fingers";
+    /** LLM·이전 단계가 붙인 대사 지시(… speaks/says … "대사") 한 덩어리. 앞 구분자(쉼표 등)는 group(1)로 보존합니다. */
+    private static final Pattern SPEECH_CLAUSE_PATTERN = Pattern.compile(
+            "(?i)(^|[,.;]\\s*)[^,.;]*?\\b(speaks?|says?|narrat\\w*|voice-?over)\\b[^\"\u201C]*[\"\u201C][^\"\u201D]*[\"\u201D]");
+    private static final Pattern VOICE_PROFILE_PATTERN =
+            Pattern.compile("\\(([^()]*\\bvoice\\b[^()]*)\\)", Pattern.CASE_INSENSITIVE);
+    private static final String DEFAULT_SPEECH_VOICE = "young Korean voice, clear standard Seoul accent";
 
     private final AiPipelineProperties aiProperties;
     private final MediaStorageService storageService;
@@ -227,7 +235,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String resCode = isFlash ? "720p" : (resolution == VideoResolution.P1080 ? "1080p" : "720p");
         String effectiveTag = promotedCharToRef1 ? "CHARACTER" : command.refSceneTag();
         String promptText = buildKling4Prompt(
-                command.visualPromptEn(),
+                syncSpeechDirective(command.visualPromptEn(), command.narrationKo(),
+                        command.talkingScene(), command.sceneNo(), command.lipsyncMode()),
                 primaryRefBase64 != null,
                 secondaryRefBase64 != null,
                 effectiveTag,
@@ -286,7 +295,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     ) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("model_name", effectiveModel);
-        payload.put("prompt", command.visualPromptEn());
+        payload.put("prompt", syncSpeechDirective(command.visualPromptEn(), command.narrationKo(),
+                command.talkingScene(), command.sceneNo(), command.lipsyncMode()));
         payload.put("negative_prompt", NEGATIVE_PROMPT);
         payload.put("duration", String.valueOf(Math.max(5, command.durationSec())));
         payload.put("aspect_ratio", command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode());
@@ -298,6 +308,35 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             payload.put("image", refBase64);
         }
         return payload;
+    }
+
+    /**
+     * 말하는 컷의 대사 지시를 Kling 요청 직전에 다시 씁니다.
+     * - 기존 대사 지시(끝에 붙어 있어 Kling이 B-roll을 먼저 보여 주고 중간부터 말하게 되던 문장)를 지우고,
+     *   현재 자막 대사로 "첫 1초부터, 컷 전환 없이" 말하는 지시를 프롬프트 맨 앞에 둡니다.
+     *   화면에서 대사를 고쳐도 영문 지시 속 옛 대사가 남아 목소리와 자막이 달라지는 문제도 함께 막습니다.
+     * - 1컷(드론 오프닝 등 말하는 인물이 없는 장면)은 화면 밖 내레이션으로 말하게 합니다.
+     */
+    static String syncSpeechDirective(
+            String visualPrompt, String narrationKo, boolean talkingScene, int sceneNo, String lipsyncMode) {
+        if (!talkingScene || narrationKo == null || narrationKo.isBlank()
+                || !"kling-native".equalsIgnoreCase(lipsyncMode)) {
+            return visualPrompt;
+        }
+        String base = visualPrompt == null ? "" : visualPrompt.trim();
+        Matcher voiceMatcher = VOICE_PROFILE_PATTERN.matcher(base);
+        String voice = voiceMatcher.find() ? voiceMatcher.group(1).trim() : DEFAULT_SPEECH_VOICE;
+        String scene = SPEECH_CLAUSE_PATTERN.matcher(base).replaceAll("$1")
+                .replaceAll("\\s*([,.;])(\\s*[,.;])+", "$1")
+                .replaceAll("^[\\s,.;]+", "")
+                .replaceAll("[\\s,.;]+$", "");
+        String line = narrationKo.trim().replaceAll("\\s+", " ").replace("\"", "'");
+        String directive = sceneNo <= 1
+                ? "An off-screen narrator (" + voice + ") speaks in Korean from the very first second: \""
+                        + line + "\", while nobody on screen talks."
+                : "One continuous shot with no cutaways or scene changes: from the very first second the student is on screen, "
+                        + "faces the camera and speaks in Korean (" + voice + "): \"" + line + "\".";
+        return scene.isEmpty() ? directive : directive + " " + scene;
     }
 
     static String buildKling4Prompt(

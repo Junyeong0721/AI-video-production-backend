@@ -70,6 +70,8 @@ class LiveScriptNarrationFitTests {
 
             assertThat(bodies).hasSize(2);
             assertThat(bodies.get(0)).contains("다음 컷으로 이어지는 문장");
+            // 말하는 컷은 손·풍경 클로즈업으로 시작하지 말고 첫 1초부터 인물이 말하게 지시
+            assertThat(bodies.get(0)).contains("첫 1초부터");
             assertThat(bodies.get(1)).contains("A-1 | ").contains("A-2 | ").doesNotContain("A-3 | ");
 
             assertThat(a.get(0).narrationKo()).isEqualTo("저는 충남도립대학교 컴퓨터공학과 학생이에요");

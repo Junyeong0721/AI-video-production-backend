@@ -367,8 +367,7 @@ public class PipelineJobWorker {
                 for (int slot = 0; slot < scenes.size(); slot++) {
                     ProposalSceneDto sc = scenes.get(slot);
                     int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
-                    boolean talking = (ctx.talkingVideo() && sc.sceneNo() > 1)
-                            || hasExplicitSpeechDirective(sc.visualPromptEn());
+                    boolean talking = isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn());
                     // 동일 버전에서 이미 DONE 처리·과금 완료된 컷은 재시도 시 중복 생성·이중 과금 없이 그대로 재사용
                     PreviousCut alreadyDone = targetVersionDoneCuts == null ? null : targetVersionDoneCuts.get(sc.sceneNo());
                     if (alreadyDone != null) {
@@ -441,7 +440,7 @@ public class PipelineJobWorker {
                 clipInputs.add(new FfmpegVideoComposerService.ClipInput(
                         prev == null ? null : safePathOrNull(prev.clipS3Key()),
                         cutDur,
-                        (ctx.talkingVideo() && sc.sceneNo() > 1) || hasExplicitSpeechDirective(sc.visualPromptEn())));
+                        isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn())));
             }
         }
 
@@ -917,6 +916,14 @@ public class PipelineJobWorker {
         String charAns = firstNonBlankAnswer(qa, "charactersAndOutfit", "q5");
         String voiceAns = firstNonBlankAnswer(qa, "voiceAndDialogueStyle", "q4");
         return kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, false);
+    }
+
+    /**
+     * 말하는 영상이면 모든 컷(1컷 포함)의 소리를 살립니다. 1컷은 Kling 요청 시 화면 밖 내레이션으로 말하게 하므로,
+     * 예전처럼 1컷을 음소거하면 자막만 나오고 목소리가 없는 구간이 생깁니다.
+     */
+    public static boolean isTalkingCut(boolean talkingVideo, int sceneNo, String visualPromptEn) {
+        return talkingVideo || hasExplicitSpeechDirective(visualPromptEn);
     }
 
     public static boolean hasExplicitSpeechDirective(String visualPromptEn) {

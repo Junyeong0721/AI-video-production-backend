@@ -326,6 +326,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                    - <user_request>에 [첨부된 실제 캠퍼스·강의실 사진]이 있으면 각 컷에 가장 어울리는 사진의 id를 scenes[].photoId에 정확히 지정하고, 해당 사진의 공간 특징(설명)을 visualPromptEn에 자연스럽게 녹이세요. 특히 강의실·실습실 사진 컷에는 배경 현수막·모니터 글자 왜곡을 막기 위해 shallow depth of field를 포함하세요.
                    - 대학생 사복/과잠 또는 학과에 맞는 실제 복장 착용(컴퓨터·경영·행정 등 비실험 학과에는 실험가운/lab coat 금지), 고교 교복 금지(no high school uniforms), 화면 문자·텍스트 페이드·로고·워터마크·배경음악 지시 금지(no text on screen, no logos, no watermark, no background music)
                    - 1번 컷(캠퍼스 드론 전경)에는 "same character as the reference image"를 넣지 마세요.
+                   - 말하는 영상이면 2번 컷부터는 컷 전환 없는 한 장면으로 쓰고, 인물이 첫 1초부터 카메라를 보고 말하게 하세요. 손·모니터·풍경 클로즈업을 먼저 보여 주고 나중에 인물이 나오는 구성(예: "close-up of hands typing, then …")은 금지합니다. 그러면 앞부분은 자막만 나오고 아무도 말하지 않게 됩니다.
                    - 말하는 영상(%s)이면 2번 컷 이후 대사 씬에 Kling 네이티브 한국어 음성 지시(%s speaks clearly in Korean with a %s, natural ambience, no background music: "해당 컷의 narrationKo")를 반드시 포함하세요.
                 5) 특정 모델 ID 문자열을 프롬프트에 하드코딩하지 마세요.
                 6) 반드시 순수 JSON 객체만 출력하세요.
