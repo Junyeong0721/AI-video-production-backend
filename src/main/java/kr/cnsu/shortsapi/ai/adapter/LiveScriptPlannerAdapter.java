@@ -326,6 +326,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                    - <user_request>에 [첨부된 실제 캠퍼스·강의실 사진]이 있으면 각 컷에 가장 어울리는 사진의 id를 scenes[].photoId에 정확히 지정하고, 해당 사진의 공간 특징(설명)을 visualPromptEn에 자연스럽게 녹이세요. 특히 강의실·실습실 사진 컷에는 배경 현수막·모니터 글자 왜곡을 막기 위해 shallow depth of field를 포함하세요.
                    - 대학생 사복/과잠 또는 학과에 맞는 실제 복장 착용(컴퓨터·경영·행정 등 비실험 학과에는 실험가운/lab coat 금지), 고교 교복 금지(no high school uniforms), 화면 문자·텍스트 페이드·로고·워터마크·배경음악 지시 금지(no text on screen, no logos, no watermark, no background music)
                    - 1번 컷(캠퍼스 드론 전경)에는 "same character as the reference image"를 넣지 마세요.
+                   - 1번 컷은 사람 없이 캠퍼스 전경만 보여 주세요(학생·뒷모습·걸어가는 인물 등장 금지). 1번 컷 대사는 화면 밖 내레이션으로 나갑니다.
                    - 말하는 영상이면 2번 컷부터는 컷 전환 없는 한 장면으로 쓰고, 인물이 첫 1초부터 카메라를 보고 말하게 하세요. 손·모니터·풍경 클로즈업을 먼저 보여 주고 나중에 인물이 나오는 구성(예: "close-up of hands typing, then …")은 금지합니다. 그러면 앞부분은 자막만 나오고 아무도 말하지 않게 됩니다.
                    - 말하는 영상(%s)이면 2번 컷 이후 대사 씬에 Kling 네이티브 한국어 음성 지시(%s speaks clearly in Korean with a %s, natural ambience, no background music: "해당 컷의 narrationKo")를 반드시 포함하세요.
                 5) 특정 모델 ID 문자열을 프롬프트에 하드코딩하지 마세요.
@@ -339,7 +340,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                       "name": "A안 · 전액장학금 & 조리실습 직구형",
                       "tone": "밝고 경쾌한 핵심 혜택 중심 쇼츠 톤",
                       "scenes": [
-                        { "sceneNo": 1, "label": "캠퍼스 드론 오프닝", "photoId": "첨부사진ID 또는 null", "narrationKo": "등록금 0원, 호텔조리제빵학과!", "visualPromptEn": "Cinematic aerial drone shot rising over a sunlit Korean university campus in golden-hour morning light, smooth forward glide, %s, college students in casual clothes, no high school uniforms, no text on screen, no logos, no watermark" },
+                        { "sceneNo": 1, "label": "캠퍼스 드론 오프닝", "photoId": "첨부사진ID 또는 null", "narrationKo": "등록금 0원, 호텔조리제빵학과!", "visualPromptEn": "Cinematic aerial drone shot rising over a sunlit Korean university campus in golden-hour morning light, smooth forward glide, %s, empty campus scenery with no people in the foreground, no text on screen, no logos, no watermark" },
                         { "sceneNo": 2, "label": "호텔 조리실습", "photoId": "첨부사진ID 또는 null", "narrationKo": "특급호텔급 주방에서 실무 마스터!", "visualPromptEn": "Medium gimbal tracking shot in a bright modern culinary kitchen lab with shallow depth of field, a smiling young Korean university student in a white chef coat looks at the camera and speaks clearly in Korean (%s): \\"특급호텔급 주방에서 실무 마스터!\\", warm lighting, %s, no high school uniforms, no text on screen, no logos, no watermark" },
                         { "sceneNo": 3, "label": "수시 지원 엔딩", "photoId": "첨부사진ID 또는 null", "narrationKo": "2027 수시, 지금 바로 지원하세요!", "visualPromptEn": "Smooth slow zoom-out on a sunny green campus lawn, the same smiling student waves warmly and speaks clearly in Korean (%s): \\"2027 수시, 지금 바로 지원하세요!\\", golden-hour light, %s, no high school uniforms, no text on screen, no logos, no watermark" }
                       ]
@@ -782,7 +783,13 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             sb.append(", ").append(ratio == AspectRatioCode.PORTRAIT_9_16 ? "vertical 9:16" : "widescreen 16:9");
         }
         if (!lower.contains("no high school uniforms") && !lower.contains("no school uniforms")) {
-            sb.append(", college students in casual clothes or college varsity jackets, no high school uniforms");
+            // 인물이 나오지 않는 컷(1컷 드론 오프닝·인물 없음 영상)에 대학생 묘사를 붙이면 Kling이 학생을 그려 넣음
+            sb.append(includeCharacterRef
+                    ? ", college students in casual clothes or college varsity jackets, no high school uniforms"
+                    : ", no high school uniforms");
+        }
+        if (!includeCharacterRef && !lower.contains("no people in the foreground")) {
+            sb.append(", no people in the foreground");
         }
         if (!lower.contains("no text")) {
             sb.append(", no text on screen");

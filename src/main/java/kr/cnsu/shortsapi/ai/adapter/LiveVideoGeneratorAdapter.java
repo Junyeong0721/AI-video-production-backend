@@ -74,6 +74,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     private static final Pattern VOICE_PROFILE_PATTERN =
             Pattern.compile("\\(([^()]*\\bvoice\\b[^()]*)\\)", Pattern.CASE_INSENSITIVE);
     private static final String DEFAULT_SPEECH_VOICE = "young Korean voice, clear standard Seoul accent";
+    private static final Pattern PERSON_WORD_PATTERN = Pattern.compile(
+            "(?i)\\b(students?|person|people|man|men|woman|women|boy|girl|backpack|character|protagonist)\\b");
+    private static final String OPENING_CAMPUS_ONLY_GUARD =
+            "empty campus scenery only with no people in the foreground, no person seen from behind, nobody standing in front of the camera";
 
     private final AiPipelineProperties aiProperties;
     private final MediaStorageService storageService;
@@ -235,8 +239,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String resCode = isFlash ? "720p" : (resolution == VideoResolution.P1080 ? "1080p" : "720p");
         String effectiveTag = promotedCharToRef1 ? "CHARACTER" : command.refSceneTag();
         String promptText = buildKling4Prompt(
-                syncSpeechDirective(command.visualPromptEn(), command.narrationKo(),
-                        command.talkingScene(), command.sceneNo(), command.lipsyncMode()),
+                syncSpeechDirective(enforceOpeningCampusOnly(command.visualPromptEn(), command.sceneNo()),
+                        command.narrationKo(), command.talkingScene(), command.sceneNo(), command.lipsyncMode()),
                 primaryRefBase64 != null,
                 secondaryRefBase64 != null,
                 effectiveTag,
@@ -295,8 +299,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     ) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("model_name", effectiveModel);
-        payload.put("prompt", syncSpeechDirective(command.visualPromptEn(), command.narrationKo(),
-                command.talkingScene(), command.sceneNo(), command.lipsyncMode()));
+        payload.put("prompt", syncSpeechDirective(enforceOpeningCampusOnly(command.visualPromptEn(), command.sceneNo()),
+                command.narrationKo(), command.talkingScene(), command.sceneNo(), command.lipsyncMode()));
         payload.put("negative_prompt", NEGATIVE_PROMPT);
         payload.put("duration", String.valueOf(Math.max(5, command.durationSec())));
         payload.put("aspect_ratio", command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode());
@@ -337,6 +341,63 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 : "One continuous shot with no cutaways or scene changes: from the very first second the student is on screen, "
                         + "faces the camera and speaks in Korean (" + voice + "): \"" + line + "\".";
         return scene.isEmpty() ? directive : directive + " " + scene;
+    }
+
+    /**
+     * 1컷(오프닝)은 사람 없이 캠퍼스 전경만 보여 줍니다.
+     * LLM이 쓴 "a student with a backpack …", "college students in casual clothes …" 같은 인물 묘사 구절을 빼고
+     * 사람 금지 지시를 붙입니다(대사·괄호 안 목소리 설명이 든 구절은 건드리지 않음). 대사는 화면 밖 내레이션으로 나갑니다.
+     */
+    static String enforceOpeningCampusOnly(String prompt, int sceneNo) {
+        if (sceneNo > 1 || prompt == null || prompt.isBlank()) {
+            return prompt;
+        }
+        List<String> kept = new ArrayList<>();
+        for (String segment : splitPromptClauses(prompt)) {
+            String s = segment.trim();
+            if (s.isEmpty()) {
+                continue;
+            }
+            boolean hasQuoteOrParen = s.indexOf('"') >= 0 || s.indexOf('(') >= 0 || s.indexOf('“') >= 0;
+            if (!hasQuoteOrParen && PERSON_WORD_PATTERN.matcher(s).find()) {
+                continue;
+            }
+            kept.add(s);
+        }
+        String base = String.join(", ", kept).replaceAll("[\\s,.;]+$", "");
+        return base.isEmpty() ? OPENING_CAMPUS_ONLY_GUARD : base + ", " + OPENING_CAMPUS_ONLY_GUARD;
+    }
+
+    /** 쉼표·마침표·세미콜론(+공백) 기준으로 나누되, 따옴표·괄호 안은 나누지 않습니다. */
+    private static List<String> splitPromptClauses(String prompt) {
+        List<String> out = new ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        boolean inQuote = false;
+        int parenDepth = 0;
+        for (int i = 0; i < prompt.length(); i++) {
+            char ch = prompt.charAt(i);
+            if (ch == '"' || ch == '“' || ch == '”') {
+                inQuote = ch == '“' || (ch == '"' && !inQuote);
+                if (ch == '”') {
+                    inQuote = false;
+                }
+            } else if (!inQuote && ch == '(') {
+                parenDepth++;
+            } else if (!inQuote && ch == ')' && parenDepth > 0) {
+                parenDepth--;
+            }
+            boolean separator = (ch == ',' || ch == '.' || ch == ';')
+                    && !inQuote && parenDepth == 0
+                    && (i + 1 >= prompt.length() || Character.isWhitespace(prompt.charAt(i + 1)));
+            if (separator) {
+                out.add(cur.toString());
+                cur.setLength(0);
+            } else {
+                cur.append(ch);
+            }
+        }
+        out.add(cur.toString());
+        return out;
     }
 
     static String buildKling4Prompt(
