@@ -107,18 +107,35 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         boolean isFlash = AiPipelineProperties.KlingProperties.isFlashModel(effectiveModel);
 
         String authHeader = resolveAuthHeader(pathBased);
-        String refBase64 = prepareReferenceImageBase64(command.refPhotoStorageKey(), pathBased);
-        boolean effectiveRefImage = refBase64 != null;
+        String primaryRefBase64 = prepareReferenceImageBase64(command.refPhotoStorageKey(), pathBased);
+        String secondaryKey = command.secondaryRefPhotoStorageKey();
+        if (secondaryKey != null && secondaryKey.equals(command.refPhotoStorageKey())) {
+            secondaryKey = null;
+        }
+        String secondaryRefBase64 = pathBased
+                ? prepareReferenceImageBase64(secondaryKey, true)
+                : null;
+        // 1차 장소 사진 없이 인물 참조(@ref_2)만 있을 경우 @ref_1로 승격
+        boolean promotedCharToRef1 = false;
+        if (primaryRefBase64 == null && secondaryRefBase64 != null) {
+            primaryRefBase64 = secondaryRefBase64;
+            secondaryRefBase64 = null;
+            promotedCharToRef1 = true;
+        }
+        boolean effectiveRefImage = primaryRefBase64 != null;
+        boolean hasMultiRef = primaryRefBase64 != null && secondaryRefBase64 != null;
 
         String submitPath;
         Map<String, Object> payload;
         if (pathBased) {
-            payload = buildKling4Payload(command, effectiveModel, isFlash, resolution, refBase64);
+            payload = buildKling4Payload(
+                    command, effectiveModel, isFlash, resolution,
+                    primaryRefBase64, secondaryRefBase64, promotedCharToRef1);
             submitPath = effectiveRefImage
                     ? "/omni-video/" + effectiveModel
                     : "/text-to-video/" + effectiveModel;
         } else {
-            payload = buildLegacyV1Payload(command, effectiveModel, resolution, refBase64);
+            payload = buildLegacyV1Payload(command, effectiveModel, resolution, primaryRefBase64);
             submitPath = effectiveRefImage ? "/v1/videos/image2video" : "/v1/videos/text2video";
         }
 
@@ -137,10 +154,11 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String token = ts + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         String clipKey = "videos/" + token + ".mp4";
         storageService.storeBytes(clipKey, mp4Bytes);
+        String modeLabel = hasMultiRef ? "omni-multi-ref"
+                : (effectiveRefImage ? (pathBased ? "omni-ref" : "i2v") : "t2v");
         log.info("Stored Kling clip req={} v{} cut={} model={} mode={} physical={} original={} billing={}",
                 command.requestId(), command.version(), command.sceneNo(), effectiveModel,
-                effectiveRefImage ? (pathBased ? "omni-ref" : "i2v") : "t2v",
-                clipKey, originalApiFileName, pollResult.billingSummary());
+                modeLabel, clipKey, originalApiFileName, pollResult.billingSummary());
 
         int billedDuration = clampDurationSec(command.durationSec(), pathBased, isFlash);
         BigDecimal fallbackCost = aiProperties.getKling().ratePerSecUsd(resolution)
@@ -152,7 +170,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
         StringBuilder summary = new StringBuilder();
         summary.append("kling-live(").append(effectiveModel)
-                .append(", ").append(effectiveRefImage ? (pathBased ? "omni-ref" : "i2v") : "t2v")
+                .append(", ").append(modeLabel)
                 .append(", ").append(resolution.getCode())
                 .append(", ").append(billedDuration).append("s")
                 .append(", lipsync=").append(command.lipsyncMode());
@@ -173,21 +191,30 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         );
     }
 
-    /** Kling 4.0 / Kling 4.0 Flash 공식 요청 JSON 구성 (`contents`+`settings`+`options` 또는 `prompt`+`settings`+`options`). */
+    /** Kling 4.0 / Kling 4.0 Flash 공식 요청 JSON 구성 (다중 참조 @ref_1 장소 + @ref_2 인물 지원, v2.16). */
     private Map<String, Object> buildKling4Payload(
             CutGenerationCommand command,
             String effectiveModel,
             boolean isFlash,
             VideoResolution resolution,
-            String refBase64
+            String primaryRefBase64,
+            String secondaryRefBase64,
+            boolean promotedCharToRef1
     ) {
         int duration = clampDurationSec(command.durationSec(), true, isFlash);
         String ratio = command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode();
         String resCode = isFlash ? "720p" : (resolution == VideoResolution.P1080 ? "1080p" : "720p");
-        String promptText = buildKling4Prompt(command.visualPromptEn(), refBase64 != null);
+        String effectiveTag = promotedCharToRef1 ? "CHARACTER" : command.refSceneTag();
+        String promptText = buildKling4Prompt(
+                command.visualPromptEn(),
+                primaryRefBase64 != null,
+                secondaryRefBase64 != null,
+                effectiveTag,
+                command.refPhotoDescription()
+        );
 
         Map<String, Object> settings = new LinkedHashMap<>();
-        if (refBase64 != null) {
+        if (primaryRefBase64 != null) {
             // /omni-video/kling-4.0* 공식 오디오 설정 (기본 "native": 영상과 함께 스테레오 한국어 음성·환경음 동시 생성)
             settings.put("audio", "native");
         }
@@ -205,14 +232,21 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         options.put("watermark_info", Map.of("enabled", false));
 
         Map<String, Object> payload = new LinkedHashMap<>();
-        if (refBase64 != null) {
+        if (primaryRefBase64 != null) {
             List<Map<String, Object>> contents = new ArrayList<>();
             contents.add(Map.of("type", "prompt", "text", promptText));
-            Map<String, Object> refItem = new LinkedHashMap<>();
-            refItem.put("type", "refer_image");
-            refItem.put("url", refBase64);
-            refItem.put("id", "ref_1");
-            contents.add(refItem);
+            Map<String, Object> ref1 = new LinkedHashMap<>();
+            ref1.put("type", "refer_image");
+            ref1.put("url", primaryRefBase64);
+            ref1.put("id", "ref_1");
+            contents.add(ref1);
+            if (secondaryRefBase64 != null) {
+                Map<String, Object> ref2 = new LinkedHashMap<>();
+                ref2.put("type", "refer_image");
+                ref2.put("url", secondaryRefBase64);
+                ref2.put("id", "ref_2");
+                contents.add(ref2);
+            }
             payload.put("contents", contents);
         } else {
             payload.put("prompt", promptText);
@@ -245,17 +279,40 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return payload;
     }
 
-    private static String buildKling4Prompt(String rawVisualPrompt, boolean hasRefImage) {
+    static String buildKling4Prompt(
+            String rawVisualPrompt,
+            boolean hasRef1,
+            boolean hasRef2,
+            String refSceneTag,
+            String refDescription
+    ) {
         String p = rawVisualPrompt == null ? "" : rawVisualPrompt.trim();
         if (p.isBlank()) {
             p = "Cinematic shot of Chungnam State University campus in golden hour";
         }
         String lower = p.toLowerCase(Locale.ROOT);
+        String tag = refSceneTag == null ? "" : refSceneTag.trim().toUpperCase(Locale.ROOT);
         StringBuilder sb = new StringBuilder();
-        if (hasRefImage && !lower.contains("@ref_1")) {
-            sb.append("Using @ref_1 as visual reference for the authentic campus environment/subject, ");
+        if (hasRef1 && !lower.contains("@ref_1")) {
+            switch (tag) {
+                case "CAMPUS_AERIAL" -> sb.append(
+                        "Using @ref_1 as exact visual reference for the Chungnam State University campus red-brick buildings, athletic field, and hillside architecture, ");
+                case "CLASSROOM_LAB" -> sb.append(
+                        "Using @ref_1 as the authentic university classroom/computer lab environment, desks, and monitor layout (use shallow depth of field to softly blur background banners and screen text so no warped text appears, without copying bystanders' faces), ");
+                case "CHARACTER" -> sb.append(
+                        "Preserving the exact protagonist's facial features, hairstyle, and university outfit from @ref_1, ");
+                case "FACILITY" -> sb.append(
+                        "Using @ref_1 as authentic visual reference for the university facility interior and bright campus atmosphere, ");
+                case "EVENT" -> sb.append(
+                        "Using @ref_1 as authentic visual reference for the university campus lecture/event atmosphere (softly blurring background banners so no text warps), ");
+                default -> sb.append(
+                        "Using @ref_1 as visual reference for the authentic campus environment/subject, ");
+            }
         }
         sb.append(p.replaceAll("[\\s.,]+$", ""));
+        if (hasRef2 && !lower.contains("@ref_2")) {
+            sb.append(", preserving the exact protagonist's facial features, hairstyle, and university outfit consistently from @ref_2");
+        }
         // Kling 4.0은 별도 negative_prompt 필드가 없으므로 필수 금지 항목이 누락된 경우 본문에 자연스럽게 보강
         if (!lower.contains("no high school uniforms") && !lower.contains("no school uniforms")) {
             sb.append(", no high school uniforms");
@@ -268,19 +325,31 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
     /**
      * Kling 참조 이미지 전처리 (raw Base64 반환, data:image/... 접두사 금지).
+     * - 업로드 사진(photos/...)과 내장 충남도립대 공식 사진함(/samples/campus/*.jpg) 모두 실바이트 로드 지원 (v2.16).
      * - Kling 4.0 규격: `.jpg`/`.jpeg`/`.png`만 허용(`.webp` 불가), 30MB 이하, 가로·세로 300px 이상.
-     * - JPEG/PNG는 무손실 그대로 인코딩하고, 기타 포맷(WebP 등)은 ImageIO로 PNG 변환을 시도하며, 규격 미달 시 T2V로 안전 폴백합니다.
+     * - JPEG/PNG는 무손실 그대로 인코딩하고, 기타 포맷(WebP 등)은 안전한 해상도 상한 내에서 PNG 변환을 시도하며, 규격 미달 시 T2V로 안전 폴백합니다.
      */
-    private String prepareReferenceImageBase64(String refPhotoStorageKey, boolean enforceKling4ImageSpec) {
-        if (refPhotoStorageKey == null || refPhotoStorageKey.isBlank() || !storageService.exists(refPhotoStorageKey)) {
+    private String prepareReferenceImageBase64(String refKeyOrSampleUrl, boolean enforceKling4ImageSpec) {
+        if (refKeyOrSampleUrl == null || refKeyOrSampleUrl.isBlank()) {
             return null;
         }
         try {
-            Path photoPath = storageService.resolveManagedPath(refPhotoStorageKey);
-            byte[] rawBytes = Files.readAllBytes(photoPath);
+            byte[] rawBytes;
+            if (refKeyOrSampleUrl.trim().startsWith("/samples/campus/")) {
+                rawBytes = storageService.readBuiltInSampleBytes(refKeyOrSampleUrl);
+                if (rawBytes == null || rawBytes.length == 0) {
+                    return null;
+                }
+            } else {
+                if (!storageService.exists(refKeyOrSampleUrl)) {
+                    return null;
+                }
+                Path photoPath = storageService.resolveManagedPath(refKeyOrSampleUrl);
+                rawBytes = Files.readAllBytes(photoPath);
+            }
             if (rawBytes.length == 0 || rawBytes.length > MAX_REF_IMAGE_BYTES) {
                 log.warn("Ref photo {} exceeds Kling 30MB limit or is empty (bytes={}), falling back to T2V",
-                        refPhotoStorageKey, rawBytes.length);
+                        refKeyOrSampleUrl, rawBytes.length);
                 return null;
             }
             if (!enforceKling4ImageSpec) {
@@ -291,7 +360,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             int[] dims = readImageDimensionsSafe(rawBytes);
             if (dims != null && (dims[0] < MIN_REF_IMAGE_PX || dims[1] < MIN_REF_IMAGE_PX)) {
                 log.warn("Ref photo {} is smaller than Kling 4.0 minimum 300px ({}x{}), falling back to T2V",
-                        refPhotoStorageKey, dims[0], dims[1]);
+                        refKeyOrSampleUrl, dims[0], dims[1]);
                 return null;
             }
             if (isJpegOrPng) {
@@ -306,18 +375,18 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                         byte[] pngBytes = pngOut.toByteArray();
                         if (pngBytes.length <= MAX_REF_IMAGE_BYTES) {
                             log.info("Converted non-JPEG/PNG ref photo {} to PNG ({} bytes) for Kling 4.0",
-                                    refPhotoStorageKey, pngBytes.length);
+                                    refKeyOrSampleUrl, pngBytes.length);
                             return Base64.getEncoder().encodeToString(pngBytes);
                         }
                     }
                 }
             }
             log.warn("Ref photo {} is not JPEG/PNG (e.g. WebP) or exceeds safe transcode bounds, falling back to T2V",
-                    refPhotoStorageKey);
+                    refKeyOrSampleUrl);
             return null;
         } catch (Exception e) {
             log.warn("Failed to prepare ref photo {} for Kling, falling back to T2V: {}",
-                    refPhotoStorageKey, e.getMessage());
+                    refKeyOrSampleUrl, e.getMessage());
             return null;
         }
     }

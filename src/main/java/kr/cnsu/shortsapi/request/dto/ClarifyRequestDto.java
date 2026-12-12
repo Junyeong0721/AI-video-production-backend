@@ -8,7 +8,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * S03 Step 2 다중 턴 프롬프트 보완 인터뷰 요청 DTO (v2.13 — 하위 호환 유지).
+ * S03 Step 2 다중 턴 프롬프트 보완 인터뷰 요청 DTO (v2.16 — 첨부 사진 역할·설명 연동 + 하위 호환 유지).
  */
 public record ClarifyRequestDto(
         @NotBlank @Size(max = 160) String title,
@@ -24,5 +24,27 @@ public record ClarifyRequestDto(
         Integer photoCount,
         Boolean autoFillRemaining,
         @Size(max = 20) Map<@NotBlank @Size(max = 40) String, @Size(max = 400) String> currentSlots,
-        @Size(max = 16) List<@NotNull @Valid PromptInterviewTurnDto> conversation
-) {}
+        @Size(max = 16) List<@NotNull @Valid PromptInterviewTurnDto> conversation,
+        @Size(max = 6) List<@NotNull @Valid RequestPhotoDto> photos
+) {
+    /** 기존 14-인자 호환 생성자 */
+    public ClarifyRequestDto(
+            String title,
+            String dept,
+            String purpose,
+            Integer durationSec,
+            List<String> documentIds,
+            String draftPrompt,
+            String aspectRatio,
+            String resolution,
+            String bgmPreset,
+            String subtitleStyle,
+            Integer photoCount,
+            Boolean autoFillRemaining,
+            Map<String, String> currentSlots,
+            List<PromptInterviewTurnDto> conversation
+    ) {
+        this(title, dept, purpose, durationSec, documentIds, draftPrompt, aspectRatio, resolution,
+                bgmPreset, subtitleStyle, photoCount, autoFillRemaining, currentSlots, conversation, null);
+    }
+}

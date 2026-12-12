@@ -1,16 +1,16 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-12 *(v2.15.2 — Kling 4.0/4.0 Flash 글로벌 API 실연동 + QA Round 11 P0~P3 22건 전수 패치: HMAC 서명 오라클·`-raw.mp4` 차단 · 권한 매트릭스 IDOR/삭제 가드/UI 일관화 · 초상권 동의 서버 강제 · `POST /publications/{id}/unpublish` 게시 내리기 · `V1` 17테이블 무변경)*
+- **최종 개정일**: 2026-12-12 *(v2.16 — 30초 6컷 기본화 · 충남도립대 공식 실사 4장 백엔드/프론트 내장 · `V3` `request_assets` 사진 역할(`sceneTag`)·한 줄 설명(`description`) · Step 2 코치 사진 연동 & 6컷 자동 `photoId` 매핑 · Kling 4.0 `omni-video` 다중 참조 `@ref_1`+`@ref_2` · `V1` 17테이블 무변경)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
   - **문서 변경 이력 (패치노트)**: [`docs/00_문서_변경이력_패치노트.md`](./00_문서_변경이력_패치노트.md)
-  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) (`src/main/resources/db/migration/V1__init.sql` 반영 완료)
+  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) + [`V2`](./sql/V2__system_policy_role_permissions.sql) + [`V3`](./sql/V3__request_assets_scene_meta.sql) (`src/main/resources/db/migration/` 반영 완료)
   - **Java 21 Enum · Record DTO 전체 명세**: [`docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md`](./02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
   - **프롬프트·영상 변화이력 로그**: [`docs/04_프롬프트_및_영상_변화이력_로그.md`](./04_프롬프트_및_영상_변화이력_로그.md)
   - **학교 상시 PC 배포·운영 가이드**: [`docs/05_학교서버_배포_및_운영_가이드.md`](./05_학교서버_배포_및_운영_가이드.md)
-- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.15.2` · 2026-12-12)**:
+- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.16` · 2026-12-12)**:
   - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (팀 버전 통일)
   - **완료된 실 API · 워커 · 인프라 (404 제로 · 테스트 `.env` 완전 격리)**:
     - **S01 인증/로그인 (`/api/v1/auth/*`)**: ✅ 완료 (`AccountEnforcementFilter`, 단조 ms JWT 즉시 폐기, 로그인 행 락, `ApiRateLimitFilter` 429 속도 제한 포함)

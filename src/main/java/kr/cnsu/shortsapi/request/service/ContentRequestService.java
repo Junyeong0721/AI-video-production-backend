@@ -515,17 +515,17 @@ public class ContentRequestService {
 
         Long newId = extractGeneratedId(keyHolder);
 
-        // 첨부 사진 메타데이터 복제 (storage_key·mime_type·size_bytes 포함, 신규 고유 ID 발급)
+        // 첨부 사진 메타데이터 복제 (storage_key·mime_type·size_bytes·scene_tag·description 포함, 신규 고유 ID 발급)
         List<Map<String, Object>> srcAssets = jdbcTemplate.queryForList(
-                "SELECT name, color, storage_key, image_url, mime_type, size_bytes, role FROM request_assets "
+                "SELECT name, color, storage_key, image_url, mime_type, size_bytes, role, scene_tag, description FROM request_assets "
                         + "WHERE request_id = ? ORDER BY sort_order ASC, created_at ASC",
                 src.id());
         int sort = 0;
         for (Map<String, Object> asset : srcAssets) {
             String newPhotoId = "ph-" + newId + "-" + UUID.randomUUID().toString().substring(0, 8);
             jdbcTemplate.update(
-                    "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, sort_order) "
-                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, scene_tag, description, sort_order) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     newPhotoId, newId,
                     asset.get("name"),
                     safeColor((String) asset.get("color")),
@@ -534,6 +534,8 @@ public class ContentRequestService {
                     asset.get("mime_type"),
                     asset.get("size_bytes"),
                     asset.get("role") == null ? PhotoRole.I2V_REF.name() : asset.get("role").toString(),
+                    asset.get("scene_tag"),
+                    asset.get("description"),
                     sort++);
         }
 
@@ -761,9 +763,9 @@ public class ContentRequestService {
     // =========================================================================
 
     public ClarifyResponseDto clarify(Long actorId, Long requestId, ClarifyRequestDto dto) {
-        // 1단계(짧은 읽기 TX): 권한·문서·사진 수량만 조회해 로컬 GPU LLM 추론 중 DB 커넥션 점유 0ms 보장 (v2.13)
+        // 1단계(짧은 TX): 권한·문서 조회 및(사진 전달 시) 사진 메타 동기화 후 즉시 커밋해 로컬 GPU LLM 추론 중 DB 커넥션 점유 0ms 보장 (v2.16)
         TransactionTemplate readTx = new TransactionTemplate(transactionManager);
-        readTx.setReadOnly(true);
+        readTx.setReadOnly(dto.photos() == null);
         ClarifyContext ctx = readTx.execute(status -> {
             User actor = loadActiveUser(actorId);
             requireCreatorRole(actor);
@@ -803,11 +805,17 @@ public class ContentRequestService {
                     combinedText.append(txt);
                 }
             }
-            Integer dbPhotoCount = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(*) FROM request_assets WHERE request_id = ?", Integer.class, requestId);
+            List<RequestPhotoDto> effectivePhotos;
+            if (dto.photos() != null) {
+                syncPhotos(requestId, dto.photos());
+                effectivePhotos = loadPhotos(requestId);
+            } else {
+                effectivePhotos = loadPhotos(requestId);
+            }
+            List<ScriptPlannerAdapter.PhotoContext> photoContexts = toPhotoContexts(effectivePhotos);
             int photoCount = dto.photoCount() != null
-                    ? Math.max(0, dto.photoCount())
-                    : (dbPhotoCount == null ? 0 : dbPhotoCount);
+                    ? Math.max(0, Math.max(dto.photoCount(), photoContexts.size()))
+                    : photoContexts.size();
 
             return new ClarifyContext(
                     durationSec,
@@ -817,7 +825,8 @@ public class ContentRequestService {
                     dto.resolution() != null && !dto.resolution().isBlank() ? dto.resolution().trim() : row.resolution().getCode(),
                     dto.bgmPreset() != null && !dto.bgmPreset().isBlank() ? dto.bgmPreset().trim() : row.bgmPreset().getCode(),
                     dto.subtitleStyle() != null && !dto.subtitleStyle().isBlank() ? dto.subtitleStyle().trim() : row.subtitleStyle().getCode(),
-                    photoCount
+                    photoCount,
+                    photoContexts
             );
         });
 
@@ -838,7 +847,8 @@ public class ContentRequestService {
                 ctx.photoCount(),
                 Boolean.TRUE.equals(dto.autoFillRemaining()),
                 dto.currentSlots() == null ? Map.of() : dto.currentSlots(),
-                dto.conversation() == null ? List.of() : dto.conversation()
+                dto.conversation() == null ? List.of() : dto.conversation(),
+                ctx.photos()
         ));
     }
 
@@ -850,7 +860,8 @@ public class ContentRequestService {
             String resolution,
             String bgmPreset,
             String subtitleStyle,
-            int photoCount
+            int photoCount,
+            List<ScriptPlannerAdapter.PhotoContext> photos
     ) {}
 
     public GenerateProposalsResponseDto generateProposals(
@@ -908,8 +919,13 @@ public class ContentRequestService {
             BgmPresetCode bgmPreset = dto.bgmPreset() != null ? dto.bgmPreset() : row.bgmPreset();
             Map<String, List<String>> clarifyAnswers = dto.clarifyAnswers() == null ? Map.of() : dto.clarifyAnswers();
             List<String> selectedFacts = dto.selectedFacts() == null ? List.of() : dto.selectedFacts();
+            if (dto.photos() != null) {
+                syncPhotos(requestId, dto.photos());
+            }
+            List<ScriptPlannerAdapter.PhotoContext> photoContexts = toPhotoContexts(loadPhotos(requestId));
             return new ProposalPrecheck(
-                    durationSec, scriptText, resolution, aspectRatio, bgmPreset, clarifyAnswers, selectedFacts);
+                    durationSec, scriptText, resolution, aspectRatio, bgmPreset,
+                    clarifyAnswers, selectedFacts, photoContexts);
         });
 
         // 2단계(트랜잭션 밖): 외부 AI 시안 기획 호출 — DB 커넥션/락 점유 0ms
@@ -927,7 +943,8 @@ public class ContentRequestService {
                         pre.scriptText(),
                         pre.selectedFacts(),
                         pre.clarifyAnswers(),
-                        aiProperties.getLipsyncMode()
+                        aiProperties.getLipsyncMode(),
+                        pre.photos()
                 )
         );
 
@@ -2026,6 +2043,8 @@ public class ContentRequestService {
                 continue;
             }
             String finalId;
+            String normalizedTag = normalizeSceneTag(photo.sceneTag());
+            String normalizedDesc = normalizePhotoDescription(photo.description());
             if (!incomingId.isEmpty() && ownedStorageKeys.containsKey(incomingId)) {
                 finalId = incomingId;
                 String oldKey = ownedStorageKeys.get(incomingId);
@@ -2034,7 +2053,8 @@ public class ContentRequestService {
                 }
                 jdbcTemplate.update(
                         "UPDATE request_assets SET name = ?, color = ?, storage_key = ?, "
-                                + "image_url = ?, mime_type = ?, size_bytes = ?, role = ?, sort_order = ? "
+                                + "image_url = ?, mime_type = ?, size_bytes = ?, role = ?, "
+                                + "scene_tag = ?, description = ?, sort_order = ? "
                                 + "WHERE id = ? AND request_id = ?",
                         truncate(photo.name() == null ? "사진" : photo.name().trim(), 255),
                         safeColor(photo.color()),
@@ -2043,14 +2063,16 @@ public class ContentRequestService {
                         meta.mimeType(),
                         meta.sizeBytes(),
                         (photo.role() == null ? PhotoRole.I2V_REF : photo.role()).name(),
+                        normalizedTag,
+                        normalizedDesc,
                         sortOrder,
                         finalId,
                         requestId);
             } else {
                 finalId = "ph-" + requestId + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
                 jdbcTemplate.update(
-                        "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, sort_order) "
-                                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, scene_tag, description, sort_order) "
+                                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         finalId,
                         requestId,
                         truncate(photo.name() == null ? "사진" : photo.name().trim(), 255),
@@ -2060,6 +2082,8 @@ public class ContentRequestService {
                         meta.mimeType(),
                         meta.sizeBytes(),
                         (photo.role() == null ? PhotoRole.I2V_REF : photo.role()).name(),
+                        normalizedTag,
+                        normalizedDesc,
                         sortOrder);
             }
             if (!incomingId.isEmpty()) {
@@ -2432,7 +2456,7 @@ public class ContentRequestService {
 
     private List<RequestPhotoDto> loadPhotos(Long requestId) {
         return jdbcTemplate.query(
-                "SELECT id, name, color, storage_key, image_url, role FROM request_assets "
+                "SELECT id, name, color, storage_key, image_url, role, scene_tag, description FROM request_assets "
                         + "WHERE request_id = ? ORDER BY sort_order ASC, created_at ASC",
                 (rs, rowNum) -> {
                     String imageUrl = rs.getString("image_url");
@@ -2447,9 +2471,51 @@ public class ContentRequestService {
                             rs.getString("name"),
                             rs.getString("color"),
                             mediaUrlSigner.signUrl(resolvedUrl, "photos", MediaUrlSigner.PORTAL_TTL_SECONDS),
-                            PhotoRole.valueOf(rs.getString("role")));
+                            PhotoRole.valueOf(rs.getString("role")),
+                            rs.getString("scene_tag"),
+                            rs.getString("description"));
                 },
                 requestId);
+    }
+
+    private static List<ScriptPlannerAdapter.PhotoContext> toPhotoContexts(List<RequestPhotoDto> photos) {
+        if (photos == null || photos.isEmpty()) {
+            return List.of();
+        }
+        List<ScriptPlannerAdapter.PhotoContext> out = new ArrayList<>(photos.size());
+        for (RequestPhotoDto p : photos) {
+            if (p == null || p.id() == null || p.id().isBlank()) {
+                continue;
+            }
+            out.add(new ScriptPlannerAdapter.PhotoContext(
+                    p.id().trim(),
+                    p.name() == null ? "사진" : p.name().trim(),
+                    normalizeSceneTag(p.sceneTag()),
+                    normalizePhotoDescription(p.description()),
+                    p.imageUrl() == null ? null : MediaUrlSigner.stripSignatureQuery(p.imageUrl())
+            ));
+        }
+        return out;
+    }
+
+    private static final Set<String> ALLOWED_SCENE_TAGS = Set.of(
+            "CAMPUS_AERIAL", "CLASSROOM_LAB", "FACILITY", "CHARACTER", "EVENT"
+    );
+
+    private static String normalizeSceneTag(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String upper = raw.trim().toUpperCase(java.util.Locale.ROOT);
+        return ALLOWED_SCENE_TAGS.contains(upper) ? upper : null;
+    }
+
+    private static String normalizePhotoDescription(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String clean = raw.replaceAll("[\\r\\n\\u0000]+", " ").trim();
+        return clean.isEmpty() ? null : truncate(clean, 300);
     }
 
     private List<ProposalVariantDto> loadProposals(Long requestId) {
@@ -2767,7 +2833,8 @@ public class ContentRequestService {
             AspectRatioCode aspectRatio,
             BgmPresetCode bgmPreset,
             Map<String, List<String>> clarifyAnswers,
-            List<String> selectedFacts
+            List<String> selectedFacts,
+            List<ScriptPlannerAdapter.PhotoContext> photos
     ) {}
 
     private record ProposalHeader(String id, ProposalCode code, String name, String tone) {}

@@ -126,15 +126,15 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                 buildVariant(cmd.requestId(), ProposalCode.A,
                         manualParts.isEmpty() ? "공식 · 신뢰형" : "입력 대본 반영 · 공식형",
                         "5초 × " + cutCount + "컷 · Kling 네이티브 음성 · 공식 안내" + toneTag,
-                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile),
+                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.photos()),
                 buildVariant(cmd.requestId(), ProposalCode.B,
                         "핵심 혜택 · 임팩트",
                         "5초 × " + cutCount + "컷 · Kling 네이티브 음성 · 시선 집중" + toneTag,
-                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile),
+                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.photos()),
                 buildVariant(cmd.requestId(), ProposalCode.C,
                         "캠퍼스 감성 · 스토리",
                         "5초 × " + cutCount + "컷 · Kling 네이티브 음성 · 따뜻한 일상" + toneTag,
-                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile)
+                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.photos())
         );
 
         return new ProposalPlanResult(variants, BigDecimal.ZERO.setScale(2));
@@ -152,7 +152,8 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
             boolean isMale,
             boolean isHighSchool,
             String pronoun,
-            String voiceProfile
+            String voiceProfile,
+            List<PhotoContext> photos
     ) {
         List<ProposalSceneDto> scenes = new ArrayList<>();
         for (int i = 0; i < selectedIndices.length; i++) {
@@ -178,8 +179,19 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                         + " / clear Korean speech, precise lip sync, one speaker only, no subtitles, no background music, quiet room tone.";
             }
             String range = String.format("00:%02d~00:%02d", i * CUT_SEC, (i + 1) * CUT_SEC);
+            String matchedPhotoId = PromptChecklistSupport.inferAutoPhotoIdForCut(
+                    i + 1, selectedIndices.length, label, narration, promptEn, photos);
+            String matchedImgUrl = null;
+            if (matchedPhotoId != null && photos != null) {
+                for (PhotoContext p : photos) {
+                    if (matchedPhotoId.equals(p.id())) {
+                        matchedImgUrl = p.imageUrl();
+                        break;
+                    }
+                }
+            }
             scenes.add(new ProposalSceneDto(
-                    i + 1, CUT_SEC, range, label, bp.bg(), null, narration, promptEn, null
+                    i + 1, CUT_SEC, range, label, bp.bg(), matchedImgUrl, narration, promptEn, matchedPhotoId
             ));
         }
         String scopedId = "req-" + requestId + "-prop-" + code.name().toLowerCase();

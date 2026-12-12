@@ -516,6 +516,40 @@ public class LocalFileStorageService implements MediaStorageService {
         return resolveSafePath(storageKey);
     }
 
+    /**
+     * 내장 공식 캠퍼스 사진(/samples/campus/*.jpg)의 실제 이미지 바이트를 클래스패스에서 안전하게 읽어옵니다 (v2.16).
+     * - 경로 탈출(../) 및 비허용 파일명은 원천 차단하고 null을 반환합니다.
+     */
+    @Override
+    public byte[] readBuiltInSampleBytes(String sampleUrl) {
+        if (sampleUrl == null || sampleUrl.isBlank()) {
+            return null;
+        }
+        String clean = sampleUrl.trim().split("[?#]", 2)[0];
+        if (!clean.startsWith("/samples/campus/") || clean.contains("..")) {
+            return null;
+        }
+        String fileName = clean.substring("/samples/campus/".length());
+        if (!SAFE_FILENAME_PATTERN.matcher(fileName).matches()) {
+            return null;
+        }
+        String ext = extractExt(fileName);
+        if (!ALLOWED_PUBLIC_PHOTO_EXTS.contains(ext)) {
+            return null;
+        }
+        org.springframework.core.io.ClassPathResource res =
+                new org.springframework.core.io.ClassPathResource("samples/campus/" + fileName);
+        if (!res.exists()) {
+            return null;
+        }
+        try (InputStream in = res.getInputStream()) {
+            byte[] bytes = in.readAllBytes();
+            return bytes.length > 0 ? bytes : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     private String extractDocumentText(byte[] bytes, String ext) {
         try {
             if (".txt".equals(ext) || ".md".equals(ext)) {

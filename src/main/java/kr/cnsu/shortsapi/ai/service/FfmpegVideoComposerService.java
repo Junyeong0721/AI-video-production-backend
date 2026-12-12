@@ -424,6 +424,50 @@ public class FfmpegVideoComposerService {
         }
     }
 
+    /**
+     * 30초 6컷 다중 참조(@ref_2 인물 일관성)용 주인공 참조 프레임 추출 (v2.16).
+     * - 실영상 클립(>256B)과 FFmpeg가 준비된 환경에서만 동작하며, 스텁 클립에서는 안전하게 null을 반환합니다.
+     */
+    public String extractReferenceFrameKey(Path clipPath, String outPhotoKey, String seekTimestamp) {
+        if (clipPath == null || outPhotoKey == null || outPhotoKey.isBlank() || !Files.isRegularFile(clipPath)) {
+            return null;
+        }
+        try {
+            if (Files.size(clipPath) <= 256L || !isFfmpegAvailable()) {
+                return null;
+            }
+            Path outPath = storageService.resolveManagedPath(outPhotoKey);
+            Files.createDirectories(outPath.getParent());
+            String ts = (seekTimestamp == null || seekTimestamp.isBlank()) ? "00:00:02" : seekTimestamp;
+            boolean ok = executeFfmpeg(List.of(
+                    ffmpegBinary(), "-y",
+                    "-ss", ts,
+                    "-i", clipPath.toString(),
+                    "-vframes", "1",
+                    "-q:v", "2",
+                    outPath.toString()
+            ));
+            if (!ok || !Files.isRegularFile(outPath) || Files.size(outPath) < 2048L) {
+                ok = executeFfmpeg(List.of(
+                        ffmpegBinary(), "-y",
+                        "-ss", "00:00:01",
+                        "-i", clipPath.toString(),
+                        "-vframes", "1",
+                        "-q:v", "2",
+                        outPath.toString()
+                ));
+            }
+            if (ok && Files.isRegularFile(outPath) && Files.size(outPath) >= 2048L) {
+                return outPhotoKey;
+            }
+            storageService.deleteQuietly(outPhotoKey);
+        } catch (Exception e) {
+            storageService.deleteQuietly(outPhotoKey);
+            log.debug("Reference frame extraction skipped: {}", e.getMessage());
+        }
+        return null;
+    }
+
     /** 대표 프레임 썸네일 추출 명령 (1초 지점 우선, 1초 미만 영상은 0초 폴백) */
     public List<String> buildThumbnailCommand(Path videoPath, Path outputThumbPath, String seekTimestamp) {
         return List.of(

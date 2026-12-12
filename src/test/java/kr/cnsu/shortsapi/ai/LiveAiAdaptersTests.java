@@ -576,6 +576,102 @@ class LiveAiAdaptersTests {
         }
     }
 
+    @Test
+    void v216BuiltInCnsuPhotosMultiRefOmniVideoAndRoleSafetyWorkEndToEnd(@TempDir Path tempDir) throws Exception {
+        LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
+
+        // 1) 내장 충남도립대 공식 실사 4장 JPEG 로드 및 경로 탈출 차단 검증
+        for (String name : List.of(
+                "cnsu-campus-summer.jpg",
+                "cnsu-campus-spring.jpg",
+                "cnsu-game-lab.jpg",
+                "cnsu-iot-lab.jpg"
+        )) {
+            byte[] jpeg = storage.readBuiltInSampleBytes("/samples/campus/" + name);
+            assertThat(jpeg).isNotNull();
+            assertThat(jpeg.length).isGreaterThan(10_000);
+            assertThat(jpeg[0]).isEqualTo((byte) 0xFF);
+            assertThat(jpeg[1]).isEqualTo((byte) 0xD8);
+        }
+        assertThat(storage.readBuiltInSampleBytes("/samples/campus/../application.yaml")).isNull();
+        assertThat(storage.readBuiltInSampleBytes("https://evil.example/cnsu.jpg")).isNull();
+
+        // 2) 다중 참조(@ref_1 내장 게임실습실 + @ref_2 인물 사진) Kling 4.0 omni-video 요청 검증
+        byte[] validProtagonistJpeg = storage.readBuiltInSampleBytes("/samples/campus/cnsu-campus-summer.jpg");
+        storage.storeBytes("photos/protagonist-ref.jpg", validProtagonistJpeg);
+
+        byte[] fakeMp4 = new byte[512];
+        fakeMp4[4] = 'f'; fakeMp4[5] = 't'; fakeMp4[6] = 'y'; fakeMp4[7] = 'p';
+
+        AtomicReference<String> seenOmniBody = new AtomicReference<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        int port = server.getAddress().getPort();
+
+        server.createContext("/omni-video/kling-4.0", exchange -> {
+            seenOmniBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            sendJson(exchange, 200, "{\"code\":0,\"message\":\"ok\",\"data\":{\"id\":\"k4-multiref-1\",\"status\":\"submitted\"}}");
+        });
+        server.createContext("/tasks", exchange -> sendJson(exchange, 200,
+                "{\"code\":0,\"data\":[{\"id\":\"k4-multiref-1\",\"status\":\"succeeded\","
+                        + "\"outputs\":[{\"type\":\"video\",\"url\":\"http://127.0.0.1:" + port + "/cdn/multi.mp4\"}],"
+                        + "\"billing\":[{\"charge_type\":\"unit\",\"amount\":\"5\",\"package_type\":\"video\"}]}]}"));
+        server.createContext("/cdn/multi.mp4", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "video/mp4");
+            exchange.sendResponseHeaders(200, fakeMp4.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(fakeMp4);
+            }
+        });
+        server.start();
+
+        try {
+            AiPipelineProperties props = new AiPipelineProperties();
+            props.setMode("live");
+            props.getKling().setApiKey("kling-4-multiref-key");
+            props.getKling().setBaseUrl("http://127.0.0.1:" + port);
+            props.getKling().setModel("kling-4.0");
+            props.getKling().setPollIntervalMs(10L);
+            props.getKling().setMaxPollAttempts(3);
+            props.getKling().setAllowPrivateDownloadUrls(true);
+
+            LiveVideoGeneratorAdapter adapter = new LiveVideoGeneratorAdapter(props, storage, objectMapper);
+            var res = adapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
+                    99L, 1, 3, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                    "Young Korean university student demonstrating 3D game modeling.",
+                    "최신 3D 게임 실습실에서 실무를 배워요.",
+                    "/samples/campus/cnsu-game-lab.jpg",
+                    "kling-native",
+                    true,
+                    "photos/protagonist-ref.jpg",
+                    "CLASSROOM_LAB",
+                    "대형 모니터로 게임 디자인·3D 모델링을 실습하는 컴퓨터 실습실"
+            ));
+
+            String body = seenOmniBody.get();
+            assertThat(body).isNotNull();
+            var root = objectMapper.readTree(body);
+            var contents = root.path("contents");
+            assertThat(contents.isArray()).isTrue();
+            assertThat(contents.size()).isEqualTo(3);
+            assertThat(contents.get(0).path("type").asText()).isEqualTo("prompt");
+            assertThat(contents.get(1).path("type").asText()).isEqualTo("refer_image");
+            assertThat(contents.get(1).path("id").asText()).isEqualTo("ref_1");
+            assertThat(contents.get(2).path("type").asText()).isEqualTo("refer_image");
+            assertThat(contents.get(2).path("id").asText()).isEqualTo("ref_2");
+
+            String sentPrompt = contents.get(0).path("text").asText();
+            assertThat(sentPrompt)
+                    .contains("@ref_1")
+                    .contains("@ref_2")
+                    .contains("shallow depth of field")
+                    .contains("blur background banners")
+                    .contains("bystanders");
+            assertThat(res.providerSummary()).contains("omni-multi-ref").contains("kling-4.0");
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static void sendJson(com.sun.net.httpserver.HttpExchange ex, int status, String json) throws IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().add("Content-Type", "application/json; charset=UTF-8");

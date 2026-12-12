@@ -46,6 +46,11 @@ public interface MediaStorageService {
 
     Path resolveManagedPath(String storageKey);
 
+    /** 내장 공식 캠퍼스 사진(/samples/campus/*.jpg)의 실제 이미지 바이트를 안전하게 읽어옵니다 (v2.16). */
+    default byte[] readBuiltInSampleBytes(String sampleUrl) {
+        return null;
+    }
+
     StorageUsageSnapshot inspectUsage();
 
     record StoredDocument(

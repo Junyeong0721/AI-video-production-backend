@@ -350,7 +350,7 @@ public final class PromptChecklistSupport {
 
         String assistantMessage = (customAssistantMessage != null && !customAssistantMessage.isBlank())
                 ? customAssistantMessage.trim()
-                : buildDefaultAssistantMessage(filledCount, SPECS.size(), missingRequired, missingOptional, ready);
+                : buildDefaultAssistantMessage(cmd, filledCount, SPECS.size(), missingRequired, missingOptional, ready);
 
         String refinedPreview = buildRefinedPromptPreview(cmd, resolvedSlots);
         List<String> facts = cmd.documentFacts() == null ? List.of() : cmd.documentFacts();
@@ -406,28 +406,209 @@ public final class PromptChecklistSupport {
         if (hasValue(slots, SLOT_CALL_TO_ACTION)) {
             sb.append("• 마무리 CTA: ").append(slots.get(SLOT_CALL_TO_ACTION)).append("\n");
         }
+        if (cmd.photos() != null && !cmd.photos().isEmpty()) {
+            sb.append("• 첨부 참조 사진(").append(cmd.photos().size()).append("장 · Kling @ref 연동):\n");
+            int idx = 1;
+            for (ScriptPlannerAdapter.PhotoContext p : cmd.photos()) {
+                sb.append("   ").append(idx++).append(") ")
+                        .append(nonBlankOr(p.name(), "참조 사진"))
+                        .append(" [").append(sceneTagLabelKo(p.sceneTag())).append("]");
+                if (p.description() != null && !p.description().isBlank()) {
+                    sb.append(" — ").append(p.description().trim());
+                }
+                sb.append("\n");
+            }
+        }
         sb.append("• 안전 규칙: ").append(slots.getOrDefault(SLOT_SAFETY_COMPLIANCE, "교복·문자·로고 금지 + AI 기본법 표기"));
         return sb.toString();
     }
 
+    public static String sceneTagLabelKo(String sceneTag) {
+        if (sceneTag == null || sceneTag.isBlank()) {
+            return "일반 참조";
+        }
+        return switch (sceneTag.trim().toUpperCase(Locale.ROOT)) {
+            case "CAMPUS_AERIAL" -> "캠퍼스 전경(드론)";
+            case "CLASSROOM_LAB" -> "강의실·실습실";
+            case "FACILITY" -> "기숙사·시설";
+            case "CHARACTER" -> "등장인물(선배)";
+            case "EVENT" -> "행사·특강";
+            default -> "일반 참조";
+        };
+    }
+
+    /** LLM 프롬프트에 첨부된 실제 캠퍼스·강의실 사진 목록과 설명을 읽기 쉽게 직렬화합니다 (v2.16). */
+    public static String formatPhotoContextBlock(List<ScriptPlannerAdapter.PhotoContext> photos) {
+        if (photos == null || photos.isEmpty()) {
+            return "(첨부된 참조 사진 없음)";
+        }
+        StringBuilder sb = new StringBuilder();
+        int idx = 1;
+        for (ScriptPlannerAdapter.PhotoContext p : photos) {
+            if (p == null) {
+                continue;
+            }
+            sb.append("[").append(idx++).append("] id=").append(nonBlankOr(p.id(), "photo-" + idx))
+                    .append(" | 역할: ").append(sceneTagLabelKo(p.sceneTag()))
+                    .append(" | 이름: ").append(nonBlankOr(p.name(), "사진"));
+            if (p.description() != null && !p.description().isBlank()) {
+                sb.append(" | 설명: ").append(p.description().trim());
+            }
+            sb.append("\n");
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * 15·20·30초(3/4/6컷) 시안 생성 시 컷 위치와 장면 문맥에 가장 잘 맞는 첨부 사진 ID를 자동 매핑합니다 (v2.16).
+     * - 1컷(오프닝): 캠퍼스 전경 1번 우선
+     * - 마지막 컷(엔딩): 캠퍼스 전경 2번(있을 때) → 인물 사진 → 캠퍼스 전경 1번
+     * - 본론 컷(2~5컷): 강의실·실습실 / 기숙사·시설 / 행사·특강 태그 및 장면 키워드 기반 순환 배정
+     */
+    public static String inferAutoPhotoIdForCut(
+            int sceneNo,
+            int cutCount,
+            String label,
+            String narrationKo,
+            String visualPromptEn,
+            List<ScriptPlannerAdapter.PhotoContext> photos
+    ) {
+        if (photos == null || photos.isEmpty()) {
+            return null;
+        }
+        List<ScriptPlannerAdapter.PhotoContext> aerials = new ArrayList<>();
+        List<ScriptPlannerAdapter.PhotoContext> labs = new ArrayList<>();
+        List<ScriptPlannerAdapter.PhotoContext> facilities = new ArrayList<>();
+        List<ScriptPlannerAdapter.PhotoContext> characters = new ArrayList<>();
+        List<ScriptPlannerAdapter.PhotoContext> events = new ArrayList<>();
+        List<ScriptPlannerAdapter.PhotoContext> others = new ArrayList<>();
+
+        for (ScriptPlannerAdapter.PhotoContext p : photos) {
+            if (p == null || p.id() == null || p.id().isBlank()) {
+                continue;
+            }
+            String tag = inferEffectiveTag(p);
+            switch (tag) {
+                case "CAMPUS_AERIAL" -> aerials.add(p);
+                case "CLASSROOM_LAB" -> labs.add(p);
+                case "FACILITY" -> facilities.add(p);
+                case "CHARACTER" -> characters.add(p);
+                case "EVENT" -> events.add(p);
+                default -> others.add(p);
+            }
+        }
+
+        // 1컷 오프닝: 캠퍼스 항공 전경 최우선
+        if (sceneNo == 1) {
+            if (!aerials.isEmpty()) return aerials.get(0).id();
+            if (!facilities.isEmpty()) return facilities.get(0).id();
+            return photos.get(0).id();
+        }
+        // 마지막 컷 엔딩: 두 번째 캠퍼스 전경(예: 여름 본관) → 등장인물 → 첫 번째 캠퍼스 전경
+        if (sceneNo >= cutCount) {
+            if (aerials.size() >= 2) return aerials.get(1).id();
+            if (!characters.isEmpty()) return characters.get(0).id();
+            if (!aerials.isEmpty()) return aerials.get(0).id();
+            if (!labs.isEmpty()) return labs.get(labs.size() - 1).id();
+            return photos.get(photos.size() - 1).id();
+        }
+
+        // 본론 컷 (2 .. cutCount-1): 장면 문맥 + 역할 태그 매칭
+        String ctx = ((label == null ? "" : label) + " "
+                + (narrationKo == null ? "" : narrationKo) + " "
+                + (visualPromptEn == null ? "" : visualPromptEn)).toLowerCase(Locale.ROOT);
+        int middleIdx = Math.max(0, sceneNo - 2);
+
+        if (containsAny(ctx, "기숙사", "생활관", "도서관", "복지", "dormitory", "library", "facility")) {
+            if (!facilities.isEmpty()) return facilities.get(middleIdx % facilities.size()).id();
+        }
+        if (containsAny(ctx, "특강", "행사", "설명회", "세미나", "event", "seminar")) {
+            if (!events.isEmpty()) return events.get(middleIdx % events.size()).id();
+            if (!labs.isEmpty()) return labs.get(middleIdx % labs.size()).id();
+        }
+        if (containsAny(ctx, "실습", "강의", "컴퓨터", "게임", "iot", "아두이노", "코딩", "프로젝트",
+                "lab", "classroom", "lecture", "monitor", "workstation", "kitchen", "coding")) {
+            if (!labs.isEmpty()) return labs.get(middleIdx % labs.size()).id();
+        }
+        if (containsAny(ctx, "캠퍼스", "전경", "산책", "잔디", "드론", "campus", "lawn", "aerial")) {
+            if (!aerials.isEmpty()) return aerials.get(middleIdx % aerials.size()).id();
+        }
+
+        // 태그 기반 기본 순환 (2~3컷: 강의실·실습실 우선, 4컷: 시설/행사, 5컷: 인물/캠퍼스)
+        if (!labs.isEmpty() && middleIdx < Math.max(2, labs.size())) {
+            return labs.get(middleIdx % labs.size()).id();
+        }
+        if (!facilities.isEmpty()) {
+            return facilities.get(middleIdx % facilities.size()).id();
+        }
+        if (!events.isEmpty()) {
+            return events.get(middleIdx % events.size()).id();
+        }
+        if (!labs.isEmpty()) {
+            return labs.get(middleIdx % labs.size()).id();
+        }
+        if (!characters.isEmpty()) {
+            return characters.get(0).id();
+        }
+        if (!others.isEmpty()) {
+            return others.get(middleIdx % others.size()).id();
+        }
+        return !aerials.isEmpty() ? aerials.get(middleIdx % aerials.size()).id() : photos.get(0).id();
+    }
+
+    private static String inferEffectiveTag(ScriptPlannerAdapter.PhotoContext p) {
+        if (p.sceneTag() != null && !p.sceneTag().isBlank()) {
+            return p.sceneTag().trim().toUpperCase(Locale.ROOT);
+        }
+        String text = ((p.name() == null ? "" : p.name()) + " "
+                + (p.description() == null ? "" : p.description()) + " "
+                + (p.imageUrl() == null ? "" : p.imageUrl())).toLowerCase(Locale.ROOT);
+        if (containsAny(text, "전경", "항공", "캠퍼스", "본관", "campus", "aerial")) {
+            return "CAMPUS_AERIAL";
+        }
+        if (containsAny(text, "실습", "강의실", "컴퓨터", "게임", "iot", "아두이노", "조리", "lab", "lecture")) {
+            return "CLASSROOM_LAB";
+        }
+        if (containsAny(text, "기숙사", "도서관", "생활관", "dormitory", "library")) {
+            return "FACILITY";
+        }
+        if (containsAny(text, "선배", "인물", "모델", "주인공", "학생 얼굴", "portrait")) {
+            return "CHARACTER";
+        }
+        if (containsAny(text, "특강", "행사", "축제", "설명회", "event")) {
+            return "EVENT";
+        }
+        return "";
+    }
+
     private static String buildDefaultAssistantMessage(
+            ScriptPlannerAdapter.ClarifyCommand cmd,
             int filledCount,
             int total,
             List<SlotSpec> missingRequired,
             List<SlotSpec> missingOptional,
             boolean ready
     ) {
+        String photoNote = "";
+        if (cmd.photos() != null && !cmd.photos().isEmpty()) {
+            String names = cmd.photos().stream()
+                    .limit(3)
+                    .map(p -> "'" + nonBlankOr(p.name(), "참조 사진") + "'")
+                    .reduce((a, b) -> a + ", " + b)
+                    .orElse("");
+            photoNote = " 첨부하신 사진 " + cmd.photos().size() + "장(" + names + ")을 컷별 Kling 참조 이미지로 자동 반영해 구성합니다.";
+        }
         if (ready && missingOptional.isEmpty()) {
-            return "10개 항목이 모두 구체화되었습니다! 아래 완성 프롬프트를 확인하고 바로 3가지 시안·Kling 영상 제작으로 넘어가실 수 있습니다.";
+            return "10개 항목이 모두 구체화되었습니다!" + photoNote + " 아래 완성 프롬프트를 확인하고 바로 3가지 시안·Kling 영상 제작으로 넘어가실 수 있습니다.";
         }
         if (ready) {
             String optNames = missingOptional.stream().map(SlotSpec::label).reduce((a, b) -> a + ", " + b).orElse("");
             return "필수 항목이 모두 채워져 바로 제작할 수 있습니다 (" + filledCount + "/" + total
-                    + "). 선택 항목(" + optNames + ")까지 더 다듬거나 바로 시안을 만들어 보세요.";
+                    + ")." + photoNote + " 선택 항목(" + optNames + ")까지 더 다듬거나 바로 시안을 만들어 보세요.";
         }
         String reqNames = missingRequired.stream().limit(2).map(SlotSpec::label).reduce((a, b) -> a + ", " + b).orElse("");
-        return "현재 프롬프트 완성도 " + filledCount + "/" + total + "입니다. Kling 영상 퀄리티를 높이기 위해 ["
-                + reqNames + "] 부분을 먼저 구체화해 볼까요?";
+        return "현재 프롬프트 완성도 " + filledCount + "/" + total + "입니다." + photoNote
+                + " Kling 영상 퀄리티를 높이기 위해 [" + reqNames + "] 부분을 먼저 구체화해 볼까요?";
     }
 
     private static String inferDefaultOutfitForDept(String dept) {
