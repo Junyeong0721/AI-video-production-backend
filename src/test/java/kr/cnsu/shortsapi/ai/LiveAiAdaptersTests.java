@@ -139,6 +139,38 @@ class LiveAiAdaptersTests {
     }
 
     @Test
+    void liveScriptPlannerReturnsClearTimeoutErrorBeforeTunnelCutsTheConnection() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            try {
+                Thread.sleep(7_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            sendJson(exchange, 200, "{\"choices\":[{\"message\":{\"content\":\"{}\"}}]}");
+        });
+        server.start();
+        try {
+            AiPipelineProperties props = new AiPipelineProperties();
+            props.setMode("live");
+            props.getLlm().setProvider("ollama");
+            props.getLlm().setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
+            props.getLlm().setTimeoutSeconds(5);
+            LiveScriptPlannerAdapter adapter = new LiveScriptPlannerAdapter(props, objectMapper);
+
+            assertThatThrownBy(() -> adapter.buildClarifyQuestions(new ScriptPlannerAdapter.ClarifyCommand(
+                    1L, "느린 응답", "컴퓨터공학과", "수시 홍보", 15, List.of(), ""
+            ))).isInstanceOf(ApiException.class)
+                    .satisfies(e -> assertThat(((ApiException) e).getCode()).isEqualTo("AI_PROVIDER_TIMEOUT"))
+                    .hasMessageContaining("5초");
+            assertThat(new AiPipelineProperties().getLlm().getTimeoutSeconds()).isEqualTo(90);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void liveVideoGeneratorHandlesI2vJwtPollingAndMp4Download(@TempDir Path tempDir) throws Exception {
         LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
         byte[] fakePng = new byte[] { (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01 };

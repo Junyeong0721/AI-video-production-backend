@@ -54,7 +54,8 @@ public class AiPipelineProperties {
         private String model = "exaone3.5:7.8b";
         /** Ollama 로컬 실행 시 공란 가능, 외부 OpenAI 호환 서버 사용 시 Bearer 키 입력 */
         private String apiKey = "";
-        private int timeoutSeconds = 120;
+        /** Cloudflare 무료 플랜 응답 제한(약 100초)보다 먼저 끝나도록 90초 (넘기면 524 대신 안내 오류를 돌려줌) */
+        private int timeoutSeconds = 90;
         /** 프롬프트 보완 인터뷰 최대 질문 턴 수 (무한 루프 방지) */
         private int maxInterviewTurns = 5;
     }

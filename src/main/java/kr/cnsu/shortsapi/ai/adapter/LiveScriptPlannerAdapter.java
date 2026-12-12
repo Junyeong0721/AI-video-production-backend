@@ -539,6 +539,11 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             Thread.currentThread().interrupt();
             throw new ApiException(HttpStatus.GATEWAY_TIMEOUT, "AI_PROVIDER_INTERRUPTED",
                     "기획 LLM 요청이 중단되었습니다.");
+        } catch (java.net.http.HttpTimeoutException e) {
+            log.warn("LLM call timed out after {}s (provider={})", aiProperties.getLlm().getTimeoutSeconds(), provider);
+            throw new ApiException(HttpStatus.GATEWAY_TIMEOUT, "AI_PROVIDER_TIMEOUT",
+                    "기획 LLM 응답이 " + Math.max(5, aiProperties.getLlm().getTimeoutSeconds())
+                            + "초 안에 오지 않았습니다. 잠시 후 다시 시도해 주세요.");
         } catch (Exception e) {
             log.warn("LLM call exception (provider={}): {}", provider, e.getMessage());
             throw new ApiException(HttpStatus.BAD_GATEWAY, "AI_PROVIDER_ERROR",

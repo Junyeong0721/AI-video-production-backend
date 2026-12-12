@@ -63,7 +63,8 @@ app:
       # RTX 4070(8GB VRAM) 1:1 벤치마크 최종 선정: LG 한국어 특화 exaone3.5:7.8b (대안: qwen2.5:7b)
       model: ${APP_LLM_MODEL:exaone3.5:7.8b}
       api-key: ${APP_LLM_API_KEY:}
-      timeout-seconds: ${APP_LLM_TIMEOUT_SECONDS:120}
+      # Cloudflare Tunnel 무료 플랜은 약 100초가 지나면 연결을 끊음(524). 그보다 먼저 안내 오류를 돌려주도록 90초
+      timeout-seconds: ${APP_LLM_TIMEOUT_SECONDS:90}
       max-interview-turns: ${APP_LLM_MAX_INTERVIEW_TURNS:5}
     kling:
       # Kling 4.0 / 4.0 Flash 공식 글로벌 API (Trial-Video-Flagship-637Units 패키지 전용 · Bearer KLING_API_KEY 필수)
