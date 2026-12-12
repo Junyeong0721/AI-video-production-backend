@@ -29,6 +29,7 @@ public class KlingNativeAudioAdapter implements TtsSynthesizerAdapter {
         String code = ttsVoice == null ? "" : ttsVoice.trim().toLowerCase(Locale.ROOT);
         return switch (code) {
             case "ko_male_trust" -> "신뢰감 있는 한국어 남성 음성";
+            case "ko_female_anchor" -> "또렷하고 신뢰감 있는 한국어 여성 아나운서 음성";
             case "ko_female_calm" -> "차분하고 따뜻한 한국어 여성 음성";
             default -> "밝고 또렷한 한국어 여성 음성";
         };
@@ -38,6 +39,7 @@ public class KlingNativeAudioAdapter implements TtsSynthesizerAdapter {
         String code = ttsVoice == null ? "" : ttsVoice.trim().toLowerCase(Locale.ROOT);
         return switch (code) {
             case "ko_male_trust" -> "young Korean male voice, warm and trustworthy tenor, standard Seoul accent";
+            case "ko_female_anchor" -> "clear and poised Korean female news anchor voice, articulate standard Seoul accent";
             case "ko_female_calm" -> "calm and warm Korean female voice, clear articulation, standard Seoul accent";
             default -> "bright and clear young Korean female voice, energetic friendly tone, standard Seoul accent";
         };

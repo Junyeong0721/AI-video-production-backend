@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import kr.cnsu.shortsapi.admin.dto.RolePermissionsDto;
 import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
+import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.request.dto.PresignUploadRequestDto;
 import kr.cnsu.shortsapi.request.dto.PresignUploadResponseDto;
@@ -60,6 +61,7 @@ public class UploadController {
     private final MediaUrlSigner mediaUrlSigner;
     private final UserRepository userRepository;
     private final AdminPolicyService policyService;
+    private final AuditLogService auditLogService;
 
     @Value("${app.storage.public-origin:}")
     private String configuredPublicOrigin;
@@ -76,13 +78,19 @@ public class UploadController {
         if (!policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_CREATE_REQUEST)) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "현재 역할에는 영상 제작 파일 업로드 권한이 없습니다.");
         }
+        if (!Boolean.TRUE.equals(request.portraitConsentConfirmed())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "PORTRAIT_CONSENT_REQUIRED",
+                    "초상권·저작권 사용 동의 확인 후 사진을 업로드할 수 있습니다.");
+        }
         String baseOrigin = (configuredPublicOrigin != null && !configuredPublicOrigin.isBlank())
                 ? configuredPublicOrigin.trim()
                 : ServletUriComponentsBuilder.fromCurrentContextPath().build().toUriString();
         PresignUploadResponseDto raw = storageService.createPhotoPresign(actor.getId(), request, baseOrigin);
+        auditLogService.record(actor.getId(), actor.getName(), "사진 업로드 동의 확인",
+                request.fileName() + " (" + raw.fileKey() + ")");
         return new PresignUploadResponseDto(
                 raw.uploadUrl(),
-                mediaUrlSigner.signUrl(raw.publicUrl(), MediaUrlSigner.PORTAL_TTL_SECONDS),
+                mediaUrlSigner.signUrl(raw.publicUrl(), "photos", MediaUrlSigner.PORTAL_TTL_SECONDS),
                 raw.fileKey(),
                 raw.headers()
         );
@@ -105,11 +113,14 @@ public class UploadController {
             @RequestParam(required = false) String sig,
             @RequestHeader HttpHeaders requestHeaders
     ) throws IOException {
-        // 1) 허용되지 않은 카테고리(docs 등) · 확장자(.srt 등)는 존재 은닉을 위해 404 즉시 차단
+        // 1) 허용되지 않은 카테고리(docs 등) · 확장자(.srt 등) · 내부 클린 마스터(*-raw.mp4)는 존재 은닉을 위해 404 즉시 차단 (QA11 P0-1)
         if (!"photos".equals(category) && !"videos".equals(category)) {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
         String lowerName = fileName == null ? "" : fileName.toLowerCase(java.util.Locale.ROOT);
+        if (MediaUrlSigner.isBlockedInternalFile(lowerName)) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
+        }
         boolean allowedExt = "photos".equals(category)
                 ? (lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || lowerName.endsWith(".png") || lowerName.endsWith(".webp"))
                 : (lowerName.endsWith(".mp4") || lowerName.endsWith(".webm") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || lowerName.endsWith(".mp3"));

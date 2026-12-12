@@ -56,6 +56,14 @@ public class PublicationController {
         return publicationService.cancel(actorId(jwt), id);
     }
 
+    @PostMapping("/{id}/unpublish")
+    public PublicationResponseDto unpublish(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id
+    ) {
+        return publicationService.unpublish(actorId(jwt), id);
+    }
+
     private static Long actorId(Jwt jwt) {
         return Long.valueOf(jwt.getSubject());
     }

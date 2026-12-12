@@ -16,7 +16,12 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 
-@SpringBootTest(properties = "app.scheduler.enabled=false")
+@SpringBootTest(properties = {
+        "app.scheduler.enabled=false",
+        "app.ai.mode=stub",
+        "app.ai.llm.mode=stub",
+        "app.storage.local-dir=${java.io.tmpdir}/cnsu-shortsapi-test-uploads"
+})
 class ShortsapiApplicationTests {
 
     private static final List<String> EXPECTED_TABLES = List.of(

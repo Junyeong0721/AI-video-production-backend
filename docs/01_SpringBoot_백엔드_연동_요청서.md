@@ -1,6 +1,6 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-09 *(v2.14 — 12/9 교수님 회의 반영: MP4 다운로드 관리자 전용 및 S08 체크박스 권한(`V2` `role_permissions_json`) · S06 5초 컷 수정 프롬프트(`cutPrompts`) · 타임스탬프+UUID 병행 파일명 · 백엔드 88/88 · 프론트 24/24 통과)*
+- **최종 개정일**: 2026-12-12 *(v2.15.2 — Kling 4.0/4.0 Flash 글로벌 API 실연동 + QA Round 11 P0~P3 22건 전수 패치: HMAC 서명 오라클·`-raw.mp4` 차단 · 권한 매트릭스 IDOR/삭제 가드/UI 일관화 · 초상권 동의 서버 강제 · `POST /publications/{id}/unpublish` 게시 내리기 · `V1` 17테이블 무변경)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
@@ -10,9 +10,9 @@
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
   - **프롬프트·영상 변화이력 로그**: [`docs/04_프롬프트_및_영상_변화이력_로그.md`](./04_프롬프트_및_영상_변화이력_로그.md)
   - **학교 상시 PC 배포·운영 가이드**: [`docs/05_학교서버_배포_및_운영_가이드.md`](./05_학교서버_배포_및_운영_가이드.md)
-- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.13` · 2026-12-09)**:
+- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.15.2` · 2026-12-12)**:
   - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (팀 버전 통일)
-  - **완료된 실 API · 워커 · 인프라 (PostgreSQL 통합·단위 테스트 87/87 통과 — 404 제로)**:
+  - **완료된 실 API · 워커 · 인프라 (404 제로 · 테스트 `.env` 완전 격리)**:
     - **S01 인증/로그인 (`/api/v1/auth/*`)**: ✅ 완료 (`AccountEnforcementFilter`, 단조 ms JWT 즉시 폐기, 로그인 행 락, `ApiRateLimitFilter` 429 속도 제한 포함)
     - **S02 대시보드 · 알림 (`/api/v1/dashboard/summary`, `/api/v1/notifications/*`)**: ✅ 완료
     - **S03~S06 요청 · 첨부 · 10항목 프롬프트 코치 · 진행 · 검수 · 부분 재생성 (`/api/v1/requests/*`, `/api/v1/uploads/*`, `/api/v1/files/*`)**: ✅ **전 엔드포인트 완료** (10항목 4분류 다중 턴 `POST /clarify` · `proposals` · `regenerate`, PDF/DOCX/HWPX 실추출, 업로드 이미지 무손실 EXIF/GPS/XMP 제거, **HMAC-SHA256 만료 서명 미디어 URL(`?exp=&sig=`)** 기반 HTTP `GET`/`HEAD` `Range 206` 지연 오픈 O(1) 스트리밍, `PipelineJobWorker` 4스레드 전용 풀 + 하트비트 워커, FFmpeg 클린 마스터(`-raw.mp4`) 기반 자막 `$0` 실재합성·정규화 오디오 믹싱·BGM 프리셋·대표 썸네일 자동 추출)
@@ -128,7 +128,7 @@ dependencies {
 | `POST` | `/requests/{id}/duplicate` | REQUESTER, ADMIN | 기존 요청을 복제해 새 `DRAFT` 생성 후 반환 |
 | `POST` | `/requests/{id}/documents` | 본인, ADMIN | `multipart/form-data` (필드명 **`file`**, `PDF/DOCX/HWP/HWPX/TXT`, ≤15MB) → `{ id, name, sizeLabel, facts: string[] }` |
 | `DELETE` | `/requests/{id}/documents/{docId}` | 본인, ADMIN | 첨부 문서 삭제 (`204`) |
-| `POST` | `/uploads/presign` | REQUESTER, ADMIN | Req: `{ fileName, contentType, sizeBytes }` → Res: `{ uploadUrl, publicUrl, fileKey?, headers? }` (요청당 최대 6장; 초기 로컬 파일 업로드 엔드포인트와 병행 협의 가능) |
+| `POST` | `/uploads/presign` | `createRequest` 권한 (기본 REQUESTER, ADMIN) | Req: `{ fileName, contentType, sizeBytes, portraitConsentConfirmed: true }` → Res: `{ uploadUrl, publicUrl, fileKey?, headers? }` (초상권 동의 미확인 시 `400 PORTRAIT_CONSENT_REQUIRED`, 동의 시 감사 로그 기록, 카테고리 `photos` 한정 서명 URL 발급, `*-raw.mp4` 외부 접근 404 차단) |
 | `POST` | `/requests/{id}/clarify` | 본인, ADMIN | **10항목 다중 턴 프롬프트 코치(`v2.13`)** — Req: `{ title, dept, purpose, durationSec, documentIds, draftPrompt?, aspectRatio?, resolution?, bgmPreset?, subtitleStyle?, photoCount?, autoFillRemaining?, currentSlots?, conversation? }` → Res: `{ extractedSummary?, extractedFacts?, turn, maxTurns, completionScore, readyForGeneration, assistantMessage, slots[10], refinedPromptPreview, questions[0..2] }` |
 | `POST` | `/requests/{id}/proposals` | 본인, ADMIN | 로컬 GPU LLM(`Ollama`) / OpenAI 호환 호출. Req: `{ title, dept, purpose, durationSec, resolution?, aspectRatio?, bgmPreset?, scriptMode, scriptText, selectedFacts, clarifyAnswers }` → Res: `{ status: "PROPOSAL_READY", proposals: ProposalVariant[3], generationCostUsd }` (`scenes`에 한글 `narrationKo` + 영문 `visualPromptEn` 포함, `ollama` 기본 `generationCostUsd = 0.00`) |
 | `PATCH` | `/requests/{id}/proposals/{proposalId}` | 본인, ADMIN | Req: `{ scenes: [{ sceneNo, narrationKo, visualPromptEn?, photoId }] }` — 장면별 한글 대본·영문 프롬프트 수정 및 참조 사진(`photoId`) 매핑 |
@@ -148,15 +148,15 @@ dependencies {
 | Method | Endpoint | 권한 | 설명 |
 | --- | --- | --- | --- |
 | `GET` | `/requests/{id}/progress` | 본인 / REVIEWER / ADMIN | 5초 폴링 대상. `status`, `totalCostUsd`, `steps[5]`(`step`, `status`, `attempts`, `costUsd`, `durationSec`, `log`, `previewText`, `error`, `audioPreviewUrl?`) |
-| `POST` | `/requests/{id}/retry` | ADMIN | `FAILED` 단계(또는 실패한 특정 컷 작업)만 수동 재시도 (`costLimitUsd` 초과 시 400 차단) |
+| `POST` | `/requests/{id}/retry` | `retryFailed` 권한 (기본 ADMIN) | `FAILED` 단계(또는 실패한 특정 컷 작업)만 수동 재시도 (`costLimitUsd` 초과 시 400 차단, 기완료 컷 무과금 재사용) |
 
 ### 3.6 결과 영상 확인 · 검수 · 부분 재생성 (S06)
 | Method | Endpoint | 권한 | 설명 |
 | --- | --- | --- | --- |
-| `GET` | `/requests/{id}/versions/{version}/download` | 본인 / REVIEWER / ADMIN | *(1단계 핵심)* Res: `{ downloadUrl: string, filename?: string }` — 최종 MP4 다운로드/재생 URL |
-| `PATCH` | `/requests/{id}/versions/{version}/subtitles` | REVIEWER, ADMIN | *(2단계 확장)* 자막 오타 수정 후 `$0` FFmpeg 경량 재합성 (`cues: SubtitleCue[]`) |
-| `POST` | `/requests/{id}/review` | REVIEWER, ADMIN | *(2단계 확장)* Req: `{ decision: "APPROVED" \| "REJECTED", reasonCode?, comment? }` → 승인 시 `PUBLISH_PENDING`, 반려 시 `REJECTED` |
-| `POST` | `/requests/{id}/regenerate` | REVIEWER, ADMIN | *(2단계 · 교수님 반복 수정 시나리오 핵심)* Req: `{ target: "SCRIPT" \| "TTS" \| "CLIPS" \| "SUBTITLE", comment?, sceneNos?: number[], resolution?: "720p" \| "1080p" }` → `sceneNos` 지정 시 해당 컷만 재호출하고 정상 컷 재사용 |
+| `GET` | `/requests/{id}/versions/{version}/download` | `downloadMp4` 권한 (기본 ADMIN, S08 체크박스 인가 가능) | *(보안 통제)* Res: `{ downloadUrl: string, filename?: string }` — 최종 MP4 다운로드 서명 URL 반환 + `"MP4 파일 다운로드"` 감사 로그 기록 (`PUBLISHED` 건은 `downloadMp4` 인가 로그인 사용자 허용) |
+| `PATCH` | `/requests/{id}/versions/{version}/subtitles` | `reviewVideo` 권한 + 열람 가능 대상 (기본 REVIEWER, ADMIN) | 자막 오타 수정 후 `$0` FFmpeg 경량 재합성 (`cues: SubtitleCue[]`, 클린 마스터 `-raw.mp4` 기반 · 요청별 락/CAS `409 SUBTITLE_CONFLICT` · FFmpeg 실패 시 `502` 반환) |
+| `POST` | `/requests/{id}/review` | `reviewVideo` 권한 + 열람 가능 대상 (기본 REVIEWER, ADMIN) | Req: `{ decision: "APPROVED" \| "REJECTED", reasonCode?, comment? }` → 승인 시 `PUBLISH_PENDING`, 반려 시 `REJECTED` (비관리자 본인 요청 자가 승인 `403 SELF_APPROVAL_FORBIDDEN` 차단) |
+| `POST` | `/requests/{id}/regenerate` | `reviewVideo` 권한 + 열람 가능 대상 (기본 REVIEWER, ADMIN) | Req: `{ target: "SCRIPT" \| "TTS" \| "CLIPS" \| "SUBTITLE", comment?, sceneNos?: number[], resolution?: "720p" \| "1080p", cutPrompts?: Record<number, string> }` → `sceneNos` 지정 시 해당 5초 컷만 재호출하고 정상 컷 재사용 (`cutPrompts`로 컷별 수정 프롬프트 전달) |
 
 ### 3.7 배포 관리 · 공개 뷰어 (S07) — ✅ 구현 완료
 | Method | Endpoint | 권한 | 설명 |
@@ -164,7 +164,8 @@ dependencies {
 | `GET` | `/publications` | ADMIN | 배포 이력 (`q`, `page`, `size`) |
 | `POST` | `/publications` | ADMIN | Req: `{ requestId, mode: "IMMEDIATE" \| "SCHEDULED", scheduledAt? }` → 즉시 시 `PUBLISHED` + 게시용 `externalUrl` 발급, 예약 시 `PUBLISH_SCHEDULED` |
 | `POST` | `/publications/{id}/cancel` | ADMIN | 예약 배포 취소 → 요청 상태를 `PUBLISH_PENDING`으로 복귀 |
-| `GET` | `/public/publications/{requestId}` | **공개 (비인증)** | `PUBLISHED` 상태인 배포 영상만 안전 조회 (`/shorts/[id]` 공개 뷰어용 · 이메일/비용/프롬프트 미포함 · 미배포 건 404 은닉) |
+| `POST` | `/publications/{id}/unpublish` | ADMIN | *(v2.15.2 신규)* 배포 완료(`PUBLISHED`) 영상 게시 내리기 → `publications.status = CANCELED` + 요청 상태 `PUBLISH_PENDING` 복귀 · 공개 뷰어 즉시 `404` 차단 |
+| `GET` | `/public/publications/{requestId}` | **공개 (비인증)** | `PUBLISHED` 상태인 배포 영상만 안전 조회 (`/shorts/[id]` 공개 뷰어용 · 이메일/비용/프롬프트 미포함 · 미배포/게시철회 건 404 은닉) |
 
 ### 3.8 시스템 설정 · 런타임 진단 (S08) — ✅ 전 기능 구현 완료
 | Method | Endpoint | 권한 | 설명 |

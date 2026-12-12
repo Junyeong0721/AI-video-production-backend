@@ -287,38 +287,62 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 return Base64.getEncoder().encodeToString(rawBytes);
             }
             boolean isJpegOrPng = isJpeg(rawBytes) || isPng(rawBytes);
-            BufferedImage decoded = null;
-            try {
-                decoded = ImageIO.read(new ByteArrayInputStream(rawBytes));
-            } catch (Exception ignored) {
-                // 단위 테스트용 최소 헤더 바이트 등은 ImageIO가 null을 반환할 수 있으므로 JPEG/PNG 매직 바이트가 맞으면 그대로 통과
-            }
-            if (decoded != null && (decoded.getWidth() < MIN_REF_IMAGE_PX || decoded.getHeight() < MIN_REF_IMAGE_PX)) {
+            // QA11 P2-3: 픽셀 전체 디코딩(ImageIO.read) OOM 폭탄 방지를 위해 헤더 전용 ImageReader로 해상도만 먼저 측정
+            int[] dims = readImageDimensionsSafe(rawBytes);
+            if (dims != null && (dims[0] < MIN_REF_IMAGE_PX || dims[1] < MIN_REF_IMAGE_PX)) {
                 log.warn("Ref photo {} is smaller than Kling 4.0 minimum 300px ({}x{}), falling back to T2V",
-                        refPhotoStorageKey, decoded.getWidth(), decoded.getHeight());
+                        refPhotoStorageKey, dims[0], dims[1]);
                 return null;
             }
             if (isJpegOrPng) {
                 return Base64.getEncoder().encodeToString(rawBytes);
             }
-            // WebP 등 비-JPEG/PNG 파일은 PNG로 변환해 Kling 4.0 400 오류 방지
-            if (decoded != null) {
-                ByteArrayOutputStream pngOut = new ByteArrayOutputStream();
-                if (ImageIO.write(decoded, "png", pngOut)) {
-                    byte[] pngBytes = pngOut.toByteArray();
-                    if (pngBytes.length <= MAX_REF_IMAGE_BYTES) {
-                        log.info("Converted non-JPEG/PNG ref photo {} to PNG ({} bytes) for Kling 4.0",
-                                refPhotoStorageKey, pngBytes.length);
-                        return Base64.getEncoder().encodeToString(pngBytes);
+            // WebP 등 비-JPEG/PNG 파일은 안전한 해상도 상한(<=8192px, <=33MP) 내에서만 PNG 변환해 OOM 방지
+            if (dims != null && dims[0] <= 8192 && dims[1] <= 8192 && ((long) dims[0] * dims[1]) <= 33_554_432L) {
+                BufferedImage decoded = ImageIO.read(new ByteArrayInputStream(rawBytes));
+                if (decoded != null) {
+                    ByteArrayOutputStream pngOut = new ByteArrayOutputStream();
+                    if (ImageIO.write(decoded, "png", pngOut)) {
+                        byte[] pngBytes = pngOut.toByteArray();
+                        if (pngBytes.length <= MAX_REF_IMAGE_BYTES) {
+                            log.info("Converted non-JPEG/PNG ref photo {} to PNG ({} bytes) for Kling 4.0",
+                                    refPhotoStorageKey, pngBytes.length);
+                            return Base64.getEncoder().encodeToString(pngBytes);
+                        }
                     }
                 }
             }
-            log.warn("Ref photo {} is not JPEG/PNG (e.g. WebP) and could not be transcoded, falling back to T2V",
+            log.warn("Ref photo {} is not JPEG/PNG (e.g. WebP) or exceeds safe transcode bounds, falling back to T2V",
                     refPhotoStorageKey);
             return null;
         } catch (Exception e) {
             log.warn("Failed to prepare ref photo {} for Kling, falling back to T2V: {}",
                     refPhotoStorageKey, e.getMessage());
+            return null;
+        }
+    }
+
+    /** 픽셀 버퍼를 할당하지 않고 이미지 헤더에서만 가로·세로(px)를 안전하게 읽습니다. */
+    private static int[] readImageDimensionsSafe(byte[] rawBytes) {
+        try (javax.imageio.stream.ImageInputStream iis =
+                ImageIO.createImageInputStream(new ByteArrayInputStream(rawBytes))) {
+            if (iis == null) {
+                return null;
+            }
+            java.util.Iterator<javax.imageio.ImageReader> readers = ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) {
+                return null;
+            }
+            javax.imageio.ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis, true, true);
+                int w = reader.getWidth(0);
+                int h = reader.getHeight(0);
+                return (w > 0 && h > 0) ? new int[] { w, h } : null;
+            } finally {
+                reader.dispose();
+            }
+        } catch (Exception ignored) {
             return null;
         }
     }

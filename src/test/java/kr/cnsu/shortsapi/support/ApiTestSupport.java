@@ -23,6 +23,13 @@ import org.springframework.web.context.WebApplicationContext;
  */
 @SpringBootTest(properties = {
         "app.scheduler.enabled=false",
+        "app.ai.mode=stub",
+        "app.ai.llm.mode=stub",
+        "app.ai.kling.model=kling-4.0",
+        "app.ai.kling.api-key=",
+        "app.ai.kling.access-key=",
+        "app.ai.kling.secret-key=",
+        "app.storage.local-dir=${java.io.tmpdir}/cnsu-shortsapi-test-uploads",
         "app.security.rate-limit.login-per-minute=500",
         "app.security.rate-limit.reset-per-minute=500",
         "app.security.rate-limit.clarify-per-minute=500",

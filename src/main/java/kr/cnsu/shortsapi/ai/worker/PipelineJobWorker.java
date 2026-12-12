@@ -699,17 +699,8 @@ public class PipelineJobWorker {
             return false;
         }
         String charAns = firstNonBlankAnswer(qa, "charactersAndOutfit", "q5");
-        if (charAns != null && (charAns.contains("인물 없") || charAns.contains("장비 중심"))) {
-            return false;
-        }
         String voiceAns = firstNonBlankAnswer(qa, "voiceAndDialogueStyle", "q4");
-        if (voiceAns == null) {
-            return false;
-        }
-        return !voiceAns.startsWith("아니오")
-                && !voiceAns.contains("대사 최소화")
-                && !voiceAns.contains("무음")
-                && !voiceAns.contains("BGM만");
+        return kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, false);
     }
 
     public static boolean hasExplicitSpeechDirective(String visualPromptEn) {

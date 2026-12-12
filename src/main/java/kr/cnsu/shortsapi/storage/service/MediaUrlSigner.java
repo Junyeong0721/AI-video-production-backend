@@ -31,26 +31,39 @@ public class MediaUrlSigner {
     }
 
     /**
-     * /api/v1/files/{category}/{fileName} 경로에만 만료 서명을 부착합니다.
-     * 외부 URL, /samples/ 정적 경로, null/blank는 원형 그대로 반환합니다.
+     * /api/v1/files/{category}/{fileName} 상대 경로에만 만료 서명을 부착합니다.
+     * 외부 URL(http/https 포함 임의 도메인), /samples/ 정적 경로, 내부 마스터(*-raw.mp4), null/blank는 서명 없이 반환합니다.
      */
     public String signUrl(String rawUrl, long ttlSeconds) {
+        return signUrl(rawUrl, null, ttlSeconds);
+    }
+
+    /**
+     * 지정된 카테고리("photos" 또는 "videos")와 일치하는 /api/v1/files/{category}/{fileName} 경로에만 만료 서명을 부착합니다.
+     * - QA Round 11 P0-1: 임의 외부 URL 내 /api/v1/files/ 삽입(서명 오라클) 및 *-raw.mp4 무워터마크 원본 서명 원천 차단.
+     */
+    public String signUrl(String rawUrl, String expectedCategory, long ttlSeconds) {
         if (rawUrl == null || rawUrl.isBlank()) {
             return rawUrl;
         }
         String clean = stripSignatureQuery(rawUrl.trim());
-        int idx = clean.indexOf(FILES_PREFIX);
-        if (idx < 0) {
+        if (!clean.startsWith(FILES_PREFIX)) {
             return clean;
         }
-        String tail = clean.substring(idx + FILES_PREFIX.length());
+        String tail = clean.substring(FILES_PREFIX.length());
         int slash = tail.indexOf('/');
         if (slash <= 0 || slash >= tail.length() - 1) {
             return clean;
         }
         String category = tail.substring(0, slash);
         String fileName = tail.substring(slash + 1);
-        if (fileName.contains("/") || fileName.contains("..")) {
+        if (!"photos".equals(category) && !"videos".equals(category)) {
+            return clean;
+        }
+        if (expectedCategory != null && !expectedCategory.equals(category)) {
+            return clean;
+        }
+        if (fileName.contains("/") || fileName.contains("..") || isBlockedInternalFile(fileName)) {
             return clean;
         }
         long exp = Instant.now().getEpochSecond() + Math.max(30L, ttlSeconds);
@@ -58,9 +71,12 @@ public class MediaUrlSigner {
         return clean + "?exp=" + exp + "&sig=" + sig;
     }
 
-    /** 상수시간 비교로 만료·위변조 검증 */
+    /** 상수시간 비교로 만료·위변조 검증 (내부 클린 마스터 *-raw.mp4는 무조건 거부) */
     public boolean verify(String category, String fileName, Long expEpochSec, String suppliedSig) {
         if (category == null || fileName == null || expEpochSec == null || suppliedSig == null || suppliedSig.isBlank()) {
+            return false;
+        }
+        if (isBlockedInternalFile(fileName)) {
             return false;
         }
         if (Instant.now().getEpochSecond() > expEpochSec) {
@@ -73,17 +89,21 @@ public class MediaUrlSigner {
         );
     }
 
-    /** DB 저장 전 /api/v1/files/... URL에 붙은 서명 쿼리스트링(?exp=...&sig=...) 제거 */
+    /** DB 저장 전 /api/v1/files/... 경로에 붙은 서명 쿼리스트링(?exp=...&sig=...) 제거 */
     public static String stripSignatureQuery(String url) {
         if (url == null || url.isBlank()) {
             return url;
         }
-        int idx = url.indexOf(FILES_PREFIX);
-        if (idx < 0) {
-            return url;
+        String trimmed = url.trim();
+        if (!trimmed.startsWith(FILES_PREFIX)) {
+            return trimmed;
         }
-        int q = url.indexOf('?', idx);
-        return q > idx ? url.substring(0, q) : url;
+        int q = trimmed.indexOf('?');
+        return q > 0 ? trimmed.substring(0, q) : trimmed;
+    }
+
+    public static boolean isBlockedInternalFile(String fileName) {
+        return fileName != null && fileName.toLowerCase(java.util.Locale.ROOT).endsWith("-raw.mp4");
     }
 
     private String computeHmac(String category, String fileName, long expEpochSec) {

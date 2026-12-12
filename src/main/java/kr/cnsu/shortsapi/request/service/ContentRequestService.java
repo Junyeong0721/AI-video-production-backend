@@ -143,6 +143,8 @@ public class ContentRequestService {
     private final Map<String, IdempotentEntry> idempotencyCache = new ConcurrentHashMap<>();
     /** 동일 요청에 대한 동시 POST /proposals 중복 과금 차단용 인플라이트 집합 (QA10 P2-7) */
     private final Set<Long> activeProposalRequests = ConcurrentHashMap.newKeySet();
+    /** 동일 요청에 대한 동시 자막 재합성 경합 차단용 요청별 락 (QA11 P1-6) */
+    private final ConcurrentHashMap<Long, Object> subtitleEditLocks = new ConcurrentHashMap<>();
 
     // =========================================================================
     // S02 대시보드 요약
@@ -154,10 +156,11 @@ public class ContentRequestService {
         SystemPolicyDto policy = policyService.get();
 
         Map<String, Long> countsByStatus = new HashMap<>();
-        String countSql = actor.getRole() == UserRole.REQUESTER
-                ? "SELECT status, COUNT(*) AS cnt FROM content_requests WHERE requester_id = ? GROUP BY status"
-                : "SELECT status, COUNT(*) AS cnt FROM content_requests GROUP BY status";
-        if (actor.getRole() == UserRole.REQUESTER) {
+        boolean viewAll = canViewAllRequests(actor);
+        String countSql = viewAll
+                ? "SELECT status, COUNT(*) AS cnt FROM content_requests GROUP BY status"
+                : "SELECT status, COUNT(*) AS cnt FROM content_requests WHERE requester_id = ? GROUP BY status";
+        if (!viewAll) {
             jdbcTemplate.query(countSql, rs -> {
                 countsByStatus.put(rs.getString("status"), rs.getLong("cnt"));
             }, actor.getId());
@@ -211,7 +214,7 @@ public class ContentRequestService {
         StringBuilder sql = new StringBuilder("SELECT * FROM content_requests WHERE 1=1");
         List<Object> args = new ArrayList<>();
 
-        if (actor.getRole() == UserRole.REQUESTER) {
+        if (!canViewAllRequests(actor)) {
             sql.append(" AND requester_id = ?");
             args.add(actor.getId());
         }
@@ -335,8 +338,9 @@ public class ContentRequestService {
         Long requestId = extractGeneratedId(keyHolder);
         syncInitialDocuments(requestId, dto.documents());
         Map<String, String> photoIdMap = syncPhotos(requestId, dto.photos());
-        String mappedSelectedProposalId = syncProposals(
-                requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio(), valid.durationSec());
+        String mappedSelectedProposalId = (dto.proposals() != null && !dto.proposals().isEmpty())
+                ? syncProposals(requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio(), valid.durationSec())
+                : null;
         if (mappedSelectedProposalId != null) {
             jdbcTemplate.update(
                     "UPDATE content_requests SET selected_proposal_id = ? WHERE id = ?",
@@ -569,9 +573,9 @@ public class ContentRequestService {
                 throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_DELETABLE",
                         "제작 대기·진행 중이거나 배포 예약·완료된 요청(#" + id + ")은 삭제할 수 없습니다.");
             }
-            if (actor.getRole() == UserRole.REQUESTER && !REQUESTER_DELETABLE_STATUSES.contains(row.status())) {
+            if (actor.getRole() != UserRole.ADMIN && !REQUESTER_DELETABLE_STATUSES.contains(row.status())) {
                 throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_DELETABLE",
-                        "요청자는 임시저장·시안준비·취소 상태의 요청만 삭제할 수 있습니다. (#" + id + ")");
+                        "관리자 외 계정은 임시저장·시안준비·취소 상태의 요청만 삭제할 수 있습니다. (#" + id + ")");
             }
         }
 
@@ -894,7 +898,10 @@ public class ContentRequestService {
             }
 
             SystemPolicyDto policy = policyService.get();
-            precheckBudgetDelta(row.totalCostUsd(), PROPOSAL_GENERATION_EST_COST, policy);
+            BigDecimal estProposalCost = estimatedProposalCost();
+            if (estProposalCost.compareTo(BigDecimal.ZERO) > 0) {
+                precheckBudgetDelta(row.totalCostUsd(), estProposalCost, policy);
+            }
 
             VideoResolution resolution = dto.resolution() != null ? dto.resolution() : row.resolution();
             AspectRatioCode aspectRatio = dto.aspectRatio() != null ? dto.aspectRatio() : row.aspectRatio();
@@ -933,9 +940,11 @@ public class ContentRequestService {
 
             BigDecimal planCost = plan.generationCostUsd() == null ? BigDecimal.ZERO : plan.generationCostUsd();
             BigDecimal budgetCheckDelta = planCost.compareTo(BigDecimal.ZERO) > 0
-                    ? planCost : PROPOSAL_GENERATION_EST_COST;
-            SystemPolicyDto latestPolicy = policyService.get();
-            enforceBudgetDelta(lockedRow.totalCostUsd(), budgetCheckDelta, latestPolicy);
+                    ? planCost : estimatedProposalCost();
+            if (budgetCheckDelta.compareTo(BigDecimal.ZERO) > 0) {
+                SystemPolicyDto latestPolicy = policyService.get();
+                enforceBudgetDelta(lockedRow.totalCostUsd(), budgetCheckDelta, latestPolicy);
+            }
 
             syncProposals(requestId, plan.proposals(), null, Map.of(), pre.aspectRatio(), pre.durationSec());
             jdbcTemplate.update(
@@ -1227,6 +1236,18 @@ public class ContentRequestService {
             int version,
             UpdateSubtitlesRequestDto dto
     ) {
+        Object lock = subtitleEditLocks.computeIfAbsent(requestId, k -> new Object());
+        synchronized (lock) {
+            return updateSubtitlesLocked(actorId, requestId, version, dto);
+        }
+    }
+
+    private ContentRequestResponseDto updateSubtitlesLocked(
+            Long actorId,
+            Long requestId,
+            int version,
+            UpdateSubtitlesRequestDto dto
+    ) {
         TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
         record SubtitlePrecheck(
                 Long actorIdVal,
@@ -1243,6 +1264,7 @@ public class ContentRequestService {
             User actor = loadActiveUser(actorId);
             requireReviewerOrAdmin(actor);
             RequestRow row = loadRequestRowForUpdate(requestId);
+            enforceCanView(actor, row);
             if (row.status() != RequestStatus.REVIEW_PENDING) {
                 throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
                         "검수 대기 상태의 영상만 자막을 수정할 수 있습니다.");
@@ -1310,6 +1332,7 @@ public class ContentRequestService {
                 User actor = loadActiveUser(actorId);
                 requireReviewerOrAdmin(actor);
                 RequestRow lockedRow = loadRequestRowForUpdate(requestId);
+                enforceCanView(actor, lockedRow);
                 if (lockedRow.status() != RequestStatus.REVIEW_PENDING || lockedRow.currentVersion() != version) {
                     throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
                             "자막 반영 중 검수 상태 또는 버전이 변경되었습니다. 화면을 새로고침해 주세요.");
@@ -1323,6 +1346,10 @@ public class ContentRequestService {
                             "해당 영상 버전(v" + version + ")을 찾을 수 없습니다.");
                 }
                 String currentKey = currentKeys.get(0);
+                if (!java.util.Objects.equals(currentKey, pre.existingVideoKey())) {
+                    throw new ApiException(HttpStatus.CONFLICT, "SUBTITLE_CONFLICT",
+                            "다른 사용자가 방금 자막을 수정했습니다. 화면을 새로고침한 뒤 다시 시도해 주세요.");
+                }
 
                 String newThumbUrl = null;
                 if (recomposed.isPresent()) {
@@ -1373,9 +1400,17 @@ public class ContentRequestService {
             log.warn("Failed to rewrite canonical SRT for request #{} v{}: {}", requestId, version, e.getMessage());
         }
         if (oldKeyToDelete[0] != null) {
-            storageService.deleteQuietly(oldKeyToDelete[0]);
-            storageService.deleteQuietly(FfmpegVideoComposerService.extractThumbnailKey(oldKeyToDelete[0]));
-            storageService.deleteQuietly(FfmpegVideoComposerService.extractRawMasterKey(oldKeyToDelete[0]));
+            Set<String> oldFiles = new LinkedHashSet<>();
+            oldFiles.add(oldKeyToDelete[0]);
+            String oldThumb = FfmpegVideoComposerService.extractThumbnailKey(oldKeyToDelete[0]);
+            if (oldThumb != null) {
+                oldFiles.add(oldThumb);
+            }
+            String oldRaw = FfmpegVideoComposerService.extractRawMasterKey(oldKeyToDelete[0]);
+            if (oldRaw != null) {
+                oldFiles.add(oldRaw);
+            }
+            filterUnreferencedStorageKeys(oldFiles).forEach(storageService::deleteQuietly);
         }
         return response;
     }
@@ -1389,6 +1424,7 @@ public class ContentRequestService {
         User actor = loadActiveUser(actorId);
         requireReviewerOrAdmin(actor);
         RequestRow row = loadRequestRowForUpdate(requestId);
+        enforceCanView(actor, row);
         if (row.status() != RequestStatus.REVIEW_PENDING) {
             throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
                     "검수 대기 상태의 영상만 승인 또는 반려할 수 있습니다.");
@@ -1396,6 +1432,12 @@ public class ContentRequestService {
         if (dto.decision() != ReviewDecision.APPROVED && dto.decision() != ReviewDecision.REJECTED) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DECISION",
                     "검수 판정은 APPROVED 또는 REJECTED만 허용됩니다.");
+        }
+        if (dto.decision() == ReviewDecision.APPROVED
+                && actor.getRole() != UserRole.ADMIN
+                && actor.getId().equals(row.requesterId())) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "SELF_APPROVAL_FORBIDDEN",
+                    "본인이 요청한 영상은 직접 승인할 수 없습니다. 검수자 또는 관리자의 승인이 필요합니다.");
         }
 
         String trimmedComment = dto.comment() == null ? "" : dto.comment().trim();
@@ -1458,6 +1500,7 @@ public class ContentRequestService {
         User actor = loadActiveUser(actorId);
         requireReviewerOrAdmin(actor);
         RequestRow row = loadRequestRowForUpdate(requestId);
+        enforceCanView(actor, row);
         if (row.status() != RequestStatus.REVIEW_PENDING && row.status() != RequestStatus.REJECTED) {
             throw new ApiException(HttpStatus.CONFLICT, "NOT_REGENERATABLE",
                     "검수 대기(REVIEW_PENDING) 또는 반려(REJECTED) 상태에서만 부분 재생성을 요청할 수 있습니다.");
@@ -1613,7 +1656,9 @@ public class ContentRequestService {
                     "영상 파일(MP4) 로컬 다운로드는 입학홍보처 관리자(또는 인가된 역할)만 수행할 수 있습니다.");
         }
         RequestRow row = loadRequestRow(requestId);
-        enforceCanView(actor, row);
+        if (row.status() != RequestStatus.PUBLISHED) {
+            enforceCanView(actor, row);
+        }
 
         List<String> urls = jdbcTemplate.queryForList(
                 "SELECT video_url FROM video_versions WHERE request_id = ? AND version = ?",
@@ -1627,13 +1672,29 @@ public class ContentRequestService {
         auditLogService.record(actor.getId(), actor.getName(), "MP4 파일 다운로드",
                 "#" + requestId + " v" + version + " " + row.title());
         return new DownloadUrlResponseDto(
-                mediaUrlSigner.signUrl(urls.get(0), MediaUrlSigner.DOWNLOAD_TTL_SECONDS),
+                mediaUrlSigner.signUrl(urls.get(0), "videos", MediaUrlSigner.DOWNLOAD_TTL_SECONDS),
                 logicalFileName);
     }
 
     // =========================================================================
     // 내부 도우미 (권한 · 검증 · 하이드레이션)
     // =========================================================================
+
+    private BigDecimal estimatedProposalCost() {
+        String provider = aiProperties.getLlm().getProvider();
+        if (provider == null || "ollama".equalsIgnoreCase(provider.trim())) {
+            return BigDecimal.ZERO;
+        }
+        return PROPOSAL_GENERATION_EST_COST;
+    }
+
+    private boolean canViewAllRequests(User actor) {
+        if (actor.getRole() == UserRole.ADMIN) {
+            return true;
+        }
+        return actor.getRole() == UserRole.REVIEWER
+                && policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_REVIEW_VIDEO);
+    }
 
     private User loadActiveUser(Long userId) {
         return userRepository.findById(userId)
@@ -1656,8 +1717,8 @@ public class ContentRequestService {
         }
     }
 
-    private static void enforceCanView(User actor, RequestRow row) {
-        if (actor.getRole() == UserRole.REQUESTER && !actor.getId().equals(row.requesterId())) {
+    private void enforceCanView(User actor, RequestRow row) {
+        if (!canViewAllRequests(actor) && !actor.getId().equals(row.requesterId())) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
                     "본인이 등록한 요청만 열람할 수 있습니다.");
         }
@@ -2177,13 +2238,15 @@ public class ContentRequestService {
             if (key == null || key.isBlank()) {
                 continue;
             }
+            String publicThumbRef = "/api/v1/files/" + key.replaceFirst("^/+", "");
             Integer refs = jdbcTemplate.queryForObject(
                     "SELECT "
                             + "(SELECT COUNT(*) FROM request_documents WHERE storage_key = ?) + "
                             + "(SELECT COUNT(*) FROM request_assets WHERE storage_key = ?) + "
                             + "(SELECT COUNT(*) FROM video_versions WHERE video_s3_key = ?) + "
-                            + "(SELECT COUNT(*) FROM job_cut_tasks WHERE clip_s3_key = ?)",
-                    Integer.class, key, key, key, key);
+                            + "(SELECT COUNT(*) FROM job_cut_tasks WHERE clip_s3_key = ?) + "
+                            + "(SELECT COUNT(*) FROM content_requests WHERE thumb_image_url = ?)",
+                    Integer.class, key, key, key, key, publicThumbRef);
             if (refs == null || refs == 0) {
                 unreferenced.add(key);
             }
@@ -2235,11 +2298,19 @@ public class ContentRequestService {
         if (url == null || url.isBlank()) {
             return false;
         }
-        String lower = url.toLowerCase();
-        if (lower.startsWith("/api/v1/files/photos/") || lower.startsWith("/samples/")) {
-            return !url.contains("..");
+        String trimmed = url.trim();
+        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+        if (trimmed.contains("..") || lower.contains("-raw.mp4")) {
+            return false;
         }
-        return (lower.startsWith("https://") || lower.startsWith("http://")) && !url.contains("..");
+        if (lower.startsWith("/api/v1/files/photos/") || lower.startsWith("/samples/")) {
+            return true;
+        }
+        // QA11 P0-1: 외부 URL에 내부 /api/v1/files/ 경로를 끼워 넣어 HMAC 서명 오라클로 악용하는 공격 차단
+        if (lower.contains("/api/v1/files/")) {
+            return false;
+        }
+        return lower.startsWith("https://") || lower.startsWith("http://");
     }
 
     private List<Integer> parseIntList(String json) {
@@ -2375,7 +2446,7 @@ public class ContentRequestService {
                             rs.getString("id"),
                             rs.getString("name"),
                             rs.getString("color"),
-                            mediaUrlSigner.signUrl(resolvedUrl, MediaUrlSigner.PORTAL_TTL_SECONDS),
+                            mediaUrlSigner.signUrl(resolvedUrl, "photos", MediaUrlSigner.PORTAL_TTL_SECONDS),
                             PhotoRole.valueOf(rs.getString("role")));
                 },
                 requestId);
@@ -2414,7 +2485,7 @@ public class ContentRequestService {
                                 rs.getString("time_range_label"),
                                 rs.getString("label"),
                                 rs.getString("bg"),
-                                mediaUrlSigner.signUrl(rs.getString("image_url"), MediaUrlSigner.PORTAL_TTL_SECONDS),
+                                mediaUrlSigner.signUrl(rs.getString("image_url"), "photos", MediaUrlSigner.PORTAL_TTL_SECONDS),
                                 rs.getString("narration_ko"),
                                 rs.getString("visual_prompt_en"),
                                 rs.getString("photo_id")));
@@ -2472,8 +2543,8 @@ public class ContentRequestService {
                     return new VideoVersionDto(
                             rs.getInt("version"),
                             formatTimestamp(rs.getTimestamp("created_at")),
-                            mediaUrlSigner.signUrl(rs.getString("video_url"), MediaUrlSigner.PORTAL_TTL_SECONDS),
-                            mediaUrlSigner.signUrl(thumbUrl, MediaUrlSigner.PORTAL_TTL_SECONDS),
+                            mediaUrlSigner.signUrl(rs.getString("video_url"), "videos", MediaUrlSigner.PORTAL_TTL_SECONDS),
+                            mediaUrlSigner.signUrl(thumbUrl, "videos", MediaUrlSigner.PORTAL_TTL_SECONDS),
                             VideoResolution.from(rs.getString("resolution")),
                             parseCueList(rs.getString("cues")),
                             rs.getString("note"));

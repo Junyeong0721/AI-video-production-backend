@@ -139,7 +139,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"fileName":"campus.png","contentType":"image/png","sizeBytes":12}
+                                {"fileName":"campus.png","contentType":"image/png","sizeBytes":12,"portraitConsentConfirmed":true}
                                 """))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.uploadUrl").isString())
@@ -706,7 +706,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"fileName":"range-test.png","contentType":"image/png","sizeBytes":12}
+                                {"fileName":"range-test.png","contentType":"image/png","sizeBytes":12,"portraitConsentConfirmed":true}
                                 """))
                 .andExpect(status().isOk())
                 .andReturn();

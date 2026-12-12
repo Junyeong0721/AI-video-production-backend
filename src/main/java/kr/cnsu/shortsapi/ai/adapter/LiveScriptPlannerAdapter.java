@@ -278,8 +278,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         String cameraAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_CAMERA_WORK);
 
         boolean isNoCharacter = charAns != null && (charAns.contains("인물 없") || charAns.contains("장비 중심"));
-        boolean isTalking = !isNoCharacter && (voiceAns == null
-                || (!voiceAns.startsWith("아니오") && !voiceAns.contains("대사 최소화")));
+        boolean isTalking = PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, true);
         boolean isMale = isMaleProtagonist(charAns);
         String pronoun = isMale ? "He" : "She";
         String voiceProfile = isMale
@@ -435,7 +434,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 String narration = (!rawNarration.isBlank() && !containsHanzi(rawNarration))
                         ? rawNarration
                         : command.dept() + "에서 미래를 시작하세요.";
-                narration = clampKoreanNarration(narration, 24);
+                narration = clampKoreanNarration(narration, 21);
                 String rawVisual = (sc != null && !sc.path("visualPromptEn").asText("").isBlank())
                         ? sc.path("visualPromptEn").asText().trim()
                         : "Cinematic shot of Korean university campus in golden hour";
@@ -684,22 +683,28 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         if (text == null) {
             return "";
         }
-        String trimmed = text.trim();
+        final int maxTotalChars = 28;
+        String trimmed = text.trim().replaceAll("\\s+", " ");
         int totalNonSpace = 0;
         for (int i = 0; i < trimmed.length(); i++) {
             if (!Character.isWhitespace(trimmed.charAt(i))) {
                 totalNonSpace++;
             }
         }
-        if (totalNonSpace <= maxNonSpaceChars) {
+        if (totalNonSpace <= maxNonSpaceChars && trimmed.length() <= maxTotalChars) {
             return trimmed;
         }
         int nonSpace = 0;
         int cutIdx = trimmed.length();
         int lastSentenceEnd = -1;
+        int lastCommaIdx = -1;
         int lastSpaceIdx = -1;
         for (int i = 0; i < trimmed.length(); i++) {
             char ch = trimmed.charAt(i);
+            if (i >= maxTotalChars) {
+                cutIdx = i;
+                break;
+            }
             if (Character.isWhitespace(ch)) {
                 lastSpaceIdx = i;
             } else {
@@ -710,18 +715,24 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 nonSpace++;
                 if ((ch == '.' || ch == '!' || ch == '?') && nonSpace >= 8) {
                     lastSentenceEnd = i + 1;
+                } else if (ch == ',' && nonSpace >= 8) {
+                    lastCommaIdx = i;
                 }
             }
         }
-        // 문장 종결 부호(.!?)가 상한 이내에 있으면 완전한 첫 문장만 유지해 단어 중간 잘림을 방지
+        String result;
+        // 1) 문장 종결 부호(.!?)가 상한 이내에 있으면 완전한 첫 문장 유지
         if (lastSentenceEnd > 0) {
-            return trimmed.substring(0, lastSentenceEnd).trim();
+            result = trimmed.substring(0, lastSentenceEnd).trim();
+        } else if (lastCommaIdx >= cutIdx / 2) {
+            // 2) 쉼표 뒤에 잘린 파편(", GPU" 등)이 남지 않도록 앞 절에서 깔끔히 마무리
+            result = trimmed.substring(0, lastCommaIdx).trim();
+        } else if (lastSpaceIdx > cutIdx / 2) {
+            result = trimmed.substring(0, lastSpaceIdx).trim();
+        } else {
+            result = trimmed.substring(0, cutIdx).trim();
         }
-        // 공백 경계가 절반 이상 지점에 있으면 어절 단위로 깔끔하게 절단
-        if (lastSpaceIdx > cutIdx / 2) {
-            return trimmed.substring(0, lastSpaceIdx).trim();
-        }
-        return trimmed.substring(0, cutIdx).trim();
+        return result.replaceAll("[,·\\s]+$", "").trim();
     }
 
     private static List<String> readStringList(JsonNode node) {

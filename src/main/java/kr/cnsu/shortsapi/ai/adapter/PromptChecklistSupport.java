@@ -77,6 +77,44 @@ public final class PromptChecklistSupport {
 
     private PromptChecklistSupport() {}
 
+    /**
+     * 10슬롯 코칭(voiceAndDialogueStyle / charactersAndOutfit) 및 레거시 q4/q5 답변에서
+     * Kling 네이티브 한국어 대사(말하는 영상) 활성화 여부를 단일 규칙으로 판별합니다 (QA11 P1-4).
+     * - "1컷 전경 무음 + 본론 주인공 직접 말하기"처럼 1컷 무음 문구와 직접 말하기가 공존하는 기본 프리셋을 정확히 true로 판별합니다.
+     */
+    public static boolean isTalkingVoicePreference(String voiceAns, String charAns, boolean defaultWhenMissing) {
+        if (charAns != null && (charAns.contains("인물 없") || charAns.contains("장비 중심"))) {
+            return false;
+        }
+        if (voiceAns == null || voiceAns.isBlank()) {
+            return defaultWhenMissing;
+        }
+        String v = voiceAns.trim();
+        if (v.startsWith("아니오")
+                || v.contains("대사 최소화")
+                || v.contains("BGM만")
+                || v.contains("무음만")
+                || v.contains("무음 전용")
+                || v.contains("자막 중심")) {
+            return false;
+        }
+        if (v.contains("직접 말")
+                || v.contains("직접 설명")
+                || v.contains("주인공")
+                || v.contains("대화")
+                || v.contains("인터뷰")
+                || v.contains("브이로그")
+                || v.contains("안내 톤")
+                || v.contains("음성")
+                || v.startsWith("예")) {
+            return true;
+        }
+        if (v.contains("무음")) {
+            return false;
+        }
+        return true;
+    }
+
     public static Map<String, String> inferBaseSlots(ScriptPlannerAdapter.ClarifyCommand cmd) {
         Map<String, String> slots = new LinkedHashMap<>();
         if (cmd.currentSlots() != null) {

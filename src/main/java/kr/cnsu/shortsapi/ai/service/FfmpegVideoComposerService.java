@@ -404,12 +404,20 @@ public class FfmpegVideoComposerService {
             }
             storageService.deleteQuietly(outKey);
             storageService.deleteQuietly(newRawKey);
-            return Optional.empty();
+            throw new kr.cnsu.shortsapi.common.exception.ApiException(
+                    org.springframework.http.HttpStatus.BAD_GATEWAY,
+                    "FFMPEG_RECOMPOSE_FAILED",
+                    "FFmpeg 자막 재합성에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+        } catch (kr.cnsu.shortsapi.common.exception.ApiException e) {
+            throw e;
         } catch (Exception e) {
             storageService.deleteQuietly(outKey);
             storageService.deleteQuietly(newRawKey);
             log.warn("Subtitle-only FFmpeg recompose failed for request #{} v{}: {}", requestId, version, e.getMessage());
-            return Optional.empty();
+            throw new kr.cnsu.shortsapi.common.exception.ApiException(
+                    org.springframework.http.HttpStatus.BAD_GATEWAY,
+                    "FFMPEG_RECOMPOSE_FAILED",
+                    "FFmpeg 자막 재합성 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.");
         } finally {
             storageService.deleteQuietly(wmKey);
             storageService.deleteQuietly(tempSrtKey);

@@ -313,7 +313,8 @@ public class LocalFileStorageService implements MediaStorageService {
         if (category == null || !ALLOWED_PUBLIC_CATEGORIES.contains(category)) {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
-        if (fileName == null || !SAFE_FILENAME_PATTERN.matcher(fileName).matches() || fileName.contains("..")) {
+        if (fileName == null || !SAFE_FILENAME_PATTERN.matcher(fileName).matches()
+                || fileName.contains("..") || MediaUrlSigner.isBlockedInternalFile(fileName)) {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
 
@@ -542,55 +543,74 @@ public class LocalFileStorageService implements MediaStorageService {
         return null;
     }
 
-    /** HWPX(OWPML ZIP) 내 Contents/section*.xml 본문 텍스트를 ZipBomb 방어 한도 내에서 안전 추출 */
+    /**
+     * HWPX(OWPML ZIP) 내 Contents/section*.xml 본문 텍스트를 ZipFile 중앙 디렉터리 기반 안전 추출 (QA11 P2-2).
+     * - ZipInputStream.closeEntry()의 스킵 엔트리 무제한 압축 해제(Zip-Bomb CPU DoS)를 원천 차단합니다.
+     */
     private static String extractHwpxText(byte[] bytes) throws IOException {
-        final int maxEntries = 50;
+        final int maxEntries = 200;
+        final int maxSectionEntries = 30;
         final int maxTotalBytes = 2 * 1024 * 1024;
         final int maxChars = 16_000;
-        StringBuilder sb = new StringBuilder();
-        int entries = 0;
-        int totalRead = 0;
-        byte[] buf = new byte[4096];
-        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(bytes), StandardCharsets.UTF_8)) {
-            ZipEntry entry;
-            while ((entry = zis.getNextEntry()) != null && entries < maxEntries && sb.length() < maxChars) {
-                entries++;
-                String name = entry.getName();
-                if (entry.isDirectory() || name == null
-                        || !name.toLowerCase(Locale.ROOT).matches("^contents/section\\d+\\.xml$")) {
-                    continue;
-                }
-                java.io.ByteArrayOutputStream sectionOut = new java.io.ByteArrayOutputStream();
-                int n;
-                while ((n = zis.read(buf)) != -1) {
-                    totalRead += n;
+        Path tmpZip = Files.createTempFile("cnsu-hwpx-", ".zip");
+        try {
+            Files.write(tmpZip, bytes);
+            StringBuilder sb = new StringBuilder();
+            int scanned = 0;
+            int extractedSections = 0;
+            int totalRead = 0;
+            byte[] buf = new byte[4096];
+            try (java.util.zip.ZipFile zipFile = new java.util.zip.ZipFile(tmpZip.toFile(), StandardCharsets.UTF_8)) {
+                java.util.Enumeration<? extends ZipEntry> en = zipFile.entries();
+                while (en.hasMoreElements() && scanned < maxEntries && extractedSections < maxSectionEntries && sb.length() < maxChars) {
+                    ZipEntry entry = en.nextElement();
+                    scanned++;
+                    String name = entry.getName();
+                    if (entry.isDirectory() || name == null
+                            || !name.toLowerCase(Locale.ROOT).matches("^contents/section\\d+\\.xml$")) {
+                        continue;
+                    }
+                    long declaredSize = entry.getSize();
+                    if (declaredSize > maxTotalBytes) {
+                        continue;
+                    }
+                    extractedSections++;
+                    java.io.ByteArrayOutputStream sectionOut = new java.io.ByteArrayOutputStream();
+                    try (InputStream is = zipFile.getInputStream(entry)) {
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            totalRead += n;
+                            if (totalRead > maxTotalBytes) {
+                                break;
+                            }
+                            sectionOut.write(buf, 0, n);
+                        }
+                    }
+                    String xml = sectionOut.toString(StandardCharsets.UTF_8);
+                    String text = xml
+                            .replaceAll("</(?:hp:)?p>", "\n")
+                            .replaceAll("<[^>]+>", " ")
+                            .replace("&amp;", "&")
+                            .replace("&lt;", "<")
+                            .replace("&gt;", ">")
+                            .replace("&quot;", "\"")
+                            .replace("&apos;", "'")
+                            .replaceAll("[ \\t]+", " ");
+                    if (!text.isBlank()) {
+                        if (!sb.isEmpty()) {
+                            sb.append('\n');
+                        }
+                        sb.append(text);
+                    }
                     if (totalRead > maxTotalBytes) {
                         break;
                     }
-                    sectionOut.write(buf, 0, n);
-                }
-                String xml = sectionOut.toString(StandardCharsets.UTF_8);
-                String text = xml
-                        .replaceAll("</(?:hp:)?p>", "\n")
-                        .replaceAll("<[^>]+>", " ")
-                        .replace("&amp;", "&")
-                        .replace("&lt;", "<")
-                        .replace("&gt;", ">")
-                        .replace("&quot;", "\"")
-                        .replace("&apos;", "'")
-                        .replaceAll("[ \\t]+", " ");
-                if (!text.isBlank()) {
-                    if (!sb.isEmpty()) {
-                        sb.append('\n');
-                    }
-                    sb.append(text);
-                }
-                if (totalRead > maxTotalBytes) {
-                    break;
                 }
             }
+            return sb.isEmpty() ? null : sb.toString();
+        } finally {
+            Files.deleteIfExists(tmpZip);
         }
-        return sb.isEmpty() ? null : sb.toString();
     }
 
     private Path resolveSafePath(String key) {

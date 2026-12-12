@@ -218,6 +218,50 @@ public class PublicationService {
         return findById(publicationId);
     }
 
+    /** 배포 완료(PUBLISHED) 영상을 즉시 비공개 철회(게시 내리기)하고 배포 대기 상태로 복원 (QA11 P2-5) */
+    @Transactional
+    public PublicationResponseDto unpublish(Long actorId, Long publicationId) {
+        User admin = adminGuard.requireActiveAdmin(actorId);
+        List<PublicationResponseDto> locked = jdbcTemplate.query(
+                "SELECT id, request_id, request_title, dept, channel, mode, scheduled_at, published_at, status, external_url "
+                        + "FROM publications WHERE id = ? FOR UPDATE",
+                (rs, rowNum) -> toDto(rs),
+                publicationId);
+        if (locked.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "PUBLICATION_NOT_FOUND",
+                    "배포 이력을 찾을 수 없습니다.");
+        }
+        PublicationResponseDto existing = locked.get(0);
+        if (existing.status() != PublicationStatus.PUBLISHED) {
+            throw new ApiException(HttpStatus.CONFLICT, "PUBLICATION_NOT_UNPUBLISHABLE",
+                    "배포 완료(PUBLISHED) 상태의 게시물만 내릴 수 있습니다.");
+        }
+
+        int updated = jdbcTemplate.update(
+                "UPDATE publications SET status = 'CANCELED', updated_at = NOW() WHERE id = ? AND status = 'PUBLISHED'",
+                publicationId);
+        if (updated == 0) {
+            throw new ApiException(HttpStatus.CONFLICT, "PUBLICATION_NOT_UNPUBLISHABLE",
+                    "이미 비공개 처리된 게시물입니다.");
+        }
+        jdbcTemplate.update(
+                "UPDATE content_requests SET status = 'PUBLISH_PENDING', updated_at = NOW() "
+                        + "WHERE id = ? AND status = 'PUBLISHED'",
+                existing.requestId());
+
+        List<Long> reqOwners = jdbcTemplate.queryForList(
+                "SELECT requester_id FROM content_requests WHERE id = ?", Long.class, existing.requestId());
+        if (!reqOwners.isEmpty() && reqOwners.get(0) != null) {
+            notificationService.notifyUser(
+                    reqOwners.get(0),
+                    "‘" + existing.requestTitle() + "’ 영상의 홈페이지 공개 게시가 중지되어 배포 대기 상태로 전환되었습니다.",
+                    "/requests/" + existing.requestId() + "/review");
+        }
+        auditLogService.record(admin.getId(), admin.getName(), "배포 게시 내리기",
+                "#" + existing.requestId() + " " + existing.requestTitle());
+        return findById(publicationId);
+    }
+
     private PublicationResponseDto findById(Long publicationId) {
         List<PublicationResponseDto> list = jdbcTemplate.query(
                 "SELECT id, request_id, request_title, dept, channel, mode, scheduled_at, published_at, status, external_url "
