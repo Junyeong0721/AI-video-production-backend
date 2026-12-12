@@ -179,6 +179,7 @@ dependencies {
 | `PUT` | `/admin/policy` | ADMIN | ✅ 구현 완료 — `costLimitUsd`, `monthlyBudgetUsd`, `aiWatermarkEnabled`, `enforceAiWatermark`, `aiWatermarkText`, **`rolePermissions` (`v2.14` 체크박스 권한 · `ADMIN` 고정 및 비관리자 권한상승 자동 차단)** 수정 |
 | `GET` | `/admin/audit-logs` | ADMIN | ✅ 구현 완료 — 감사 로그 조회 (`q`, `page`, `size`) |
 | `GET` | `/admin/system-status` | ADMIN | ✅ 구현 완료 — AI 모드(`aiMode`)·LLM 독립 모드(`providers.llmMode`)·API 키/Ollama 연결 여부(값 미노출)·FFmpeg/폰트/BGM 상태·스토리지 여유 공간·스케줄러 큐 실시간 진단 |
+| `GET` | `/admin/system-status/kling-quota` | ADMIN | ✅ 구현 완료 — Kling 리소스 패키지 남은 유닛(`GET /account/costs`, 5분 캐시, `refresh=true` 즉시 조회, 최대 12시간 반영 지연 안내) |
 
 ---
 

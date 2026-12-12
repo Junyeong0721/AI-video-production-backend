@@ -60,6 +60,10 @@ public class User {
     @Column(name = "last_login_at", columnDefinition = "timestamptz")
     private Instant lastLoginAt;
 
+    /** 로그인 연속 실패 자동 잠금 해제 시각 (null이면 관리자가 풀 때까지 잠금 유지) */
+    @Column(name = "locked_until", columnDefinition = "timestamptz")
+    private Instant lockedUntil;
+
     @Column(name = "created_at", nullable = false, updatable = false, columnDefinition = "timestamptz")
     private Instant createdAt;
 
@@ -100,12 +104,30 @@ public class User {
     /**
      * 로그인 실패: 실패 횟수를 올리고, 상한에 닿으면 계정을 잠급니다.
      *
+     * @param lockedUntil 자동 잠금이 풀리는 시각
      * @return 이번 실패로 계정이 잠겼으면 true
      */
-    public boolean recordLoginFailure(int maxFailedAttempts) {
+    public boolean recordLoginFailure(int maxFailedAttempts, Instant lockedUntil) {
         this.failedLoginCount++;
         if (this.failedLoginCount >= maxFailedAttempts) {
             this.status = UserStatus.LOCKED;
+            this.lockedUntil = lockedUntil;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 로그인 실패로 자동 잠긴 계정이 해제 시각을 지났으면 잠금을 풉니다.
+     * 관리자가 직접 잠근 계정(lockedUntil == null)은 풀지 않습니다.
+     *
+     * @return 이번에 잠금이 풀렸으면 true
+     */
+    public boolean releaseExpiredLock(Instant now) {
+        if (this.status == UserStatus.LOCKED && this.lockedUntil != null && !now.isBefore(this.lockedUntil)) {
+            this.status = UserStatus.ACTIVE;
+            this.failedLoginCount = 0;
+            this.lockedUntil = null;
             return true;
         }
         return false;
@@ -129,12 +151,14 @@ public class User {
         if (newStatus == UserStatus.ACTIVE) {
             this.failedLoginCount = 0;
         }
+        this.lockedUntil = null;
         this.status = newStatus;
     }
 
     /** 관리자가 5회 실패 잠금을 해제 */
     public void unlock() {
         this.failedLoginCount = 0;
+        this.lockedUntil = null;
         if (this.status == UserStatus.LOCKED) {
             this.status = UserStatus.ACTIVE;
         }

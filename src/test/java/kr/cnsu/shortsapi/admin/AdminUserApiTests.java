@@ -46,6 +46,9 @@ class AdminUserApiTests {
     private JwtTokenService jwtTokenService;
 
     @Autowired
+    private kr.cnsu.shortsapi.auth.service.TokenRevocationService tokenRevocationService;
+
+    @Autowired
     private JdbcTemplate jdbcTemplate;
 
     private MockMvc mockMvc;
@@ -270,6 +273,26 @@ class AdminUserApiTests {
         mockMvc.perform(get("/api/v1/non-existent-endpoint").header("Authorization", adminToken))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("NOT_FOUND"));
+    }
+
+    @Test
+    void resetPasswordRevocationSurvivesServerRestart() throws Exception {
+        User victim = createUser(UserRole.REQUESTER, UserStatus.ACTIVE);
+        String stolenToken = bearer(victim);
+
+        mockMvc.perform(post("/api/v1/admin/users/" + victim.getId() + "/reset-password")
+                        .header("Authorization", adminToken))
+                .andExpect(status().isOk());
+
+        // 서버 재시작 직후처럼 메모리 캐시를 비워도 DB에 저장된 기준 시각으로 계속 차단
+        tokenRevocationService.clearInMemoryCache();
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", stolenToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHORIZED"));
+
+        // 기준 시각 이후 새로 발급된 토큰은 정상
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", bearer(victim)))
+                .andExpect(status().isOk());
     }
 
     @Test

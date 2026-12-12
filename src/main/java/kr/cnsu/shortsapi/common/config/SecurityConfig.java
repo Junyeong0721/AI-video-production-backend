@@ -90,6 +90,7 @@ public class SecurityConfig {
             @Value("${app.security.rate-limit.login-per-minute:30}") int loginPerMin,
             @Value("${app.security.rate-limit.reset-per-minute:10}") int resetPerMin,
             @Value("${app.security.rate-limit.clarify-per-minute:20}") int clarifyPerMin,
+            @Value("${app.security.rate-limit.proposals-per-minute:10}") int proposalsPerMin,
             @Value("${app.security.rate-limit.public-per-minute:120}") int publicPerMin
     ) throws Exception {
         AuthenticationEntryPoint unauthorized = (request, response, authException) ->
@@ -129,7 +130,8 @@ public class SecurityConfig {
                         .accessDeniedHandler(forbidden)
                 )
                 .addFilterBefore(
-                        new ApiRateLimitFilter(rateLimitEnabled, loginPerMin, resetPerMin, clarifyPerMin, publicPerMin, objectMapper),
+                        new ApiRateLimitFilter(rateLimitEnabled, loginPerMin, resetPerMin, clarifyPerMin, proposalsPerMin,
+                                publicPerMin, objectMapper),
                         BearerTokenAuthenticationFilter.class)
                 .addFilterAfter(new AccountEnforcementFilter(userRepository, tokenRevocationService, objectMapper),
                         BearerTokenAuthenticationFilter.class)

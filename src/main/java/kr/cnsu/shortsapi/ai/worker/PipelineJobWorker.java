@@ -4,11 +4,18 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import kr.cnsu.shortsapi.admin.dto.SystemPolicyDto;
 import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
@@ -350,15 +357,18 @@ public class PipelineJobWorker {
             int regeneratedCount = 0;
             int reusedCount = 0;
 
-            for (ProposalSceneDto sc : scenes) {
+            FfmpegVideoComposerService.ClipInput[] orderedInputs = new FfmpegVideoComposerService.ClipInput[scenes.size()];
+            List<PendingCut> pendingCuts = new ArrayList<>();
+            for (int slot = 0; slot < scenes.size(); slot++) {
+                ProposalSceneDto sc = scenes.get(slot);
                 int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
                 boolean talking = (ctx.talkingVideo() && sc.sceneNo() > 1)
                         || hasExplicitSpeechDirective(sc.visualPromptEn());
                 // 동일 버전에서 이미 DONE 처리·과금 완료된 컷은 재시도 시 중복 생성·이중 과금 없이 그대로 재사용
                 PreviousCut alreadyDone = targetVersionDoneCuts == null ? null : targetVersionDoneCuts.get(sc.sceneNo());
                 if (alreadyDone != null) {
-                    clipInputs.add(new FfmpegVideoComposerService.ClipInput(
-                            safePathOrNull(alreadyDone.clipS3Key()), cutDur, talking));
+                    orderedInputs[slot] = new FfmpegVideoComposerService.ClipInput(
+                            safePathOrNull(alreadyDone.clipS3Key()), cutDur, talking);
                     reusedCount++;
                     continue;
                 }
@@ -373,69 +383,24 @@ public class PipelineJobWorker {
                                 job, ctx, sc, cutDur, prev.interactionId(), prev.clipS3Key(),
                                 prev.clipPublicUrl(), BigDecimal.ZERO);
                     });
-                    clipInputs.add(new FfmpegVideoComposerService.ClipInput(
-                            safePathOrNull(prev.clipS3Key()), cutDur, talking));
+                    orderedInputs[slot] = new FfmpegVideoComposerService.ClipInput(
+                            safePathOrNull(prev.clipS3Key()), cutDur, talking);
                     reusedCount++;
                 } else {
-                    txTemplate.executeWithoutResult(s -> {
-                        ensureJobStillRunning(job.id());
-                        touchJobHeartbeat(job.id());
-                    });
-                    String refPhotoKey = (photoKeys == null || sc.photoId() == null) ? null : photoKeys.get(sc.photoId());
-                    // 이전 시도에서 제출만 하고 결과를 못 받은 같은 컷 작업이 있으면 재제출 대신 이어받습니다 (이중 과금 방지)
-                    String resumableTaskId = txTemplate.execute(s -> findResumableCutTask(job, ctx, sc, cutDur));
-                    VideoGeneratorAdapter.CutTaskTracker cutTracker = new VideoGeneratorAdapter.CutTaskTracker() {
-                        @Override
-                        public String resumableTaskId() {
-                            return resumableTaskId;
-                        }
-
-                        @Override
-                        public void onTaskSubmitted(String taskId) {
-                            txTemplate.executeWithoutResult(s -> {
-                                markCutTaskSubmitted(job, ctx, sc, cutDur, taskId);
-                                touchJobHeartbeat(job.id());
-                            });
-                        }
-                    };
-                    VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateCut(
-                            new VideoGeneratorAdapter.CutGenerationCommand(
-                                    job.requestId(), job.targetVersion(), sc.sceneNo(), cutDur,
-                                    job.resolution(), ctx.aspectRatio(),
-                                    sc.visualPromptEn() == null ? "" : sc.visualPromptEn(),
-                                    sc.narrationKo() == null ? "" : sc.narrationKo(),
-                                    refPhotoKey, aiProperties.getLipsyncMode(), talking
-                            ), cutTracker);
-                    BigDecimal cutCost = generated.costUsd() == null
-                            ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);
-                    // 중간 컷 실패/선점 해제 시 고아 클립 정리 + 덮어쓰기 이전 클립 정리 + 하트비트 갱신 (QA10 P1-6, P1-8)
-                    String replacedClipKey;
-                    try {
-                        replacedClipKey = txTemplate.execute(s -> {
-                            ensureJobStillRunning(job.id());
-                            touchJobHeartbeat(job.id());
-                            String oldClip = upsertCutTask(job, ctx, sc, cutDur, generated.interactionId(),
-                                    generated.clipStorageKey(), generated.clipPublicUrl(), cutCost);
-                            if (cutCost.compareTo(BigDecimal.ZERO) > 0) {
-                                jdbcTemplate.update(
-                                        "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
-                                        cutCost, job.requestId());
-                            }
-                            return oldClip;
-                        });
-                    } catch (RuntimeException e) {
-                        storageService.deleteQuietly(generated.clipStorageKey());
-                        throw e;
-                    }
-                    if (replacedClipKey != null) {
-                        storageService.deleteQuietly(replacedClipKey);
-                    }
-                    clipsCost = clipsCost.add(cutCost);
-                    clipInputs.add(new FfmpegVideoComposerService.ClipInput(
-                            safePathOrNull(generated.clipStorageKey()), cutDur, talking));
-                    regeneratedCount++;
+                    pendingCuts.add(new PendingCut(slot, sc, cutDur, talking));
                 }
             }
+
+            // 새로 만들어야 하는 컷은 Kling 동시 생성 한도 안에서 함께 제출해 대기 시간을 줄입니다.
+            // 한 컷이 실패하면 아직 시작하지 않은 컷은 제출하지 않고, 이미 진행 중인 컷은 끝까지 받아 저장합니다
+            // (재시도 때 그대로 재사용되어 이중 과금이 없도록).
+            for (GeneratedCut generated : generatePendingCuts(job, ctx, photoKeys, pendingCuts)) {
+                orderedInputs[generated.slot()] = new FfmpegVideoComposerService.ClipInput(
+                        safePathOrNull(generated.clipStorageKey()), generated.cutDur(), generated.talking());
+                clipsCost = clipsCost.add(generated.cost());
+                regeneratedCount++;
+            }
+            clipInputs.addAll(Arrays.asList(orderedInputs));
 
             final BigDecimal finalClipsCost = clipsCost;
             String clipsPreview = reusedCount > 0
@@ -618,6 +583,144 @@ public class PipelineJobWorker {
                 sc.photoId(), cutDur + "s", job.resolution().getCode(), ctx.aspectRatio().getCode(),
                 clipKey, clipUrl, costUsd.setScale(4, RoundingMode.HALF_UP));
         return oldKey;
+    }
+
+    private record PendingCut(int slot, ProposalSceneDto scene, int cutDur, boolean talking) {}
+
+    private record GeneratedCut(int slot, String clipStorageKey, int cutDur, boolean talking, BigDecimal cost) {}
+
+    /**
+     * 생성이 필요한 컷들을 app.ai.kling.max-parallel-cuts(기본 3) 범위에서 함께 생성합니다.
+     * - 1이면(또는 컷이 1개면) 예전처럼 순서대로 생성하고 첫 실패에서 멈춥니다.
+     * - 여러 개면 동시에 제출하되, 하나가 실패하면 아직 시작하지 않은 컷은 건너뛰고
+     *   이미 진행 중인 컷은 끝까지 받아 저장한 뒤 첫 실패를 다시 던집니다.
+     */
+    private List<GeneratedCut> generatePendingCuts(
+            QueuedJob job, RequestContext ctx, Map<String, String> photoKeys, List<PendingCut> pendingCuts) {
+        if (pendingCuts.isEmpty()) {
+            return List.of();
+        }
+        int parallel = Math.max(1, Math.min(aiProperties.getKling().getMaxParallelCuts(), pendingCuts.size()));
+        List<GeneratedCut> results = new ArrayList<>();
+        if (parallel == 1) {
+            for (PendingCut pending : pendingCuts) {
+                results.add(generateAndStoreCut(job, ctx, photoKeys, pending));
+            }
+            return results;
+        }
+
+        AtomicBoolean abort = new AtomicBoolean(false);
+        AtomicInteger threadSeq = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(parallel, r -> {
+            Thread t = new Thread(r, "kling-cut-" + job.id() + "-" + threadSeq.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            List<Future<GeneratedCut>> futures = new ArrayList<>();
+            for (PendingCut pending : pendingCuts) {
+                futures.add(pool.submit(() -> {
+                    if (abort.get()) {
+                        return null;
+                    }
+                    try {
+                        return generateAndStoreCut(job, ctx, photoKeys, pending);
+                    } catch (RuntimeException e) {
+                        abort.set(true);
+                        throw e;
+                    }
+                }));
+            }
+            RuntimeException firstFailure = null;
+            for (Future<GeneratedCut> future : futures) {
+                try {
+                    GeneratedCut generated = future.get();
+                    if (generated != null) {
+                        results.add(generated);
+                    }
+                } catch (ExecutionException e) {
+                    if (firstFailure == null) {
+                        firstFailure = e.getCause() instanceof RuntimeException re
+                                ? re
+                                : new IllegalStateException("AI 장면 영상 생성 중 오류가 발생했습니다.", e.getCause());
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    abort.set(true);
+                    if (firstFailure == null) {
+                        firstFailure = new IllegalStateException("AI 장면 영상 생성 대기 중 중단되었습니다.", e);
+                    }
+                }
+            }
+            if (firstFailure != null) {
+                throw firstFailure;
+            }
+            return results;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /** 컷 1개를 생성(또는 이전 작업 이어받기)하고 결과를 저장합니다. 여러 스레드에서 동시에 호출될 수 있습니다. */
+    private GeneratedCut generateAndStoreCut(
+            QueuedJob job, RequestContext ctx, Map<String, String> photoKeys, PendingCut pending) {
+        ProposalSceneDto sc = pending.scene();
+        int cutDur = pending.cutDur();
+        boolean talking = pending.talking();
+        txTemplate.executeWithoutResult(s -> {
+            ensureJobStillRunning(job.id());
+            touchJobHeartbeat(job.id());
+        });
+        String refPhotoKey = (photoKeys == null || sc.photoId() == null) ? null : photoKeys.get(sc.photoId());
+        // 이전 시도에서 제출만 하고 결과를 못 받은 같은 컷 작업이 있으면 재제출 대신 이어받습니다 (이중 과금 방지)
+        String resumableTaskId = txTemplate.execute(s -> findResumableCutTask(job, ctx, sc, cutDur));
+        VideoGeneratorAdapter.CutTaskTracker cutTracker = new VideoGeneratorAdapter.CutTaskTracker() {
+            @Override
+            public String resumableTaskId() {
+                return resumableTaskId;
+            }
+
+            @Override
+            public void onTaskSubmitted(String taskId) {
+                txTemplate.executeWithoutResult(s -> {
+                    markCutTaskSubmitted(job, ctx, sc, cutDur, taskId);
+                    touchJobHeartbeat(job.id());
+                });
+            }
+        };
+        VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateCut(
+                new VideoGeneratorAdapter.CutGenerationCommand(
+                        job.requestId(), job.targetVersion(), sc.sceneNo(), cutDur,
+                        job.resolution(), ctx.aspectRatio(),
+                        sc.visualPromptEn() == null ? "" : sc.visualPromptEn(),
+                        sc.narrationKo() == null ? "" : sc.narrationKo(),
+                        refPhotoKey, aiProperties.getLipsyncMode(), talking
+                ), cutTracker);
+        BigDecimal cutCost = generated.costUsd() == null
+                ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);
+        // 중간 컷 실패/선점 해제 시 고아 클립 정리 + 덮어쓰기 이전 클립 정리 + 하트비트 갱신 (QA10 P1-6, P1-8)
+        String replacedClipKey;
+        try {
+            replacedClipKey = txTemplate.execute(s -> {
+                ensureJobStillRunning(job.id());
+                touchJobHeartbeat(job.id());
+                String oldClip = upsertCutTask(job, ctx, sc, cutDur, generated.interactionId(),
+                        generated.clipStorageKey(), generated.clipPublicUrl(), cutCost);
+                if (cutCost.compareTo(BigDecimal.ZERO) > 0) {
+                    jdbcTemplate.update(
+                            "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
+                            cutCost, job.requestId());
+                }
+                return oldClip;
+            });
+        } catch (RuntimeException e) {
+            storageService.deleteQuietly(generated.clipStorageKey());
+            throw e;
+        }
+        if (replacedClipKey != null) {
+            storageService.deleteQuietly(replacedClipKey);
+        }
+        return new GeneratedCut(pending.slot(), generated.clipStorageKey(), cutDur, talking, cutCost);
     }
 
     /**

@@ -136,6 +136,30 @@ class SecurityHardeningTests {
         assertThat(otherIpRes.getStatus()).isEqualTo(200);
     }
 
+    @Test
+    void proposalsEndpointHasItsOwnRateLimitToProtectLocalGpu() throws Exception {
+        ApiRateLimitFilter filter = new ApiRateLimitFilter(true, 30, 10, 20, 2, 120, new ObjectMapper());
+        for (int i = 1; i <= 2; i++) {
+            MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/v1/requests/7/proposals");
+            req.setRemoteAddr("192.0.2.60");
+            MockHttpServletResponse res = new MockHttpServletResponse();
+            filter.doFilter(req, res, new MockFilterChain());
+            assertThat(res.getStatus()).isEqualTo(200);
+        }
+        MockHttpServletRequest blocked = new MockHttpServletRequest("POST", "/api/v1/requests/7/proposals");
+        blocked.setRemoteAddr("192.0.2.60");
+        MockHttpServletResponse blockedRes = new MockHttpServletResponse();
+        filter.doFilter(blocked, blockedRes, new MockFilterChain());
+        assertThat(blockedRes.getStatus()).isEqualTo(429);
+
+        // 시안 수정·선택 같은 다른 요청 API에는 적용되지 않음
+        MockHttpServletRequest select = new MockHttpServletRequest("POST", "/api/v1/requests/7/proposals/p1/select");
+        select.setRemoteAddr("192.0.2.60");
+        MockHttpServletResponse selectRes = new MockHttpServletResponse();
+        filter.doFilter(select, selectRes, new MockFilterChain());
+        assertThat(selectRes.getStatus()).isEqualTo(200);
+    }
+
     private static void writeJpegSegment(ByteArrayOutputStream out, int marker, byte[] payload) throws Exception {
         int len = payload.length + 2;
         out.write(0xFF);
