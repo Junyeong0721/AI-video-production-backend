@@ -468,6 +468,53 @@ public class FfmpegVideoComposerService {
         return null;
     }
 
+    /**
+     * 연속 생성된 15~30초 마스터 영상에서 5초 단위 컷 슬라이스를 프레임 정밀 추출합니다 (v2.17).
+     * - S06 검수실에서 특정 5초 구간만 부분 재생성(PARTIAL_REGEN)할 때 나머지 정상 구간을 $0으로 재사용하기 위함입니다.
+     * - 실영상(>256B)과 FFmpeg가 준비된 경우에만 실행되며, 스텁 환경에서는 안전하게 null을 반환합니다.
+     */
+    public String sliceClipSegment(Path sourceVideo, double startSec, double durationSec, String outClipKey) {
+        if (sourceVideo == null || outClipKey == null || outClipKey.isBlank()
+                || !Files.isRegularFile(sourceVideo) || durationSec <= 0.1) {
+            return null;
+        }
+        try {
+            if (Files.size(sourceVideo) <= 256L || !isFfmpegAvailable()) {
+                return null;
+            }
+            Path outPath = storageService.resolveManagedPath(outClipKey);
+            Files.createDirectories(outPath.getParent());
+            String ssArg = String.format(java.util.Locale.US, "%.3f", Math.max(0.0, startSec));
+            String durArg = String.format(java.util.Locale.US, "%.3f", durationSec);
+            boolean ok = executeFfmpeg(List.of(
+                    ffmpegBinary(), "-y",
+                    "-ss", ssArg,
+                    "-i", sourceVideo.toString(),
+                    "-t", durArg,
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart",
+                    outPath.toString()
+            ));
+            if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 256L) {
+                return outClipKey;
+            }
+            storageService.deleteQuietly(outClipKey);
+        } catch (Exception e) {
+            storageService.deleteQuietly(outClipKey);
+            log.debug("Continuous segment slicing skipped ({}s+{}s): {}", startSec, durationSec, e.getMessage());
+        }
+        return null;
+    }
+
+    /** 2막(15초×2막) 연속 생성 시 1막의 후반부 대표 프레임을 추출해 2막 @ref 일관성 참조로 사용합니다. */
+    public String extractLateReferenceFrameKey(Path clipPath, String outPhotoKey, double fallbackDurationSec) {
+        double probed = probeClipDurationSec(clipPath, Math.max(3, (int) Math.round(fallbackDurationSec)));
+        double seekSec = Math.max(1.0, probed - 1.2);
+        return extractReferenceFrameKey(clipPath, outPhotoKey,
+                String.format(java.util.Locale.US, "%.2f", seekSec));
+    }
+
     /** 대표 프레임 썸네일 추출 명령 (1초 지점 우선, 1초 미만 영상은 0초 폴백) */
     public List<String> buildThumbnailCommand(Path videoPath, Path outputThumbPath, String seekTimestamp) {
         return List.of(

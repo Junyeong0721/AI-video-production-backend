@@ -125,15 +125,15 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         List<ProposalVariantDto> variants = List.of(
                 buildVariant(cmd.requestId(), ProposalCode.A,
                         manualParts.isEmpty() ? "공식 · 신뢰형" : "입력 대본 반영 · 공식형",
-                        "5초 × " + cutCount + "컷 · Kling 네이티브 음성 · 공식 안내" + toneTag,
+                        "연속 멀티샷(" + cmd.durationSec() + "초 · 5초 구간 " + cutCount + "개) · Kling 네이티브 음성 · 공식 안내" + toneTag,
                         blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.photos()),
                 buildVariant(cmd.requestId(), ProposalCode.B,
-                        "핵심 혜택 · 임팩트",
-                        "5초 × " + cutCount + "컷 · Kling 네이티브 음성 · 시선 집중" + toneTag,
+                        "스토리 시나리오 · 드라마형",
+                        "연속 멀티샷(" + cmd.durationSec() + "초 · 기승전결 전개) · Kling 네이티브 음성 · 캠퍼스 단편 스토리" + toneTag,
                         blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.photos()),
                 buildVariant(cmd.requestId(), ProposalCode.C,
-                        "캠퍼스 감성 · 스토리",
-                        "5초 × " + cutCount + "컷 · Kling 네이티브 음성 · 따뜻한 일상" + toneTag,
+                        "시네마틱 · 미래비전형",
+                        "연속 멀티샷(" + cmd.durationSec() + "초 · 5초 구간 " + cutCount + "개) · Kling 네이티브 음성 · 따뜻한 일상" + toneTag,
                         blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.photos())
         );
 

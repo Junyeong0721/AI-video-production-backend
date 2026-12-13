@@ -78,8 +78,24 @@ public class AiPipelineProperties {
         private int timeoutSeconds = 60;
         /** 한 요청에서 동시에 생성할 컷 수 (Kling 계정 동시 생성 한도 5건보다 작게, 1이면 순서대로 생성) */
         private int maxParallelCuts = 3;
+        /**
+         * Kling 4.0 연속 멀티샷 생성 활성화 여부 (기본 true, v2.17).
+         * - true: 5초 단위 쪼개기 끊김을 없애기 위해 Kling 4.0(최대 30초)/Flash(최대 20초, 30초 시 15초×2막)이
+         *   전체 흐름을 한 번의 연속 멀티샷으로 생성하고, FFmpeg로 5초 슬라이스를 저장해 S06 구간별 부분 재생성을 유지합니다.
+         * - false: 기존 5초 컷별 개별 생성(최대 3병렬) 모드로 동작합니다.
+         */
+        private boolean continuousMode = true;
         /** SSRF 방어: 운영에서는 반드시 false. 로컬 Mock HTTP 테스트에서만 true 허용 */
         private boolean allowPrivateDownloadUrls = false;
+
+        /** 요청 해상도·실효 모델 기준 1회 Kling API 호출로 생성 가능한 최대 연속 초수 (Kling 4.0=30초, Flash=20초, 레거시=5초) */
+        public int resolveMaxSingleClipSec(VideoResolution resolution) {
+            String effective = resolveEffectiveModel(resolution);
+            if (!isPathBasedModel(effective)) {
+                return 5;
+            }
+            return isFlashModel(effective) ? 20 : 30;
+        }
 
         /** 신규 경로 기반 모델(/text-to-video/{model}, /omni-video/{model}, GET /tasks) 여부 판별 */
         public static boolean isPathBasedModel(String modelName) {

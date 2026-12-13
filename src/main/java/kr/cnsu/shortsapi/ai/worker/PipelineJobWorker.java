@@ -364,7 +364,7 @@ public class PipelineJobWorker {
             });
         }
 
-        // STEP 3: CLIPS (job_cut_tasks 컷별 생성 또는 부분 재생성·재시도 시 정상 컷 $0 재사용)
+        // STEP 3: CLIPS (Kling 4.0 연속 멀티샷 생성 또는 5초 컷별 병렬 생성 · 부분 재생성/재시도 시 정상 컷 $0 재사용)
         boolean includeTargetVersionCuts = startIdx > 2;
         Map<Integer, PreviousCut> prevCuts = txTemplate.execute(
                 s -> loadLatestPreviousCuts(job.requestId(), job.targetVersion(), includeTargetVersionCuts));
@@ -374,9 +374,6 @@ public class PipelineJobWorker {
         List<FfmpegVideoComposerService.ClipInput> clipInputs = new ArrayList<>();
         if (startIdx <= 2) {
             activeStep.set(PipelineStep.CLIPS);
-            txTemplate.executeWithoutResult(s -> markStepRunning(
-                    job.requestId(), job.id(), PipelineStep.CLIPS,
-                    "AI 장면 영상(" + scenes.size() + "컷)을 생성 중입니다."));
             Map<String, RequestPhotoRef> photoRefs = txTemplate.execute(s -> loadRequestPhotos(job.requestId()));
             String explicitCharRefKey = findExplicitCharacterRefKey(photoRefs);
             Set<Integer> regenTargetScenes = job.targetSceneNos().isEmpty()
@@ -387,74 +384,99 @@ public class PipelineJobWorker {
             boolean isPartialCutRegen = "PARTIAL_REGEN".equals(job.jobType())
                     && !regenTargetScenes.isEmpty() && prevCuts != null && !prevCuts.isEmpty();
 
-            BigDecimal clipsCost = BigDecimal.ZERO;
-            int regeneratedCount = 0;
-            int reusedCount = 0;
-            AtomicReference<String> autoProtagonistFrameRef = new AtomicReference<>();
+            int maxSingleClipSec = aiProperties.getKling().resolveMaxSingleClipSec(job.resolution());
+            List<List<ProposalSceneDto>> continuousSegments = partitionScenesIntoContinuousSegments(scenes, maxSingleClipSec);
+            boolean canUseContinuousMode = aiProperties.getKling().isContinuousMode()
+                    && maxSingleClipSec >= 10
+                    && !"PARTIAL_REGEN".equals(job.jobType())
+                    && scenes.size() > 1
+                    && hasCleanSegmentResumeBoundary(continuousSegments, targetVersionDoneCuts);
 
-            FfmpegVideoComposerService.ClipInput[] orderedInputs = new FfmpegVideoComposerService.ClipInput[scenes.size()];
-            List<PendingCut> pendingCuts = new ArrayList<>();
-            try {
-                for (int slot = 0; slot < scenes.size(); slot++) {
-                    ProposalSceneDto sc = scenes.get(slot);
-                    int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
-                    boolean talking = isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn());
-                    // 동일 버전에서 이미 DONE 처리·과금 완료된 컷은 재시도 시 중복 생성·이중 과금 없이 그대로 재사용
-                    PreviousCut alreadyDone = targetVersionDoneCuts == null ? null : targetVersionDoneCuts.get(sc.sceneNo());
-                    if (alreadyDone != null) {
-                        Path donePath = safePathOrNull(alreadyDone.clipS3Key());
-                        orderedInputs[slot] = new FfmpegVideoComposerService.ClipInput(donePath, cutDur, talking);
-                        tryCaptureProtagonistFrame(job, explicitCharRefKey, autoProtagonistFrameRef, talking, sc.sceneNo(), donePath);
-                        reusedCount++;
-                        continue;
+            if (canUseContinuousMode) {
+                String startMsg = continuousSegments.size() == 1
+                        ? "Kling 4.0 연속 멀티샷(" + ctx.durationSec() + "초 1편 · 5초 끊김 방지)을 생성 중입니다."
+                        : "Kling 4.0 연속 멀티샷(" + continuousSegments.size() + "막 · 총 " + ctx.durationSec() + "초)을 생성 중입니다.";
+                txTemplate.executeWithoutResult(s -> markStepRunning(
+                        job.requestId(), job.id(), PipelineStep.CLIPS, startMsg));
+                ContinuousBatchOutcome outcome = executeContinuousSegments(
+                        job, ctx, photoRefs, explicitCharRefKey, targetVersionDoneCuts, continuousSegments);
+                clipInputs.addAll(outcome.clipInputs());
+                txTemplate.executeWithoutResult(s -> markStepDone(
+                        job.requestId(), job.id(), PipelineStep.CLIPS, outcome.totalCost(), 12,
+                        "AI 연속 멀티샷 영상 만들기 완료", outcome.previewText(), null));
+            } else {
+                txTemplate.executeWithoutResult(s -> markStepRunning(
+                        job.requestId(), job.id(), PipelineStep.CLIPS,
+                        "AI 장면 영상(" + scenes.size() + "컷)을 생성 중입니다."));
+                BigDecimal clipsCost = BigDecimal.ZERO;
+                int regeneratedCount = 0;
+                int reusedCount = 0;
+                AtomicReference<String> autoProtagonistFrameRef = new AtomicReference<>();
+
+                FfmpegVideoComposerService.ClipInput[] orderedInputs = new FfmpegVideoComposerService.ClipInput[scenes.size()];
+                List<PendingCut> pendingCuts = new ArrayList<>();
+                try {
+                    for (int slot = 0; slot < scenes.size(); slot++) {
+                        ProposalSceneDto sc = scenes.get(slot);
+                        int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
+                        boolean talking = isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn());
+                        // 동일 버전에서 이미 DONE 처리·과금 완료된 컷은 재시도 시 중복 생성·이중 과금 없이 그대로 재사용
+                        PreviousCut alreadyDone = targetVersionDoneCuts == null ? null : targetVersionDoneCuts.get(sc.sceneNo());
+                        if (alreadyDone != null) {
+                            Path donePath = safePathOrNull(alreadyDone.clipS3Key());
+                            orderedInputs[slot] = new FfmpegVideoComposerService.ClipInput(donePath, cutDur, talking);
+                            tryCaptureProtagonistFrame(job, explicitCharRefKey, autoProtagonistFrameRef, talking, sc.sceneNo(), donePath);
+                            reusedCount++;
+                            continue;
+                        }
+                        boolean hasPrev = prevCuts != null && prevCuts.containsKey(sc.sceneNo());
+                        boolean reusePrev = hasPrev && (isTtsOnlyRegen || (isPartialCutRegen && !regenTargetScenes.contains(sc.sceneNo())));
+
+                        if (reusePrev) {
+                            PreviousCut prev = prevCuts.get(sc.sceneNo());
+                            txTemplate.executeWithoutResult(s -> {
+                                ensureJobStillRunning(job.id());
+                                upsertCutTask(
+                                        job, ctx, sc, cutDur, prev.interactionId(), prev.clipS3Key(),
+                                        prev.clipPublicUrl(), BigDecimal.ZERO);
+                            });
+                            Path prevPath = safePathOrNull(prev.clipS3Key());
+                            orderedInputs[slot] = new FfmpegVideoComposerService.ClipInput(prevPath, cutDur, talking);
+                            tryCaptureProtagonistFrame(job, explicitCharRefKey, autoProtagonistFrameRef, talking, sc.sceneNo(), prevPath);
+                            reusedCount++;
+                        } else {
+                            pendingCuts.add(new PendingCut(slot, sc, cutDur, talking));
+                        }
                     }
-                    boolean hasPrev = prevCuts != null && prevCuts.containsKey(sc.sceneNo());
-                    boolean reusePrev = hasPrev && (isTtsOnlyRegen || (isPartialCutRegen && !regenTargetScenes.contains(sc.sceneNo())));
 
-                    if (reusePrev) {
-                        PreviousCut prev = prevCuts.get(sc.sceneNo());
-                        txTemplate.executeWithoutResult(s -> {
-                            ensureJobStillRunning(job.id());
-                            upsertCutTask(
-                                    job, ctx, sc, cutDur, prev.interactionId(), prev.clipS3Key(),
-                                    prev.clipPublicUrl(), BigDecimal.ZERO);
-                        });
-                        Path prevPath = safePathOrNull(prev.clipS3Key());
-                        orderedInputs[slot] = new FfmpegVideoComposerService.ClipInput(prevPath, cutDur, talking);
-                        tryCaptureProtagonistFrame(job, explicitCharRefKey, autoProtagonistFrameRef, talking, sc.sceneNo(), prevPath);
-                        reusedCount++;
-                    } else {
-                        pendingCuts.add(new PendingCut(slot, sc, cutDur, talking));
+                    // 새로 만들어야 하는 컷은 Kling 동시 생성 한도 안에서 함께 제출해 대기 시간을 줄입니다.
+                    // 한 컷이 실패하면 아직 시작하지 않은 컷은 제출하지 않고, 이미 진행 중인 컷은 끝까지 받아 저장합니다
+                    // (재시도 때 그대로 재사용되어 이중 과금이 없도록).
+                    for (GeneratedCut generated : generatePendingCuts(
+                            job, ctx, photoRefs, explicitCharRefKey, autoProtagonistFrameRef, pendingCuts)) {
+                        orderedInputs[generated.slot()] = new FfmpegVideoComposerService.ClipInput(
+                                safePathOrNull(generated.clipStorageKey()), generated.cutDur(), generated.talking());
+                        clipsCost = clipsCost.add(generated.cost());
+                        regeneratedCount++;
+                    }
+                } finally {
+                    String extractedKey = autoProtagonistFrameRef.get();
+                    if (extractedKey != null) {
+                        storageService.deleteQuietly(extractedKey);
                     }
                 }
+                clipInputs.addAll(Arrays.asList(orderedInputs));
 
-                // 새로 만들어야 하는 컷은 Kling 동시 생성 한도 안에서 함께 제출해 대기 시간을 줄입니다.
-                // 한 컷이 실패하면 아직 시작하지 않은 컷은 제출하지 않고, 이미 진행 중인 컷은 끝까지 받아 저장합니다
-                // (재시도 때 그대로 재사용되어 이중 과금이 없도록).
-                for (GeneratedCut generated : generatePendingCuts(
-                        job, ctx, photoRefs, explicitCharRefKey, autoProtagonistFrameRef, pendingCuts)) {
-                    orderedInputs[generated.slot()] = new FfmpegVideoComposerService.ClipInput(
-                            safePathOrNull(generated.clipStorageKey()), generated.cutDur(), generated.talking());
-                    clipsCost = clipsCost.add(generated.cost());
-                    regeneratedCount++;
-                }
-            } finally {
-                String extractedKey = autoProtagonistFrameRef.get();
-                if (extractedKey != null) {
-                    storageService.deleteQuietly(extractedKey);
-                }
+                final BigDecimal finalClipsCost = clipsCost;
+                String clipsPreview = reusedCount > 0
+                        ? (regeneratedCount == 0
+                                ? "기존 " + reusedCount + "컷 영상 재사용 완료 ($0)"
+                                : regeneratedCount + "컷 재생성 · " + reusedCount + "컷 재사용 완료 (" + job.resolution().getCode() + ")")
+                        : "5초 × " + scenes.size() + "컷 영상 생성 완료 (" + job.resolution().getCode() + ")";
+                txTemplate.executeWithoutResult(s -> markStepDone(
+                        job.requestId(), job.id(), PipelineStep.CLIPS, finalClipsCost, 12,
+                        "AI 장면 영상 만들기 완료", clipsPreview, null));
             }
-            clipInputs.addAll(Arrays.asList(orderedInputs));
-
-            final BigDecimal finalClipsCost = clipsCost;
-            String clipsPreview = reusedCount > 0
-                    ? (regeneratedCount == 0
-                            ? "기존 " + reusedCount + "컷 영상 재사용 완료 ($0)"
-                            : regeneratedCount + "컷 재생성 · " + reusedCount + "컷 재사용 완료 (" + job.resolution().getCode() + ")")
-                    : "5초 × " + scenes.size() + "컷 영상 생성 완료 (" + job.resolution().getCode() + ")";
-            txTemplate.executeWithoutResult(s -> markStepDone(
-                    job.requestId(), job.id(), PipelineStep.CLIPS, finalClipsCost, 12,
-                    "AI 장면 영상 만들기 완료", clipsPreview, null));
         } else {
             // SUBTITLE/COMPOSE 재시도 및 SUBTITLE_ONLY 실행 시 현재 버전(또는 직전 완료 버전)의 DONE 컷을 보존·재사용
             for (ProposalSceneDto sc : scenes) {
@@ -632,6 +654,387 @@ public class PipelineJobWorker {
     private record PendingCut(int slot, ProposalSceneDto scene, int cutDur, boolean talking) {}
 
     private record GeneratedCut(int slot, String clipStorageKey, int cutDur, boolean talking, BigDecimal cost) {}
+
+    private record ContinuousBatchOutcome(
+            List<FfmpegVideoComposerService.ClipInput> clipInputs,
+            BigDecimal totalCost,
+            String previewText
+    ) {}
+
+    /**
+     * 전체 5초 비트 목록을 Kling 4.0 실효 모델의 1회 최대 연속 생성 초수(kling-4.0=30초, kling-4.0-flash=20초)에 맞춰
+     * 균등한 연속 막(Segment)으로 분할합니다 (v2.17).
+     * - kling-4.0: 15초→[15초], 20초→[20초], 30초→[30초] (1편 연속, 5초 끊김 0회)
+     * - kling-4.0-flash: 15초→[15초], 20초→[20초], 30초→[15초, 15초] (균등 2막, 전환 단 1회)
+     */
+    public static List<List<ProposalSceneDto>> partitionScenesIntoContinuousSegments(
+            List<ProposalSceneDto> scenes,
+            int maxSingleClipSec
+    ) {
+        if (scenes == null || scenes.isEmpty()) {
+            return List.of();
+        }
+        int safeMax = Math.max(5, maxSingleClipSec);
+        int totalSec = 0;
+        for (ProposalSceneDto sc : scenes) {
+            totalSec += (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
+        }
+        if (totalSec <= safeMax) {
+            return List.of(List.copyOf(scenes));
+        }
+        int segmentCount = Math.max(2, (totalSec + safeMax - 1) / safeMax);
+        List<List<ProposalSceneDto>> result = new ArrayList<>(segmentCount);
+        int n = scenes.size();
+        int baseSize = n / segmentCount;
+        int extra = n % segmentCount;
+        int cursor = 0;
+        for (int i = 0; i < segmentCount && cursor < n; i++) {
+            int take = baseSize + (i < extra ? 1 : 0);
+            if (take <= 0) {
+                continue;
+            }
+            List<ProposalSceneDto> chunk = new ArrayList<>();
+            int chunkSec = 0;
+            while (cursor < n && chunk.size() < take) {
+                ProposalSceneDto sc = scenes.get(cursor);
+                int d = (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
+                if (!chunk.isEmpty() && chunkSec + d > safeMax) {
+                    break;
+                }
+                chunk.add(sc);
+                chunkSec += d;
+                cursor++;
+            }
+            if (!chunk.isEmpty()) {
+                result.add(chunk);
+            }
+        }
+        while (cursor < n) {
+            List<ProposalSceneDto> tail = new ArrayList<>();
+            int tailSec = 0;
+            while (cursor < n) {
+                ProposalSceneDto sc = scenes.get(cursor);
+                int d = (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
+                if (!tail.isEmpty() && tailSec + d > safeMax) {
+                    break;
+                }
+                tail.add(sc);
+                tailSec += d;
+                cursor++;
+            }
+            result.add(tail);
+        }
+        return result;
+    }
+
+    /** 이전 개별 5초 컷 실행 도중 일부 컷만 DONE된 상태라면 연속 모드로 덮어쓰지 않고 기존 컷 재개 경로를 보존합니다. */
+    private static boolean hasCleanSegmentResumeBoundary(
+            List<List<ProposalSceneDto>> segments,
+            Map<Integer, PreviousCut> targetVersionDoneCuts
+    ) {
+        if (targetVersionDoneCuts == null || targetVersionDoneCuts.isEmpty()) {
+            return true;
+        }
+        for (List<ProposalSceneDto> seg : segments) {
+            long doneCount = seg.stream().filter(sc -> targetVersionDoneCuts.containsKey(sc.sceneNo())).count();
+            if (doneCount > 0 && doneCount < seg.size()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Kling 4.0 연속 멀티샷 세그먼트 실행 + V7 원본 추적(source_task_id/source_video_key/source_duration_sec)
+     * + FFmpeg 5초 분할 슬라이스 저장(S06 구간별 $0 부분 재생성 호환).
+     */
+    private ContinuousBatchOutcome executeContinuousSegments(
+            QueuedJob job,
+            RequestContext ctx,
+            Map<String, RequestPhotoRef> photoRefs,
+            String explicitCharRefKey,
+            Map<Integer, PreviousCut> targetVersionDoneCuts,
+            List<List<ProposalSceneDto>> segments
+    ) {
+        List<FfmpegVideoComposerService.ClipInput> clipInputs = new ArrayList<>();
+        List<String> sourceTaskIds = new ArrayList<>();
+        String primarySourceVideoKey = null;
+        BigDecimal totalCost = BigDecimal.ZERO;
+        int reusedSegments = 0;
+        AtomicReference<String> autoProtagonistFrameRef = new AtomicReference<>();
+
+        try {
+            for (int segIdx = 1; segIdx <= segments.size(); segIdx++) {
+                List<ProposalSceneDto> segScenes = segments.get(segIdx - 1);
+                int segDurationSec = 0;
+                boolean anyTalking = false;
+                for (ProposalSceneDto sc : segScenes) {
+                    segDurationSec += (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
+                    if (isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn())) {
+                        anyTalking = true;
+                    }
+                }
+
+                boolean allScenesAlreadyDone = targetVersionDoneCuts != null
+                        && segScenes.stream().allMatch(sc -> targetVersionDoneCuts.containsKey(sc.sceneNo()));
+                if (allScenesAlreadyDone) {
+                    reusedSegments++;
+                    for (ProposalSceneDto sc : segScenes) {
+                        PreviousCut done = targetVersionDoneCuts.get(sc.sceneNo());
+                        int d = (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
+                        boolean talking = isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn());
+                        Path donePath = safePathOrNull(done.clipS3Key());
+                        clipInputs.add(new FfmpegVideoComposerService.ClipInput(donePath, d, talking));
+                        if (primarySourceVideoKey == null && done.clipS3Key() != null) {
+                            primarySourceVideoKey = done.clipS3Key();
+                        }
+                        if (segIdx < segments.size() && explicitCharRefKey == null && autoProtagonistFrameRef.get() == null) {
+                            tryCaptureProtagonistFrame(job, explicitCharRefKey, autoProtagonistFrameRef, talking, sc.sceneNo(), donePath);
+                        }
+                    }
+                    continue;
+                }
+
+                txTemplate.executeWithoutResult(s -> {
+                    ensureJobStillRunning(job.id());
+                    touchJobHeartbeat(job.id());
+                });
+
+                // 1) 세그먼트 내 첨부 사진들을 @ref_1 .. @ref_10으로 중복 없이 정리
+                List<VideoGeneratorAdapter.MultiShotRefImage> refImages = new ArrayList<>();
+                Map<String, String> keyToRefId = new LinkedHashMap<>();
+                Map<Integer, String> sceneRefIdMap = new LinkedHashMap<>();
+                for (ProposalSceneDto sc : segScenes) {
+                    if (photoRefs == null || sc.photoId() == null) {
+                        continue;
+                    }
+                    RequestPhotoRef photo = photoRefs.get(sc.photoId());
+                    if (photo == null || photo.refKeyOrSampleUrl() == null || photo.refKeyOrSampleUrl().isBlank()) {
+                        continue;
+                    }
+                    String refId = keyToRefId.get(photo.refKeyOrSampleUrl());
+                    if (refId == null && refImages.size() < 9) {
+                        refId = "ref_" + (refImages.size() + 1);
+                        keyToRefId.put(photo.refKeyOrSampleUrl(), refId);
+                        refImages.add(new VideoGeneratorAdapter.MultiShotRefImage(
+                                refId, photo.refKeyOrSampleUrl(), photo.sceneTag(), photo.description()));
+                    }
+                    if (refId != null) {
+                        sceneRefIdMap.put(sc.sceneNo(), refId);
+                    }
+                }
+                String characterRefId = null;
+                String charKey = explicitCharRefKey != null ? explicitCharRefKey : autoProtagonistFrameRef.get();
+                if (charKey != null && !charKey.isBlank()) {
+                    characterRefId = keyToRefId.get(charKey);
+                    if (characterRefId == null && refImages.size() < 10) {
+                        characterRefId = "ref_" + (refImages.size() + 1);
+                        keyToRefId.put(charKey, characterRefId);
+                        refImages.add(new VideoGeneratorAdapter.MultiShotRefImage(
+                                characterRefId, charKey, "CHARACTER", "Main Korean university student protagonist"));
+                    }
+                }
+
+                // 2) 이전 시도에서 제출만 완료된 연속 세그먼트 작업 ID 재개(이중 과금 방지)
+                ProposalSceneDto anchorScene = segScenes.get(0);
+                final int finalSegDur = segDurationSec;
+                final int finalSegIdx = segIdx;
+                String resumableTaskId = txTemplate.execute(
+                        s -> findResumableContinuousTask(job, ctx, anchorScene, finalSegDur));
+
+                VideoGeneratorAdapter.CutTaskTracker tracker = new VideoGeneratorAdapter.CutTaskTracker() {
+                    @Override
+                    public String resumableTaskId() {
+                        return resumableTaskId;
+                    }
+
+                    @Override
+                    public void onTaskSubmitted(String taskId) {
+                        txTemplate.executeWithoutResult(s -> {
+                            markCutTaskSubmitted(job, ctx, anchorScene, finalSegDur, taskId);
+                            if (finalSegIdx == 1) {
+                                persistJobSourceTaskSubmitted(job.id(), taskId, ctx.durationSec());
+                            }
+                            touchJobHeartbeat(job.id());
+                        });
+                    }
+
+                    @Override
+                    public void onPollHeartbeat() {
+                        txTemplate.executeWithoutResult(s -> touchJobHeartbeat(job.id()));
+                    }
+                };
+
+                VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateContinuous(
+                        new VideoGeneratorAdapter.ContinuousGenerationCommand(
+                                job.requestId(),
+                                job.targetVersion(),
+                                segIdx,
+                                segDurationSec,
+                                job.resolution(),
+                                ctx.aspectRatio(),
+                                segScenes,
+                                refImages,
+                                sceneRefIdMap,
+                                characterRefId,
+                                aiProperties.getLipsyncMode(),
+                                anyTalking,
+                                ctx.storyScenarioMode()
+                        ),
+                        tracker
+                );
+
+                BigDecimal segCost = generated.costUsd() == null
+                        ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);
+                Path segmentClipPath = safePathOrNull(generated.clipStorageKey());
+
+                // 3) FFmpeg로 5초 단위 슬라이스를 추출해 job_cut_tasks에 보관 (추후 S06 구간별 $0 부분 재생성용)
+                List<String> slicedKeysForCleanup = new ArrayList<>();
+                Map<Integer, String> sceneClipKeys = new LinkedHashMap<>();
+                double offsetSec = 0.0;
+                for (ProposalSceneDto sc : segScenes) {
+                    int beatDur = (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
+                    String candidateSliceKey = "videos/" + FfmpegVideoComposerService.newPhysicalMediaToken() + ".mp4";
+                    String actualSliceKey = composerService.sliceClipSegment(segmentClipPath, offsetSec, beatDur, candidateSliceKey);
+                    if (actualSliceKey != null) {
+                        slicedKeysForCleanup.add(actualSliceKey);
+                        sceneClipKeys.put(sc.sceneNo(), actualSliceKey);
+                    } else {
+                        sceneClipKeys.put(sc.sceneNo(), generated.clipStorageKey());
+                    }
+                    offsetSec += beatDur;
+                }
+
+                // 4) 단일 트랜잭션으로 모든 컷 행·원본 추적 컬럼(V7)·비용 원장(V6) 원자적 기록
+                if (generated.interactionId() != null && !generated.interactionId().isBlank()) {
+                    sourceTaskIds.add(generated.interactionId().trim());
+                }
+                if (primarySourceVideoKey == null && generated.clipStorageKey() != null) {
+                    primarySourceVideoKey = generated.clipStorageKey();
+                }
+                final String mergedSourceTaskId = String.join(",", sourceTaskIds);
+                final String finalPrimaryVideoKey = primarySourceVideoKey;
+                List<String> replacedOldClips = new ArrayList<>();
+                try {
+                    txTemplate.executeWithoutResult(s -> {
+                        ensureJobStillRunning(job.id());
+                        touchJobHeartbeat(job.id());
+                        int count = segScenes.size();
+                        BigDecimal perSceneBase = count > 0
+                                ? segCost.divide(BigDecimal.valueOf(count), 4, RoundingMode.DOWN)
+                                : BigDecimal.ZERO;
+                        BigDecimal distributed = BigDecimal.ZERO;
+                        for (int i = 0; i < count; i++) {
+                            ProposalSceneDto sc = segScenes.get(i);
+                            int beatDur = (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
+                            BigDecimal sceneCost = (i == count - 1)
+                                    ? segCost.subtract(distributed).setScale(4, RoundingMode.HALF_UP)
+                                    : perSceneBase;
+                            distributed = distributed.add(sceneCost);
+                            String clipKey = sceneClipKeys.get(sc.sceneNo());
+                            String oldClip = upsertCutTask(
+                                    job, ctx, sc, beatDur, generated.interactionId(),
+                                    clipKey, "/api/v1/files/" + clipKey, sceneCost);
+                            if (oldClip != null && !oldClip.equals(generated.clipStorageKey())) {
+                                replacedOldClips.add(oldClip);
+                            }
+                        }
+                        persistJobSourceCompleted(job.id(), mergedSourceTaskId, finalPrimaryVideoKey, ctx.durationSec());
+                        if (segCost.compareTo(BigDecimal.ZERO) > 0) {
+                            jdbcTemplate.update(
+                                    "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
+                                    segCost, job.requestId());
+                            jdbcTemplate.update(
+                                    "INSERT INTO ai_cost_ledger (request_id, source, cost_usd) VALUES (?, 'CUT', ?)",
+                                    job.requestId(), segCost);
+                        }
+                    });
+                } catch (RuntimeException e) {
+                    storageService.deleteQuietly(generated.clipStorageKey());
+                    for (String k : slicedKeysForCleanup) {
+                        storageService.deleteQuietly(k);
+                    }
+                    throw e;
+                }
+                for (String oldKey : replacedOldClips) {
+                    storageService.deleteQuietly(oldKey);
+                }
+
+                // 최종 합성(STEP 5)에는 5초로 자르지 않은 연속 마스터 세그먼트 클립 그대로 투입 → 5초 끊김 0회!
+                clipInputs.add(new FfmpegVideoComposerService.ClipInput(segmentClipPath, segDurationSec, anyTalking));
+                totalCost = totalCost.add(segCost);
+
+                // 2막(Flash 30초 = 15초×2막) 시 1막 후반부 주인공 프레임을 추출해 2막 @ref로 자동 체이닝
+                if (segIdx < segments.size() && explicitCharRefKey == null
+                        && autoProtagonistFrameRef.get() == null && anyTalking && segmentClipPath != null) {
+                    String candidateRef = "tmp/autoref_" + job.requestId() + "_v" + job.targetVersion() + "_"
+                            + UUID.randomUUID().toString().replace("-", "").substring(0, 8) + ".jpg";
+                    String extracted = composerService.extractLateReferenceFrameKey(segmentClipPath, candidateRef, segDurationSec);
+                    if (extracted != null && !autoProtagonistFrameRef.compareAndSet(null, extracted)) {
+                        storageService.deleteQuietly(extracted);
+                    }
+                }
+            }
+        } finally {
+            String extractedKey = autoProtagonistFrameRef.get();
+            if (extractedKey != null) {
+                storageService.deleteQuietly(extractedKey);
+            }
+        }
+
+        String previewText;
+        if (segments.size() == 1) {
+            previewText = ctx.durationSec() + "초 연속 멀티샷 1편 생성 완료 (" + job.resolution().getCode() + " · 5초 끊김 없음)";
+        } else {
+            int firstDur = segments.get(0).stream()
+                    .mapToInt(sc -> (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5)
+                    .sum();
+            previewText = reusedSegments > 0
+                    ? firstDur + "초 × " + segments.size() + "막 연속 멀티샷 완료 (" + reusedSegments + "막 재사용 · " + job.resolution().getCode() + ")"
+                    : firstDur + "초 × " + segments.size() + "막 연속 멀티샷 생성 완료 (" + job.resolution().getCode() + ")";
+        }
+        return new ContinuousBatchOutcome(clipInputs, totalCost, previewText);
+    }
+
+    private String findResumableContinuousTask(QueuedJob job, RequestContext ctx, ProposalSceneDto anchorScene, int segDurationSec) {
+        List<String> ids = jdbcTemplate.queryForList(
+                "SELECT interaction_id FROM job_cut_tasks "
+                        + "WHERE request_id = ? AND version = ? AND scene_no = ? AND status = 'RUNNING' "
+                        + "AND interaction_id IS NOT NULL AND interaction_id <> '' "
+                        + "AND resolution = ? AND aspect_ratio = ? AND duration_str = ? "
+                        + "AND updated_at > NOW() - INTERVAL '24 hours'",
+                String.class,
+                job.requestId(), job.targetVersion(), anchorScene.sceneNo(),
+                job.resolution().getCode(), ctx.aspectRatio().getCode(), segDurationSec + "s");
+        return ids.isEmpty() ? null : ids.get(0);
+    }
+
+    private void persistJobSourceTaskSubmitted(Long jobId, String taskId, int totalDurationSec) {
+        if (taskId == null || taskId.isBlank()) {
+            return;
+        }
+        int clampedDur = Math.max(5, Math.min(30, totalDurationSec));
+        String safeTask = taskId.trim().length() > 256 ? taskId.trim().substring(0, 256) : taskId.trim();
+        jdbcTemplate.update(
+                "UPDATE pipeline_jobs SET source_task_id = ?, source_duration_sec = ?, updated_at = NOW() "
+                        + "WHERE id = ? AND job_type = 'FULL' AND status = 'RUNNING'",
+                safeTask, clampedDur, jobId);
+    }
+
+    private void persistJobSourceCompleted(Long jobId, String sourceTaskId, String sourceVideoKey, int totalDurationSec) {
+        if (sourceTaskId == null || sourceTaskId.isBlank()) {
+            return;
+        }
+        int clampedDur = Math.max(5, Math.min(30, totalDurationSec));
+        String safeTask = sourceTaskId.trim().length() > 256 ? sourceTaskId.trim().substring(0, 256) : sourceTaskId.trim();
+        String safeKey = (sourceVideoKey == null || sourceVideoKey.isBlank())
+                ? null
+                : (sourceVideoKey.trim().length() > 512 ? sourceVideoKey.trim().substring(0, 512) : sourceVideoKey.trim());
+        jdbcTemplate.update(
+                "UPDATE pipeline_jobs SET source_task_id = ?, source_video_key = ?, source_duration_sec = ?, updated_at = NOW() "
+                        + "WHERE id = ? AND job_type = 'FULL' AND status = 'RUNNING'",
+                safeTask, safeKey, clampedDur, jobId);
+    }
 
     private void tryCaptureProtagonistFrame(
             QueuedJob job,
@@ -960,15 +1363,18 @@ public class PipelineJobWorker {
 
     private RequestContext loadRequestContext(Long requestId) {
         List<RequestContext> list = jdbcTemplate.query(
-                "SELECT id, title, dept, requester_id, duration_sec, aspect_ratio, bgm_preset, tts_voice, "
+                "SELECT id, title, dept, purpose, requester_id, duration_sec, aspect_ratio, bgm_preset, tts_voice, "
                         + "subtitle_style, show_ai_watermark, selected_proposal_id, clarify_answers_json::text AS qa "
                         + "FROM content_requests WHERE id = ?",
                 (rs, rowNum) -> {
+                    String title = rs.getString("title");
+                    String purpose = rs.getString("purpose");
                     String qaRaw = rs.getString("qa");
                     boolean talking = isTalkingVideoFromClarifyJson(qaRaw);
+                    boolean storyMode = isStoryScenarioText(title, purpose, qaRaw);
                     return new RequestContext(
                             rs.getLong("id"),
-                            rs.getString("title"),
+                            title,
                             rs.getString("dept"),
                             rs.getLong("requester_id"),
                             rs.getShort("duration_sec"),
@@ -978,11 +1384,28 @@ public class PipelineJobWorker {
                             SubtitleStyleCode.from(rs.getString("subtitle_style")),
                             rs.getBoolean("show_ai_watermark"),
                             rs.getString("selected_proposal_id"),
-                            talking
+                            talking,
+                            storyMode
                     );
                 },
                 requestId);
         return list.isEmpty() ? null : list.get(0);
+    }
+
+    static boolean isStoryScenarioText(String... texts) {
+        if (texts == null) {
+            return false;
+        }
+        for (String t : texts) {
+            if (t == null || t.isBlank()) {
+                continue;
+            }
+            if (t.contains("시나리오") || t.contains("스토리") || t.contains("드라마")
+                    || t.contains("기승전결") || t.contains("브이로그") || t.contains("단편")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean isTalkingVideoFromClarifyJson(String qaRaw) {
@@ -1269,7 +1692,8 @@ public class PipelineJobWorker {
             SubtitleStyleCode subtitleStyle,
             boolean showAiWatermark,
             String selectedProposalId,
-            boolean talkingVideo
+            boolean talkingVideo,
+            boolean storyScenarioMode
     ) {}
 
     private record PreviousCut(int version, String interactionId, String clipS3Key, String clipPublicUrl) {}

@@ -20,6 +20,7 @@ import kr.cnsu.shortsapi.user.entity.User;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MvcResult;
 
@@ -27,6 +28,7 @@ import org.springframework.test.web.servlet.MvcResult;
  * 컷 생성 중 외부 작업을 제출한 뒤 결과를 받기 전에 실패하면, 재시도 때 같은 작업을 이어받아
  * 같은 컷이 두 번 과금되지 않는지 검증합니다.
  */
+@TestPropertySource(properties = "app.ai.kling.continuous-mode=false")
 class CutTaskResumeTests extends ApiTestSupport {
 
     @Autowired

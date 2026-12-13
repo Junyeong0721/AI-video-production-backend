@@ -34,6 +34,7 @@ import javax.crypto.spec.SecretKeySpec;
 import javax.imageio.ImageIO;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
+import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -222,6 +223,294 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 finalCost,
                 summary.toString()
         );
+    }
+
+    /**
+     * Kling 4.0 / 4.0 Flash 연속 멀티샷(10~30초 단일 패스) 생성 (v2.17 — 5초 끊김 해소).
+     * - 최대 10장의 캠퍼스·강의실·인물 참조 이미지(@ref_1..@ref_10)와 시간대별(0-5s, 5-10s, ...)
+     *   인라인 타임라인을 하나의 /omni-video 또는 /text-to-video 호출로 전달합니다.
+     * - 작업 제출 직후 tracker.onTaskSubmitted()로 외부 task_id를 영속화하고, 재시도 시 resumableTaskId()로 이어받습니다.
+     */
+    @Override
+    public CutGenerationResult generateContinuous(ContinuousGenerationCommand command, CutTaskTracker tracker) {
+        CutTaskTracker safeTracker = tracker == null ? CutTaskTracker.NONE : tracker;
+        VideoResolution resolution = command.resolution() == null ? VideoResolution.P720 : command.resolution();
+        String baseUrl = aiProperties.getKling().getBaseUrl();
+        if (baseUrl == null || baseUrl.isBlank()) {
+            baseUrl = "https://api-singapore.klingai.com";
+        }
+        baseUrl = baseUrl.trim().replaceAll("/+$", "");
+
+        String effectiveModel = aiProperties.getKling().resolveEffectiveModel(resolution);
+        boolean pathBased = AiPipelineProperties.KlingProperties.isPathBasedModel(effectiveModel);
+        boolean isFlash = AiPipelineProperties.KlingProperties.isFlashModel(effectiveModel);
+        if (!pathBased) {
+            return VideoGeneratorAdapter.super.generateContinuous(command, safeTracker);
+        }
+
+        String authHeader = resolveAuthHeader(true);
+        List<PreparedRefImage> preparedRefs = new ArrayList<>();
+        if (command.refImages() != null) {
+            for (MultiShotRefImage ref : command.refImages()) {
+                if (preparedRefs.size() >= 10) {
+                    break;
+                }
+                if (ref == null || ref.storageKey() == null || ref.storageKey().isBlank()) {
+                    continue;
+                }
+                String b64 = prepareReferenceImageBase64(ref.storageKey(), true);
+                if (b64 != null) {
+                    String refId = (ref.refId() == null || ref.refId().isBlank())
+                            ? "ref_" + (preparedRefs.size() + 1)
+                            : ref.refId().trim();
+                    preparedRefs.add(new PreparedRefImage(refId, b64, ref.sceneTag(), ref.description()));
+                }
+            }
+        }
+
+        boolean effectiveRefImage = !preparedRefs.isEmpty();
+        Map<String, Object> payload = buildKling4ContinuousPayload(
+                command, effectiveModel, isFlash, resolution, preparedRefs);
+        String submitPath = effectiveRefImage
+                ? "/omni-video/" + effectiveModel
+                : "/text-to-video/" + effectiveModel;
+
+        String taskId = null;
+        PollResult pollResult = null;
+        String resumeTaskId = safeTracker.resumableTaskId();
+        if (resumeTaskId != null && !resumeTaskId.isBlank()) {
+            String resumeId = resumeTaskId.trim();
+            try {
+                pollResult = pollUntilDone(
+                        buildPollUrl(baseUrl, submitPath, resumeId, true), resumeId, true, true, safeTracker);
+                taskId = resumeId;
+                log.info("Resumed existing continuous Kling task {} without resubmitting (req={} v{} seg={})",
+                        resumeId, command.requestId(), command.version(), command.segmentIndex());
+            } catch (KlingTaskNotReusableException e) {
+                log.warn("Stored continuous Kling task {} cannot be resumed ({}); submitting a new task (req={} v{} seg={})",
+                        resumeId, e.getMessage(), command.requestId(), command.version(), command.segmentIndex());
+            }
+        }
+        if (pollResult == null) {
+            URI submitUri = parseUriSafe(baseUrl + submitPath, "Kling API 엔드포인트");
+            taskId = submitTask(submitUri, authHeader, payload, true);
+            safeTracker.onTaskSubmitted(taskId);
+            pollResult = pollUntilDone(
+                    buildPollUrl(baseUrl, submitPath, taskId, true), taskId, true, false, safeTracker);
+        }
+
+        String originalApiFileName = extractOriginalFileName(pollResult.videoUrl());
+        String ts = PHYSICAL_TS_FMT.format(Instant.now());
+        String token = ts + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        String clipKey = "videos/" + token + ".mp4";
+        downloadVideoToStorage(pollResult.videoUrl(), clipKey);
+        String modeLabel = effectiveRefImage
+                ? (preparedRefs.size() > 1 ? "omni-multishot-" + preparedRefs.size() + "ref" : "omni-multishot-ref")
+                : "t2v-multishot";
+        int billedDuration = clampDurationSec(command.totalDurationSec(), true, isFlash);
+        log.info("Stored continuous Kling clip req={} v{} seg={} dur={}s model={} mode={} physical={} original={} billing={}",
+                command.requestId(), command.version(), command.segmentIndex(), billedDuration,
+                effectiveModel, modeLabel, clipKey, originalApiFileName, pollResult.billingSummary());
+
+        BigDecimal fallbackCost = aiProperties.getKling().ratePerSecUsd(resolution)
+                .multiply(BigDecimal.valueOf(billedDuration))
+                .setScale(4, RoundingMode.HALF_UP);
+        BigDecimal finalCost = pollResult.actualCostUsd() != null
+                ? pollResult.actualCostUsd().setScale(4, RoundingMode.HALF_UP)
+                : fallbackCost;
+
+        StringBuilder summary = new StringBuilder();
+        summary.append("kling-continuous(").append(effectiveModel)
+                .append(", ").append(modeLabel)
+                .append(", ").append(resolution.getCode())
+                .append(", ").append(billedDuration).append("s")
+                .append(", lipsync=").append(command.lipsyncMode());
+        if (pollResult.billingSummary() != null && !pollResult.billingSummary().isBlank()) {
+            summary.append(", ").append(pollResult.billingSummary());
+        }
+        if (originalApiFileName != null) {
+            summary.append(", orig=").append(originalApiFileName);
+        }
+        summary.append(")");
+
+        return new CutGenerationResult(
+                taskId,
+                clipKey,
+                "/api/v1/files/" + clipKey,
+                finalCost,
+                summary.toString()
+        );
+    }
+
+    private record PreparedRefImage(String refId, String base64, String sceneTag, String description) {}
+
+    private Map<String, Object> buildKling4ContinuousPayload(
+            ContinuousGenerationCommand command,
+            String effectiveModel,
+            boolean isFlash,
+            VideoResolution resolution,
+            List<PreparedRefImage> preparedRefs
+    ) {
+        int duration = clampDurationSec(command.totalDurationSec(), true, isFlash);
+        String ratio = command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode();
+        String resCode = isFlash ? "720p" : (resolution == VideoResolution.P1080 ? "1080p" : "720p");
+        String promptText = buildKling4ContinuousPrompt(command, preparedRefs, duration);
+
+        Map<String, Object> settings = new LinkedHashMap<>();
+        if (!preparedRefs.isEmpty()) {
+            settings.put("audio", "native");
+        }
+        settings.put("resolution", resCode);
+        if (!isFlash && effectiveModel.toLowerCase(Locale.ROOT).startsWith("kling-4.0")) {
+            settings.put("dynamic_range", "sdr");
+        }
+        settings.put("aspect_ratio", ratio);
+        settings.put("duration", duration);
+
+        String externalTaskId = "cnsu-r" + command.requestId() + "-v" + command.version()
+                + "-s" + command.segmentIndex() + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        Map<String, Object> options = new LinkedHashMap<>();
+        options.put("external_task_id", externalTaskId);
+        options.put("watermark_info", Map.of("enabled", false));
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        if (!preparedRefs.isEmpty()) {
+            List<Map<String, Object>> contents = new ArrayList<>();
+            contents.add(Map.of("type", "prompt", "text", promptText));
+            for (PreparedRefImage ref : preparedRefs) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("type", "refer_image");
+                item.put("url", ref.base64());
+                item.put("id", ref.refId());
+                contents.add(item);
+            }
+            payload.put("contents", contents);
+        } else {
+            payload.put("prompt", promptText);
+        }
+        payload.put("settings", settings);
+        payload.put("options", options);
+        return payload;
+    }
+
+    /**
+     * Kling 4.0 네이티브 인라인 멀티샷 프롬프트 조립 (v2.17).
+     * - [Asset Roles]로 모든 실제 캠퍼스·실습실·인물 참조(@ref_1..@ref_N)를 선언하고,
+     * - [Sequence of Events]에 0-5s, 5-10s, ... 시간대별 연속 장면·한국어 대사·자연 전환을 배치합니다.
+     * - Kling 4.0 프롬프트 길이 안전 상한(2,400자) 내에서 필수 금지 가드·교명 규칙을 항상 보존합니다.
+     */
+    static String buildKling4ContinuousPrompt(
+            ContinuousGenerationCommand command,
+            List<PreparedRefImage> preparedRefs,
+            int clampedDurationSec
+    ) {
+        final int maxPromptChars = 2400;
+        java.util.Set<String> availableRefIds = new java.util.HashSet<>();
+        StringBuilder roles = new StringBuilder();
+        if (preparedRefs != null && !preparedRefs.isEmpty()) {
+            roles.append("[Asset Roles] ");
+            for (PreparedRefImage ref : preparedRefs) {
+                availableRefIds.add(ref.refId());
+                String tag = ref.sceneTag() == null ? "" : ref.sceneTag().trim().toUpperCase(Locale.ROOT);
+                roles.append("@").append(ref.refId()).append(": ");
+                switch (tag) {
+                    case "CAMPUS_AERIAL" -> roles.append("Chungnam State University red-brick campus aerial exterior; ");
+                    case "CLASSROOM_LAB" -> roles.append("authentic university lab interior (use shallow depth of field to softly blur background screens/banners, do not copy bystander faces); ");
+                    case "CHARACTER" -> roles.append("main Korean university student protagonist (keep exact face, hairstyle, and outfit across shots); ");
+                    case "FACILITY" -> roles.append("bright university campus facility interior; ");
+                    case "EVENT" -> roles.append("university campus lecture/event atmosphere (softly blur background banners); ");
+                    default -> roles.append("authentic campus environment reference; ");
+                }
+            }
+        }
+
+        String intro = command.storyScenarioMode()
+                ? "[Continuous Story Film — " + clampedDurationSec + "s seamless multi-shot narrative] "
+                        + "A single cohesive cinematic short story with smooth camera flow, consistent lighting, "
+                        + "the exact same Korean university student protagonist and outfit throughout, and natural continuous Korean dialogue pacing. "
+                : "[Continuous Multi-Shot Sequence — " + clampedDurationSec + "s] "
+                        + "A seamless cohesive promotional video with smooth cinematic shot transitions, consistent protagonist appearance and voice throughout, and natural Korean dialogue flow. ";
+
+        StringBuilder timeline = new StringBuilder();
+        List<ProposalSceneDto> scenes = command.scenes() == null ? List.of() : command.scenes();
+        int elapsed = 0;
+        String charRefId = (command.characterRefId() != null && availableRefIds.contains(command.characterRefId()))
+                ? command.characterRefId() : null;
+        for (int idx = 0; idx < scenes.size(); idx++) {
+            ProposalSceneDto sc = scenes.get(idx);
+            int beatDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 10) : 5;
+            int start = elapsed;
+            int end = Math.min(clampedDurationSec, elapsed + beatDur);
+            if (idx == scenes.size() - 1) {
+                end = clampedDurationSec;
+            }
+            elapsed = end;
+
+            String rawVisual = sc.visualPromptEn() == null ? "" : sc.visualPromptEn().trim();
+            if (sc.sceneNo() <= 1) {
+                rawVisual = enforceOpeningCampusOnly(rawVisual, sc.sceneNo());
+            }
+            // 기존 단컷용 중복 금지어/옛 대사 구절 정리 후 시간대별 연속 비트로 재조립
+            Matcher voiceMatcher = VOICE_PROFILE_PATTERN.matcher(rawVisual);
+            String voice = voiceMatcher.find() ? voiceMatcher.group(1).trim() : DEFAULT_SPEECH_VOICE;
+            String cleanVisual = SPEECH_CLAUSE_PATTERN.matcher(rawVisual).replaceAll("$1")
+                    .replaceAll("(?i),?\\s*no high school uniforms", "")
+                    .replaceAll("(?i),?\\s*no school uniforms", "")
+                    .replaceAll("(?i),?\\s*no text on screen", "")
+                    .replaceAll("(?i),?\\s*no logos", "")
+                    .replaceAll("(?i),?\\s*no watermark", "")
+                    .replaceAll("(?i),?\\s*no background music", "")
+                    .replaceAll("\\s*([,.;])(\\s*[,.;])+", "$1")
+                    .replaceAll("^[\\s,.;]+", "")
+                    .replaceAll("[\\s,.;]+$", "");
+            cleanVisual = LiveScriptPlannerAdapter.normalizeSchoolName(cleanVisual);
+            if (cleanVisual.length() > 210) {
+                cleanVisual = cleanVisual.substring(0, 210).replaceAll("\\s+\\S*$", "").trim();
+            }
+
+            String mappedRef = command.sceneRefIdMap() == null ? null : command.sceneRefIdMap().get(sc.sceneNo());
+            if (mappedRef != null && !availableRefIds.contains(mappedRef)) {
+                mappedRef = null;
+            }
+            timeline.append(start).append("-").append(end).append("s: ");
+            if (idx > 0) {
+                timeline.append("Smooth transition into ");
+            }
+            if (mappedRef != null && !cleanVisual.contains("@" + mappedRef)) {
+                timeline.append("setting from @").append(mappedRef).append(", ");
+            }
+            if (sc.sceneNo() > 1 && charRefId != null && !charRefId.equals(mappedRef)
+                    && !cleanVisual.contains("@" + charRefId)) {
+                timeline.append("same protagonist from @").append(charRefId).append(", ");
+            }
+            if (!cleanVisual.isBlank()) {
+                timeline.append(cleanVisual);
+            } else {
+                timeline.append("cinematic Korean university campus shot");
+            }
+            String narration = sc.narrationKo() == null ? "" : sc.narrationKo().trim().replaceAll("\\s+", " ").replace("\"", "'");
+            narration = LiveScriptPlannerAdapter.normalizeSchoolName(narration);
+            if (command.anyTalkingScene() && !narration.isBlank()
+                    && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
+                if (sc.sceneNo() <= 1) {
+                    timeline.append(" (off-screen narrator, ").append(voice)
+                            .append(", speaks in Korean: \"").append(narration).append("\")");
+                } else {
+                    timeline.append(" (protagonist speaks naturally in Korean, ").append(voice)
+                            .append(": \"").append(narration).append("\")");
+                }
+            }
+            timeline.append(". ");
+        }
+
+        String tailGuard = "No high school uniforms, no text on screen, no logos, no watermark, no background music, "
+                + "if the university name appears on any sign, banner or tent, write it exactly as \"충남도립대학교\" (Chungnam State University).";
+        String body = (roles.toString() + intro + timeline.toString()).trim();
+        int maxBodyChars = maxPromptChars - tailGuard.length() - 2;
+        if (body.length() > maxBodyChars) {
+            body = body.substring(0, Math.max(120, maxBodyChars)).replaceAll("\\s+\\S*$", "").trim();
+        }
+        return (body + " " + tailGuard).trim();
     }
 
     /** Kling 4.0 / Kling 4.0 Flash 공식 요청 JSON 구성 (다중 참조 @ref_1 장소 + @ref_2 인물 지원, v2.16). */

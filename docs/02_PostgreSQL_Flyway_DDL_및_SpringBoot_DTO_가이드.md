@@ -1,9 +1,9 @@
 # PostgreSQL Flyway DDL(`V1__init.sql`) 및 Spring Boot 4.2 Java 21 DTO 가이드
 
-- **최종 개정일**: 2026-12-12 *(v2.16.2 — PostgreSQL `16.16` Flyway `V1__init.sql` 17테이블 원형 무변경 유지 + 증분 마이그레이션 `V2`~`V6` · `Kling 4.0 / 4.0 Flash` 네이티브 한국어 음성·다중 참조 `@ref_1+@ref_2` · 로컬 GPU `Ollama exaone3.5:7.8b` 10항목 코치 · 13·14차 적대적 QA 보안·예산 원장 `V6` · 백엔드 테스트 144/144 통과 반영)*
+- **최종 개정일**: 2026-12-13 *(v2.17 — PostgreSQL `16.16` Flyway `V1__init.sql` 17테이블 원형 무변경 유지 + 증분 마이그레이션 `V2`~`V7` · `Kling 4.0 / 4.0 Flash` 연속 멀티샷 15~30초 생성 & 다중 참조 `@ref_1..@ref_10` · 로컬 GPU `Ollama exaone3.5:7.8b` · 백엔드 테스트 147/147 통과 반영)*
 - **전달 대상**: 백엔드 개발 담당 (`https://github.com/Junyeong0721/AI-video-production-backend`, `kr.cnsu.shortsapi`)
-- **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway (`V1`~`V6`) · Jackson 3 / Spring WebMVC
-- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` · 체크섬 `88FD3F0FF71878AACC1FD7B376A23D759FD2E95736B4E92604CAB6D04E4B9AB1` 100% 보존)* + 증분 [`V2`](./sql/V2__system_policy_role_permissions.sql) · [`V3`](./sql/V3__users_locked_until.sql) · [`V4`](./sql/V4__users_token_cutoff.sql) · [`V5`](./sql/V5__request_assets_scene_meta.sql) · [`V6`](./sql/V6__security_and_cost_hardening.sql) *(PostgreSQL 통합·단위 테스트 144/144 통과)*
+- **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway (`V1`~`V7`) · Jackson 3 / Spring WebMVC
+- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` · 체크섬 `88FD3F0FF71878AACC1FD7B376A23D759FD2E95736B4E92604CAB6D04E4B9AB1` 100% 보존)* + 증분 [`V2`](./sql/V2__system_policy_role_permissions.sql) · [`V3`](./sql/V3__users_locked_until.sql) · [`V4`](./sql/V4__users_token_cutoff.sql) · [`V5`](./sql/V5__request_assets_scene_meta.sql) · [`V6`](./sql/V6__security_and_cost_hardening.sql) · [`V7`](./sql/V7__continuous_video_source_columns.sql) *(PostgreSQL 통합·단위 테스트 147/147 통과)*
 - **연계 문서**:
   - [00. 문서 변경 이력 (패치노트)](./00_문서_변경이력_패치노트.md)
   - [01. Spring Boot 4.2.0 백엔드 연동 요청서](./01_SpringBoot_백엔드_연동_요청서.md)
@@ -87,7 +87,7 @@ app:
 | 16 | `notifications` | 포털 알림 | `target_user_id` 및 `audience_roles_json` 스코핑 |
 | 17 | `audit_logs` | 관리자 감사 로그 | 주요 보안·운영 이력 기록 (`AuditLogService` 구현 완료) |
 
-### 2.1 증분 Flyway 마이그레이션 (`V2` ~ `V6`, `V1__init.sql` 원형 100% 보존)
+### 2.1 증분 Flyway 마이그레이션 (`V2` ~ `V7`, `V1__init.sql` 원형 100% 보존)
 - **`V2__system_policy_role_permissions.sql`**: `system_policies.role_permissions_json` 추가 (S08 실시간 역할별 권한 매트릭스 · MP4 다운로드 기본 `ADMIN` 전용 통제).
 - **`V3__users_locked_until.sql`**: `users.locked_until` 추가 (5회 로그인 실패 시 15분 후 자동 잠금 해제).
 - **`V4__users_token_cutoff.sql`**: `users.tokens_revoked_before_ms` · `token_exempt_digest` 추가 (서버 재시작 후에도 비밀번호 변경·초기화·로그아웃 이전 JWT 무효화 영속 유지).
@@ -95,6 +95,8 @@ app:
 - **`V6__security_and_cost_hardening.sql`** *(v2.16.1~v2.16.2 QA 13·14차 보안·예산 원장)*:
   - `uploaded_media(storage_key PK, owner_id, created_at)` — 직접 업로드 파일 소유권 레지스트리(타인 업로드 사진 가로채기 IDOR 차단 + 24시간 미연결 고아 업로드 자동 정리 기준).
   - `ai_cost_ledger(id, request_id, year_month, cost_usd, source, created_at)` — 삭제 불가(append-only) 월간 AI 비용 원장(요청 삭제를 통한 당월 예산 리셋 우회 원천 차단).
+- **`V7__continuous_video_source_columns.sql`** *(v2.17 Kling 4.0 연속 멀티샷 원본 영상 추적)*:
+  - `pipeline_jobs.source_task_id` · `source_video_key` · `source_duration_sec` 추가 + `ck_pipeline_jobs_source_video` 제약 + `uq_pipeline_jobs_source_per_version` 부분 유니크 인덱스 (`RUNNING`/`DONE` 범위).
 
 > **JPA Enum 매핑 주의사항 (필독 — `be79f9a` 반영 완료)**:  
 > - `V1__init.sql`은 `VARCHAR + CHECK`를 사용합니다.  

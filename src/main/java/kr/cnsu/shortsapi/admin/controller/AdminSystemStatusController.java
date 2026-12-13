@@ -39,7 +39,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RequiredArgsConstructor
 public class AdminSystemStatusController {
 
-    private static final String APP_VERSION = "v2.16.2";
+    private static final String APP_VERSION = "v2.17";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
     private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()
@@ -105,7 +105,9 @@ public class AdminSystemStatusController {
                 klingConfigured,
                 klingAuthMode,
                 klingModel,
-                blankToDefault(aiProperties.getLipsyncMode(), "kling-native")
+                blankToDefault(aiProperties.getLipsyncMode(), "kling-native"),
+                aiProperties.getKling().isContinuousMode(),
+                aiProperties.getKling().resolveMaxSingleClipSec(kr.cnsu.shortsapi.common.enums.VideoResolution.P720)
         );
 
         var ff = composerService.inspectRuntime();

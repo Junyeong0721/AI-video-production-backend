@@ -82,6 +82,8 @@ app:
       timeout-seconds: ${KLING_TIMEOUT_SECONDS:60}
       # 한 요청에서 동시에 생성할 컷 수 (Kling 동시 생성 한도 5건 안에서, 1이면 예전처럼 순서대로)
       max-parallel-cuts: ${KLING_MAX_PARALLEL_CUTS:3}
+      # Kling 4.0 연속 멀티샷 모드 (기본 true — 5초마다 끊기는 현상 해소: 4.0 최대 30초 1편, Flash 30초 시 15초×2막)
+      continuous-mode: ${KLING_CONTINUOUS_MODE:true}
       allow-private-download-urls: ${KLING_ALLOW_PRIVATE_DOWNLOAD_URLS:false}
     ffmpeg:
       binary: ${APP_FFMPEG_BINARY:ffmpeg}

@@ -23,7 +23,9 @@ public record SystemStatusResponseDto(
             boolean klingConfigured,
             String klingAuthMode,
             String klingModel,
-            String nativeAudioMode
+            String nativeAudioMode,
+            boolean klingContinuousMode,
+            int klingMaxSingleClipSec
     ) {}
 
     public record FfmpegStatus(
