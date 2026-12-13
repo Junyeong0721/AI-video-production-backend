@@ -29,11 +29,15 @@ import org.apache.poi.xwpf.extractor.XWPFWordExtractor;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.lang.Nullable;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -52,13 +56,16 @@ public class LocalFileStorageService implements MediaStorageService {
     private static final int MAX_PENDING_UPLOADS = 500;
     private static final int MAX_PENDING_PER_USER = 30;
     private static final long USAGE_CACHE_TTL_MS = 30_000L;
+    private static final long MIN_FREE_DISK_BYTES = 200L * 1024 * 1024;
+    private static final long MAX_DOCX_UNCOMPRESSED_BYTES = 4L * 1024 * 1024;
+    private static final int MAX_DOCX_ENTRIES = 50;
 
     static {
-        // Apache POI ZipBomb / OOM 방어 한도 강화 (QA Round 7 P1-10)
+        // Apache POI ZipBomb / OOM 방어 한도 강화 (QA Round 7 P1-10 · Round 13 P2-13)
         ZipSecureFile.setMinInflateRatio(0.05d);
-        ZipSecureFile.setMaxEntrySize(20L * 1024 * 1024);
+        ZipSecureFile.setMaxEntrySize(MAX_DOCX_UNCOMPRESSED_BYTES);
         ZipSecureFile.setMaxTextSize(1_000_000L);
-        ZipSecureFile.setMaxFileCount(200L);
+        ZipSecureFile.setMaxFileCount(MAX_DOCX_ENTRIES);
     }
 
     private static final Map<String, String> PHOTO_MIME_TO_EXT = Map.of(
@@ -79,14 +86,23 @@ public class LocalFileStorageService implements MediaStorageService {
     private static final Pattern LINE_BULLET_PREFIX = Pattern.compile("^[#*\\->•▪▫\\s]+");
 
     private final Path rootDir;
+    private final JdbcTemplate jdbcTemplate;
     private final Map<String, PendingUpload> pendingUploads = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicLong cachedUploadsBytes = new java.util.concurrent.atomic.AtomicLong(0L);
     private final java.util.concurrent.atomic.AtomicLong cachedUploadsAtMs = new java.util.concurrent.atomic.AtomicLong(0L);
 
+    /** 단위 테스트 호환 1-인자 생성자 */
+    public LocalFileStorageService(String localDir) {
+        this(localDir, null);
+    }
+
+    @Autowired
     public LocalFileStorageService(
-            @Value("${app.storage.local-dir:./uploads}") String localDir
+            @Value("${app.storage.local-dir:./uploads}") String localDir,
+            @Nullable JdbcTemplate jdbcTemplate
     ) {
         this.rootDir = Paths.get(localDir).toAbsolutePath().normalize();
+        this.jdbcTemplate = jdbcTemplate;
     }
 
     @Override
@@ -130,6 +146,7 @@ public class LocalFileStorageService implements MediaStorageService {
             throw new ApiException(HttpStatus.CONTENT_TOO_LARGE, "FILE_TOO_LARGE",
                     "사진은 장당 10MB 이하만 업로드할 수 있습니다.");
         }
+        ensureSufficientDiskSpace();
 
         String token = UUID.randomUUID().toString().replace("-", "");
         String storedName = UUID.randomUUID().toString().replace("-", "") + ext;
@@ -176,6 +193,7 @@ public class LocalFileStorageService implements MediaStorageService {
             }
         }
 
+        ensureSufficientDiskSpace();
         Path target = resolveSafePath(pending.fileKey());
         Path tempFile = null;
         try {
@@ -210,14 +228,28 @@ public class LocalFileStorageService implements MediaStorageService {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE_CONTENT",
                         "유효한 JPG · PNG · WebP 이미지 파일이 아닙니다.");
             }
-            // 업로드 이미지에서 EXIF GPS · 촬영기기 · XMP · 주석 메타데이터를 무손실 제거 (v2.13)
+            // 업로드 이미지에서 EXIF GPS · 촬영기기 · XMP · 주석 메타데이터를 무손실 제거 (v2.13 · QA13 fail-closed)
             byte[] rawBytes = Files.readAllBytes(tempFile);
-            byte[] sanitized = ImageMetadataStripper.strip(rawBytes, pending.contentType());
+            byte[] sanitized;
+            try {
+                sanitized = ImageMetadataStripper.strip(rawBytes, pending.contentType());
+            } catch (IllegalArgumentException e) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_IMAGE_CONTENT",
+                        "손상되었거나 비정상적인 이미지 파일 구조입니다.");
+            }
             if (sanitized != rawBytes && sanitized.length > 0) {
                 Files.write(tempFile, sanitized);
             }
             Files.move(tempFile, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             tempFile = null;
+            cachedUploadsAtMs.set(0L);
+            // 교차 사용자 storage_key 하이재킹·무단 삭제 방지를 위해 업로드 소유자 기록 (QA13 P0-1)
+            if (jdbcTemplate != null && pending.actorId() != null) {
+                jdbcTemplate.update(
+                        "INSERT INTO uploaded_media (storage_key, owner_id) VALUES (?, ?) "
+                                + "ON CONFLICT (storage_key) DO NOTHING",
+                        pending.fileKey(), pending.actorId());
+            }
         } catch (ApiException e) {
             throw e;
         } catch (IOException e) {
@@ -262,12 +294,14 @@ public class LocalFileStorageService implements MediaStorageService {
                     "파일 확장자와 실제 내용이 일치하지 않는 문서입니다. 정상적인 PDF·DOCX·HWP·TXT 파일을 올려 주세요.");
         }
 
+        ensureSufficientDiskSpace();
         String storedName = UUID.randomUUID().toString().replace("-", "") + ext;
         String storageKey = "docs/" + storedName;
         Path target = resolveSafePath(storageKey);
         try {
             Files.createDirectories(target.getParent());
             Files.write(target, bytes);
+            cachedUploadsAtMs.set(0L);
         } catch (IOException e) {
             throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "STORAGE_WRITE_FAILED",
                     "문서 저장에 실패했습니다.");
@@ -563,6 +597,10 @@ public class LocalFileStorageService implements MediaStorageService {
                 }
             }
             if (".docx".equals(ext)) {
+                if (!isDocxArchiveWithinLimits(bytes)) {
+                    log.warn("Rejected oversized/suspicious DOCX archive before POI parsing");
+                    return null;
+                }
                 try (XWPFDocument doc = new XWPFDocument(new ByteArrayInputStream(bytes));
                      XWPFWordExtractor extractor = new XWPFWordExtractor(doc)) {
                     return extractor.getText();
@@ -647,6 +685,96 @@ public class LocalFileStorageService implements MediaStorageService {
         }
     }
 
+    /**
+     * 24시간 이상 어떤 요청에도 연결되지 않은 고아 업로드 사진을 주기적으로 회수합니다 (QA13 P2-7).
+     */
+    @Scheduled(fixedDelay = 3_600_000L, initialDelay = 120_000L)
+    public void scheduledCleanupOrphanUploads() {
+        cleanupOrphanUploads(java.time.Duration.ofHours(24));
+    }
+
+    public int cleanupOrphanUploads(java.time.Duration minAge) {
+        if (jdbcTemplate == null || minAge == null) {
+            return 0;
+        }
+        try {
+            java.sql.Timestamp cutoff = java.sql.Timestamp.from(Instant.now().minus(minAge));
+            List<String> orphanKeys = jdbcTemplate.queryForList(
+                    "SELECT um.storage_key FROM uploaded_media um "
+                            + "WHERE um.created_at < ? "
+                            + "AND NOT EXISTS (SELECT 1 FROM request_assets ra WHERE ra.storage_key = um.storage_key) "
+                            + "AND NOT EXISTS (SELECT 1 FROM content_requests r WHERE r.thumb_image_url = '/api/v1/files/' || um.storage_key) "
+                            + "LIMIT 200",
+                    String.class, cutoff);
+            int cleaned = 0;
+            for (String key : orphanKeys) {
+                int removed = jdbcTemplate.update(
+                        "DELETE FROM uploaded_media WHERE storage_key = ? "
+                                + "AND NOT EXISTS (SELECT 1 FROM request_assets ra WHERE ra.storage_key = ?) "
+                                + "AND NOT EXISTS (SELECT 1 FROM content_requests r WHERE r.thumb_image_url = '/api/v1/files/' || ?)",
+                        key, key, key);
+                if (removed > 0) {
+                    deleteQuietly(key);
+                    cleaned++;
+                }
+            }
+            if (cleaned > 0) {
+                log.info("Cleaned {} orphan uploaded media file(s)", cleaned);
+            }
+            return cleaned;
+        } catch (Exception e) {
+            log.warn("Orphan upload cleanup skipped: {}", e.getMessage());
+            return 0;
+        }
+    }
+
+    private void ensureSufficientDiskSpace() {
+        try {
+            Files.createDirectories(rootDir);
+            long usable = Files.getFileStore(rootDir).getUsableSpace();
+            if (usable > 0 && usable < MIN_FREE_DISK_BYTES) {
+                throw new ApiException(HttpStatus.INSUFFICIENT_STORAGE, "STORAGE_LOW_DISK",
+                        "서버 저장 공간이 부족하여 파일을 업로드할 수 없습니다. 관리자에게 문의해 주세요.");
+            }
+        } catch (ApiException e) {
+            throw e;
+        } catch (Exception ignored) {
+            // 파일시스템 용량 조회 실패 시 업로드 자체를 막지 않음
+        }
+    }
+
+    private static boolean isDocxArchiveWithinLimits(byte[] bytes) throws IOException {
+        Path tmpZip = Files.createTempFile("cnsu-docx-chk-", ".zip");
+        try {
+            Files.write(tmpZip, bytes);
+            int entries = 0;
+            long totalDeclared = 0L;
+            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(tmpZip.toFile(), StandardCharsets.UTF_8)) {
+                java.util.Enumeration<? extends ZipEntry> en = zip.entries();
+                while (en.hasMoreElements()) {
+                    ZipEntry entry = en.nextElement();
+                    entries++;
+                    if (entries > MAX_DOCX_ENTRIES) {
+                        return false;
+                    }
+                    long declared = entry.getSize();
+                    if (declared > MAX_DOCX_UNCOMPRESSED_BYTES) {
+                        return false;
+                    }
+                    if (declared > 0) {
+                        totalDeclared += declared;
+                        if (totalDeclared > MAX_DOCX_UNCOMPRESSED_BYTES) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        } finally {
+            Files.deleteIfExists(tmpZip);
+        }
+    }
+
     private Path resolveSafePath(String key) {
         Path resolved = rootDir.resolve(key).normalize();
         if (!resolved.startsWith(rootDir)) {
@@ -671,7 +799,8 @@ public class LocalFileStorageService implements MediaStorageService {
         if ("image/png".equals(mime)) {
             return bytes.length >= 8
                     && (bytes[0] & 0xFF) == 0x89
-                    && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G';
+                    && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+                    && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A;
         }
         if ("image/webp".equals(mime)) {
             return bytes.length >= 12

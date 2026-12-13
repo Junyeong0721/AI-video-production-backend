@@ -36,6 +36,7 @@ import org.springframework.web.context.WebApplicationContext;
         "app.security.rate-limit.reset-per-minute=500",
         "app.security.rate-limit.clarify-per-minute=500",
         "app.security.rate-limit.proposals-per-minute=500",
+        "app.security.rate-limit.uploads-per-minute=500",
         "app.security.rate-limit.public-per-minute=500"
 })
 @Transactional

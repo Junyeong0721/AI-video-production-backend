@@ -35,6 +35,10 @@ public interface VideoGeneratorAdapter {
         /** 외부 작업을 새로 제출한 직후 호출됩니다. */
         default void onTaskSubmitted(String taskId) {
         }
+
+        /** 장기 외부 폴링 중 잡 하트비트(updated_at) 갱신을 위해 주기적으로 호출됩니다 (QA13 P2-14). */
+        default void onPollHeartbeat() {
+        }
     }
 
     record CutGenerationCommand(

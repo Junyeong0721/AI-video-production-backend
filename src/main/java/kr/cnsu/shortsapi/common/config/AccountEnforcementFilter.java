@@ -6,10 +6,12 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import kr.cnsu.shortsapi.auth.service.TokenRevocationService;
 import kr.cnsu.shortsapi.common.dto.ErrorResponseDto;
+import kr.cnsu.shortsapi.common.enums.UserStatus;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import org.springframework.http.HttpMethod;
@@ -76,9 +78,13 @@ public class AccountEnforcementFilter extends OncePerRequestFilter {
             return;
         }
 
-        String path = request.getRequestURI().substring(request.getContextPath().length());
+        String path = RequestPathNormalizer.resolveDecodedPath(request);
         User user = userRepository.findById(userId).orElse(null);
-        if (user == null || !user.isActive()) {
+        boolean effectivelyActive = user != null && (user.isActive()
+                || (user.getStatus() == UserStatus.LOCKED
+                        && user.getLockedUntil() != null
+                        && !Instant.now().isBefore(user.getLockedUntil())));
+        if (!effectivelyActive) {
             SecurityContextHolder.clearContext();
             if (isAdminOnlyPath(request.getMethod(), path)) {
                 writeError(response, HttpServletResponse.SC_FORBIDDEN, "FORBIDDEN", "접근 권한이 없습니다.");

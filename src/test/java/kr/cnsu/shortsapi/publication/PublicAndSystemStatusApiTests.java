@@ -194,7 +194,7 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
         MvcResult res = mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", bearer(admin)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.16"))
+                .andExpect(jsonPath("$.appVersion").value("v2.16.2"))
                 .andExpect(jsonPath("$.aiMode").value("stub"))
                 .andExpect(jsonPath("$.providers.llmProvider").value("ollama"))
                 .andExpect(jsonPath("$.providers.llmModel").value("exaone3.5:7.8b"))

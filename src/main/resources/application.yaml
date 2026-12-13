@@ -1,10 +1,11 @@
 server:
   port: ${PORT:8080}
   # Cloudflare Tunnel / Nginx 등 HTTPS 리버스 프록시 뒤에서 X-Forwarded-For/Proto/Host 반영.
-  # native(Tomcat RemoteIpValve): 같은 컴퓨터·사설망(127.x, 10.x, 172.16~31.x, 192.168.x)에서 온 프록시의 헤더만 믿고,
-  # X-Forwarded-For는 오른쪽(프록시가 덧붙인 값)부터 읽습니다. 클라이언트가 직접 넣은 가짜 IP로 로그인 횟수 제한을 피하지 못하게 합니다.
-  # (framework 방식은 누가 보냈든 맨 왼쪽 값을 그대로 믿어 IP 위조가 가능했습니다.)
+  # native(Tomcat RemoteIpValve)는 루프백·Docker 브리지 프록시만 신뢰하도록 범위를 좁혀 교내 LAN(10.x/192.168.x)에서의 IP 위조를 차단합니다.
   forward-headers-strategy: native
+  tomcat:
+    remoteip:
+      internal-proxies: ${APP_TRUSTED_PROXY_REGEX:127\.0\.0\.1|::1|0:0:0:0:0:0:0:1|172\.(?:1[6-9]|2[0-9]|3[0-1])\.\d+\.\d+}
 
 spring:
   application:
@@ -95,6 +96,8 @@ app:
       clarify-per-minute: ${APP_RATE_LIMIT_CLARIFY_PER_MIN:20}
       # 3안 생성은 로컬 GPU LLM을 한 번에 수십 초씩 점유하므로 코칭보다 낮게
       proposals-per-minute: ${APP_RATE_LIMIT_PROPOSALS_PER_MIN:10}
+      # 사진 presign 남용 및 고아 파일 디스크 소진 방어
+      uploads-per-minute: ${APP_RATE_LIMIT_UPLOADS_PER_MIN:20}
       public-per-minute: ${APP_RATE_LIMIT_PUBLIC_PER_MIN:120}
   scheduler:
     enabled: ${APP_SCHEDULER_ENABLED:true}

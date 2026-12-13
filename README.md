@@ -1,6 +1,6 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.16`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.16.2`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
 > **처음 내려받는 팀원·개발자라면?**
 > GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
@@ -11,23 +11,24 @@
 
 | 영역 | 저장소 / URL | 기술 스택 |
 | --- | --- | --- |
-| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V5`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), `Kling 4.0 / 4.0 Flash` (네이티브 한국어 음성·립싱크), `FFmpeg` |
+| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V6`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), `Kling 4.0 / 4.0 Flash` (네이티브 한국어 음성·립싱크), `FFmpeg` |
 | **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest |
 | **Frontend 미리보기** | https://admission-shorts-studio.vercel.app | Vercel 자동 배포 |
 
 ---
 
-## 최근 주요 변경 사항 (`v2.16` 기준)
+## 최근 주요 변경 사항 (`v2.16.2` 기준)
 
 | 날짜 | 버전 / PR | 핵심 내용 |
 | --- | --- | --- |
-| 2026-12-12 | **`v2.16`** + PR #6·#7 통합 | **30초(6컷) 기본화 · 충남도립대 공식 실사 4장 내장 · Kling 4.0 다중 참조(`@ref_1` 장소 + `@ref_2` 인물)** · `V5` 사진 역할/설명 코치 연동 · **컷 3병렬 생성 · Kling 작업 ID 이어받기(이중 과금 방지) · S08 `/kling-quota` 남은 유닛 조회 · 90초 Cloudflare 타임아웃 가드 · `V3` 15분 잠금 자동해제 · `V4` 토큰 무효화 영속화 · 1회용 임시 비밀번호** |
+| 2026-12-12 | **`v2.16.1` ~ `v2.16.2`** | **13·14차 자율 적대적 풀스택 QA 46건 전수 패치** — `V6` 업로드 소유권(`uploaded_media`)·삭제 불가 월간 비용 원장(`ai_cost_ledger`), URL 경로 정규화(`RequestPathNormalizer`)·프록시 범위 축소(`APP_TRUSTED_PROXY_REGEX`)·presign 분당 20회 제한, BCrypt 72바이트 500 차단, WebP/PNG/DOCX 파서 하드닝, MP4 힙 스트리밍·고아 파일 24시간 자동 정리·디스크 200MB 하한, Kling 알 수 없는 오류 이중 과금 차단, Step 1→2 업로드 사진 보존·`/clarify` 단일 호출 보장 |
+| 2026-12-12 | `v2.16` + PR #6·#7 통합 | **30초(6컷) 기본화 · 충남도립대 공식 실사 4장 내장 · Kling 4.0 다중 참조(`@ref_1` 장소 + `@ref_2` 인물)** · `V5` 사진 역할/설명 코치 연동 · **컷 3병렬 생성 · Kling 작업 ID 이어받기(이중 과금 방지) · S08 `/kling-quota` 남은 유닛 조회 · 90초 Cloudflare 타임아웃 가드 · `V3` 15분 잠금 자동해제 · `V4` 토큰 무효화 영속화 · 1회용 임시 비밀번호** |
 | 2026-12-12 | `v2.15` ~ `v2.15.2` | **Kling 4.0 / 4.0 Flash 공식 글로벌 API(`api-singapore.klingai.com`, Bearer 키, `/omni-video`, `GET /tasks`) 전환** · Kling 4.0 Flash 풀 E2E 실연동 검증 · 11차 풀스택 QA 22건 전수 패치 (HMAC 서명 오라클·`-raw.mp4` 차단, 초상권 서버 강제, 게시 내리기 `unpublish`, 테스트 `.env` 완전 격리) |
 | 2026-12-10 | `v2.14.1` | RTX 4070(8GB) 1:1 실측 벤치마크로 **LG 한국어 특화 `exaone3.5:7.8b` 기본 로컬 LLM 확정** · `APP_LLM_MODE` 독립 스위치 분리 |
 | 2026-12-09 | `v2.13` ~ `v2.14` | Google TTS 영구 제거(`Kling` 네이티브 음성 단일화) · 10항목 다중 턴 AI 프롬프트 코치 · HMAC 서명 미디어 URL · 무손실 EXIF/GPS 자동 제거 · MP4 관리자 전용 통제 & `V2` 역할별 체크박스 권한 매트릭스 · S06 컷별 수정 프롬프트(`cutPrompts`) |
 | 2026-12-04 ~ 12-07 | `v2.0` ~ `v2.12` | S01~S08 전체 REST API 100% 완성 · `PipelineJobWorker` 비동기 워커 · D-n 자동 트리거/예약 배포 스케줄러 · PDF/DOCX/HWPX 텍스트 추출 · FFmpeg 클린 마스터(`-raw.mp4`) `$0` 자막 재합성 · Docker Compose 배포 패키지 |
 
-- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **115/115 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
+- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **144/144 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
 
 ---
 
@@ -121,7 +122,7 @@ ollama pull exaone3.5:7.8b
 
 ### 3단계: PostgreSQL 데이터베이스 준비
 
-테이블(`V1`~`V5`, 17개 테이블 + 확장 컬럼)은 서버 실행 시 **Flyway가 자동으로 생성**합니다. 빈 데이터베이스(`shortsapi`)만 만들어 두면 됩니다.
+테이블(`V1`~`V6`, 핵심 17개 도메인 테이블 + 확장 컬럼·보안 원장)은 서버 실행 시 **Flyway가 자동으로 생성**합니다. 빈 데이터베이스(`shortsapi`)만 만들어 두면 됩니다.
 
 - **방법 1) 로컬 PostgreSQL 16 직접 사용**:
   ```sql
@@ -231,7 +232,7 @@ npm run dev
 NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api/v1
 NEXT_PUBLIC_USE_MOCK=false
 ```
-브라우저에서 **`http://localhost:3000`**에 접속 → 관리자 로그인 → **S08 설정 (`비용·정책·권한` 탭)**에서 `AI · 서버 런타임 진단` 카드의 `LLM 연결됨` · `v2.16` · `FFmpeg` 상태를 확인한 뒤, **S03 새 영상 만들기**에서 **30초(6컷) + 충남도립대 공식 실사 4장 + 로컬 Ollama 프롬프트 코치**를 바로 체험해 볼 수 있습니다!
+브라우저에서 **`http://localhost:3000`**에 접속 → 관리자 로그인 → **S08 설정 (`비용·정책·권한` 탭)**에서 `AI · 서버 런타임 진단` 카드의 `LLM 연결됨` · `v2.16.2` · `FFmpeg` 상태를 확인한 뒤, **S03 새 영상 만들기**에서 **30초(6컷) + 충남도립대 공식 실사 4장 + 로컬 Ollama 프롬프트 코치**를 바로 체험해 볼 수 있습니다!
 
 ---
 
@@ -300,6 +301,7 @@ kr.cnsu.shortsapi
   - `V3__users_locked_until.sql` — `users.locked_until` (5회 로그인 실패 15분 자동 잠금 해제)
   - `V4__users_token_cutoff.sql` — `users.tokens_revoked_before_ms` (서버 재시작 후에도 유지되는 토큰 무효화)
   - `V5__request_assets_scene_meta.sql` — `request_assets.scene_tag`, `description` (사진별 역할 태그·한 줄 설명 영속화)
+  - `V6__security_and_cost_hardening.sql` — `uploaded_media`(직접 업로드 소유권·고아 파일 정리) · `ai_cost_ledger`(삭제 불가 월간 AI 비용 원장)
 
 ---
 
@@ -333,10 +335,10 @@ kr.cnsu.shortsapi
 
 ---
 
-## 문서 목록 (총 22종 · 양쪽 저장소 동기화)
+## 문서 목록 (총 23종 · 양쪽 저장소 동기화)
 
 ### 문서 변경 이력 (패치노트)
-- [00. 문서 변경 이력 · 패치노트 (`v1.0` ~ `v2.16`)](./docs/00_문서_변경이력_패치노트.md)
+- [00. 문서 변경 이력 · 패치노트 (`v1.0` ~ `v2.16.2`)](./docs/00_문서_변경이력_패치노트.md)
 
 ### 공식 프로젝트 산출물 (9종 · `v2.13` 최신화)
 - **[인쇄용 기능명세 및 추진 현황 보고서 — A4 5장 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.docx)** · **[PDF](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.pdf)**
@@ -347,7 +349,7 @@ kr.cnsu.shortsapi
 - [화면설계서 화면목록 · 항목정의 (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_화면목록_항목정의_20261202.xlsx)
 - [화면설계서 와이어프레임 (PPTX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_와이어프레임_20261202.pptx)
 
-### 개발 · 연동 · 운영 기술 문서 (12종)
+### 개발 · 연동 · 운영 기술 문서 (13종)
 - [01. Spring Boot 4.2.0 백엔드 연동 요청서 (전체 REST API 명세)](./docs/01_SpringBoot_백엔드_연동_요청서.md)
 - [02. PostgreSQL Flyway DDL 및 Java 21 DTO 가이드](./docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
 - [03. AI 영상생성 모델 비교 및 파이프라인 가이드 (`Kling 4.0` · `Ollama exaone3.5:7.8b`)](./docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
@@ -355,5 +357,5 @@ kr.cnsu.shortsapi
 - [05. 학교 상시 가동 서버 PC 배포 및 운영 가이드](./docs/05_학교서버_배포_및_운영_가이드.md)
 - [06. PostgreSQL 17개 테이블 1장 요약 치트시트](./docs/06_DB_17개_테이블_1장_요약_치트시트.md)
 - [07. 자막 STT · 로컬 VLM 검수 · BM 과금 및 확장 아이디어 조사보고서](./docs/07_자막STT_VLM검수_및_BM확장_조사보고서.md)
-- **PostgreSQL Flyway DDL (`V1`~`V5`)**:
-  - [`V1__init.sql`](./docs/sql/V1__init.sql) · [`V2__system_policy_role_permissions.sql`](./docs/sql/V2__system_policy_role_permissions.sql) · [`V3__users_locked_until.sql`](./docs/sql/V3__users_locked_until.sql) · [`V4__users_token_cutoff.sql`](./docs/sql/V4__users_token_cutoff.sql) · [`V5__request_assets_scene_meta.sql`](./docs/sql/V5__request_assets_scene_meta.sql)
+- **PostgreSQL Flyway DDL (`V1`~`V6`)**:
+  - [`V1__init.sql`](./docs/sql/V1__init.sql) · [`V2__system_policy_role_permissions.sql`](./docs/sql/V2__system_policy_role_permissions.sql) · [`V3__users_locked_until.sql`](./docs/sql/V3__users_locked_until.sql) · [`V4__users_token_cutoff.sql`](./docs/sql/V4__users_token_cutoff.sql) · [`V5__request_assets_scene_meta.sql`](./docs/sql/V5__request_assets_scene_meta.sql) · [`V6__security_and_cost_hardening.sql`](./docs/sql/V6__security_and_cost_hardening.sql)

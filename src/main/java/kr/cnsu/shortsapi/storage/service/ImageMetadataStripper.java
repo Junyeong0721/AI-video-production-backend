@@ -18,7 +18,7 @@ public final class ImageMetadataStripper {
 
     public static byte[] strip(byte[] data, String mimeType) {
         if (data == null || data.length < 12 || mimeType == null) {
-            return data;
+            throw new IllegalArgumentException("손상되었거나 크기가 너무 작은 이미지 파일입니다.");
         }
         String mime = mimeType.toLowerCase();
         if (mime.contains("jpeg") || mime.contains("jpg")) {
@@ -36,7 +36,7 @@ public final class ImageMetadataStripper {
     /** JPEG: APP1(EXIF/XMP), APP2~APP15, COM(0xFFFE) 세그먼트 제거 (APP0 JFIF 및 이미지 스캔 데이터 보존) */
     static byte[] stripJpeg(byte[] data) {
         if (data.length < 4 || (data[0] & 0xFF) != 0xFF || (data[1] & 0xFF) != 0xD8) {
-            return data;
+            throw new IllegalArgumentException("유효한 JPEG 시그니처가 아닙니다.");
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream(data.length);
         out.write(0xFF);
@@ -45,8 +45,7 @@ public final class ImageMetadataStripper {
         int pos = 2;
         while (pos + 1 < data.length) {
             if ((data[pos] & 0xFF) != 0xFF) {
-                // 비정형 스트림이면 안전하게 원본 유지
-                return data;
+                throw new IllegalArgumentException("비정상적인 JPEG 세그먼트 마커 구조입니다.");
             }
             while (pos < data.length && (data[pos] & 0xFF) == 0xFF) {
                 pos++;
@@ -75,11 +74,11 @@ public final class ImageMetadataStripper {
                 continue;
             }
             if (pos + 2 > data.length) {
-                return data;
+                throw new IllegalArgumentException("손상되거나 잘린 JPEG 세그먼트 길이입니다.");
             }
             int segLen = ((data[pos] & 0xFF) << 8) | (data[pos + 1] & 0xFF);
             if (segLen < 2 || pos + segLen > data.length) {
-                return data;
+                throw new IllegalArgumentException("손상되거나 범위를 초과한 JPEG 세그먼트입니다.");
             }
 
             boolean shouldStrip = (marker >= 0xE1 && marker <= 0xEF) || marker == 0xFE;
@@ -95,9 +94,13 @@ public final class ImageMetadataStripper {
 
     /** PNG: eXIf, tEXt, zTXt, iTXt, tIME 보조 메타 청크만 제거 (IHDR/PLTE/IDAT/IEND/색상 청크 보존) */
     static byte[] stripPng(byte[] data) {
-        if (data.length < 16
+        if (data.length < 8
                 || (data[0] & 0xFF) != 0x89 || data[1] != 'P' || data[2] != 'N' || data[3] != 'G'
                 || data[4] != 0x0D || data[5] != 0x0A || data[6] != 0x1A || data[7] != 0x0A) {
+            throw new IllegalArgumentException("유효한 PNG 시그니처가 아닙니다.");
+        }
+        if (data.length < 20) {
+            // 8바이트 정상 PNG 시그니처만 있고 청크(최소 12바이트)가 형성될 수 없는 초소형 픽스처는 메타데이터 미포함
             return data;
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream(data.length);
@@ -109,7 +112,7 @@ public final class ImageMetadataStripper {
                     | ((data[pos + 2] & 0xFF) << 8)
                     | (data[pos + 3] & 0xFF);
             if (chunkLen < 0 || (long) pos + 12L + chunkLen > data.length) {
-                return data;
+                throw new IllegalArgumentException("손상되거나 범위를 초과한 PNG 청크입니다.");
             }
             String type = new String(data, pos + 4, 4, StandardCharsets.US_ASCII);
             int totalChunkBytes = 12 + chunkLen;
@@ -129,7 +132,7 @@ public final class ImageMetadataStripper {
         if (data.length < 20
                 || data[0] != 'R' || data[1] != 'I' || data[2] != 'F' || data[3] != 'F'
                 || data[8] != 'W' || data[9] != 'E' || data[10] != 'B' || data[11] != 'P') {
-            return data;
+            throw new IllegalArgumentException("유효한 WebP(RIFF) 컨테이너 구조가 아닙니다.");
         }
         ByteArrayOutputStream chunks = new ByteArrayOutputStream(data.length);
         int pos = 12;
@@ -141,23 +144,25 @@ public final class ImageMetadataStripper {
                     | ((data[pos + 6] & 0xFF) << 16)
                     | ((data[pos + 7] & 0xFF) << 24);
             if (chunkSize < 0) {
-                return data;
+                throw new IllegalArgumentException("비정상적인 음수 WebP 청크 크기입니다.");
             }
-            int padded = chunkSize + (chunkSize & 1);
+            // 64비트 연산으로 0x7FFFFFFF + 1 int 오버플로 및 음수 copyOfRange 예외(500) 원천 차단 (QA13 P2-10)
+            long padded = (long) chunkSize + (chunkSize & 1L);
             if ((long) pos + 8L + padded > data.length) {
-                return data;
+                throw new IllegalArgumentException("손상되거나 범위를 초과한 WebP 청크입니다.");
             }
+            int paddedInt = (int) padded;
             if ("EXIF".equals(fourCc) || "XMP ".equals(fourCc)) {
                 strippedAny = true;
             } else {
-                byte[] copy = Arrays.copyOfRange(data, pos, pos + 8 + padded);
+                byte[] copy = Arrays.copyOfRange(data, pos, pos + 8 + paddedInt);
                 // VP8X 확장 헤더가 있는 경우 EXIF(0x08) · XMP(0x04) 플래그 비트 해제
                 if ("VP8X".equals(fourCc) && copy.length >= 12) {
                     copy[8] = (byte) (copy[8] & ~0x0C);
                 }
                 chunks.write(copy, 0, copy.length);
             }
-            pos += 8 + padded;
+            pos += 8 + paddedInt;
         }
         if (!strippedAny) {
             return data;

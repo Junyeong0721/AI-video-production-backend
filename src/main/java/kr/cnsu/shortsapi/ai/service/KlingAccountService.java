@@ -29,6 +29,7 @@ public class KlingAccountService {
 
     private static final Logger log = LoggerFactory.getLogger(KlingAccountService.class);
     static final Duration CACHE_TTL = Duration.ofMinutes(5);
+    static final Duration ERROR_CACHE_TTL = Duration.ofSeconds(15);
     private static final long MAX_JSON_BYTES = 1024L * 1024L;
     private static final DateTimeFormatter KST = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.of("Asia/Seoul"));
 
@@ -49,8 +50,11 @@ public class KlingAccountService {
 
     public synchronized KlingQuotaResponseDto getQuota(boolean forceRefresh) {
         Instant now = Instant.now();
-        if (!forceRefresh && cached != null && cachedAt != null && now.isBefore(cachedAt.plus(CACHE_TTL))) {
-            return cached;
+        if (!forceRefresh && cached != null && cachedAt != null) {
+            Duration ttl = "ERROR".equals(cached.state()) ? ERROR_CACHE_TTL : CACHE_TTL;
+            if (now.isBefore(cachedAt.plus(ttl))) {
+                return cached;
+            }
         }
         KlingQuotaResponseDto fresh = fetch(now);
         cached = fresh;

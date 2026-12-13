@@ -13,6 +13,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * 로그아웃·비밀번호 변경·관리자 비밀번호 초기화 시 기존 JWT를 즉각 무효화합니다.
@@ -79,8 +81,7 @@ public class TokenRevocationService {
         }
         long cutoff = nextMonotonicEpochMs();
         persistCutoff(userId, cutoff, null);
-        trimUserRevocationsIfNeeded();
-        userRevocations.put(userId, new UserRevocation(cutoff, null));
+        cacheMonotonicWithRollbackGuard(userId, new UserRevocation(cutoff, null));
     }
 
     /** 사용자 비밀번호 변경 시 현재 요청 토큰은 유지하고, 이전에 발급된 다른 모든 세션 JWT를 무효화합니다. */
@@ -91,8 +92,7 @@ public class TokenRevocationService {
         String exempt = (currentRawToken == null || currentRawToken.isBlank()) ? null : digest(currentRawToken);
         long cutoff = nextMonotonicEpochMs();
         persistCutoff(userId, cutoff, exempt);
-        trimUserRevocationsIfNeeded();
-        userRevocations.put(userId, new UserRevocation(cutoff, exempt));
+        cacheMonotonicWithRollbackGuard(userId, new UserRevocation(cutoff, exempt));
     }
 
     public boolean isRevoked(String rawToken) {
@@ -123,11 +123,12 @@ public class TokenRevocationService {
         }
         UserRevocation cutoff = userRevocations.get(userId);
         if (cutoff == null) {
-            cutoff = loadCutoff(userId);
+            UserRevocation loaded = loadCutoff(userId);
             trimUserRevocationsIfNeeded();
-            userRevocations.put(userId, cutoff);
+            // 동시 폐기(revokeAll/revokeOther)를 구 DB 스냅샷(NO_CUTOFF 포함)이 덮어쓰지 않도록 단조 병합 (QA13 P1-4)
+            cutoff = userRevocations.merge(userId, loaded, TokenRevocationService::newerCutoff);
         }
-        if (cutoff == NO_CUTOFF) {
+        if (cutoff == NO_CUTOFF || cutoff.revokedBeforeEpochMs() == Long.MIN_VALUE) {
             return false;
         }
         if (cutoff.exemptTokenDigest() != null
@@ -136,6 +137,38 @@ public class TokenRevocationService {
         }
         long tokenIssuedMs = extractIssuedAtMs(jwt);
         return tokenIssuedMs <= cutoff.revokedBeforeEpochMs();
+    }
+
+    private void cacheMonotonicWithRollbackGuard(Long userId, UserRevocation nextCutoff) {
+        trimUserRevocationsIfNeeded();
+        userRevocations.merge(userId, nextCutoff, TokenRevocationService::newerCutoff);
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        userRevocations.remove(userId, nextCutoff);
+                    }
+                }
+            });
+        }
+    }
+
+    private static UserRevocation newerCutoff(UserRevocation current, UserRevocation incoming) {
+        if (current == null) {
+            return incoming;
+        }
+        if (incoming == null) {
+            return current;
+        }
+        if (current.revokedBeforeEpochMs() > incoming.revokedBeforeEpochMs()) {
+            return current;
+        }
+        if (incoming.revokedBeforeEpochMs() > current.revokedBeforeEpochMs()) {
+            return incoming;
+        }
+        // 동일 밀리초 경합 시 예외 없는 전체 폐기(exempt == null)가 더 보수적
+        return current.exemptTokenDigest() == null ? current : incoming;
     }
 
     /** JPA가 매핑하지 않는 컬럼이라 엔티티 저장 시 덮어써지지 않습니다. 호출한 쪽 트랜잭션에 함께 묶입니다. */
