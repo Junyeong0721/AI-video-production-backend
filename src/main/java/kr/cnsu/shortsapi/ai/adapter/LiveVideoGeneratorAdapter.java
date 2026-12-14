@@ -416,7 +416,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 switch (tag) {
                     case "CAMPUS_AERIAL" -> roles.append("Chungnam State University red-brick campus aerial exterior; ");
                     case "CLASSROOM_LAB" -> roles.append("authentic university lab interior (use smooth slow push-in zoom toward the active student with shallow depth of field to softly blur background screens/banners, do not copy bystander faces); ");
-                    case "CHARACTER" -> roles.append("main Korean university student protagonist (preserve exact facial features, hairstyle, and clothing across every shot); ");
+                    case "CHARACTER" -> roles.append("main Korean university student protagonist (preserve exact facial features and hairstyle across every shot; keep clothing consistent unless a shot explicitly specifies an outfit change); ");
                     case "FACILITY" -> roles.append("bright university campus facility interior; ");
                     case "EVENT" -> roles.append("university campus lecture/event atmosphere (softly blur background banners); ");
                     default -> roles.append("authentic campus environment reference; ");
@@ -737,7 +737,21 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
         sb.append(p.replaceAll("[\\s.,]+$", ""));
         if (hasRef2 && !lower.contains("@ref_2")) {
-            sb.append(", preserving the exact protagonist's facial features, hairstyle, and university outfit consistently from @ref_2");
+            boolean explicitOutfitChange = lower.contains("varsity jacket")
+                    || lower.contains("hoodie")
+                    || lower.contains("blazer")
+                    || lower.contains("cardigan")
+                    || lower.contains("sweater")
+                    || lower.contains("outfit")
+                    || lower.contains("clothing")
+                    || lower.contains("wearing a ")
+                    || lower.contains("changed into")
+                    || lower.contains("switch to");
+            if (explicitOutfitChange) {
+                sb.append(", preserving the exact protagonist's facial features and hairstyle from @ref_2 while following the scene's specified outfit");
+            } else {
+                sb.append(", preserving the exact protagonist's facial features, hairstyle, and university outfit consistently from @ref_2");
+            }
         }
         // Kling 4.0은 별도 negative_prompt 필드가 없으므로 필수 금지 항목이 누락된 경우 본문에 자연스럽게 보강
         if (!lower.contains("no high school uniforms") && !lower.contains("no school uniforms")) {

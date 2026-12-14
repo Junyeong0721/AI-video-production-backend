@@ -323,6 +323,32 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
+    @Test
+    void kling1080pAutoPromotesFromFlashAndRef2AllowsExplicitOutfitChange() throws Exception {
+        var props = new kr.cnsu.shortsapi.ai.config.AiPipelineProperties.KlingProperties();
+        props.setModel("kling-4.0-flash");
+        assertThat(props.resolveEffectiveModel(kr.cnsu.shortsapi.common.enums.VideoResolution.P720))
+                .isEqualTo("kling-4.0-flash");
+        assertThat(props.resolveEffectiveModel(kr.cnsu.shortsapi.common.enums.VideoResolution.P1080))
+                .isEqualTo("kling-4.0");
+        assertThat(props.ratePerSecUsd(kr.cnsu.shortsapi.common.enums.VideoResolution.P1080))
+                .isEqualByComparingTo("0.235");
+
+        var buildMethod = kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter.class.getDeclaredMethod(
+                "buildKling4Prompt", String.class, boolean.class, boolean.class, String.class, String.class);
+        buildMethod.setAccessible(true);
+
+        // 일반 컷 수정: 얼굴·헤어·복장 모두 유지
+        String keepAll = (String) buildMethod.invoke(null,
+                "Bright medium shot of student smiling in lab", true, true, "CLASSROOM_LAB", "3D 게임 실습실");
+        assertThat(keepAll).contains("facial features, hairstyle, and university outfit consistently from @ref_2");
+
+        // 복장 변경 명시 컷 수정: 얼굴·헤어는 @ref_2 유지하되 새 복장 지시를 따름
+        String changeOutfit = (String) buildMethod.invoke(null,
+                "Student changed into a navy college varsity jacket smiling brightly in lab", true, true, "CLASSROOM_LAB", "3D 게임 실습실");
+        assertThat(changeOutfit).contains("facial features and hairstyle from @ref_2 while following the scene's specified outfit");
+    }
+
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {
         try {
             var m = SubtitleTimingAlignerService.class.getDeclaredMethod(
