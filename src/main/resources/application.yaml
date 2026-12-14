@@ -88,6 +88,10 @@ app:
     ffmpeg:
       binary: ${APP_FFMPEG_BINARY:ffmpeg}
       font-path: ${APP_FFMPEG_FONT_PATH:}
+      # 선택: FFmpeg 9.1 내장 whisper.cpp 로컬 ggml 모델 경로 ($0 무료, 미지정 시 FFmpeg 음성감지 자동 정렬 사용)
+      whisper-model-path: ${APP_FFMPEG_WHISPER_MODEL:}
+      whisper-use-gpu: ${APP_WHISPER_USE_GPU:true}
+      auto-align-subtitles: ${APP_SUBTITLE_AUTO_ALIGN:true}
     bgm:
       dir: ${APP_BGM_DIR:}
   security:

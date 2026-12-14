@@ -33,7 +33,9 @@ public record SystemStatusResponseDto(
             String binary,
             String version,
             String fontPath,
-            boolean fontExists
+            boolean fontExists,
+            String subtitleAlignMode,
+            boolean whisperModelReady
     ) {}
 
     public record StorageStatus(

@@ -49,8 +49,9 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                         : "2027 모집요강, 입학처에서 확인하세요.";
         String toneTag = moodAns == null ? "" : " (" + truncate(moodAns, 16) + ")";
 
-        boolean isTalking = voiceAns == null
-                || (!voiceAns.startsWith("아니오") && !voiceAns.contains("대사 최소화"));
+        boolean isTalking = PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, true);
+        boolean isTwoPerson = isTalking && PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns);
+        boolean isTwist = PromptChecklistSupport.isTwistScenario(cmd.title(), cmd.purpose(), cmd.scriptText());
         String protagonist = charAns == null ? "대학생(여)" : charAns;
         boolean isMale = LiveScriptPlannerAdapter.isMaleProtagonist(protagonist);
         boolean isHighSchool = protagonist.contains("고3");
@@ -58,6 +59,9 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         String voiceProfile = isMale
                 ? "young Korean male voice, warm and clear tenor, standard Seoul accent"
                 : "young Korean female voice, bright and clear tone, standard Seoul accent";
+        String secondVoiceProfile = isMale
+                ? "young Korean female voice, bright and reassuring tone, standard Seoul accent"
+                : "warm Korean male senior voice, friendly and reassuring tenor, standard Seoul accent";
 
         String outfitDirective = (charAns != null && charAns.contains("실습복"))
                 ? "college students wearing authentic department lab or uniform attire, no high school uniforms"
@@ -126,18 +130,45 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                 buildVariant(cmd.requestId(), ProposalCode.A,
                         manualParts.isEmpty() ? "공식 · 신뢰형" : "입력 대본 반영 · 공식형",
                         "연속 멀티샷(" + cmd.durationSec() + "초 · 5초 구간 " + cutCount + "개) · Kling 네이티브 음성 · 공식 안내" + toneTag,
-                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.photos()),
+                        blueprints, selectedIndices, manualParts, isTalking, isTwoPerson, isMale, isHighSchool, pronoun, voiceProfile, secondVoiceProfile, cmd.photos()),
                 buildVariant(cmd.requestId(), ProposalCode.B,
-                        "스토리 시나리오 · 드라마형",
-                        "연속 멀티샷(" + cmd.durationSec() + "초 · 기승전결 전개) · Kling 네이티브 음성 · 캠퍼스 단편 스토리" + toneTag,
-                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.photos()),
+                        isTwist ? "반전 스토리 · 드라마형" : "스토리 시나리오 · 드라마형",
+                        "연속 멀티샷(" + cmd.durationSec() + "초 · " + (isTwist ? "호기심→반전 전개" : "기승전결 전개")
+                                + (isTwoPerson ? " · 2인 대화" : "") + ") · Kling 네이티브 음성 · 캠퍼스 단편 스토리" + toneTag,
+                        blueprints, selectedIndices, manualParts, isTalking, isTwoPerson, isMale, isHighSchool, pronoun, voiceProfile, secondVoiceProfile, cmd.photos()),
                 buildVariant(cmd.requestId(), ProposalCode.C,
                         "시네마틱 · 미래비전형",
                         "연속 멀티샷(" + cmd.durationSec() + "초 · 5초 구간 " + cutCount + "개) · Kling 네이티브 음성 · 따뜻한 일상" + toneTag,
-                        blueprints, selectedIndices, manualParts, isTalking, isMale, isHighSchool, pronoun, voiceProfile, cmd.photos())
+                        blueprints, selectedIndices, manualParts, isTalking, isTwoPerson, isMale, isHighSchool, pronoun, voiceProfile, secondVoiceProfile, cmd.photos())
         );
 
         return new ProposalPlanResult(variants, BigDecimal.ZERO.setScale(2));
+    }
+
+    @Override
+    public List<ProposalSceneDto> reviseProposalScenes(RevisionCommand command) {
+        List<ProposalSceneDto> base = command.existingScenes() == null ? List.of() : command.existingScenes();
+        if (base.isEmpty() || command.revisionPrompt() == null || command.revisionPrompt().isBlank()) {
+            return base;
+        }
+        String cleanedDir = command.revisionPrompt().replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ")
+                .replace('[', '(').replace(']', ')').trim();
+        List<ProposalSceneDto> out = new ArrayList<>(base.size());
+        for (ProposalSceneDto sc : base) {
+            String basePrompt = (sc.visualPromptEn() == null ? "" : sc.visualPromptEn())
+                    .replaceAll("\\s*\\[Revision directive:[^\\]]*\\]", "").trim();
+            String updatedPrompt = basePrompt;
+            if (sc.sceneNo() > 1) {
+                updatedPrompt = basePrompt + " [Revision directive: " + cleanedDir
+                        + (command.keepProtagonist() ? "; preserve exact same protagonist face and outfit from v1" : "")
+                        + "]";
+            }
+            out.add(new ProposalSceneDto(
+                    sc.sceneNo(), sc.durationSec(), sc.timeRangeLabel(), sc.label(), sc.bg(),
+                    sc.imageUrl(), sc.narrationKo(), updatedPrompt, sc.photoId()
+            ));
+        }
+        return out;
     }
 
     private ProposalVariantDto buildVariant(
@@ -149,13 +180,16 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
             int[] selectedIndices,
             List<String> manualParts,
             boolean isTalking,
+            boolean isTwoPerson,
             boolean isMale,
             boolean isHighSchool,
             String pronoun,
             String voiceProfile,
+            String secondVoiceProfile,
             List<PhotoContext> photos
     ) {
         List<ProposalSceneDto> scenes = new ArrayList<>();
+        String prevPhotoId = null;
         for (int i = 0; i < selectedIndices.length; i++) {
             CutBlueprint bp = blueprints.get(selectedIndices[i]);
             String label = switch (code) {
@@ -171,24 +205,40 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
             String narration = i < manualParts.size() ? manualParts.get(i) : defaultKo;
             String promptEn = bp.en();
             if (isTalking && bp.hasCharacter() && !narration.isBlank()) {
-                String persona = isHighSchool
-                        ? "Korean high school senior (" + (isMale ? "male" : "female") + ")"
-                        : "Korean university student (" + (isMale ? "male" : "female") + ")";
-                promptEn = promptEn + " " + pronoun + " (" + persona + ") says in Korean, friendly tone: \""
-                        + narration + "\" / " + voiceProfile
-                        + " / clear Korean speech, precise lip sync, one speaker only, no subtitles, no background music, quiet room tone.";
+                if (isTwoPerson) {
+                    boolean seniorTurn = ((i + 1) % 2 == 1);
+                    String activeSpeaker = seniorTurn ? "Speaker B (friendly university senior)" : "Speaker A (curious prospective student)";
+                    String activeVoice = seniorTurn ? secondVoiceProfile : voiceProfile;
+                    promptEn = promptEn + " Two Korean university students in natural conversation; " + activeSpeaker
+                            + " says in Korean: \"" + narration + "\" / " + activeVoice
+                            + " / when one person is speaking, the other remains silent and listens attentively, precise lip sync, no subtitles, no background music, quiet room tone.";
+                } else {
+                    String persona = isHighSchool
+                            ? "Korean high school senior (" + (isMale ? "male" : "female") + ")"
+                            : "Korean university student (" + (isMale ? "male" : "female") + ")";
+                    promptEn = promptEn + " " + pronoun + " (" + persona + ") says in Korean, friendly tone: \""
+                            + narration + "\" / " + voiceProfile
+                            + " / clear Korean speech, precise lip sync, one speaker only, no subtitles, no background music, quiet room tone.";
+                }
             }
             String range = String.format("00:%02d~00:%02d", i * CUT_SEC, (i + 1) * CUT_SEC);
-            String matchedPhotoId = PromptChecklistSupport.inferAutoPhotoIdForCut(
-                    i + 1, selectedIndices.length, label, narration, promptEn, photos);
+            String matchedPhotoId = PromptChecklistSupport.resolveBestPhotoIdForCut(
+                    i + 1, selectedIndices.length, label, narration, promptEn, null, prevPhotoId, photos);
+            prevPhotoId = matchedPhotoId;
             String matchedImgUrl = null;
+            String matchedTag = null;
             if (matchedPhotoId != null && photos != null) {
                 for (PhotoContext p : photos) {
                     if (matchedPhotoId.equals(p.id())) {
                         matchedImgUrl = p.imageUrl();
+                        matchedTag = p.sceneTag();
                         break;
                     }
                 }
+            }
+            if ("CLASSROOM_LAB".equalsIgnoreCase(matchedTag)) {
+                promptEn = promptEn.replaceAll("[.\\s]+$", "")
+                        + ", smooth slow camera push-in zoom toward the active student in medium close-up, shallow depth of field.";
             }
             scenes.add(new ProposalSceneDto(
                     i + 1, CUT_SEC, range, label, bp.bg(), matchedImgUrl, narration, promptEn, matchedPhotoId

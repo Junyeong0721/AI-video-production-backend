@@ -1,6 +1,6 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.17`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.18`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
 > **처음 내려받는 팀원·개발자라면?**
 > GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
@@ -17,11 +17,12 @@
 
 ---
 
-## 최근 주요 변경 사항 (`v2.17` 기준)
+## 최근 주요 변경 사항 (`v2.18` 기준)
 
 | 날짜 | 버전 / PR | 핵심 내용 |
 | --- | --- | --- |
-| 2026-12-13 | **`v2.17`** | **Kling 4.0 연속 멀티샷 생성(`KLING_CONTINUOUS_MODE=true`)으로 5초 끊김 원천 해소** (`kling-4.0` 최대 30초 1편 · `kling-4.0-flash` 30초 시 15초×2막 + 최대 10장 `@ref` 다중 참조) · **`V7` 원본 영상 추적(`pipeline_jobs.source_task_id`/`source_video_key`/`source_duration_sec`) + FFmpeg 5초 슬라이스 분할**로 S06 구간별 `$0` 부분재생성 100% 호환 · **스토리 시나리오(캠퍼스 드라마형) 모드** 및 S08 연속 멀티샷 진단 |
+| 2026-12-14 | **`v2.18`** | **4종 시나리오(반전/체험 × 1인 독백/2인 대화) 실측 고도화** (컷별 사진 역할 자동 매칭 `100%` · 강의실 줌인 자동 주입 · Kling 4.0 2인 무음 규칙 · `Ollama 8192` 컨텍스트 경량화) · **주인공 외형 자동 유지(`@ref_2`/`@ref_char`) + `1차→2차` 텍스트 반복 수정(방안 A 5초 부분 재생성 + 방안 B 30초 연속 재구성)** · **`자막 없음(none)` 및 3단계 `$0` 무료 음성 싱크 자동 정렬(`FFmpeg silencedetect` 기본 + `FFmpeg 9.1` 내장 `whisper.cpp` GPU 자동 승격 · `V1`~`V7` 무변경)** |
+| 2026-12-13 | `v2.17` | **Kling 4.0 연속 멀티샷 생성(`KLING_CONTINUOUS_MODE=true`)으로 5초 끊김 원천 해소** (`kling-4.0` 최대 30초 1편 · `kling-4.0-flash` 30초 시 15초×2막 + 최대 10장 `@ref` 다중 참조) · **`V7` 원본 영상 추적(`pipeline_jobs.source_task_id`/`source_video_key`/`source_duration_sec`) + FFmpeg 5초 슬라이스 분할**로 S06 구간별 `$0` 부분재생성 100% 호환 · **스토리 시나리오(캠퍼스 드라마형) 모드** 및 S08 연속 멀티샷 진단 |
 | 2026-12-12 | `v2.16.1` ~ `v2.16.2` | **13·14차 자율 적대적 풀스택 QA 46건 전수 패치** — `V6` 업로드 소유권(`uploaded_media`)·삭제 불가 월간 비용 원장(`ai_cost_ledger`), URL 경로 정규화(`RequestPathNormalizer`)·프록시 범위 축소(`APP_TRUSTED_PROXY_REGEX`)·presign 분당 20회 제한, BCrypt 72바이트 500 차단, WebP/PNG/DOCX 파서 하드닝, MP4 힙 스트리밍·고아 파일 24시간 자동 정리·디스크 200MB 하한, Kling 알 수 없는 오류 이중 과금 차단, Step 1→2 업로드 사진 보존·`/clarify` 단일 호출 보장 |
 | 2026-12-12 | `v2.16` + PR #6·#7·#8 통합 | **30초(6컷) 기본화 · 충남도립대 공식 실사 4장 내장 · Kling 4.0 다중 참조(`@ref_1` 장소 + `@ref_2` 인물)** · `V5` 사진 역할/설명 코치 연동 · **핵심 내용 컷별 순서 배정 · 1컷 무인 캠퍼스 · 첫 1초 대사 동기화 · 컷 3병렬 생성 · Kling 작업 ID 이어받기 · S08 `/kling-quota` · 90초 타임아웃 · `V3` 15분 잠금 자동해제 · `V4` 토큰 무효화 영속화** |
 | 2026-12-12 | `v2.15` ~ `v2.15.2` | **Kling 4.0 / 4.0 Flash 공식 글로벌 API(`api-singapore.klingai.com`, Bearer 키, `/omni-video`, `GET /tasks`) 전환** · Kling 4.0 Flash 풀 E2E 실연동 검증 · 11차 풀스택 QA 22건 전수 패치 (HMAC 서명 오라클·`-raw.mp4` 차단, 초상권 서버 강제, 게시 내리기 `unpublish`, 테스트 `.env` 완전 격리) |
@@ -29,7 +30,7 @@
 | 2026-12-09 | `v2.13` ~ `v2.14` | Google TTS 영구 제거(`Kling` 네이티브 음성 단일화) · 10항목 다중 턴 AI 프롬프트 코치 · HMAC 서명 미디어 URL · 무손실 EXIF/GPS 자동 제거 · MP4 관리자 전용 통제 & `V2` 역할별 체크박스 권한 매트릭스 · S06 컷별 수정 프롬프트(`cutPrompts`) |
 | 2026-12-04 ~ 12-07 | `v2.0` ~ `v2.12` | S01~S08 전체 REST API 100% 완성 · `PipelineJobWorker` 비동기 워커 · D-n 자동 트리거/예약 배포 스케줄러 · PDF/DOCX/HWPX 텍스트 추출 · FFmpeg 클린 마스터(`-raw.mp4`) `$0` 자막 재합성 · Docker Compose 배포 패키지 |
 
-- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **147/147 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
+- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **152/152 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
 
 ---
 
@@ -77,16 +78,17 @@ ollama pull exaone3.5:7.8b
   - **외장 GPU가 없는 저사양 노트북**: CPU 추론은 90초 타임아웃을 넘길 수 있으므로 `.env`에 `APP_LLM_MODE=stub`으로 테스트하거나, 가벼운 모델(`ollama pull exaone3.5:2.4b` + `APP_LLM_MODEL=exaone3.5:2.4b`)을 사용하세요.
 
 #### 3) 로컬호스트 전용 안전 실행 및 동작 확인
-보안상 Ollama가 외부 네트워크에 열리지 않도록 반드시 **`127.0.0.1:11434`**에 바인딩해 실행합니다.
+보안상 Ollama가 외부 네트워크에 열리지 않도록 반드시 **`127.0.0.1:11434`**에 바인딩하고, 30초 6컷×3안(총 18컷) + 실사 사진 4장 설명이 안정적으로 들어가도록 **`OLLAMA_CONTEXT_LENGTH=8192`** 지정을 권장합니다.
 - **Windows (PowerShell)**:
   ```powershell
   $env:OLLAMA_HOST = "127.0.0.1:11434"
+  $env:OLLAMA_CONTEXT_LENGTH = "8192"
   ollama serve
   ```
-  *(이미 Windows 트레이에 Ollama가 자동 실행 중이라면 별도로 `ollama serve`를 켜지 않아도 됩니다.)*
+  *(이미 Windows 트레이에 Ollama가 자동 실행 중이라면 트레이 종료 후 위 명령으로 재기동하거나 시스템 환경변수에 `OLLAMA_CONTEXT_LENGTH=8192`를 등록하세요.)*
 - **macOS / Linux**:
   ```bash
-  OLLAMA_HOST=127.0.0.1:11434 ollama serve
+  OLLAMA_HOST=127.0.0.1:11434 OLLAMA_CONTEXT_LENGTH=8192 ollama serve
   ```
 - **정상 작동 확인** (새 터미널에서 실행):
   ```bash
@@ -233,7 +235,7 @@ npm run dev
 NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api/v1
 NEXT_PUBLIC_USE_MOCK=false
 ```
-브라우저에서 **`http://localhost:3000`**에 접속 → 관리자 로그인 → **S08 설정 (`비용·정책·권한` 탭)**에서 `AI · 서버 런타임 진단` 카드의 `LLM 연결됨` · `v2.17` · `연속 멀티샷` · `FFmpeg` 상태를 확인한 뒤, **S03 새 영상 만들기**에서 **30초 연속 멀티샷 + 충남도립대 공식 실사 4장 + 스토리 시나리오 프리셋 + 로컬 Ollama 프롬프트 코치**를 바로 체험해 볼 수 있습니다!
+브라우저에서 **`http://localhost:3000`**에 접속 → 관리자 로그인 → **S08 설정 (`비용·정책·권한` 탭)**에서 `AI · 서버 런타임 진단` 카드의 `LLM 연결됨` · `v2.18` · `연속 멀티샷` · `FFmpeg` 상태를 확인한 뒤, **S03 새 영상 만들기**에서 **30초 연속 멀티샷 + 충남도립대 공식 실사 4장 + 반전 스토리/캠퍼스 체험 프리셋 + 로컬 Ollama 프롬프트 코치**와 **S06 검수실**의 **자막 없음/무료 음성 싱크 자동 맞춤 · `1차→2차` 캐릭터 고정 반복 수정**을 바로 체험해 볼 수 있습니다!
 
 ---
 
@@ -271,7 +273,7 @@ docker compose up -d --build
 | 증상 | 원인 | 해결 방법 |
 | --- | --- | --- |
 | `JAVA_HOME is not set` 또는 Java 버전 오류 | 시스템 기본 JDK가 21이 아님 | JDK 21 설치 후 `$env:JAVA_HOME="C:\...\jdk-21"` 지정 또는 IntelliJ Project SDK를 21로 설정 |
-| `504 AI_PROVIDER_TIMEOUT` 또는 2단계 코치 연결 실패 | Ollama 미실행 또는 모델 미다운로드 / CPU 추론 지연 | `ollama list`로 `exaone3.5:7.8b` 확인 → `ollama serve` 실행 → GPU가 없으면 `APP_LLM_MODE=stub` 또는 `exaone3.5:2.4b` 사용 |
+| `504 AI_PROVIDER_TIMEOUT` 또는 2단계 코치·3안 생성 오류 | Ollama 미실행, 모델 미다운로드, CPU 추론 지연, 또는 기본 `4096` 컨텍스트 초과 | `ollama list`로 `exaone3.5:7.8b` 확인 → `OLLAMA_CONTEXT_LENGTH=8192` 설정 후 `ollama serve` 실행 → GPU가 없으면 `APP_LLM_MODE=stub` 또는 `exaone3.5:2.4b` 사용 |
 | `cnsu2027!`로 개발용 계정이 로그인 안 됨 | `APP_SEED_PASSWORD`를 비우거나 공개 기본값을 넣으면 임의 비밀번호가 발급됨 | 서버 최초 시작 로그의 1회 표시 비밀번호를 확인하거나, 로컬 개발용으로 다른 비밀번호를 `APP_SEED_PASSWORD`에 지정 |
 | `Port 8080 was already in use` | 8080 포트를 다른 프로세스가 점유 중 | 기존 Java 프로세스를 종료하거나 `.env`에서 `PORT=8081`로 변경(프론트 `.env.local`의 `NEXT_PUBLIC_API_BASE_URL`도 함께 변경) |
 | 영상 자막이 네모(□□)로 깨짐 | Windows/Linux 한글 폰트 경로 미지정 | Windows는 `APP_FFMPEG_FONT_PATH=C:/Windows/Fonts/malgun.ttf`, Linux는 `fonts-noto-cjk` 설치 |
@@ -337,10 +339,10 @@ kr.cnsu.shortsapi
 
 ---
 
-## 문서 목록 (총 24종 · 양쪽 저장소 동기화)
+## 문서 목록 (총 25종 · 양쪽 저장소 동기화)
 
 ### 문서 변경 이력 (패치노트)
-- [00. 문서 변경 이력 · 패치노트 (`v1.0` ~ `v2.17`)](./docs/00_문서_변경이력_패치노트.md)
+- [00. 문서 변경 이력 · 패치노트 (`v1.0` ~ `v2.18`)](./docs/00_문서_변경이력_패치노트.md)
 
 ### 공식 프로젝트 산출물 (9종 · `v2.13` 최신화)
 - **[인쇄용 기능명세 및 추진 현황 보고서 — A4 5장 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.docx)** · **[PDF](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.pdf)**
@@ -351,7 +353,7 @@ kr.cnsu.shortsapi
 - [화면설계서 화면목록 · 항목정의 (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_화면목록_항목정의_20261202.xlsx)
 - [화면설계서 와이어프레임 (PPTX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_화면설계서_와이어프레임_20261202.pptx)
 
-### 개발 · 연동 · 운영 기술 문서 (14종)
+### 개발 · 연동 · 운영 기술 문서 (15종)
 - [01. Spring Boot 4.2.0 백엔드 연동 요청서 (전체 REST API 명세)](./docs/01_SpringBoot_백엔드_연동_요청서.md)
 - [02. PostgreSQL Flyway DDL 및 Java 21 DTO 가이드](./docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
 - [03. AI 영상생성 모델 비교 및 파이프라인 가이드 (`Kling 4.0` · `Ollama exaone3.5:7.8b`)](./docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
@@ -359,5 +361,6 @@ kr.cnsu.shortsapi
 - [05. 학교 상시 가동 서버 PC 배포 및 운영 가이드](./docs/05_학교서버_배포_및_운영_가이드.md)
 - [06. PostgreSQL 17개 테이블 1장 요약 치트시트](./docs/06_DB_17개_테이블_1장_요약_치트시트.md)
 - [07. 자막 STT · 로컬 VLM 검수 · BM 과금 및 확장 아이디어 조사보고서](./docs/07_자막STT_VLM검수_및_BM확장_조사보고서.md)
+- [08. v2.18 4종 시나리오 실측 · 1차→2차 반복 수정 · 무료 음성 싱크 심층 연구 보고서](./docs/08_v218_시나리오_반복수정_자막싱크_심층연구보고서.md)
 - **PostgreSQL Flyway DDL (`V1`~`V7`)**:
   - [`V1__init.sql`](./docs/sql/V1__init.sql) · [`V2__system_policy_role_permissions.sql`](./docs/sql/V2__system_policy_role_permissions.sql) · [`V3__users_locked_until.sql`](./docs/sql/V3__users_locked_until.sql) · [`V4__users_token_cutoff.sql`](./docs/sql/V4__users_token_cutoff.sql) · [`V5__request_assets_scene_meta.sql`](./docs/sql/V5__request_assets_scene_meta.sql) · [`V6__security_and_cost_hardening.sql`](./docs/sql/V6__security_and_cost_hardening.sql) · [`V7__continuous_video_source_columns.sql`](./docs/sql/V7__continuous_video_source_columns.sql)

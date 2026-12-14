@@ -35,6 +35,7 @@ import kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
+import kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
@@ -136,6 +137,7 @@ public class ContentRequestService {
     private final MediaUrlSigner mediaUrlSigner;
     private final ScriptPlannerAdapter scriptPlannerAdapter;
     private final SubtitleSrtService subtitleSrtService;
+    private final SubtitleTimingAlignerService subtitleTimingAlignerService;
     private final FfmpegVideoComposerService composerService;
     private final AiPipelineProperties aiProperties;
     private final ObjectMapper objectMapper;
@@ -309,7 +311,7 @@ public class ContentRequestService {
         // 요청 생성 전 첨부 사진의 교차 사용자 storage_key 하이재킹 차단 (QA13 P0-1)
         assertPhotoListAllowed(actor, null, dto.photos());
         String thumbImageUrl = resolveThumbImageUrl(dto.photos(), null);
-        String clarifyJson = toJson(dto.clarifyAnswers() == null ? Map.of() : dto.clarifyAnswers());
+        String clarifyJson = serializeClarifyWithMeta(dto.clarifyAnswers(), null, valid.subtitleStyle(), null);
         String factsJson = toJson(dto.selectedFacts() == null ? List.of() : dto.selectedFacts());
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(con -> {
@@ -334,7 +336,7 @@ public class ContentRequestService {
             ps.setString(10, valid.scriptMode().name());
             ps.setString(11, valid.scriptText());
             ps.setString(12, valid.ttsVoice());
-            ps.setString(13, valid.subtitleStyle().getCode());
+            ps.setString(13, valid.subtitleStyle().toDbColumnCode());
             ps.setBoolean(14, effectiveWatermark);
             ps.setDate(15, Date.valueOf(valid.desiredPublishDate()));
             ps.setString(16, initialStatus.name());
@@ -439,9 +441,11 @@ public class ContentRequestService {
             }
         }
 
-        String clarifyJson = dto.clarifyAnswers() != null
-                ? toJson(dto.clarifyAnswers())
-                : (row.clarifyAnswersJson() == null || row.clarifyAnswersJson().isBlank() ? "{}" : row.clarifyAnswersJson());
+        String clarifyJson = serializeClarifyWithMeta(
+                dto.clarifyAnswers() != null ? dto.clarifyAnswers() : parseClarifyAnswers(row.clarifyAnswersJson()),
+                row.clarifyAnswersJson(),
+                valid.subtitleStyle(),
+                null);
         String factsJson = dto.selectedFacts() != null
                 ? toJson(dto.selectedFacts())
                 : (row.selectedFactsJson() == null || row.selectedFactsJson().isBlank() ? "[]" : row.selectedFactsJson());
@@ -462,7 +466,7 @@ public class ContentRequestService {
                 valid.title(), valid.dept(), valid.purpose(), (short) valid.durationSec(),
                 valid.resolution().getCode(), valid.aspectRatio().getCode(), valid.bgmPreset().getCode(),
                 valid.scriptMode().name(), valid.scriptText(), valid.ttsVoice(),
-                valid.subtitleStyle().getCode(), effectiveWatermark,
+                valid.subtitleStyle().toDbColumnCode(), effectiveWatermark,
                 Date.valueOf(valid.desiredPublishDate()), nextStatus.name(), targetVersion, thumbImageUrl,
                 mappedSelectedProposalId, clarifyJson, factsJson, requestId);
 
@@ -521,7 +525,7 @@ public class ContentRequestService {
             ps.setString(10, src.scriptMode().name());
             ps.setString(11, src.scriptText());
             ps.setString(12, src.ttsVoice());
-            ps.setString(13, src.subtitleStyle().getCode());
+            ps.setString(13, src.subtitleStyle().toDbColumnCode());
             ps.setBoolean(14, policy.enforceAiWatermark() || src.showAiWatermark());
             ps.setDate(15, Date.valueOf(safeDate));
             ps.setString(16, src.thumbColor());
@@ -1013,7 +1017,7 @@ public class ContentRequestService {
                     pre.bgmPreset().getCode(),
                     dto.scriptMode().name(),
                     pre.scriptText(),
-                    toJson(pre.clarifyAnswers()),
+                    serializeClarifyWithMeta(pre.clarifyAnswers(), lockedRow.clarifyAnswersJson(), null, null),
                     toJson(pre.selectedFacts()),
                     planCost,
                     requestId);
@@ -1308,8 +1312,12 @@ public class ContentRequestService {
                 Long actorIdVal,
                 String actorName,
                 String title,
+                int durationSec,
                 String existingVideoKey,
+                String sourceAudioKey,
                 SubtitleStyleCode style,
+                boolean styleChanged,
+                boolean autoAlignRequested,
                 boolean showWatermark,
                 String watermarkText,
                 List<SubtitleCueDto> cues
@@ -1330,7 +1338,7 @@ public class ContentRequestService {
             }
 
             List<SubtitleCueDto> normalized = new ArrayList<>();
-            int prevEndSec = 0;
+            double prevEndSec = 0.0;
             for (int i = 0; i < dto.cues().size(); i++) {
                 SubtitleCueDto cue = dto.cues().get(i);
                 String text = cue.text() == null ? "" : cue.text().trim();
@@ -1338,23 +1346,23 @@ public class ContentRequestService {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
                             (i + 1) + "컷 자막은 1~60자 사이로 입력해 주세요.");
                 }
-                if (cue.startSec() < 0 || cue.endSec() <= cue.startSec()) {
+                if (cue.startSec() < 0.0 || cue.endSec() <= cue.startSec()) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
                             (i + 1) + "컷 종료 시점은 시작 시점보다 커야 합니다.");
                 }
-                if (cue.startSec() < prevEndSec) {
+                if (cue.startSec() + 0.001 < prevEndSec) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
                             (i + 1) + "컷 시작 시점(" + cue.startSec() + "초)이 이전 컷 종료 시점(" + prevEndSec + "초)과 겹칩니다.");
                 }
-                if (cue.endSec() > row.durationSec()) {
+                if (cue.endSec() > row.durationSec() + 0.6) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
                             (i + 1) + "컷 종료 시점(" + cue.endSec() + "초)이 영상 길이(" + row.durationSec() + "초)를 초과합니다.");
                 }
                 prevEndSec = cue.endSec();
                 normalized.add(new SubtitleCueDto(
                         i + 1,
-                        cue.startSec(),
-                        cue.endSec(),
+                        Math.round(cue.startSec() * 10.0) / 10.0,
+                        Math.round(cue.endSec() * 10.0) / 10.0,
                         cue.sceneLabel() == null || cue.sceneLabel().isBlank() ? (i + 1) + "컷" : cue.sceneLabel(),
                         text
                 ));
@@ -1367,17 +1375,52 @@ public class ContentRequestService {
                 throw new ApiException(HttpStatus.NOT_FOUND, "VERSION_NOT_FOUND",
                         "해당 영상 버전(v" + version + ")을 찾을 수 없습니다.");
             }
+            // V7 연속 마스터(무자막·무BGM 원본 음성 트랙)가 있으면 음성 싱크 정렬 1순위로 사용
+            List<String> sourceKeys = jdbcTemplate.queryForList(
+                    "SELECT source_video_key FROM pipeline_jobs "
+                            + "WHERE request_id = ? AND target_version = ? AND status = 'DONE' "
+                            + "AND source_video_key IS NOT NULL AND source_video_key <> '' "
+                            + "ORDER BY id DESC LIMIT 1",
+                    String.class, requestId, version);
+            String sourceAudioKey = sourceKeys.isEmpty() ? null : sourceKeys.get(0);
+
+            SubtitleStyleCode effectiveStyle = dto.subtitleStyle() != null ? dto.subtitleStyle() : row.subtitleStyle();
+            boolean styleChanged = dto.subtitleStyle() != null && dto.subtitleStyle() != row.subtitleStyle();
             SystemPolicyDto policy = policyService.get();
             boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
             return new SubtitlePrecheck(
-                    actor.getId(), actor.getName(), row.title(), existingKeys.get(0),
-                    row.subtitleStyle(), showWatermark, policy.aiWatermarkText(), List.copyOf(normalized));
+                    actor.getId(), actor.getName(), row.title(), row.durationSec(),
+                    existingKeys.get(0), sourceAudioKey, effectiveStyle, styleChanged,
+                    Boolean.TRUE.equals(dto.autoAlignTiming()),
+                    showWatermark, policy.aiWatermarkText(), List.copyOf(normalized));
         });
 
-        // 2단계(TX 밖): 실MP4+FFmpeg 환경이면 클린 마스터 기반 자막 재합성 (Stub 환경에서는 즉시 Optional.empty())
+        // 2단계(TX 밖): 요청 시 음성 싱크 자동 정렬($0) + 실MP4·FFmpeg 환경이면 클린 마스터 기반 자막 재합성
+        List<SubtitleCueDto> finalCues = pre.cues();
+        String alignMethod = null;
+        if (pre.autoAlignRequested()) {
+            String audioKey = pre.sourceAudioKey();
+            if (audioKey == null || storageService.sizeBytes(audioKey) <= 256L) {
+                String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
+                audioKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.existingVideoKey();
+            }
+            if (audioKey != null && storageService.sizeBytes(audioKey) > 256L) {
+                Path audioPath = storageService.resolveManagedPath(audioKey);
+                var aligned = subtitleTimingAlignerService.alignCuesToSingleMedia(audioPath, pre.cues(), pre.durationSec());
+                finalCues = aligned.cues();
+                alignMethod = aligned.method();
+            }
+        }
+        final List<SubtitleCueDto> cuesToPersist = finalCues;
+        final String versionNote = pre.style() == SubtitleStyleCode.NONE
+                ? "자막 없음 반영 ($0)"
+                : (alignMethod != null && !"planned-fixed".equals(alignMethod)
+                        ? "음성 싱크 자동 정렬 (" + alignMethod + " · $0)"
+                        : "자막 교정 반영 ($0)");
+
         var recomposed = composerService.recomposeSubtitlesOnly(
                 requestId, version, pre.existingVideoKey(), pre.style(),
-                pre.showWatermark(), pre.watermarkText(), pre.cues());
+                pre.showWatermark(), pre.watermarkText(), cuesToPersist);
 
         // 3단계(짧은 쓰기 TX): 상태·버전 재검증 + DB 갱신 + 신규 videoUrl 포함 응답 반환
         String[] oldKeyToDelete = { null };
@@ -1410,9 +1453,9 @@ public class ContentRequestService {
                 if (recomposed.isPresent()) {
                     var res = recomposed.get();
                     jdbcTemplate.update(
-                            "UPDATE video_versions SET cues_json = ?::jsonb, note = '자막 교정 반영 ($0)', "
+                            "UPDATE video_versions SET cues_json = ?::jsonb, note = ?, "
                                     + "video_s3_key = ?, video_url = ? WHERE request_id = ? AND version = ?",
-                            toJson(pre.cues()), res.videoStorageKey(), res.videoPublicUrl(), requestId, version);
+                            toJson(cuesToPersist), versionNote, res.videoStorageKey(), res.videoPublicUrl(), requestId, version);
                     if (currentKey != null && !currentKey.equals(res.videoStorageKey())) {
                         oldKeyToDelete[0] = currentKey;
                         String oldThumbKey = FfmpegVideoComposerService.extractThumbnailKey(currentKey);
@@ -1424,17 +1467,32 @@ public class ContentRequestService {
                     }
                 } else {
                     jdbcTemplate.update(
-                            "UPDATE video_versions SET cues_json = ?::jsonb, note = '자막 교정 반영 ($0)' "
+                            "UPDATE video_versions SET cues_json = ?::jsonb, note = ? "
                                     + "WHERE request_id = ? AND version = ?",
-                            toJson(pre.cues()), requestId, version);
+                            toJson(cuesToPersist), versionNote, requestId, version);
                 }
+                String updatedClarifyJson = pre.styleChanged()
+                        ? serializeClarifyWithMeta(parseClarifyAnswers(lockedRow.clarifyAnswersJson()),
+                                lockedRow.clarifyAnswersJson(), pre.style(), null)
+                        : lockedRow.clarifyAnswersJson();
                 if (newThumbUrl != null) {
-                    jdbcTemplate.update("UPDATE content_requests SET thumb_image_url = ?, updated_at = NOW() WHERE id = ?",
-                            newThumbUrl, requestId);
+                    jdbcTemplate.update(
+                            "UPDATE content_requests SET thumb_image_url = ?, subtitle_style = ?, "
+                                    + "clarify_answers_json = ?::jsonb, updated_at = NOW() WHERE id = ?",
+                            newThumbUrl, pre.style().toDbColumnCode(),
+                            updatedClarifyJson == null || updatedClarifyJson.isBlank() ? "{}" : updatedClarifyJson,
+                            requestId);
+                } else if (pre.styleChanged()) {
+                    jdbcTemplate.update(
+                            "UPDATE content_requests SET subtitle_style = ?, clarify_answers_json = ?::jsonb, "
+                                    + "updated_at = NOW() WHERE id = ?",
+                            pre.style().toDbColumnCode(),
+                            updatedClarifyJson == null || updatedClarifyJson.isBlank() ? "{}" : updatedClarifyJson,
+                            requestId);
                 } else {
                     jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
                 }
-                auditLogService.record(actor.getId(), actor.getName(), "자막 오타 수정 ($0)",
+                auditLogService.record(actor.getId(), actor.getName(), versionNote,
                         "#" + requestId + " v" + version + " " + lockedRow.title());
                 return hydrateOne(loadRequestRow(requestId));
             });
@@ -1450,7 +1508,7 @@ public class ContentRequestService {
         // 커밋 성공 후: 대표 SRT 파일 갱신 및 교체된 구 파일 정리
         try {
             Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + version + ".srt");
-            subtitleSrtService.writeSrtFile(srtPath, pre.cues());
+            subtitleSrtService.writeSrtFile(srtPath, cuesToPersist);
         } catch (Exception e) {
             log.warn("Failed to rewrite canonical SRT for request #{} v{}: {}", requestId, version, e.getMessage());
         }
@@ -1629,10 +1687,48 @@ public class ContentRequestService {
         if (projectedAddCost.compareTo(BigDecimal.ZERO) > 0) {
             enforceBudgetDelta(row.totalCostUsd(), projectedAddCost, policy);
         }
+        String revisionPrompt = dto.revisionPrompt() == null ? "" : dto.revisionPrompt().trim();
+        boolean keepProtagonist = dto.keepProtagonist() == null || dto.keepProtagonist();
+        boolean isIterativeFullRevision = !revisionPrompt.isEmpty()
+                && (targetStep == PipelineStep.SCRIPT || (targetStep == PipelineStep.CLIPS && targetScenes.isEmpty()));
+
         List<String> cutPromptLog = new ArrayList<>();
-        if (targetStep == PipelineStep.CLIPS && dto.cutPrompts() != null && !dto.cutPrompts().isEmpty()
+        if (isIterativeFullRevision && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
+            // 1차→2차 텍스트 지시 기반 전체 수정 (v2.18): 로컬 LLM($0)으로 시나리오·연출을 갱신하고 주인공 외형(@ref_char) 유지
+            List<ProposalVariantDto> allProps = loadProposals(requestId);
+            List<ProposalSceneDto> currentScenes = allProps.stream()
+                    .filter(p -> row.selectedProposalId().equals(p.id()))
+                    .findFirst()
+                    .map(ProposalVariantDto::scenes)
+                    .orElse(List.of());
+            if (!currentScenes.isEmpty()) {
+                List<ScriptPlannerAdapter.PhotoContext> photoContexts = toPhotoContexts(loadPhotos(requestId));
+                List<ProposalSceneDto> revisedScenes = scriptPlannerAdapter.reviseProposalScenes(
+                        new ScriptPlannerAdapter.RevisionCommand(
+                                requestId, row.title(), row.dept(), row.durationSec(), row.aspectRatio(),
+                                revisionPrompt, keepProtagonist, currentScenes,
+                                parseClarifyAnswers(row.clarifyAnswersJson()), photoContexts));
+                for (ProposalSceneDto sc : revisedScenes) {
+                    String safeVis = enforceVisualPromptSafety(sc.visualPromptEn(), row.aspectRatio());
+                    String rawImg = sc.imageUrl() == null ? null : MediaUrlSigner.stripSignatureQuery(sc.imageUrl());
+                    jdbcTemplate.update(
+                            "UPDATE proposal_scenes ps SET label = ?, narration_ko = ?, visual_prompt_en = ?, "
+                                    + "photo_id = ?, image_url = COALESCE(?, ps.image_url) "
+                                    + "FROM request_proposals rp "
+                                    + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? "
+                                    + "AND ps.proposal_id = ? AND ps.scene_no = ?",
+                            truncate(sc.label(), 80),
+                            truncate(sc.narrationKo(), 200),
+                            safeVis,
+                            sc.photoId(),
+                            rawImg,
+                            requestId, row.selectedProposalId(), sc.sceneNo());
+                }
+                cutPromptLog.add("2차 전체 수정(" + (keepProtagonist ? "주인공 유지" : "새 인물") + "): " + truncate(revisionPrompt, 160));
+            }
+        } else if (targetStep == PipelineStep.CLIPS && dto.cutPrompts() != null && !dto.cutPrompts().isEmpty()
                 && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
-            // S06 플레이어 연동 5초 컷별 수정 프롬프트 반영 (소유 요청 시안 조인 검증 + 안전 정규화 — v2.14)
+            // S06 플레이어 연동 5초 컷별 수정 프롬프트 반영 (소유 요청 시안 조인 검증 + 로컬 LLM 영문 보정 + 안전 정규화 — v2.18)
             Set<Integer> allowedScenes = targetScenes.isEmpty() ? null : new HashSet<>(targetScenes);
             for (Map.Entry<Integer, String> entry : dto.cutPrompts().entrySet()) {
                 Integer sceneNo = entry.getKey();
@@ -1650,20 +1746,29 @@ public class ContentRequestService {
                 if (cleanedDir.isEmpty()) {
                     continue;
                 }
-                List<String> existingPrompts = jdbcTemplate.queryForList(
-                        "SELECT ps.visual_prompt_en FROM proposal_scenes ps "
+                List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(
+                        "SELECT ps.visual_prompt_en, ps.narration_ko FROM proposal_scenes ps "
                                 + "JOIN request_proposals rp ON rp.id = ps.proposal_id "
                                 + "WHERE rp.request_id = ? AND ps.proposal_id = ? AND ps.scene_no = ?",
-                        String.class, requestId, row.selectedProposalId(), sceneNo);
-                if (existingPrompts.isEmpty()) {
+                        requestId, row.selectedProposalId(), sceneNo);
+                if (existingRows.isEmpty()) {
                     continue;
                 }
-                String existing = existingPrompts.get(0) == null ? "" : existingPrompts.get(0).trim();
+                String existing = existingRows.get(0).get("visual_prompt_en") == null
+                        ? "" : existingRows.get(0).get("visual_prompt_en").toString().trim();
+                String existingNarration = existingRows.get(0).get("narration_ko") == null
+                        ? "" : existingRows.get(0).get("narration_ko").toString().trim();
+                String refinedDir = scriptPlannerAdapter.refineCutRevisionDirective(
+                        new ScriptPlannerAdapter.CutDirectiveCommand(
+                                requestId, row.dept(), sceneNo, existingNarration, existing, cleanedDir));
+                String safeRefined = (refinedDir == null || refinedDir.isBlank() ? cleanedDir : refinedDir)
+                        .replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ")
+                        .replace('[', '(').replace(']', ')').trim();
                 // 이전 [Revision directive: ...] 꼬리표가 누적되지 않도록 교체
                 String basePrompt = existing.replaceAll("\\s*\\[Revision directive:[^\\]]*\\]", "").trim();
                 String merged = basePrompt.isEmpty()
-                        ? cleanedDir
-                        : basePrompt + " [Revision directive: " + cleanedDir + "]";
+                        ? safeRefined
+                        : basePrompt + " [Revision directive: " + safeRefined + "]";
                 String safeUpdated = enforceVisualPromptSafety(merged, row.aspectRatio());
                 jdbcTemplate.update(
                         "UPDATE proposal_scenes ps SET visual_prompt_en = ? "
@@ -1693,7 +1798,7 @@ public class ContentRequestService {
                         + "VALUES (?, ?, ?, ?, ?, 'PARTIAL_REGEN', NULL, ?)",
                 reviewId, requestId, row.currentVersion(), actor.getId(), actor.getName(), comment);
 
-        int startIdx = ORDERED_STEPS.indexOf(targetStep);
+        int startIdx = isIterativeFullRevision ? 0 : ORDERED_STEPS.indexOf(targetStep);
         for (int i = 0; i < ORDERED_STEPS.size(); i++) {
             PipelineStep s = ORDERED_STEPS.get(i);
             if (i >= startIdx) {
@@ -1708,12 +1813,23 @@ public class ContentRequestService {
             }
         }
 
-        String jobType = targetStep == PipelineStep.SUBTITLE ? "SUBTITLE_ONLY" : "PARTIAL_REGEN";
+        // 1차→2차 전체 수정은 FULL 연속 멀티샷 잡으로 등록해 5초 끊김 없이 v1 주인공 외형(@ref_char)을 유지
+        String jobType = isIterativeFullRevision
+                ? "FULL"
+                : (targetStep == PipelineStep.SUBTITLE ? "SUBTITLE_ONLY" : "PARTIAL_REGEN");
+        PipelineStep queuedTargetStep = isIterativeFullRevision ? null : targetStep;
+        List<Integer> queuedTargetScenes = isIterativeFullRevision ? List.of() : targetScenes;
+        String updatedClarify = serializeClarifyWithMeta(
+                parseClarifyAnswers(row.clarifyAnswersJson()),
+                row.clarifyAnswersJson(),
+                null,
+                keepProtagonist);
         jdbcTemplate.update(
-                "UPDATE content_requests SET status = 'QUEUED', current_version = ?, resolution = ?, updated_at = NOW() "
+                "UPDATE content_requests SET status = 'QUEUED', current_version = ?, resolution = ?, "
+                        + "clarify_answers_json = ?::jsonb, updated_at = NOW() "
                         + "WHERE id = ?",
-                nextVersion, targetRes.getCode(), requestId);
-        enqueuePipelineJob(requestId, nextVersion, jobType, targetStep, targetScenes, targetRes);
+                nextVersion, targetRes.getCode(), updatedClarify, requestId);
+        enqueuePipelineJob(requestId, nextVersion, jobType, queuedTargetStep, queuedTargetScenes, targetRes);
 
         auditLogService.record(actor.getId(), actor.getName(), "부분 재생성 요청",
                 "#" + requestId + " v" + nextVersion + " " + targetStep.name()
@@ -2827,7 +2943,7 @@ public class ContentRequestService {
                 ScriptMode.valueOf(rs.getString("script_mode")),
                 rs.getString("script_text"),
                 rs.getString("tts_voice"),
-                SubtitleStyleCode.from(rs.getString("subtitle_style")),
+                SubtitleStyleCode.fromDbWithClarifyJson(rs.getString("subtitle_style"), rs.getString("clarify_answers_json")),
                 rs.getBoolean("show_ai_watermark"),
                 rs.getDate("desired_publish_date").toLocalDate(),
                 RequestStatus.valueOf(rs.getString("status")),
@@ -2847,15 +2963,66 @@ public class ContentRequestService {
         return objectMapper.writeValueAsString(value);
     }
 
-    private Map<String, List<String>> parseClarifyAnswers(String json) {
+    private Map<String, List<String>> parseClarifyAnswersRaw(String json) {
         if (json == null || json.isBlank()) {
             return Map.of();
         }
         try {
-            return objectMapper.readValue(json, new TypeReference<Map<String, List<String>>>() {});
+            Map<String, List<String>> parsed = objectMapper.readValue(json, new TypeReference<Map<String, List<String>>>() {});
+            return parsed == null ? Map.of() : parsed;
         } catch (Exception e) {
             return Map.of();
         }
+    }
+
+    /** 내부 메타 키(_subtitleMode, _keepProtagonist 등)를 제외한 사용자 응답만 반환합니다 (API 10키 상한 호환). */
+    private Map<String, List<String>> parseClarifyAnswers(String json) {
+        Map<String, List<String>> raw = parseClarifyAnswersRaw(json);
+        if (raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, List<String>> visible = new LinkedHashMap<>();
+        for (Map.Entry<String, List<String>> e : raw.entrySet()) {
+            if (e.getKey() != null && !e.getKey().startsWith("_")) {
+                visible.put(e.getKey(), e.getValue());
+            }
+        }
+        return visible;
+    }
+
+    /** V1~V7 DB 스키마를 건드리지 않고 자막 없음(_subtitleMode) 및 주인공 유지(_keepProtagonist) 메타를 안전 보존합니다. */
+    private String serializeClarifyWithMeta(
+            Map<String, List<String>> publicAnswers,
+            String existingRawJson,
+            SubtitleStyleCode subtitleStyle,
+            Boolean keepProtagonist
+    ) {
+        Map<String, List<String>> merged = new LinkedHashMap<>();
+        if (existingRawJson != null && !existingRawJson.isBlank()) {
+            for (Map.Entry<String, List<String>> e : parseClarifyAnswersRaw(existingRawJson).entrySet()) {
+                if (e.getKey() != null && e.getKey().startsWith("_")) {
+                    merged.put(e.getKey(), e.getValue());
+                }
+            }
+        }
+        if (publicAnswers != null) {
+            for (Map.Entry<String, List<String>> e : publicAnswers.entrySet()) {
+                if (e.getKey() != null && !e.getKey().startsWith("_")) {
+                    merged.put(e.getKey(), e.getValue());
+                }
+            }
+        }
+        if (subtitleStyle == SubtitleStyleCode.NONE) {
+            merged.put(SubtitleStyleCode.CLARIFY_SUBTITLE_MODE_KEY, List.of("none"));
+        } else if (subtitleStyle != null) {
+            merged.remove(SubtitleStyleCode.CLARIFY_SUBTITLE_MODE_KEY);
+        }
+        if (Boolean.FALSE.equals(keepProtagonist)) {
+            merged.put("_keepProtagonist", List.of("false"));
+        } else if (Boolean.TRUE.equals(keepProtagonist)) {
+            merged.remove("_keepProtagonist");
+        }
+        return toJson(merged);
     }
 
     private List<String> parseStringList(String json) {

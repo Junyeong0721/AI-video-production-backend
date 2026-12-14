@@ -12,7 +12,7 @@ public class SubtitleStyleCodeConverter implements AttributeConverter<SubtitleSt
 
     @Override
     public String convertToDatabaseColumn(SubtitleStyleCode attribute) {
-        return attribute == null ? null : attribute.getCode();
+        return attribute == null ? null : attribute.toDbColumnCode();
     }
 
     @Override

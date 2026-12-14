@@ -415,8 +415,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 roles.append("@").append(ref.refId()).append(": ");
                 switch (tag) {
                     case "CAMPUS_AERIAL" -> roles.append("Chungnam State University red-brick campus aerial exterior; ");
-                    case "CLASSROOM_LAB" -> roles.append("authentic university lab interior (use shallow depth of field to softly blur background screens/banners, do not copy bystander faces); ");
-                    case "CHARACTER" -> roles.append("main Korean university student protagonist (keep exact face, hairstyle, and outfit across shots); ");
+                    case "CLASSROOM_LAB" -> roles.append("authentic university lab interior (use smooth slow push-in zoom toward the active student with shallow depth of field to softly blur background screens/banners, do not copy bystander faces); ");
+                    case "CHARACTER" -> roles.append("main Korean university student protagonist (preserve exact facial features, hairstyle, and clothing across every shot); ");
                     case "FACILITY" -> roles.append("bright university campus facility interior; ");
                     case "EVENT" -> roles.append("university campus lecture/event atmosphere (softly blur background banners); ");
                     default -> roles.append("authentic campus environment reference; ");
@@ -496,8 +496,22 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     timeline.append(" (off-screen narrator, ").append(voice)
                             .append(", speaks in Korean: \"").append(narration).append("\")");
                 } else {
-                    timeline.append(" (protagonist speaks naturally in Korean, ").append(voice)
-                            .append(": \"").append(narration).append("\")");
+                    String lowerClean = cleanVisual.toLowerCase(Locale.ROOT);
+                    boolean twoPersonBeat = lowerClean.contains("two korean university students")
+                            || lowerClean.contains("speaker a")
+                            || lowerClean.contains("speaker b")
+                            || lowerClean.contains("listens silently");
+                    if (twoPersonBeat) {
+                        String activeSpeaker = lowerClean.contains("speaker b")
+                                ? "Speaker B (university senior)"
+                                : "Speaker A (student protagonist)";
+                        timeline.append(" (").append(activeSpeaker)
+                                .append(" speaks naturally in Korean while the other remains silent, ")
+                                .append(voice).append(": \"").append(narration).append("\")");
+                    } else {
+                        timeline.append(" (protagonist speaks naturally in Korean, ").append(voice)
+                                .append(": \"").append(narration).append("\")");
+                    }
                 }
             }
             timeline.append(". ");
@@ -710,7 +724,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 case "CAMPUS_AERIAL" -> sb.append(
                         "Using @ref_1 as exact visual reference for the Chungnam State University campus red-brick buildings, athletic field, and hillside architecture, ");
                 case "CLASSROOM_LAB" -> sb.append(
-                        "Using @ref_1 as the authentic university classroom/computer lab environment, desks, and monitor layout (use shallow depth of field to softly blur background banners and screen text so no warped text appears, without copying bystanders' faces), ");
+                        "Using @ref_1 as the authentic university classroom/computer lab environment, desks, and monitor layout with a smooth slow camera push-in zoom toward the speaking student (use shallow depth of field to softly blur background banners and screen text so no warped text appears, without copying bystanders' faces), ");
                 case "CHARACTER" -> sb.append(
                         "Preserving the exact protagonist's facial features, hairstyle, and university outfit from @ref_1, ");
                 case "FACILITY" -> sb.append(

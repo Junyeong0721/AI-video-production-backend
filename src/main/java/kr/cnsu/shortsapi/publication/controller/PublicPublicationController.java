@@ -52,8 +52,8 @@ public class PublicPublicationController {
     public PublicPublicationResponseDto getPublished(@PathVariable Long requestId) {
         List<PublicRow> rows = jdbcTemplate.query(
                 "SELECT p.id AS pub_id, r.id AS req_id, r.title, r.dept, r.aspect_ratio, r.resolution, "
-                        + "r.duration_sec, r.current_version, r.subtitle_style, r.show_ai_watermark, "
-                        + "p.published_at, p.external_url "
+                        + "r.duration_sec, r.current_version, r.subtitle_style, r.clarify_answers_json::text AS qa, "
+                        + "r.show_ai_watermark, p.published_at, p.external_url "
                         + "FROM publications p "
                         + "JOIN content_requests r ON r.id = p.request_id "
                         + "WHERE p.request_id = ? AND p.status = 'PUBLISHED' AND r.status = 'PUBLISHED' "
@@ -67,7 +67,7 @@ public class PublicPublicationController {
                         VideoResolution.from(rs.getString("resolution")),
                         rs.getInt("duration_sec"),
                         rs.getInt("current_version"),
-                        SubtitleStyleCode.from(rs.getString("subtitle_style")),
+                        SubtitleStyleCode.fromDbWithClarifyJson(rs.getString("subtitle_style"), rs.getString("qa")),
                         rs.getBoolean("show_ai_watermark"),
                         rs.getTimestamp("published_at"),
                         rs.getString("external_url")
@@ -152,8 +152,8 @@ public class PublicPublicationController {
                         : item.path("id").asInt(idx);
                 out.add(new SubtitleCueDto(
                         cueIndex,
-                        item.path("startSec").asInt(0),
-                        item.path("endSec").asInt(5),
+                        item.path("startSec").asDouble(0.0),
+                        item.path("endSec").asDouble(5.0),
                         item.path("sceneLabel").asText(idx + "컷"),
                         item.path("text").asText("")
                 ));

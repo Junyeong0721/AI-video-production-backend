@@ -151,6 +151,12 @@ public class AiPipelineProperties {
     public static class FfmpegProperties {
         private String binary = "ffmpeg";
         private String fontPath = "";
+        /** 선택: FFmpeg 9.1 내장 whisper.cpp 필터용 로컬 ggml 모델 경로 (예: models/whisper/ggml-small.bin, $0 무료) */
+        private String whisperModelPath = "";
+        /** whisper.cpp GPU 가속 사용 여부 (학교 RTX GPU PC에서 기본 true) */
+        private boolean whisperUseGpu = true;
+        /** 실영상 생성 시 음성 대역 감지(silencedetect) 또는 로컬 Whisper로 자막 타임코드 자동 정렬 ($0) */
+        private boolean autoAlignSubtitles = true;
     }
 
     @Getter

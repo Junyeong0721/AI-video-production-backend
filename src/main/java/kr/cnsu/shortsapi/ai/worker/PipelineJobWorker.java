@@ -29,6 +29,7 @@ import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.ai.service.BgmAssetResolver;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
+import kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
@@ -74,6 +75,7 @@ public class PipelineJobWorker {
     private final TtsSynthesizerAdapter ttsAdapter;
     private final VideoGeneratorAdapter videoGeneratorAdapter;
     private final SubtitleSrtService subtitleSrtService;
+    private final SubtitleTimingAlignerService subtitleTimingAlignerService;
     private final FfmpegVideoComposerService composerService;
     private final BgmAssetResolver bgmAssetResolver;
     private final MediaStorageService storageService;
@@ -89,6 +91,7 @@ public class PipelineJobWorker {
             TtsSynthesizerAdapter ttsAdapter,
             VideoGeneratorAdapter videoGeneratorAdapter,
             SubtitleSrtService subtitleSrtService,
+            SubtitleTimingAlignerService subtitleTimingAlignerService,
             FfmpegVideoComposerService composerService,
             BgmAssetResolver bgmAssetResolver,
             MediaStorageService storageService,
@@ -103,6 +106,7 @@ public class PipelineJobWorker {
         this.ttsAdapter = ttsAdapter;
         this.videoGeneratorAdapter = videoGeneratorAdapter;
         this.subtitleSrtService = subtitleSrtService;
+        this.subtitleTimingAlignerService = subtitleTimingAlignerService;
         this.composerService = composerService;
         this.bgmAssetResolver = bgmAssetResolver;
         this.storageService = storageService;
@@ -399,7 +403,7 @@ public class PipelineJobWorker {
                 txTemplate.executeWithoutResult(s -> markStepRunning(
                         job.requestId(), job.id(), PipelineStep.CLIPS, startMsg));
                 ContinuousBatchOutcome outcome = executeContinuousSegments(
-                        job, ctx, photoRefs, explicitCharRefKey, targetVersionDoneCuts, continuousSegments);
+                        job, ctx, photoRefs, explicitCharRefKey, prevCuts, targetVersionDoneCuts, continuousSegments);
                 clipInputs.addAll(outcome.clipInputs());
                 txTemplate.executeWithoutResult(s -> markStepDone(
                         job.requestId(), job.id(), PipelineStep.CLIPS, outcome.totalCost(), 12,
@@ -416,6 +420,9 @@ public class PipelineJobWorker {
                 FfmpegVideoComposerService.ClipInput[] orderedInputs = new FfmpegVideoComposerService.ClipInput[scenes.size()];
                 List<PendingCut> pendingCuts = new ArrayList<>();
                 try {
+                    // v2+ 부분 재생성 시 1차 영상의 주인공 외형(@ref_2)을 미리 확보해 모든 수정 컷에서 동일 인물 유지 (v2.18)
+                    seedProtagonistAnchorFromPreviousVersion(
+                            job, ctx, prevCuts, regenTargetScenes, explicitCharRefKey, autoProtagonistFrameRef);
                     for (int slot = 0; slot < scenes.size(); slot++) {
                         ProposalSceneDto sc = scenes.get(slot);
                         int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
@@ -509,16 +516,29 @@ public class PipelineJobWorker {
         boolean validCarriedCues = carriedCues != null && !carriedCues.isEmpty()
                 && carriedCues.size() <= Math.max(12, scenes.size() * 2)
                 && carriedCues.stream().allMatch(c ->
-                        c != null && c.startSec() >= 0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec());
+                        c != null && c.startSec() >= 0.0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec() + 1.0);
         List<SubtitleCueDto> cues = validCarriedCues
                 ? carriedCues
                 : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec());
+        String alignSuffix = "";
+        if (!validCarriedCues && startIdx <= 3 && !clipInputs.isEmpty()
+                && ctx.subtitleStyle() != kr.cnsu.shortsapi.common.enums.SubtitleStyleCode.NONE) {
+            SubtitleTimingAlignerService.AlignmentResult aligned =
+                    subtitleTimingAlignerService.alignCuesToClips(clipInputs, cues, ctx.durationSec());
+            cues = aligned.cues();
+            if (!"planned-fixed".equals(aligned.method())) {
+                alignSuffix = " · 음성 싱크 자동 정렬(" + aligned.method() + ")";
+            }
+        }
         if (startIdx <= 3) {
+            final String subPreview = ctx.subtitleStyle() == kr.cnsu.shortsapi.common.enums.SubtitleStyleCode.NONE
+                    ? "자막 없음 설정 적용 (대본 " + cues.size() + "개 구간 보관 · 검수실서 언제든 자막 켜기 가능)"
+                    : "총 " + cues.size() + "개 컷 자막 SRT 생성 완료" + alignSuffix;
             txTemplate.executeWithoutResult(s -> markStepRunning(
                     job.requestId(), job.id(), PipelineStep.SUBTITLE, "한글 자막 타임코드를 정렬 중입니다."));
             txTemplate.executeWithoutResult(s -> markStepDone(
                     job.requestId(), job.id(), PipelineStep.SUBTITLE, BigDecimal.ZERO, 1,
-                    "한글 자막 시간 맞추기 완료", "총 " + cues.size() + "개 컷 자막 SRT 생성 완료", null));
+                    "한글 자막 시간 맞추기 완료", subPreview, null));
         }
 
         // STEP 5: COMPOSE
@@ -753,6 +773,7 @@ public class PipelineJobWorker {
             RequestContext ctx,
             Map<String, RequestPhotoRef> photoRefs,
             String explicitCharRefKey,
+            Map<Integer, PreviousCut> prevCuts,
             Map<Integer, PreviousCut> targetVersionDoneCuts,
             List<List<ProposalSceneDto>> segments
     ) {
@@ -764,6 +785,11 @@ public class PipelineJobWorker {
         AtomicReference<String> autoProtagonistFrameRef = new AtomicReference<>();
 
         try {
+            // v2+ 1차→2차 연속 수정 시 1차 영상의 주인공 외형(@ref_char)을 자동 추출·고정 (v2.18)
+            if (job.targetVersion() > 1 && ctx.keepProtagonist()) {
+                seedProtagonistAnchorFromPreviousVersion(
+                        job, ctx, prevCuts, Set.of(), explicitCharRefKey, autoProtagonistFrameRef);
+            }
             for (int segIdx = 1; segIdx <= segments.size(); segIdx++) {
                 List<ProposalSceneDto> segScenes = segments.get(segIdx - 1);
                 int segDurationSec = 0;
@@ -1036,6 +1062,76 @@ public class PipelineJobWorker {
                 safeTask, safeKey, clampedDur, jobId);
     }
 
+    /**
+     * 직전 버전(v1 등) 완성 영상에서 주인공 기준 프레임을 선제 추출해 @ref_char/@ref_2로 고정합니다 (v2.18).
+     * - 1순위: 이번 수정 대상에서 제외된 기존 말하기 컷(sceneNo >= 2)
+     * - 2순위: 직전 버전의 아무 말하기 컷(sceneNo >= 2)
+     * - 3순위: 직전 버전의 V7 연속 마스터 영상(pipeline_jobs.source_video_key) 7초 지점(2컷 중앙)
+     */
+    private void seedProtagonistAnchorFromPreviousVersion(
+            QueuedJob job,
+            RequestContext ctx,
+            Map<Integer, PreviousCut> prevCuts,
+            Set<Integer> regenTargetScenes,
+            String explicitCharRefKey,
+            AtomicReference<String> autoProtagonistFrameRef
+    ) {
+        if (explicitCharRefKey != null || autoProtagonistFrameRef.get() != null
+                || !ctx.talkingVideo() || job.targetVersion() <= 1) {
+            return;
+        }
+        if (prevCuts != null && !prevCuts.isEmpty()) {
+            // 1순위: 재사용되는 말하기 컷(2컷 이후)
+            for (Map.Entry<Integer, PreviousCut> entry : prevCuts.entrySet()) {
+                int sNo = entry.getKey();
+                if (sNo > 1 && (regenTargetScenes == null || !regenTargetScenes.contains(sNo))) {
+                    Path p = safePathOrNull(entry.getValue().clipS3Key());
+                    tryCaptureProtagonistFrame(job, explicitCharRefKey, autoProtagonistFrameRef, true, sNo, p);
+                    if (autoProtagonistFrameRef.get() != null) {
+                        log.info("Locked v{} protagonist anchor from untouched cut {} (req={} -> v{})",
+                                entry.getValue().version(), sNo, job.requestId(), job.targetVersion());
+                        return;
+                    }
+                }
+            }
+            // 2순위: 수정 대상 포함 직전 버전의 말하기 컷(2컷 이후)
+            for (Map.Entry<Integer, PreviousCut> entry : prevCuts.entrySet()) {
+                int sNo = entry.getKey();
+                if (sNo > 1) {
+                    Path p = safePathOrNull(entry.getValue().clipS3Key());
+                    tryCaptureProtagonistFrame(job, explicitCharRefKey, autoProtagonistFrameRef, true, sNo, p);
+                    if (autoProtagonistFrameRef.get() != null) {
+                        log.info("Locked v{} protagonist anchor from prior cut {} (req={} -> v{})",
+                                entry.getValue().version(), sNo, job.requestId(), job.targetVersion());
+                        return;
+                    }
+                }
+            }
+        }
+        // 3순위: V7 연속 마스터 source_video_key 7초(2컷 중앙)에서 추출
+        String prevSourceKey = txTemplate.execute(s -> {
+            List<String> keys = jdbcTemplate.queryForList(
+                    "SELECT source_video_key FROM pipeline_jobs "
+                            + "WHERE request_id = ? AND target_version < ? AND status = 'DONE' "
+                            + "AND source_video_key IS NOT NULL AND source_video_key <> '' "
+                            + "ORDER BY target_version DESC, id DESC LIMIT 1",
+                    String.class, job.requestId(), job.targetVersion());
+            return keys.isEmpty() ? null : keys.get(0);
+        });
+        Path sourcePath = safePathOrNull(prevSourceKey);
+        if (sourcePath != null) {
+            String candidateKey = "tmp/autoref_" + job.requestId() + "_v" + job.targetVersion() + "_"
+                    + UUID.randomUUID().toString().replace("-", "").substring(0, 8) + ".jpg";
+            String extracted = composerService.extractReferenceFrameKey(sourcePath, candidateKey, "00:00:07");
+            if (extracted != null && !autoProtagonistFrameRef.compareAndSet(null, extracted)) {
+                storageService.deleteQuietly(extracted);
+            } else if (extracted != null) {
+                log.info("Locked prior continuous protagonist anchor from source_video_key (req={} -> v{})",
+                        job.requestId(), job.targetVersion());
+            }
+        }
+    }
+
     private void tryCaptureProtagonistFrame(
             QueuedJob job,
             String explicitCharRefKey,
@@ -1204,10 +1300,9 @@ public class PipelineJobWorker {
         String refPhotoKey = primaryPhoto == null ? null : primaryPhoto.refKeyOrSampleUrl();
         String refSceneTag = primaryPhoto == null ? null : primaryPhoto.sceneTag();
         String refDesc = primaryPhoto == null ? null : primaryPhoto.description();
-        // 2컷 이후 말하는 인물 컷: 장소 사진(@ref_1) + 주인공 인물(@ref_2) 동시 전달 (v2.16)
+        // 2컷 이후 말하는 인물 컷: 장소 사진(@ref_1, 캠퍼스 항공 포함) + 주인공 인물(@ref_2) 동시 전달 (v2.18)
         String secondaryRefKey = null;
-        if (talking && sc.sceneNo() > 1 && !"CHARACTER".equalsIgnoreCase(refSceneTag)
-                && !"CAMPUS_AERIAL".equalsIgnoreCase(refSceneTag)) {
+        if (talking && sc.sceneNo() > 1 && !"CHARACTER".equalsIgnoreCase(refSceneTag)) {
             secondaryRefKey = explicitCharRefKey != null ? explicitCharRefKey : autoProtagonistFrameRef.get();
         }
         // 이전 시도에서 제출만 하고 결과를 못 받은 같은 컷 작업이 있으면 재제출 대신 이어받습니다 (이중 과금 방지)
@@ -1372,6 +1467,8 @@ public class PipelineJobWorker {
                     String qaRaw = rs.getString("qa");
                     boolean talking = isTalkingVideoFromClarifyJson(qaRaw);
                     boolean storyMode = isStoryScenarioText(title, purpose, qaRaw);
+                    boolean keepProtagonist = qaRaw == null || !qaRaw.contains("\"_keepProtagonist\"")
+                            || !qaRaw.contains("\"false\"");
                     return new RequestContext(
                             rs.getLong("id"),
                             title,
@@ -1381,11 +1478,12 @@ public class PipelineJobWorker {
                             AspectRatioCode.from(rs.getString("aspect_ratio")),
                             BgmPresetCode.from(rs.getString("bgm_preset")),
                             rs.getString("tts_voice"),
-                            SubtitleStyleCode.from(rs.getString("subtitle_style")),
+                            SubtitleStyleCode.fromDbWithClarifyJson(rs.getString("subtitle_style"), qaRaw),
                             rs.getBoolean("show_ai_watermark"),
                             rs.getString("selected_proposal_id"),
                             talking,
-                            storyMode
+                            storyMode,
+                            keepProtagonist
                     );
                 },
                 requestId);
@@ -1693,7 +1791,8 @@ public class PipelineJobWorker {
             boolean showAiWatermark,
             String selectedProposalId,
             boolean talkingVideo,
-            boolean storyScenarioMode
+            boolean storyScenarioMode,
+            boolean keepProtagonist
     ) {}
 
     private record PreviousCut(int version, String interactionId, String clipS3Key, String clipPublicUrl) {}

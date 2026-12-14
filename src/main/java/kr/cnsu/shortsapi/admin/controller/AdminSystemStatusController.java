@@ -18,6 +18,7 @@ import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.ai.service.BgmAssetResolver;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.KlingAccountService;
+import kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
@@ -30,7 +31,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * S08 관리자 전용 AI · 로컬 GPU LLM(Ollama) · Kling · FFmpeg · 스토리지 · 스케줄러 런타임 진단 API (v2.13).
+ * S08 관리자 전용 AI · 로컬 GPU LLM(Ollama) · Kling · FFmpeg · 스토리지 · 스케줄러 런타임 진단 API (v2.18).
  * - GET /api/v1/admin/system-status (ADMIN 전용)
  * - 시크릿 키 값은 절대 노출하지 않고 연결/설정 여부(boolean)만 제공합니다.
  */
@@ -39,7 +40,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RequiredArgsConstructor
 public class AdminSystemStatusController {
 
-    private static final String APP_VERSION = "v2.17";
+    private static final String APP_VERSION = "v2.18";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
     private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()
@@ -50,6 +51,7 @@ public class AdminSystemStatusController {
     private final AdminGuard adminGuard;
     private final AiPipelineProperties aiProperties;
     private final FfmpegVideoComposerService composerService;
+    private final SubtitleTimingAlignerService subtitleTimingAlignerService;
     private final BgmAssetResolver bgmAssetResolver;
     private final MediaStorageService storageService;
     private final JdbcTemplate jdbcTemplate;
@@ -116,7 +118,9 @@ public class AdminSystemStatusController {
                 ff.binary(),
                 ff.version(),
                 ff.fontPath(),
-                ff.fontExists()
+                ff.fontExists(),
+                subtitleTimingAlignerService.describeActiveMode(),
+                subtitleTimingAlignerService.isWhisperModelReady()
         );
 
         var usage = storageService.inspectUsage();

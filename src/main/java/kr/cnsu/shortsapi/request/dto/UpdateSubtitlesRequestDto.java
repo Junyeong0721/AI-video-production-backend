@@ -5,7 +5,17 @@ import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import java.util.List;
+import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
 
+/**
+ * S06 검수실 $0 자막 교정·스타일 전환(자막 없음 포함)·음성 싱크 자동 정렬 요청 DTO (v2.18).
+ */
 public record UpdateSubtitlesRequestDto(
-        @NotEmpty @Size(max = 30) List<@NotNull @Valid SubtitleCueDto> cues
-) {}
+        @NotEmpty @Size(max = 30) List<@NotNull @Valid SubtitleCueDto> cues,
+        SubtitleStyleCode subtitleStyle,
+        Boolean autoAlignTiming
+) {
+    public UpdateSubtitlesRequestDto(List<SubtitleCueDto> cues) {
+        this(cues, null, null);
+    }
+}

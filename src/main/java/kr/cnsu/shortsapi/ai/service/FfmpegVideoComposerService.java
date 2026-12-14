@@ -225,18 +225,23 @@ public class FfmpegVideoComposerService {
                 }
             }
 
-            if (includeOverlays && srtPath != null) {
-                // 자막 burn-in (3가지 스타일) + AI 기본법 워터마크(textfile + expansion=none으로 필터 인젝션 원천 차단)
-                String escapedSrt = escapeFilterPath(srtPath);
-                String subtitleFilter = "subtitles=filename='" + escapedSrt + "':force_style='"
-                        + forceStyleFor(req.subtitleStyle(), aiProperties.getFfmpeg().getFontPath()) + "'";
-                String videoChain = "[vbase]" + subtitleFilter;
-                if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank() && watermarkFilePath != null) {
-                    String fontArg = resolveFontArg();
-                    videoChain += ",drawtext=" + fontArg + "textfile='" + escapeFilterPath(watermarkFilePath)
-                            + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
+            boolean burnSubtitles = includeOverlays && srtPath != null && req.subtitleStyle() != SubtitleStyleCode.NONE;
+            boolean burnWatermark = includeOverlays && req.showAiWatermark()
+                    && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank() && watermarkFilePath != null;
+            if (burnSubtitles || burnWatermark) {
+                // 자막 burn-in (3가지 스타일 / NONE 시 미삽입) + AI 기본법 워터마크(textfile + expansion=none으로 필터 인젝션 차단)
+                List<String> vfParts = new ArrayList<>();
+                if (burnSubtitles) {
+                    String escapedSrt = escapeFilterPath(srtPath);
+                    vfParts.add("subtitles=filename='" + escapedSrt + "':force_style='"
+                            + forceStyleFor(req.subtitleStyle(), aiProperties.getFfmpeg().getFontPath()) + "'");
                 }
-                filter.append(videoChain).append("[vout];");
+                if (burnWatermark) {
+                    String fontArg = resolveFontArg();
+                    vfParts.add("drawtext=" + fontArg + "textfile='" + escapeFilterPath(watermarkFilePath)
+                            + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8");
+                }
+                filter.append("[vbase]").append(String.join(",", vfParts)).append("[vout];");
             } else {
                 filter.append("[vbase]null[vout];");
             }
@@ -331,16 +336,31 @@ public class FfmpegVideoComposerService {
             Path watermarkFilePath,
             Path outputPath
     ) {
-        String vf = "subtitles=filename='" + escapeFilterPath(srtPath) + "':force_style='"
-                + forceStyleFor(style, aiProperties.getFfmpeg().getFontPath()) + "'";
-        if (showWatermark && watermarkText != null && !watermarkText.isBlank() && watermarkFilePath != null) {
-            vf += ",drawtext=" + resolveFontArg() + "textfile='" + escapeFilterPath(watermarkFilePath)
-                    + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";
+        boolean burnSubtitles = style != SubtitleStyleCode.NONE && srtPath != null;
+        boolean burnWatermark = showWatermark && watermarkText != null && !watermarkText.isBlank() && watermarkFilePath != null;
+        if (!burnSubtitles && !burnWatermark) {
+            return List.of(
+                    ffmpegBinary(), "-y",
+                    "-i", sourceVideo.toString(),
+                    "-c:v", "copy",
+                    "-c:a", "copy",
+                    "-movflags", "+faststart",
+                    outputPath.toString()
+            );
+        }
+        List<String> vfParts = new ArrayList<>();
+        if (burnSubtitles) {
+            vfParts.add("subtitles=filename='" + escapeFilterPath(srtPath) + "':force_style='"
+                    + forceStyleFor(style, aiProperties.getFfmpeg().getFontPath()) + "'");
+        }
+        if (burnWatermark) {
+            vfParts.add("drawtext=" + resolveFontArg() + "textfile='" + escapeFilterPath(watermarkFilePath)
+                    + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8");
         }
         return List.of(
                 ffmpegBinary(), "-y",
                 "-i", sourceVideo.toString(),
-                "-vf", vf,
+                "-vf", String.join(",", vfParts),
                 "-c:v", "libx264", "-pix_fmt", "yuv420p",
                 "-c:a", "copy",
                 "-movflags", "+faststart",
@@ -385,13 +405,17 @@ public class FfmpegVideoComposerService {
         Path wmPath = storageService.resolveManagedPath(wmKey);
         try {
             Files.createDirectories(outPath.getParent());
-            subtitleSrtService.writeSrtFile(tempSrtPath, cues);
+            Path activeSrtPath = null;
+            if (style != SubtitleStyleCode.NONE && cues != null && !cues.isEmpty()) {
+                subtitleSrtService.writeSrtFile(tempSrtPath, cues);
+                activeSrtPath = tempSrtPath;
+            }
             if (showWatermark && watermarkText != null && !watermarkText.isBlank()) {
                 String safeWatermark = watermarkText.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
                 Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
             }
             List<String> cmd = buildSubtitleOnlyRecomposeCommand(
-                    sourcePath, tempSrtPath, style, showWatermark, watermarkText, wmPath, outPath);
+                    sourcePath, activeSrtPath, style, showWatermark, watermarkText, wmPath, outPath);
             if (executeFfmpeg(cmd) && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
                 if (newRawKey != null) {
                     Path newRawPath = storageService.resolveManagedPath(newRawKey);
@@ -623,7 +647,7 @@ public class FfmpegVideoComposerService {
     }
 
     /** 실클립(>256B)의 정확한 재생 길이(초)를 ffprobe로 측정해 xfade ↔ acrossfade 프레임 드리프트를 방지합니다. */
-    private double probeClipDurationSec(Path clipPath, int fallbackSec) {
+    double probeClipDurationSec(Path clipPath, int fallbackSec) {
         double fallback = Math.max(1.0, fallbackSec);
         if (clipPath == null || !Files.isRegularFile(clipPath)) {
             return fallback;
@@ -698,7 +722,7 @@ public class FfmpegVideoComposerService {
         }
     }
 
-    private boolean isFfmpegAvailable() {
+    boolean isFfmpegAvailable() {
         ProcessResult res = runProcessCapture(List.of(ffmpegBinary(), "-version"), 5L, 4096);
         return res.completed() && res.exitCode() == 0;
     }
@@ -733,7 +757,7 @@ public class FfmpegVideoComposerService {
                     "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H0000E5FF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36";
             case NAVY_BAR ->
                     "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00FFFFFF,BackColour=&HBF753D0F,BorderStyle=4,Outline=0,Alignment=2,MarginV=36";
-            case CLEAN_WHITE ->
+            case CLEAN_WHITE, NONE ->
                     "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36";
         };
     }

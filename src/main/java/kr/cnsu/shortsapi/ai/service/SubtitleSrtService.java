@@ -25,11 +25,11 @@ public class SubtitleSrtService {
             return List.of(new SubtitleCueDto(1, 0, Math.max(5, totalDurationSec), "1컷", "충남도립대학교 입시 안내"));
         }
         List<SubtitleCueDto> cues = new ArrayList<>(scenes.size());
-        int cursorSec = 0;
+        double cursorSec = 0.0;
         for (int i = 0; i < scenes.size(); i++) {
             ProposalSceneDto sc = scenes.get(i);
             int dur = sc.durationSec() != null && sc.durationSec() > 0 ? sc.durationSec() : 5;
-            int endSec = (i == scenes.size() - 1 && totalDurationSec > cursorSec)
+            double endSec = (i == scenes.size() - 1 && totalDurationSec > cursorSec)
                     ? totalDurationSec
                     : cursorSec + dur;
             String text = sc.narrationKo() == null || sc.narrationKo().isBlank()
@@ -56,8 +56,8 @@ public class SubtitleSrtService {
             if (wrapped.isEmpty()) {
                 continue;
             }
-            int start = Math.max(0, cue.startSec());
-            int end = Math.max(start + 1, cue.endSec());
+            double start = Math.max(0.0, cue.startSec());
+            double end = Math.max(start + 0.4, cue.endSec());
             sb.append(idx++).append('\n')
                     .append(formatSrtTimestamp(start)).append(" --> ").append(formatSrtTimestamp(end)).append('\n')
                     .append(wrapped).append("\n\n");
@@ -72,11 +72,17 @@ public class SubtitleSrtService {
     }
 
     static String formatSrtTimestamp(int totalSeconds) {
-        int clamped = Math.max(0, Math.min(totalSeconds, 359_999));
-        int hours = clamped / 3600;
-        int minutes = (clamped % 3600) / 60;
-        int seconds = clamped % 60;
-        return String.format("%02d:%02d:%02d,000", hours, minutes, seconds);
+        return formatSrtTimestamp((double) totalSeconds);
+    }
+
+    static String formatSrtTimestamp(double totalSeconds) {
+        double clamped = Math.max(0.0, Math.min(totalSeconds, 359_999.999));
+        long totalMillis = Math.round(clamped * 1000.0);
+        long hours = totalMillis / 3_600_000L;
+        long minutes = (totalMillis % 3_600_000L) / 60_000L;
+        long seconds = (totalMillis % 60_000L) / 1000L;
+        long millis = totalMillis % 1000L;
+        return String.format("%02d:%02d:%02d,%03d", hours, minutes, seconds, millis);
     }
 
     static String wrapTwoLines(String text) {
