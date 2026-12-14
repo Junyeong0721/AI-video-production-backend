@@ -42,5 +42,6 @@ out/
 .env.*.local
 !.env.example
 
-### Local File Storage ###
+### Local File Storage & Local AI Models ###
 uploads/
+models/

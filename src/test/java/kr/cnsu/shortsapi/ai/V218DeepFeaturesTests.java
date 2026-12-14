@@ -8,11 +8,14 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter;
 import kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport;
 import kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter;
 import kr.cnsu.shortsapi.ai.adapter.StubScriptPlannerAdapter;
+import kr.cnsu.shortsapi.ai.adapter.VideoGeneratorAdapter;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
@@ -24,6 +27,7 @@ import kr.cnsu.shortsapi.common.enums.ScriptMode;
 import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
 import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
+import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
 import kr.cnsu.shortsapi.support.ApiTestSupport;
 import org.junit.jupiter.api.Test;
@@ -315,12 +319,200 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.18 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.19 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.18"))
+                .andExpect(jsonPath("$.appVersion").value("v2.19"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
+    }
+
+    @Test
+    void v219Continuous6CutPromptNeverTruncatesCut5OrCut6Within2400Chars() throws Exception {
+        // 실제 #971/#972와 동일한 긴 6컷 30초 + 5장(@ref_1..@ref_4 + @ref_char) 2인 대화 시나리오 검증
+        List<ProposalSceneDto> scenes = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) {
+            String speaker = (i % 2 == 1) ? "Speaker B (friendly university senior)" : "Speaker A (curious student protagonist)";
+            String voice = (i % 2 == 1)
+                    ? "warm Korean male senior voice, friendly and reassuring tenor, standard Seoul accent"
+                    : "young Korean female voice, bright and clear tone, standard Seoul accent";
+            String visual = "Cinematic widescreen 16:9 medium close-up shot inside Chungnam State University modern facility "
+                    + "with warm golden sunlight and shallow depth of field, smooth slow camera push-in zoom toward the active student, "
+                    + "She looks warmly into the camera and speaks clearly in Korean (" + voice + "): \"대사 " + i + "\", "
+                    + "two Korean university students in natural conversation where " + speaker + " speaks while the other listens silently and nods, "
+                    + "college students in casual clothes or college varsity jackets, no high school uniforms, no text on screen, no logos, no watermark";
+            scenes.add(new ProposalSceneDto(
+                    i, 5, "00:00~00:05", i + "컷", "#1B365D", null,
+                    i == 6 ? "2027 수시, 충남도립대 봄 캠퍼스에서 만나요!" : i + "컷 충남도립대학교 실습실 안내 대사입니다!",
+                    visual, "p" + ((i % 4) + 1)
+            ));
+        }
+        var preparedRefClass = Class.forName("kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter$PreparedRefImage");
+        var ctor = preparedRefClass.getDeclaredConstructor(String.class, String.class, String.class, String.class);
+        ctor.setAccessible(true);
+        List<Object> refs = List.of(
+                ctor.newInstance("ref_1", "AAA", "CAMPUS_AERIAL", "여름 캠퍼스"),
+                ctor.newInstance("ref_2", "BBB", "CAMPUS_AERIAL", "봄 캠퍼스"),
+                ctor.newInstance("ref_3", "CCC", "CLASSROOM_LAB", "3D 게임 실습실"),
+                ctor.newInstance("ref_4", "DDD", "CLASSROOM_LAB", "예지관 IoT 실습실"),
+                ctor.newInstance("ref_char", "EEE", "CHARACTER", "주인공")
+        );
+        var cmd = new VideoGeneratorAdapter.ContinuousGenerationCommand(
+                999L, 2, 1, 30,
+                kr.cnsu.shortsapi.common.enums.VideoResolution.P1080,
+                kr.cnsu.shortsapi.common.enums.AspectRatioCode.LANDSCAPE_16_9,
+                scenes, List.of(),
+                Map.of(1, "ref_1", 2, "ref_3", 3, "ref_3", 4, "ref_4", 5, "ref_3", 6, "ref_2"),
+                "ref_char", "kling-native", true, true
+        );
+        var method = kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter.class.getDeclaredMethod(
+                "buildKling4ContinuousPrompt",
+                VideoGeneratorAdapter.ContinuousGenerationCommand.class,
+                List.class,
+                int.class);
+        method.setAccessible(true);
+        String prompt = (String) method.invoke(null, cmd, refs, 30);
+
+        assertThat(prompt.length()).isLessThanOrEqualTo(2400);
+        // 1컷~6컷 전체 타임스탬프·6컷 봄 캠퍼스(@ref_2)·6컷 한국어 대사·목소리 헤더가 단 한 글자도 잘리지 않아야 함
+        assertThat(prompt)
+                .contains("[Asset Roles]")
+                .contains("[Voice]")
+                .contains("0-5s:")
+                .contains("5-10s:")
+                .contains("10-15s:")
+                .contains("15-20s:")
+                .contains("20-25s:")
+                .contains("25-30s:")
+                .contains("@ref_2")
+                .contains("2027 수시, 충남도립대 봄 캠퍼스에서 만나요!")
+                .contains("\"충남도립대학교\"");
+    }
+
+    @Test
+    void v219Local7bScriptGuardsAndWhisperMsAlignmentWorkAccurately() throws Exception {
+        // 1) 임의 인명("민수, ...") 제거 (사용자 입력에 없는 경우만)
+        assertThat(LiveScriptPlannerAdapter.stripInventedNamePrefix("민수, 충남도립대 컴퓨터공학과 선택!", "컴퓨터공학과 홍보"))
+                .isEqualTo("충남도립대 컴퓨터공학과 선택!");
+        // 사용자가 직접 이름을 입력한 경우는 보존
+        assertThat(LiveScriptPlannerAdapter.stripInventedNamePrefix("민수, 충남도립대 컴퓨터공학과 선택!", "민수의 캠퍼스 하루"))
+                .isEqualTo("민수, 충남도립대 컴퓨터공학과 선택!");
+
+        // 2) 미완성 조사 끝맺음("전경으로", "실습실에서") 자동 보정
+        assertThat(LiveScriptPlannerAdapter.clampKoreanNarration("충남도립대의 아름다운 캠퍼스 전경으로", 21))
+                .isEqualTo("충남도립대의 아름다운 캠퍼스 전경!");
+        assertThat(LiveScriptPlannerAdapter.needsNarrationRewrite("충남도립대의 아름다운 캠퍼스 전경으로", 21))
+                .isTrue();
+
+        // 3) 영문 연출 속 금지된 화면 텍스트("displayed '등록금 0원'") 제거 + 2인 대화 화자 목소리 프로필 강제 교정
+        var safeMethod = LiveScriptPlannerAdapter.class.getDeclaredMethod(
+                "enforceVisualPromptSafety",
+                String.class, kr.cnsu.shortsapi.common.enums.AspectRatioCode.class,
+                boolean.class, boolean.class, String.class, String.class, String.class);
+        safeMethod.setAccessible(true);
+        String cleaned = (String) safeMethod.invoke(null,
+                "Senior smiles with diploma prominently displayed '등록금 0원' and speaks clearly in Korean (young Korean female voice): \"전액장학금!\"",
+                kr.cnsu.shortsapi.common.enums.AspectRatioCode.LANDSCAPE_16_9,
+                true, true, "He", "warm Korean male senior voice, friendly tenor", "전액장학금!");
+        assertThat(cleaned).doesNotContain("등록금 0원");
+        assertThat(cleaned).contains("warm Korean male senior voice, friendly tenor");
+        assertThat(cleaned).doesNotContain("young Korean female voice");
+
+        // 4) 실제 FFmpeg 9.1 whisper JSON(0~2000ms 밀리초 + [구독 / 좋아요] 환각 포함) 정확 파싱 + 한국어 대본 의미 정렬
+        String realFfmpegWhisperJson = """
+                {"start":0,"end":2000,"text":"충남도립대학교 새로운 시작의 장소입니다.","language":"ko"}
+                {"start":2000,"end":5000,"text":"진로와 등록돈 때문에 고민이 많았어요.","language":"ko"}
+                {"start":14976,"end":17966,"text":"[구독 / 좋아요]","language":"ko"}
+                {"start":17971,"end":22967,"text":"3D 게임 실습실 충남도립대 체험!","language":"ko"}
+                """;
+        var parsed = timingAlignerService.parseWhisperJsonSegments(realFfmpegWhisperJson);
+        // [구독 / 좋아요] 환각 제거 + 0..2000ms -> 0.0..2.0s 정확 정규화 검증
+        assertThat(parsed).hasSize(3);
+        assertThat(parsed.get(0).startSec()).isCloseTo(0.0, org.assertj.core.data.Offset.offset(0.01));
+        assertThat(parsed.get(0).endSec()).isCloseTo(2.0, org.assertj.core.data.Offset.offset(0.01));
+        assertThat(parsed.get(2).startSec()).isCloseTo(17.97, org.assertj.core.data.Offset.offset(0.02));
+
+        // 5) PARTIAL_REGEN v2 길이 단축(28.54s) 시 30.0s 자막 끝 시간 자동 보정 검증
+        List<SubtitleCueDto> v1Cues = List.of(
+                new SubtitleCueDto(1, 0.0, 5.0, "1컷", "충남도립대학교 새로운 시작입니다."),
+                new SubtitleCueDto(2, 25.0, 30.0, "6컷", "2027 수시 지금 지원하세요!")
+        );
+        var scaled = SubtitleTimingAlignerService.scaleCuesToDuration(v1Cues, 28.54);
+        assertThat(scaled.get(scaled.size() - 1).endSec()).isLessThanOrEqualTo(28.6);
+    }
+
+    @Test
+    void v219OfficialEndingCardPersistsWithoutDbMigrationAndTogglesInReview() throws Exception {
+        var admin = createUser(UserRole.ADMIN);
+        String adminAuth = bearer(admin);
+        MvcResult createRes = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "v2.19 공식 엔딩카드 검증",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "엔딩카드 토글 테스트",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2027-02-15",
+                                  "status": "DRAFT",
+                                  "includeEndingCard": true
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.includeEndingCard").value(true))
+                .andExpect(jsonPath("$.clarifyAnswers._endingCard").doesNotExist())
+                .andReturn();
+        long reqId = json.readTree(createRes.getResponse().getContentAsString()).path("id").asLong();
+
+        MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "v2.19 공식 엔딩카드 검증",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "엔딩카드 토글 테스트",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": ""
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andReturn();
+        String pid = json.readTree(propRes.getResponse().getContentAsString()).path("proposals").get(0).path("id").asText();
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals/" + pid + "/select")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"resolution\":\"720p\"}"))
+                .andExpect(status().isOk());
+        pipelineJobWorker.processNextQueuedJob();
+
+        // 검수실에서 $0 공식 엔딩카드 끄기(false) 토글 영속화 확인
+        mockMvc.perform(patch("/api/v1/requests/" + reqId + "/versions/1/subtitles")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "includeEndingCard": false,
+                                  "cues": [
+                                    {"index":1,"startSec":0.0,"endSec":5.0,"sceneLabel":"1컷","text":"충남도립대학교 시작!"}
+                                  ]
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.includeEndingCard").value(false));
     }
 
     @Test

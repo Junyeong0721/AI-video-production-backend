@@ -99,17 +99,39 @@ public class FfmpegVideoComposerService {
                     storageService.deleteQuietly(rawMasterKey);
                     throw new IOException("FFmpeg 클린 마스터 영상 합성에 실패했습니다.");
                 }
-                // 2단계: 클린 마스터에 자막 + AI 기본법 워터마크 burn-in
-                List<String> burnCmd = buildSubtitleOnlyRecomposeCommand(
-                        rawMasterPath, tempSrtPath, req.subtitleStyle(),
-                        req.showAiWatermark(), req.aiWatermarkText(), wmPath, outPath);
-                boolean ok = executeFfmpeg(burnCmd);
-                if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
-                    String thumbKey = extractThumbnailKey(outKey);
-                    String thumbUrl = extractThumbnailIfPossible(outPath, thumbKey);
-                    return new ComposeResult(outKey, "/api/v1/files/" + outKey, srtKey,
-                            thumbUrl != null ? thumbKey : null, thumbUrl, rawMasterKey, false,
-                            "FFmpeg 실합성 완료 (" + req.resolution().getCode() + ", " + req.aspectRatio().getCode() + ")");
+                // 2단계: 클린 마스터에 자막 + AI 기본법 워터마크 burn-in (+ 선택 시 2.5초 공식 그래픽 엔딩카드 합성)
+                boolean attachEndingCard = req.endingCard() != null && req.endingCard().enabled();
+                String burnedTempKey = attachEndingCard ? "videos/" + token + ".burned.mp4" : null;
+                Path burnTargetPath = attachEndingCard ? storageService.resolveManagedPath(burnedTempKey) : outPath;
+                try {
+                    List<String> burnCmd = buildSubtitleOnlyRecomposeCommand(
+                            rawMasterPath, tempSrtPath, req.subtitleStyle(),
+                            req.showAiWatermark(), req.aiWatermarkText(), wmPath, burnTargetPath);
+                    boolean ok = executeFfmpeg(burnCmd)
+                            && Files.isRegularFile(burnTargetPath) && Files.size(burnTargetPath) > 0;
+                    if (ok && attachEndingCard) {
+                        ok = appendOfficialEndingCard(
+                                burnTargetPath, outPath, req.endingCard(),
+                                req.showAiWatermark(), wmPath);
+                        if (!ok) {
+                            log.warn("Official ending card append failed for req #{} v{}, falling back to main burned video",
+                                    req.requestId(), req.version());
+                            Files.move(burnTargetPath, outPath, StandardCopyOption.REPLACE_EXISTING);
+                            ok = Files.isRegularFile(outPath) && Files.size(outPath) > 0;
+                        }
+                    }
+                    if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
+                        String thumbKey = extractThumbnailKey(outKey);
+                        String thumbUrl = extractThumbnailIfPossible(outPath, thumbKey);
+                        return new ComposeResult(outKey, "/api/v1/files/" + outKey, srtKey,
+                                thumbUrl != null ? thumbKey : null, thumbUrl, rawMasterKey, false,
+                                "FFmpeg 실합성 완료 (" + req.resolution().getCode() + ", " + req.aspectRatio().getCode()
+                                        + (attachEndingCard ? ", 공식 엔딩카드 2.5초 포함" : "") + ")");
+                    }
+                } finally {
+                    if (burnedTempKey != null) {
+                        storageService.deleteQuietly(burnedTempKey);
+                    }
                 }
                 storageService.deleteQuietly(outKey);
                 storageService.deleteQuietly(rawMasterKey);
@@ -368,10 +390,6 @@ public class FfmpegVideoComposerService {
         );
     }
 
-    /**
-     * 검수실 $0 자막 교정 시 UUID 격리 SRT 및 클린 마스터({token}-raw.mp4) 우선 사용으로
-     * 동시 덮어쓰기와 자막·워터마크 이중 소각을 원천 차단하는 실재합성 (QA10 P1-3, P1-4).
-     */
     public Optional<SubtitleRecomposeResult> recomposeSubtitlesOnly(
             Long requestId,
             int version,
@@ -380,6 +398,23 @@ public class FfmpegVideoComposerService {
             boolean showWatermark,
             String watermarkText,
             List<SubtitleCueDto> cues
+    ) {
+        return recomposeSubtitlesOnly(requestId, version, existingVideoKey, style, showWatermark, watermarkText, cues, null);
+    }
+
+    /**
+     * 검수실 $0 자막 교정·공식 엔딩카드 토글 시 UUID 격리 SRT 및 클린 마스터({token}-raw.mp4) 우선 사용으로
+     * 동시 덮어쓰기와 자막·워터마크·엔딩카드 이중 소각을 원천 차단하는 실재합성 (QA10 P1-3, P1-4, v2.19).
+     */
+    public Optional<SubtitleRecomposeResult> recomposeSubtitlesOnly(
+            Long requestId,
+            int version,
+            String existingVideoKey,
+            SubtitleStyleCode style,
+            boolean showWatermark,
+            String watermarkText,
+            List<SubtitleCueDto> cues,
+            EndingCardSpec endingCard
     ) {
         if (existingVideoKey == null || existingVideoKey.isBlank()) {
             return Optional.empty();
@@ -400,7 +435,10 @@ public class FfmpegVideoComposerService {
         String newRawKey = hasCleanMaster ? extractRawMasterKey(outKey) : null;
         String tempSrtKey = "videos/" + token + ".srt";
         String wmKey = "videos/" + token + ".wm.txt";
+        boolean attachEndingCard = endingCard != null && endingCard.enabled();
+        String burnedTempKey = attachEndingCard ? "videos/" + token + ".burned.mp4" : null;
         Path outPath = storageService.resolveManagedPath(outKey);
+        Path burnTargetPath = attachEndingCard ? storageService.resolveManagedPath(burnedTempKey) : outPath;
         Path tempSrtPath = storageService.resolveManagedPath(tempSrtKey);
         Path wmPath = storageService.resolveManagedPath(wmKey);
         try {
@@ -415,8 +453,12 @@ public class FfmpegVideoComposerService {
                 Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
             }
             List<String> cmd = buildSubtitleOnlyRecomposeCommand(
-                    sourcePath, activeSrtPath, style, showWatermark, watermarkText, wmPath, outPath);
-            if (executeFfmpeg(cmd) && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
+                    sourcePath, activeSrtPath, style, showWatermark, watermarkText, wmPath, burnTargetPath);
+            boolean ok = executeFfmpeg(cmd) && Files.isRegularFile(burnTargetPath) && Files.size(burnTargetPath) > 0;
+            if (ok && attachEndingCard) {
+                ok = appendOfficialEndingCard(burnTargetPath, outPath, endingCard, showWatermark, wmPath);
+            }
+            if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
                 if (newRawKey != null) {
                     Path newRawPath = storageService.resolveManagedPath(newRawKey);
                     Files.copy(sourcePath, newRawPath, StandardCopyOption.REPLACE_EXISTING);
@@ -445,7 +487,170 @@ public class FfmpegVideoComposerService {
         } finally {
             storageService.deleteQuietly(wmKey);
             storageService.deleteQuietly(tempSrtKey);
+            if (burnedTempKey != null) {
+                storageService.deleteQuietly(burnedTempKey);
+            }
         }
+    }
+
+    /**
+     * AI 영상 뒤에 2.5초 충남도립대학교 공식 그래픽 엔딩카드를 무료($0) FFmpeg로 부드럽게 합성합니다 (v2.19).
+     * - 모든 텍스트는 textfile + expansion=none으로 전달해 필터 인젝션을 원천 차단합니다.
+     * - 본 영상의 해상도(720p/1080p, 16:9/9:16)를 자동 감지해 비율 왜곡 없이 네이비·골드 브랜드 카드를 생성합니다.
+     */
+    public boolean appendOfficialEndingCard(
+            Path mainVideoPath,
+            Path outputPath,
+            EndingCardSpec spec,
+            boolean showWatermark,
+            Path watermarkFilePath
+    ) {
+        if (mainVideoPath == null || outputPath == null || spec == null || !spec.enabled()
+                || !Files.isRegularFile(mainVideoPath) || !isFfmpegAvailable()) {
+            return false;
+        }
+        int[] dims = probeVideoDimensions(mainVideoPath);
+        int width = dims[0];
+        int height = dims[1];
+        double mainDur = probeClipDurationSec(mainVideoPath, 30);
+        boolean hasAudio = clipHasAudioStream(mainVideoPath);
+        double cardDur = 2.5;
+        double xfadeDur = 0.35;
+        double xfadeOffset = Math.max(0.5, mainDur - xfadeDur);
+
+        String baseName = outputPath.getFileName().toString();
+        Path badgeFile = outputPath.resolveSibling(baseName + ".ec.badge.txt");
+        Path headFile = outputPath.resolveSibling(baseName + ".ec.head.txt");
+        Path subFile = outputPath.resolveSibling(baseName + ".ec.sub.txt");
+        Path ctaFile = outputPath.resolveSibling(baseName + ".ec.cta.txt");
+        try {
+            String badge = sanitizeCardLine(spec.badgeLine(), "충남도립대학교  ·  CHUNGNAM STATE UNIVERSITY");
+            String headline = sanitizeCardLine(spec.headline(), "2027학년도 신입생 수시모집");
+            String subline = sanitizeCardLine(spec.subline(), "전액장학금(등록금 0원)  ·  신축 기숙사  ·  실무 중심 교육");
+            String cta = sanitizeCardLine(spec.ctaLine(), "입학 안내  ipsi.cnsu.ac.kr");
+            Files.writeString(badgeFile, badge, StandardCharsets.UTF_8);
+            Files.writeString(headFile, headline, StandardCharsets.UTF_8);
+            Files.writeString(subFile, subline, StandardCharsets.UTF_8);
+            Files.writeString(ctaFile, cta, StandardCharsets.UTF_8);
+
+            boolean portrait = height > width;
+            int padX = Math.max(24, (int) Math.round(width * 0.055));
+            int padY = Math.max(24, (int) Math.round(height * 0.065));
+            int barW = Math.max(96, (int) Math.round(width * (portrait ? 0.28 : 0.16)));
+            int barX = (width - barW) / 2;
+            int barH = Math.max(4, (int) Math.round(height * 0.006));
+            int badgeSize = Math.max(16, (int) Math.round(height * (portrait ? 0.021 : 0.030)));
+            int headSize = Math.max(26, (int) Math.round(height * (portrait ? 0.042 : 0.062)));
+            int subSize = Math.max(16, (int) Math.round(height * (portrait ? 0.022 : 0.033)));
+            int ctaSize = Math.max(15, (int) Math.round(height * (portrait ? 0.020 : 0.027)));
+            String fontArg = resolveFontArg();
+
+            StringBuilder cardVf = new StringBuilder();
+            cardVf.append("color=c=#0F2744:s=").append(width).append("x").append(height)
+                    .append(":r=30:d=").append(String.format(java.util.Locale.US, "%.2f", cardDur))
+                    .append(",format=yuv420p")
+                    // 은은한 브랜드 프레임 + 중앙 상단 골드 포인트 바
+                    .append(",drawbox=x=").append(padX).append(":y=").append(padY)
+                    .append(":w=").append(width - padX * 2).append(":h=").append(height - padY * 2)
+                    .append(":color=#D4AF37@0.35:t=2")
+                    .append(",drawbox=x=").append(barX).append(":y=").append((int) Math.round(height * 0.31))
+                    .append(":w=").append(barW).append(":h=").append(barH).append(":color=#D4AF37@0.95:t=fill")
+                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(badgeFile))
+                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.24))
+                    .append(":fontsize=").append(badgeSize).append(":fontcolor=#E8D28A")
+                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(headFile))
+                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.40))
+                    .append(":fontsize=").append(headSize).append(":fontcolor=white")
+                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(subFile))
+                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.56))
+                    .append(":fontsize=").append(subSize).append(":fontcolor=#D6E4F5")
+                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(ctaFile))
+                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.72))
+                    .append(":fontsize=").append(ctaSize).append(":fontcolor=white@0.95:box=1:boxcolor=#1D4ED8@0.75:boxborderw=12");
+            if (showWatermark && watermarkFilePath != null && Files.isRegularFile(watermarkFilePath)) {
+                cardVf.append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(watermarkFilePath))
+                        .append("':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.85:box=1:boxcolor=black@0.45:boxborderw=8");
+            }
+            cardVf.append(",fade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", cardDur - 0.35))
+                    .append(":d=0.35[vcard];");
+
+            StringBuilder fc = new StringBuilder();
+            fc.append("[0:v]scale=").append(width).append(":").append(height)
+                    .append(",setsar=1,fps=30,format=yuv420p[vmain];");
+            fc.append(cardVf);
+            fc.append("[vmain][vcard]xfade=transition=fade:duration=")
+                    .append(String.format(java.util.Locale.US, "%.2f", xfadeDur))
+                    .append(":offset=").append(String.format(java.util.Locale.US, "%.2f", xfadeOffset))
+                    .append("[vout];");
+            if (hasAudio) {
+                fc.append("[0:a]").append(AUDIO_NORM_FILTER)
+                        .append(",afade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", Math.max(0.2, mainDur - 0.8)))
+                        .append(":d=0.8[amain];")
+                        .append("aevalsrc=0:c=stereo:s=44100:d=").append(String.format(java.util.Locale.US, "%.2f", cardDur))
+                        .append(",").append(AUDIO_NORM_FILTER).append("[acard];")
+                        .append("[amain][acard]acrossfade=d=").append(String.format(java.util.Locale.US, "%.2f", xfadeDur))
+                        .append(":c1=tri:c2=tri[aout]");
+            } else {
+                fc.append("aevalsrc=0:c=stereo:s=44100:d=")
+                        .append(String.format(java.util.Locale.US, "%.2f", mainDur + cardDur - xfadeDur))
+                        .append(",").append(AUDIO_NORM_FILTER).append("[aout]");
+            }
+
+            List<String> cmd = List.of(
+                    ffmpegBinary(), "-y",
+                    "-i", mainVideoPath.toString(),
+                    "-filter_complex", fc.toString(),
+                    "-map", "[vout]",
+                    "-map", "[aout]",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart",
+                    outputPath.toString()
+            );
+            return executeFfmpeg(cmd) && Files.isRegularFile(outputPath) && Files.size(outputPath) > 0;
+        } catch (Exception e) {
+            log.warn("Failed to append official ending card: {}", e.getMessage());
+            return false;
+        } finally {
+            try { Files.deleteIfExists(badgeFile); } catch (Exception ignored) {}
+            try { Files.deleteIfExists(headFile); } catch (Exception ignored) {}
+            try { Files.deleteIfExists(subFile); } catch (Exception ignored) {}
+            try { Files.deleteIfExists(ctaFile); } catch (Exception ignored) {}
+        }
+    }
+
+    private int[] probeVideoDimensions(Path videoPath) {
+        String ffprobe = ffmpegBinary().replaceAll("(?i)ffmpeg(\\.exe)?$", "ffprobe$1");
+        ProcessResult res = runProcessCapture(List.of(
+                ffprobe, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0",
+                videoPath.toAbsolutePath().toString()
+        ), 5L, 4096);
+        if (res.completed() && res.exitCode() == 0 && res.output() != null) {
+            String[] parts = res.output().trim().split("x");
+            if (parts.length == 2) {
+                try {
+                    int w = Integer.parseInt(parts[0].trim());
+                    int h = Integer.parseInt(parts[1].trim());
+                    if (w >= 320 && h >= 320) {
+                        return new int[] { w, h };
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return new int[] { 1280, 720 };
+    }
+
+    private static String sanitizeCardLine(String raw, String fallback) {
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        String cleaned = raw.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
+        if (cleaned.length() > 64) {
+            cleaned = cleaned.substring(0, 64).trim();
+        }
+        return cleaned.isBlank() ? fallback : cleaned;
     }
 
     /**
@@ -787,6 +992,26 @@ public class FfmpegVideoComposerService {
 
     public record ClipInput(Path clipPath, int durationSec, boolean talkingScene) {}
 
+    /** 2.5초 충남도립대학교 공식 그래픽 엔딩카드 설정 (v2.19 · $0 FFmpeg 합성) */
+    public record EndingCardSpec(
+            boolean enabled,
+            String badgeLine,
+            String headline,
+            String subline,
+            String ctaLine
+    ) {
+        public static EndingCardSpec forDepartment(String dept, List<String> keyStrengths, String publishDate) {
+            String safeDept = (dept == null || dept.isBlank()) ? "2027학년도 신입생 모집" : dept.trim() + "  ·  2027 수시모집";
+            String sub = (keyStrengths != null && !keyStrengths.isEmpty())
+                    ? String.join("  ·  ", keyStrengths.stream().filter(s -> s != null && !s.isBlank()).limit(3).toList())
+                    : "전액장학금(등록금 0원)  ·  신축 기숙사  ·  실무 중심 교육";
+            String cta = (publishDate != null && !publishDate.isBlank())
+                    ? "입학 안내  ipsi.cnsu.ac.kr  |  충남도립대학교"
+                    : "입학 안내  ipsi.cnsu.ac.kr";
+            return new EndingCardSpec(true, "충남도립대학교  ·  CHUNGNAM STATE UNIVERSITY", safeDept, sub, cta);
+        }
+    }
+
     public record ComposeRequest(
             Long requestId,
             int version,
@@ -799,8 +1024,27 @@ public class FfmpegVideoComposerService {
             boolean showAiWatermark,
             String aiWatermarkText,
             List<ClipInput> clips,
-            List<SubtitleCueDto> cues
+            List<SubtitleCueDto> cues,
+            EndingCardSpec endingCard
     ) {
+        public ComposeRequest(
+                Long requestId,
+                int version,
+                VideoResolution resolution,
+                AspectRatioCode aspectRatio,
+                BgmPresetCode bgmPreset,
+                Path bgmPath,
+                Path ttsAudioPath,
+                SubtitleStyleCode subtitleStyle,
+                boolean showAiWatermark,
+                String aiWatermarkText,
+                List<ClipInput> clips,
+                List<SubtitleCueDto> cues
+        ) {
+            this(requestId, version, resolution, aspectRatio, bgmPreset, bgmPath, ttsAudioPath,
+                    subtitleStyle, showAiWatermark, aiWatermarkText, clips, cues, null);
+        }
+
         public ComposeRequest(
                 Long requestId,
                 int version,
@@ -815,7 +1059,7 @@ public class FfmpegVideoComposerService {
                 List<SubtitleCueDto> cues
         ) {
             this(requestId, version, resolution, aspectRatio, bgmPreset, bgmPath, null,
-                    subtitleStyle, showAiWatermark, aiWatermarkText, clips, cues);
+                    subtitleStyle, showAiWatermark, aiWatermarkText, clips, cues, null);
         }
     }
 

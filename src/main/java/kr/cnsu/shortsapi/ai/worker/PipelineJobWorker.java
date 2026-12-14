@@ -518,21 +518,22 @@ public class PipelineJobWorker {
                 && carriedCues.stream().allMatch(c ->
                         c != null && c.startSec() >= 0.0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec() + 1.0);
         List<SubtitleCueDto> cues = validCarriedCues
-                ? carriedCues
+                ? subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, carriedCues, ctx.durationSec())
                 : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec());
         String alignSuffix = "";
-        if (!validCarriedCues && startIdx <= 3 && !clipInputs.isEmpty()
-                && ctx.subtitleStyle() != kr.cnsu.shortsapi.common.enums.SubtitleStyleCode.NONE) {
+        if (!validCarriedCues && startIdx <= 3 && !clipInputs.isEmpty()) {
             SubtitleTimingAlignerService.AlignmentResult aligned =
                     subtitleTimingAlignerService.alignCuesToClips(clipInputs, cues, ctx.durationSec());
             cues = aligned.cues();
             if (!"planned-fixed".equals(aligned.method())) {
-                alignSuffix = " · 음성 싱크 자동 정렬(" + aligned.method() + ")";
+                String qaPart = (aligned.speechQaNote() != null && !aligned.speechQaNote().isBlank())
+                        ? " · " + aligned.speechQaNote() : "";
+                alignSuffix = " · 음성 싱크 자동 정렬(" + aligned.method() + qaPart + ")";
             }
         }
         if (startIdx <= 3) {
             final String subPreview = ctx.subtitleStyle() == kr.cnsu.shortsapi.common.enums.SubtitleStyleCode.NONE
-                    ? "자막 없음 설정 적용 (대본 " + cues.size() + "개 구간 보관 · 검수실서 언제든 자막 켜기 가능)"
+                    ? "자막 없음 설정 적용 (대본 " + cues.size() + "개 구간 보관 · 검수실서 언제든 자막 켜기 가능)" + alignSuffix
                     : "총 " + cues.size() + "개 컷 자막 SRT 생성 완료" + alignSuffix;
             txTemplate.executeWithoutResult(s -> markStepRunning(
                     job.requestId(), job.id(), PipelineStep.SUBTITLE, "한글 자막 타임코드를 정렬 중입니다."));
@@ -552,11 +553,15 @@ public class PipelineJobWorker {
                 && ttsAudioKey != null
                 && storageService.exists(ttsAudioKey);
         Path ttsPath = attachTtsTrack ? safePathOrNull(ttsAudioKey) : null;
+        FfmpegVideoComposerService.EndingCardSpec endingCardSpec = ctx.includeEndingCard()
+                ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
+                        ctx.dept(), ctx.selectedFacts(), ctx.desiredPublishDate())
+                : null;
         FfmpegVideoComposerService.ComposeResult composed = composerService.compose(
                 new FfmpegVideoComposerService.ComposeRequest(
                         job.requestId(), job.targetVersion(), job.resolution(), ctx.aspectRatio(),
                         ctx.bgmPreset(), bgmPath, ttsPath, ctx.subtitleStyle(),
-                        showWatermark, policy.aiWatermarkText(), clipInputs, cues
+                        showWatermark, policy.aiWatermarkText(), clipInputs, cues, endingCardSpec
                 ));
 
         final String cuesJson = objectMapper.writeValueAsString(cues);
@@ -1459,7 +1464,8 @@ public class PipelineJobWorker {
     private RequestContext loadRequestContext(Long requestId) {
         List<RequestContext> list = jdbcTemplate.query(
                 "SELECT id, title, dept, purpose, requester_id, duration_sec, aspect_ratio, bgm_preset, tts_voice, "
-                        + "subtitle_style, show_ai_watermark, selected_proposal_id, clarify_answers_json::text AS qa "
+                        + "subtitle_style, show_ai_watermark, selected_proposal_id, desired_publish_date, "
+                        + "clarify_answers_json::text AS qa, selected_facts_json::text AS facts "
                         + "FROM content_requests WHERE id = ?",
                 (rs, rowNum) -> {
                     String title = rs.getString("title");
@@ -1469,6 +1475,11 @@ public class PipelineJobWorker {
                     boolean storyMode = isStoryScenarioText(title, purpose, qaRaw);
                     boolean keepProtagonist = qaRaw == null || !qaRaw.contains("\"_keepProtagonist\"")
                             || !qaRaw.contains("\"false\"");
+                    boolean includeEndingCard = qaRaw != null && qaRaw.contains("\"_endingCard\"")
+                            && qaRaw.contains("\"true\"");
+                    List<String> selectedFacts = parseStringListQuietly(rs.getString("facts"));
+                    String publishDate = rs.getDate("desired_publish_date") == null
+                            ? "" : rs.getDate("desired_publish_date").toLocalDate().toString();
                     return new RequestContext(
                             rs.getLong("id"),
                             title,
@@ -1483,11 +1494,26 @@ public class PipelineJobWorker {
                             rs.getString("selected_proposal_id"),
                             talking,
                             storyMode,
-                            keepProtagonist
+                            keepProtagonist,
+                            includeEndingCard,
+                            selectedFacts,
+                            publishDate
                     );
                 },
                 requestId);
         return list.isEmpty() ? null : list.get(0);
+    }
+
+    private List<String> parseStringListQuietly(String json) {
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+        try {
+            List<String> parsed = objectMapper.readValue(json, new TypeReference<List<String>>() {});
+            return parsed == null ? List.of() : parsed;
+        } catch (Exception ignored) {
+            return List.of();
+        }
     }
 
     static boolean isStoryScenarioText(String... texts) {
@@ -1792,7 +1818,10 @@ public class PipelineJobWorker {
             String selectedProposalId,
             boolean talkingVideo,
             boolean storyScenarioMode,
-            boolean keepProtagonist
+            boolean keepProtagonist,
+            boolean includeEndingCard,
+            List<String> selectedFacts,
+            String desiredPublishDate
     ) {}
 
     private record PreviousCut(int version, String interactionId, String clipS3Key, String clipPublicUrl) {}

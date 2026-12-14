@@ -37,5 +37,6 @@ public record ContentRequestResponseDto(
         List<String> selectedFacts,
         List<StepStateDto> steps,
         List<VideoVersionDto> versions,
-        List<ReviewEntryDto> reviews
+        List<ReviewEntryDto> reviews,
+        boolean includeEndingCard
 ) {}

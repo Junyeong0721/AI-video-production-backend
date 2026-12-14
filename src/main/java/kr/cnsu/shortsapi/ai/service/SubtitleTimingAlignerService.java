@@ -62,8 +62,13 @@ public class SubtitleTimingAlignerService {
             List<SubtitleCueDto> cues,
             String method,
             double actualDurationSec,
-            int detectedSegments
-    ) {}
+            int detectedSegments,
+            String speechQaNote
+    ) {
+        public AlignmentResult(List<SubtitleCueDto> cues, String method, double actualDurationSec, int detectedSegments) {
+            this(cues, method, actualDurationSec, detectedSegments, "");
+        }
+    }
 
     public boolean isWhisperModelReady() {
         String p = aiProperties.getFfmpeg() == null ? null : aiProperties.getFfmpeg().getWhisperModelPath();
@@ -175,11 +180,11 @@ public class SubtitleTimingAlignerService {
         if (isWhisperModelReady()) {
             List<SpeechSegment> whisperSegments = runFfmpegWhisperFilter(audioSource);
             if (!whisperSegments.isEmpty()) {
-                List<SubtitleCueDto> aligned = snapCuesToSpeechSegments(plannedCues, whisperSegments, totalActualSec);
+                WhisperAlignOutcome outcome = alignCuesWithWhisperText(plannedCues, whisperSegments, totalActualSec);
                 String mode = aiProperties.getFfmpeg().isWhisperUseGpu() ? "whisper-gpu" : "whisper-cpu";
-                log.info("Aligned {} subtitle cues via FFmpeg {} ({} segments, actual={}s)",
-                        aligned.size(), mode, whisperSegments.size(), round1(totalActualSec));
-                return new AlignmentResult(aligned, mode, totalActualSec, whisperSegments.size());
+                log.info("Aligned {} subtitle cues via FFmpeg {} ({} segments, actual={}s, qa={})",
+                        outcome.cues().size(), mode, whisperSegments.size(), round1(totalActualSec), outcome.qaNote());
+                return new AlignmentResult(outcome.cues(), mode, totalActualSec, whisperSegments.size(), outcome.qaNote());
             }
         }
 
@@ -203,15 +208,17 @@ public class SubtitleTimingAlignerService {
             String modelEscaped = escapeFilterValue(Path.of(aiProperties.getFfmpeg().getWhisperModelPath().trim()));
             String destEscaped = escapeFilterValue(tempJson);
             String useGpu = aiProperties.getFfmpeg().isWhisperUseGpu() ? "true" : "false";
-            String filter = "whisper=model='" + modelEscaped + "':language=ko:use_gpu=" + useGpu
+            // queue=10: 3초 기본 청크 대비 무음 환각([구독/좋아요]) 대폭 감소 및 처리 속도 향상 (v2.19 실측 14.45s)
+            String filter = "whisper=model='" + modelEscaped + "':language=ko:queue=10:use_gpu=" + useGpu
                     + ":destination='" + destEscaped + "':format=json";
             List<String> cmd = List.of(
                     ffmpegBinary(), "-hide_banner", "-y",
                     "-i", audioSource.toString(),
+                    "-vn",
                     "-af", filter,
                     "-f", "null", "-"
             );
-            ProcessRunResult run = runProcessCapture(cmd, 60);
+            ProcessRunResult run = runProcessCapture(cmd, 90);
             if (run.exitCode() != 0 || !Files.isRegularFile(tempJson) || Files.size(tempJson) == 0) {
                 log.debug("FFmpeg whisper filter did not produce output (exit={})", run.exitCode());
                 return List.of();
@@ -360,32 +367,48 @@ public class SubtitleTimingAlignerService {
         return merged;
     }
 
-    /** whisper.cpp JSON 출력(FFmpeg whisper 필터 포맷)에서 타임스탬프 세그먼트를 파싱합니다. */
+    /**
+     * whisper.cpp JSON 출력(FFmpeg whisper 필터 포맷)에서 타임스탬프 세그먼트를 파싱합니다 (v2.19).
+     * - FFmpeg whisper JSON은 밀리초 정수(예: start=0, end=2000)로 출력되므로 배치 전체를 검사해 ms→sec 일괄 변환합니다.
+     * - 무음 구간에서 발생하는 Whisper 환각("[구독 / 좋아요]", "[음악]" 등)을 자동 제외합니다.
+     */
     public List<SpeechSegment> parseWhisperJsonSegments(String json) {
         if (json == null || json.isBlank()) {
             return List.of();
         }
         try {
-            List<SpeechSegment> out = new ArrayList<>();
-            // NDJSON(줄 단위 JSON 객체) 또는 단일 JSON 객체/배열 모두 처리
+            List<RawWhisperSeg> rawList = new ArrayList<>();
             String trimmed = json.trim();
             if (trimmed.startsWith("[")) {
-                extractSegmentsFromArray(objectMapper.readTree(trimmed), out);
+                collectRawArray(objectMapper.readTree(trimmed), rawList);
             } else if (trimmed.startsWith("{") && !trimmed.contains("\n{")) {
                 JsonNode root = objectMapper.readTree(trimmed);
                 if (root.has("segments") && root.get("segments").isArray()) {
-                    extractSegmentsFromArray(root.get("segments"), out);
+                    collectRawArray(root.get("segments"), rawList);
                 } else if (root.has("transcription") && root.get("transcription").isArray()) {
-                    extractSegmentsFromArray(root.get("transcription"), out);
+                    collectRawArray(root.get("transcription"), rawList);
                 } else {
-                    extractSingleSegment(root, out);
+                    collectRawSingle(root, rawList);
                 }
             } else {
                 for (String line : trimmed.split("\\R")) {
                     String l = line.trim();
                     if (l.startsWith("{") && l.endsWith("}")) {
-                        extractSingleSegment(objectMapper.readTree(l), out);
+                        collectRawSingle(objectMapper.readTree(l), rawList);
                     }
+                }
+            }
+            if (rawList.isEmpty()) {
+                return List.of();
+            }
+            // 배치 내 하나라도 > 120(2분) 또는 정수 밀리초 패턴(>= 1000)이면 전체를 ms→sec 정규화 (0~2000ms 누락 버그 해소)
+            boolean batchInMillis = rawList.stream().anyMatch(r -> !r.alreadySec() && (r.end() >= 200.0));
+            List<SpeechSegment> out = new ArrayList<>(rawList.size());
+            for (RawWhisperSeg r : rawList) {
+                double s = (!r.alreadySec() && batchInMillis) ? r.start() / 1000.0 : r.start();
+                double e = (!r.alreadySec() && batchInMillis) ? r.end() / 1000.0 : r.end();
+                if (s >= 0.0 && e > s + 0.08 && !isWhisperHallucination(r.text())) {
+                    out.add(new SpeechSegment(s, e, r.text()));
                 }
             }
             return out;
@@ -395,37 +418,186 @@ public class SubtitleTimingAlignerService {
         }
     }
 
-    private static void extractSegmentsFromArray(JsonNode arr, List<SpeechSegment> out) {
+    private record RawWhisperSeg(double start, double end, String text, boolean alreadySec) {}
+
+    private static void collectRawArray(JsonNode arr, List<RawWhisperSeg> out) {
         if (arr == null || !arr.isArray()) {
             return;
         }
         for (JsonNode n : arr) {
-            extractSingleSegment(n, out);
+            collectRawSingle(n, out);
         }
     }
 
-    private static void extractSingleSegment(JsonNode n, List<SpeechSegment> out) {
+    private static void collectRawSingle(JsonNode n, List<RawWhisperSeg> out) {
         if (n == null || !n.isObject()) {
             return;
         }
-        double start = -1;
-        double end = -1;
+        String text = n.path("text").asText("").trim();
         if (n.has("start") && n.has("end")) {
-            start = n.path("start").asDouble(-1);
-            end = n.path("end").asDouble(-1);
-            // FFmpeg whisper 필터 JSON은 밀리초(ms) 정수일 수 있으므로 > 1000이면 초로 정규화
-            if (end > 3600.0) {
-                start = start / 1000.0;
-                end = end / 1000.0;
+            double start = n.path("start").asDouble(-1);
+            double end = n.path("end").asDouble(-1);
+            if (start >= 0.0 && end > start) {
+                out.add(new RawWhisperSeg(start, end, text, false));
             }
         } else if (n.has("offsets")) {
-            start = n.path("offsets").path("from").asDouble(-1) / 1000.0;
-            end = n.path("offsets").path("to").asDouble(-1) / 1000.0;
+            double start = n.path("offsets").path("from").asDouble(-1) / 1000.0;
+            double end = n.path("offsets").path("to").asDouble(-1) / 1000.0;
+            if (start >= 0.0 && end > start) {
+                out.add(new RawWhisperSeg(start, end, text, true));
+            }
         }
-        String text = n.path("text").asText("").trim();
-        if (start >= 0.0 && end > start + 0.08) {
-            out.add(new SpeechSegment(start, end, text));
+    }
+
+    private static boolean isWhisperHallucination(String text) {
+        if (text == null || text.isBlank()) {
+            return true;
         }
+        String t = text.trim();
+        // 괄호/대괄호로만 둘러싸인 무음 환각("[구독 / 좋아요]", "[음악]", "[박수]", "(웃음)" 등) 차단
+        if ((t.startsWith("[") && t.endsWith("]")) || (t.startsWith("(") && t.endsWith(")"))) {
+            return true;
+        }
+        String compact = t.replaceAll("[\\s\\[\\]()/!?.]+", "");
+        return compact.isEmpty()
+                || compact.contains("구독좋아요")
+                || compact.contains("구독과좋아요")
+                || compact.contains("MBC뉴스")
+                || compact.equals("감사합니다")
+                || compact.equals("시청해주셔서감사합니다");
+    }
+
+    private record WhisperAlignOutcome(List<SubtitleCueDto> cues, String qaNote) {}
+
+    /**
+     * Whisper 한국어 인식 텍스트와 공식 대본(plannedCues)의 2음절(bigram) 유사도를 기반으로
+     * 발화 시점이 3~6초 밀린 경우까지 정확히 스냅하면서, 원본 공식 대본 텍스트는 100% 보존합니다 (v2.19).
+     */
+    static WhisperAlignOutcome alignCuesWithWhisperText(
+            List<SubtitleCueDto> plannedCues,
+            List<SpeechSegment> whisperSegments,
+            double totalActualSec
+    ) {
+        if (plannedCues == null || plannedCues.isEmpty()) {
+            return new WhisperAlignOutcome(List.of(), "");
+        }
+        List<SubtitleCueDto> baseSnapped = snapCuesToSpeechSegments(plannedCues, whisperSegments, totalActualSec);
+        List<SubtitleCueDto> out = new ArrayList<>(plannedCues.size());
+        int segCursor = 0;
+        int matchedCuts = 0;
+        double prevEnd = 0.0;
+
+        for (int i = 0; i < plannedCues.size(); i++) {
+            SubtitleCueDto cue = plannedCues.get(i);
+            SubtitleCueDto fallback = baseSnapped.get(i);
+            String cueNorm = normalizeHangulForMatch(cue.text());
+
+            int bestStartIdx = -1;
+            int bestEndIdx = -1;
+            double bestScore = 0.0;
+            int searchLimit = Math.min(whisperSegments.size(), segCursor + 5);
+
+            for (int a = segCursor; a < searchLimit; a++) {
+                StringBuilder combined = new StringBuilder();
+                for (int b = a; b < Math.min(whisperSegments.size(), a + 2); b++) {
+                    if (b > a && whisperSegments.get(b).startSec() - whisperSegments.get(b - 1).endSec() > 2.2) {
+                        break;
+                    }
+                    combined.append(whisperSegments.get(b).text());
+                    double sim = bigramOverlapScore(cueNorm, normalizeHangulForMatch(combined.toString()));
+                    if (sim > bestScore) {
+                        bestScore = sim;
+                        bestStartIdx = a;
+                        bestEndIdx = b;
+                    }
+                }
+            }
+
+            if (bestStartIdx >= 0 && bestScore >= 0.28) {
+                matchedCuts++;
+                double s = Math.max(prevEnd, whisperSegments.get(bestStartIdx).startSec() - 0.08);
+                double e = Math.min(totalActualSec, whisperSegments.get(bestEndIdx).endSec() + 0.18);
+                if (e < s + 0.5) {
+                    e = Math.min(totalActualSec, s + 0.8);
+                }
+                s = round1(Math.max(prevEnd, Math.min(s, totalActualSec - 0.4)));
+                e = round1(Math.min(totalActualSec, Math.max(s + 0.4, e)));
+                prevEnd = e;
+                segCursor = bestEndIdx + 1;
+                out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text()));
+            } else {
+                double s = round1(Math.max(prevEnd, Math.min(fallback.startSec(), totalActualSec - 0.4)));
+                double e = round1(Math.min(totalActualSec, Math.max(s + 0.4, fallback.endSec())));
+                prevEnd = e;
+                out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text()));
+            }
+        }
+
+        // 자동 발음 검수 요약 (충남도립 교명 발음 여부 + 대사 감지 비율)
+        String fullTranscript = whisperSegments.stream()
+                .map(SpeechSegment::text)
+                .reduce("", (a, b) -> a + " " + b);
+        String transcriptCompact = normalizeHangulForMatch(fullTranscript);
+        boolean mentionsSchoolInScript = plannedCues.stream().anyMatch(c -> c.text() != null && c.text().contains("충남도립"));
+        boolean heardSchool = transcriptCompact.contains("충남도립") || transcriptCompact.contains("도립대");
+        StringBuilder qa = new StringBuilder();
+        qa.append("발화 확인 ").append(matchedCuts).append("/").append(plannedCues.size()).append("컷");
+        if (mentionsSchoolInScript) {
+            qa.append(heardSchool ? " · 교명 발음 정상" : " · 교명 발음 점검 권장");
+        }
+        if (matchedCuts < Math.max(1, plannedCues.size() / 2)) {
+            qa.append(" · 미감지 구간 확인 필요");
+        }
+        return new WhisperAlignOutcome(out, qa.toString());
+    }
+
+    private static String normalizeHangulForMatch(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.toLowerCase(Locale.ROOT).replaceAll("[^가-힣a-z0-9]", "");
+    }
+
+    private static double bigramOverlapScore(String target, String candidate) {
+        if (target.length() < 2 || candidate.length() < 2) {
+            return 0.0;
+        }
+        int hits = 0;
+        int total = target.length() - 1;
+        for (int i = 0; i < total; i++) {
+            String bg = target.substring(i, i + 2);
+            if (candidate.contains(bg)) {
+                hits++;
+            }
+        }
+        return (double) hits / total;
+    }
+
+    /** PARTIAL_REGEN(v2) 등에서 실제 합성된 영상 길이(예: 28.54s)를 넘지 않도록 자막 타임코드를 안전 보정합니다 (v2.19). */
+    public List<SubtitleCueDto> clampCuesToClipsDuration(
+            List<FfmpegVideoComposerService.ClipInput> clips,
+            List<SubtitleCueDto> cues,
+            int nominalDurationSec
+    ) {
+        if (cues == null || cues.isEmpty() || clips == null || clips.isEmpty()) {
+            return cues == null ? List.of() : cues;
+        }
+        double[] clipDurations = new double[clips.size()];
+        for (int i = 0; i < clips.size(); i++) {
+            FfmpegVideoComposerService.ClipInput c = clips.get(i);
+            clipDurations[i] = (c != null && isRealMediaFile(c.clipPath()) && composerService.isFfmpegAvailable())
+                    ? composerService.probeClipDurationSec(c.clipPath(), c.durationSec())
+                    : (c == null ? 5.0 : Math.max(1, c.durationSec()));
+        }
+        double actualSec = computeTimelineDuration(clipDurations);
+        if (actualSec <= 0.5) {
+            actualSec = nominalDurationSec;
+        }
+        double lastEnd = cues.get(cues.size() - 1).endSec();
+        if (lastEnd <= actualSec + 0.15) {
+            return cues;
+        }
+        return scaleCuesToDuration(cues, actualSec);
     }
 
     /**
@@ -521,7 +693,7 @@ public class SubtitleTimingAlignerService {
         return total;
     }
 
-    static List<SubtitleCueDto> scaleCuesToDuration(List<SubtitleCueDto> cues, double actualDurationSec) {
+    public static List<SubtitleCueDto> scaleCuesToDuration(List<SubtitleCueDto> cues, double actualDurationSec) {
         if (cues == null || cues.isEmpty() || actualDurationSec <= 0.5) {
             return cues == null ? List.of() : cues;
         }

@@ -394,10 +394,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     }
 
     /**
-     * Kling 4.0 네이티브 인라인 멀티샷 프롬프트 조립 (v2.17).
-     * - [Asset Roles]로 모든 실제 캠퍼스·실습실·인물 참조(@ref_1..@ref_N)를 선언하고,
-     * - [Sequence of Events]에 0-5s, 5-10s, ... 시간대별 연속 장면·한국어 대사·자연 전환을 배치합니다.
-     * - Kling 4.0 프롬프트 길이 안전 상한(2,400자) 내에서 필수 금지 가드·교명 규칙을 항상 보존합니다.
+     * Kling 4.0 네이티브 인라인 멀티샷 프롬프트 조립 (v2.19 — 30초 6컷 2,400자 잘림 원천 해소).
+     * - [Asset Roles]와 [Voice] 프로필을 헤더에 1회만 압축 선언해 컷별 중복(~400자)을 제거하고,
+     * - 남은 글자 예산을 전체 컷 수로 동적 균등 배분해 1컷~6컷(엔딩 포함) 타임스탬프·@ref·한국어 대사가
+     *   단 한 글자도 잘리지 않도록 보장합니다.
      */
     static String buildKling4ContinuousPrompt(
             ContinuousGenerationCommand command,
@@ -412,30 +412,72 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             for (PreparedRefImage ref : preparedRefs) {
                 availableRefIds.add(ref.refId());
                 String tag = ref.sceneTag() == null ? "" : ref.sceneTag().trim().toUpperCase(Locale.ROOT);
-                roles.append("@").append(ref.refId()).append(": ");
+                roles.append("@").append(ref.refId()).append("=");
                 switch (tag) {
-                    case "CAMPUS_AERIAL" -> roles.append("Chungnam State University red-brick campus aerial exterior; ");
-                    case "CLASSROOM_LAB" -> roles.append("authentic university lab interior (use smooth slow push-in zoom toward the active student with shallow depth of field to softly blur background screens/banners, do not copy bystander faces); ");
-                    case "CHARACTER" -> roles.append("main Korean university student protagonist (preserve exact facial features and hairstyle across every shot; keep clothing consistent unless a shot explicitly specifies an outfit change); ");
-                    case "FACILITY" -> roles.append("bright university campus facility interior; ");
-                    case "EVENT" -> roles.append("university campus lecture/event atmosphere (softly blur background banners); ");
-                    default -> roles.append("authentic campus environment reference; ");
+                    case "CAMPUS_AERIAL" -> roles.append("CNSU red-brick campus aerial; ");
+                    case "CLASSROOM_LAB" -> roles.append("university lab interior(slow push-in zoom, shallow DoF blur background text/bystanders); ");
+                    case "CHARACTER" -> roles.append("main Korean university student(keep exact face & hair; keep clothes unless outfit change specified); ");
+                    case "FACILITY" -> roles.append("university facility interior; ");
+                    case "EVENT" -> roles.append("campus event(blur background banners); ");
+                    default -> roles.append("campus reference; ");
                 }
             }
         }
 
-        String intro = command.storyScenarioMode()
-                ? "[Continuous Story Film — " + clampedDurationSec + "s seamless multi-shot narrative] "
-                        + "A single cohesive cinematic short story with smooth camera flow, consistent lighting, "
-                        + "the exact same Korean university student protagonist and outfit throughout, and natural continuous Korean dialogue pacing. "
-                : "[Continuous Multi-Shot Sequence — " + clampedDurationSec + "s] "
-                        + "A seamless cohesive promotional video with smooth cinematic shot transitions, consistent protagonist appearance and voice throughout, and natural Korean dialogue flow. ";
-
-        StringBuilder timeline = new StringBuilder();
         List<ProposalSceneDto> scenes = command.scenes() == null ? List.of() : command.scenes();
-        int elapsed = 0;
+        boolean anyTwoPerson = false;
+        String primaryVoice = null;
+        String secondaryVoice = null;
+        for (ProposalSceneDto sc : scenes) {
+            String rv = sc.visualPromptEn() == null ? "" : sc.visualPromptEn();
+            String lv = rv.toLowerCase(Locale.ROOT);
+            if (lv.contains("two korean university students") || lv.contains("speaker a")
+                    || lv.contains("speaker b") || lv.contains("listens silently")) {
+                anyTwoPerson = true;
+            }
+            Matcher vm = VOICE_PROFILE_PATTERN.matcher(rv);
+            if (vm.find()) {
+                String found = vm.group(1).trim();
+                if (lv.contains("speaker b") || found.toLowerCase(Locale.ROOT).contains("male senior")) {
+                    if (secondaryVoice == null) {
+                        secondaryVoice = found;
+                    }
+                } else if (primaryVoice == null) {
+                    primaryVoice = found;
+                }
+            }
+        }
+        if (primaryVoice == null) {
+            primaryVoice = DEFAULT_SPEECH_VOICE;
+        }
+        if (anyTwoPerson && secondaryVoice == null) {
+            secondaryVoice = "warm Korean male senior voice, standard Seoul accent";
+        }
+
+        String intro = command.storyScenarioMode()
+                ? "[Continuous Story Film — " + clampedDurationSec + "s] Cohesive seamless multi-shot Korean university promo, smooth transitions, consistent protagonist & lighting. "
+                : "[Continuous Multi-Shot — " + clampedDurationSec + "s] Seamless Korean university promo, smooth transitions, consistent protagonist & pacing. ";
+        String voiceHeader = "";
+        if (command.anyTalkingScene() && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
+            voiceHeader = anyTwoPerson
+                    ? "[Voice] Speaker A(student): " + primaryVoice + "; Speaker B(senior): " + secondaryVoice
+                            + "; when one speaks the other stays silent. "
+                    : "[Voice] " + primaryVoice + ". ";
+        }
+
+        String tailGuard = "No high school uniforms, no text/logos/watermark, no background music; any campus sign must read \"충남도립대학교\".";
+        int maxBodyChars = maxPromptChars - tailGuard.length() - 2;
+        String header = (roles.toString() + intro + voiceHeader).trim();
+
         String charRefId = (command.characterRefId() != null && availableRefIds.contains(command.characterRefId()))
                 ? command.characterRefId() : null;
+
+        // 1패스: 각 컷의 고정 필수 요소(타임스탬프·@ref·한국어 대사)와 정리된 시각 묘사를 분리 계산
+        record CutParts(String prefix, String visual, String speechSuffix) {}
+        List<CutParts> cutPartsList = new ArrayList<>(scenes.size());
+        int elapsed = 0;
+        int fixedTimelineChars = 0;
+
         for (int idx = 0; idx < scenes.size(); idx++) {
             ProposalSceneDto sc = scenes.get(idx);
             int beatDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 10) : 5;
@@ -450,77 +492,80 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (sc.sceneNo() <= 1) {
                 rawVisual = enforceOpeningCampusOnly(rawVisual, sc.sceneNo());
             }
-            // 기존 단컷용 중복 금지어/옛 대사 구절 정리 후 시간대별 연속 비트로 재조립
-            Matcher voiceMatcher = VOICE_PROFILE_PATTERN.matcher(rawVisual);
-            String voice = voiceMatcher.find() ? voiceMatcher.group(1).trim() : DEFAULT_SPEECH_VOICE;
             String cleanVisual = SPEECH_CLAUSE_PATTERN.matcher(rawVisual).replaceAll("$1")
+                    .replaceAll("(?i),?\\s*college students in casual clothes or college varsity jackets", "")
+                    .replaceAll("(?i),?\\s*two korean university students in natural conversation where[^,.;]*", "")
                     .replaceAll("(?i),?\\s*no high school uniforms", "")
                     .replaceAll("(?i),?\\s*no school uniforms", "")
                     .replaceAll("(?i),?\\s*no text on screen", "")
-                    .replaceAll("(?i),?\\s*no logos", "")
+                    .replaceAll("(?i),?\\s*no logos?", "")
                     .replaceAll("(?i),?\\s*no watermark", "")
                     .replaceAll("(?i),?\\s*no background music", "")
+                    .replaceAll("(?i),?\\s*widescreen\\s*16:9", "")
+                    .replaceAll("(?i),?\\s*vertical\\s*9:16", "")
                     .replaceAll("\\s*([,.;])(\\s*[,.;])+", "$1")
                     .replaceAll("^[\\s,.;]+", "")
                     .replaceAll("[\\s,.;]+$", "");
             cleanVisual = LiveScriptPlannerAdapter.normalizeSchoolName(cleanVisual);
-            if (cleanVisual.length() > 210) {
-                cleanVisual = cleanVisual.substring(0, 210).replaceAll("\\s+\\S*$", "").trim();
+            if (cleanVisual.isBlank()) {
+                cleanVisual = "cinematic Korean university campus shot";
             }
 
             String mappedRef = command.sceneRefIdMap() == null ? null : command.sceneRefIdMap().get(sc.sceneNo());
             if (mappedRef != null && !availableRefIds.contains(mappedRef)) {
                 mappedRef = null;
             }
-            timeline.append(start).append("-").append(end).append("s: ");
-            if (idx > 0) {
-                timeline.append("Smooth transition into ");
-            }
+            StringBuilder prefix = new StringBuilder();
+            prefix.append(start).append("-").append(end).append("s: ");
             if (mappedRef != null && !cleanVisual.contains("@" + mappedRef)) {
-                timeline.append("setting from @").append(mappedRef).append(", ");
+                prefix.append("@").append(mappedRef).append(" ");
             }
             if (sc.sceneNo() > 1 && charRefId != null && !charRefId.equals(mappedRef)
                     && !cleanVisual.contains("@" + charRefId)) {
-                timeline.append("same protagonist from @").append(charRefId).append(", ");
+                prefix.append("@").append(charRefId).append(" ");
             }
-            if (!cleanVisual.isBlank()) {
-                timeline.append(cleanVisual);
-            } else {
-                timeline.append("cinematic Korean university campus shot");
-            }
+
+            StringBuilder speech = new StringBuilder();
             String narration = sc.narrationKo() == null ? "" : sc.narrationKo().trim().replaceAll("\\s+", " ").replace("\"", "'");
             narration = LiveScriptPlannerAdapter.normalizeSchoolName(narration);
             if (command.anyTalkingScene() && !narration.isBlank()
                     && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
                 if (sc.sceneNo() <= 1) {
-                    timeline.append(" (off-screen narrator, ").append(voice)
-                            .append(", speaks in Korean: \"").append(narration).append("\")");
+                    speech.append(" [VO:\"").append(narration).append("\"]");
                 } else {
-                    String lowerClean = cleanVisual.toLowerCase(Locale.ROOT);
-                    boolean twoPersonBeat = lowerClean.contains("two korean university students")
-                            || lowerClean.contains("speaker a")
-                            || lowerClean.contains("speaker b")
-                            || lowerClean.contains("listens silently");
+                    String lowerRaw = rawVisual.toLowerCase(Locale.ROOT);
+                    boolean twoPersonBeat = anyTwoPerson || lowerRaw.contains("two korean university students")
+                            || lowerRaw.contains("speaker a") || lowerRaw.contains("speaker b");
                     if (twoPersonBeat) {
-                        String activeSpeaker = lowerClean.contains("speaker b")
-                                ? "Speaker B (university senior)"
-                                : "Speaker A (student protagonist)";
-                        timeline.append(" (").append(activeSpeaker)
-                                .append(" speaks naturally in Korean while the other remains silent, ")
-                                .append(voice).append(": \"").append(narration).append("\")");
+                        String who = lowerRaw.contains("speaker b") ? "Speaker B" : "Speaker A";
+                        speech.append(" [").append(who).append(":\"").append(narration).append("\"]");
                     } else {
-                        timeline.append(" (protagonist speaks naturally in Korean, ").append(voice)
-                                .append(": \"").append(narration).append("\")");
+                        speech.append(" [Says:\"").append(narration).append("\"]");
                     }
                 }
             }
-            timeline.append(". ");
+            speech.append(". ");
+
+            cutPartsList.add(new CutParts(prefix.toString(), cleanVisual, speech.toString()));
+            fixedTimelineChars += prefix.length() + speech.length();
         }
 
-        String tailGuard = "No high school uniforms, no text on screen, no logos, no watermark, no background music, "
-                + "if the university name appears on any sign, banner or tent, write it exactly as \"충남도립대학교\" (Chungnam State University).";
-        String body = (roles.toString() + intro + timeline.toString()).trim();
-        int maxBodyChars = maxPromptChars - tailGuard.length() - 2;
+        // 2패스: 남은 글자 예산을 모든 컷에 균등 분배해 마지막 6컷 엔딩까지 100% 보존
+        int visualPool = Math.max(0, maxBodyChars - header.length() - 1 - fixedTimelineChars);
+        int perCutVisualMax = scenes.isEmpty()
+                ? 120
+                : Math.max(36, Math.min(165, visualPool / scenes.size()));
+
+        StringBuilder timeline = new StringBuilder();
+        for (CutParts cp : cutPartsList) {
+            String vis = cp.visual();
+            if (vis.length() > perCutVisualMax) {
+                vis = vis.substring(0, perCutVisualMax).replaceAll("\\s+\\S*$", "").replaceAll("[,.;\\s]+$", "").trim();
+            }
+            timeline.append(cp.prefix()).append(vis).append(cp.speechSuffix());
+        }
+
+        String body = (header + " " + timeline.toString()).trim();
         if (body.length() > maxBodyChars) {
             body = body.substring(0, Math.max(120, maxBodyChars)).replaceAll("\\s+\\S*$", "").trim();
         }

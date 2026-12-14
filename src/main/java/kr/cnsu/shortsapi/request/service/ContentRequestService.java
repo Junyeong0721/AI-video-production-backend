@@ -311,7 +311,8 @@ public class ContentRequestService {
         // 요청 생성 전 첨부 사진의 교차 사용자 storage_key 하이재킹 차단 (QA13 P0-1)
         assertPhotoListAllowed(actor, null, dto.photos());
         String thumbImageUrl = resolveThumbImageUrl(dto.photos(), null);
-        String clarifyJson = serializeClarifyWithMeta(dto.clarifyAnswers(), null, valid.subtitleStyle(), null);
+        String clarifyJson = serializeClarifyWithMeta(
+                dto.clarifyAnswers(), null, valid.subtitleStyle(), null, dto.includeEndingCard());
         String factsJson = toJson(dto.selectedFacts() == null ? List.of() : dto.selectedFacts());
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(con -> {
@@ -445,7 +446,8 @@ public class ContentRequestService {
                 dto.clarifyAnswers() != null ? dto.clarifyAnswers() : parseClarifyAnswers(row.clarifyAnswersJson()),
                 row.clarifyAnswersJson(),
                 valid.subtitleStyle(),
-                null);
+                null,
+                dto.includeEndingCard());
         String factsJson = dto.selectedFacts() != null
                 ? toJson(dto.selectedFacts())
                 : (row.selectedFactsJson() == null || row.selectedFactsJson().isBlank() ? "[]" : row.selectedFactsJson());
@@ -1312,11 +1314,16 @@ public class ContentRequestService {
                 Long actorIdVal,
                 String actorName,
                 String title,
+                String dept,
                 int durationSec,
+                String desiredPublishDate,
+                List<String> selectedFacts,
                 String existingVideoKey,
                 String sourceAudioKey,
                 SubtitleStyleCode style,
                 boolean styleChanged,
+                boolean includeEndingCard,
+                boolean endingCardChanged,
                 boolean autoAlignRequested,
                 boolean showWatermark,
                 String watermarkText,
@@ -1386,18 +1393,24 @@ public class ContentRequestService {
 
             SubtitleStyleCode effectiveStyle = dto.subtitleStyle() != null ? dto.subtitleStyle() : row.subtitleStyle();
             boolean styleChanged = dto.subtitleStyle() != null && dto.subtitleStyle() != row.subtitleStyle();
+            boolean prevEndingCard = extractIncludeEndingCard(row.clarifyAnswersJson());
+            boolean effectiveEndingCard = dto.includeEndingCard() != null ? dto.includeEndingCard() : prevEndingCard;
+            boolean endingCardChanged = dto.includeEndingCard() != null && effectiveEndingCard != prevEndingCard;
             SystemPolicyDto policy = policyService.get();
             boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
             return new SubtitlePrecheck(
-                    actor.getId(), actor.getName(), row.title(), row.durationSec(),
+                    actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
+                    row.desiredPublishDate().toString(), parseStringList(row.selectedFactsJson()),
                     existingKeys.get(0), sourceAudioKey, effectiveStyle, styleChanged,
+                    effectiveEndingCard, endingCardChanged,
                     Boolean.TRUE.equals(dto.autoAlignTiming()),
                     showWatermark, policy.aiWatermarkText(), List.copyOf(normalized));
         });
 
-        // 2단계(TX 밖): 요청 시 음성 싱크 자동 정렬($0) + 실MP4·FFmpeg 환경이면 클린 마스터 기반 자막 재합성
+        // 2단계(TX 밖): 요청 시 음성 싱크 자동 정렬($0) + 실MP4·FFmpeg 환경이면 클린 마스터 기반 자막·엔딩카드 재합성
         List<SubtitleCueDto> finalCues = pre.cues();
         String alignMethod = null;
+        String speechQaNote = "";
         if (pre.autoAlignRequested()) {
             String audioKey = pre.sourceAudioKey();
             if (audioKey == null || storageService.sizeBytes(audioKey) <= 256L) {
@@ -1409,18 +1422,25 @@ public class ContentRequestService {
                 var aligned = subtitleTimingAlignerService.alignCuesToSingleMedia(audioPath, pre.cues(), pre.durationSec());
                 finalCues = aligned.cues();
                 alignMethod = aligned.method();
+                speechQaNote = aligned.speechQaNote() == null ? "" : aligned.speechQaNote();
             }
         }
         final List<SubtitleCueDto> cuesToPersist = finalCues;
+        String endingTag = pre.includeEndingCard() ? " + 공식 엔딩카드" : "";
+        String qaTag = speechQaNote.isBlank() ? "" : " · " + speechQaNote;
         final String versionNote = pre.style() == SubtitleStyleCode.NONE
-                ? "자막 없음 반영 ($0)"
+                ? "자막 없음 반영" + endingTag + " ($0)"
                 : (alignMethod != null && !"planned-fixed".equals(alignMethod)
-                        ? "음성 싱크 자동 정렬 (" + alignMethod + " · $0)"
-                        : "자막 교정 반영 ($0)");
+                        ? "음성 싱크 자동 정렬 (" + alignMethod + qaTag + ")" + endingTag + " ($0)"
+                        : "자막 교정 반영" + endingTag + " ($0)");
 
+        FfmpegVideoComposerService.EndingCardSpec endingSpec = pre.includeEndingCard()
+                ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
+                        pre.dept(), pre.selectedFacts(), pre.desiredPublishDate())
+                : null;
         var recomposed = composerService.recomposeSubtitlesOnly(
                 requestId, version, pre.existingVideoKey(), pre.style(),
-                pre.showWatermark(), pre.watermarkText(), cuesToPersist);
+                pre.showWatermark(), pre.watermarkText(), cuesToPersist, endingSpec);
 
         // 3단계(짧은 쓰기 TX): 상태·버전 재검증 + DB 갱신 + 신규 videoUrl 포함 응답 반환
         String[] oldKeyToDelete = { null };
@@ -1471,9 +1491,13 @@ public class ContentRequestService {
                                     + "WHERE request_id = ? AND version = ?",
                             toJson(cuesToPersist), versionNote, requestId, version);
                 }
-                String updatedClarifyJson = pre.styleChanged()
+                boolean metaChanged = pre.styleChanged() || pre.endingCardChanged();
+                String updatedClarifyJson = metaChanged
                         ? serializeClarifyWithMeta(parseClarifyAnswers(lockedRow.clarifyAnswersJson()),
-                                lockedRow.clarifyAnswersJson(), pre.style(), null)
+                                lockedRow.clarifyAnswersJson(),
+                                pre.styleChanged() ? pre.style() : null,
+                                null,
+                                pre.endingCardChanged() ? pre.includeEndingCard() : null)
                         : lockedRow.clarifyAnswersJson();
                 if (newThumbUrl != null) {
                     jdbcTemplate.update(
@@ -1482,7 +1506,7 @@ public class ContentRequestService {
                             newThumbUrl, pre.style().toDbColumnCode(),
                             updatedClarifyJson == null || updatedClarifyJson.isBlank() ? "{}" : updatedClarifyJson,
                             requestId);
-                } else if (pre.styleChanged()) {
+                } else if (metaChanged) {
                     jdbcTemplate.update(
                             "UPDATE content_requests SET subtitle_style = ?, clarify_answers_json = ?::jsonb, "
                                     + "updated_at = NOW() WHERE id = ?",
@@ -2730,7 +2754,8 @@ public class ContentRequestService {
                 parseStringList(row.selectedFactsJson()),
                 loadSteps(row.id()),
                 loadVersions(row.id()),
-                loadReviews(row.id())
+                loadReviews(row.id()),
+                extractIncludeEndingCard(row.clarifyAnswersJson())
         );
     }
 
@@ -2990,12 +3015,30 @@ public class ContentRequestService {
         return visible;
     }
 
-    /** V1~V7 DB 스키마를 건드리지 않고 자막 없음(_subtitleMode) 및 주인공 유지(_keepProtagonist) 메타를 안전 보존합니다. */
+    private boolean extractIncludeEndingCard(String rawJson) {
+        if (rawJson == null || rawJson.isBlank() || !rawJson.contains("\"_endingCard\"")) {
+            return false;
+        }
+        List<String> vals = parseClarifyAnswersRaw(rawJson).get("_endingCard");
+        return vals != null && !vals.isEmpty() && "true".equalsIgnoreCase(vals.get(0));
+    }
+
+    /** V1~V7 DB 스키마를 건드리지 않고 자막 없음(_subtitleMode)·주인공 유지(_keepProtagonist)·공식 엔딩카드(_endingCard) 메타를 안전 보존합니다. */
     private String serializeClarifyWithMeta(
             Map<String, List<String>> publicAnswers,
             String existingRawJson,
             SubtitleStyleCode subtitleStyle,
             Boolean keepProtagonist
+    ) {
+        return serializeClarifyWithMeta(publicAnswers, existingRawJson, subtitleStyle, keepProtagonist, null);
+    }
+
+    private String serializeClarifyWithMeta(
+            Map<String, List<String>> publicAnswers,
+            String existingRawJson,
+            SubtitleStyleCode subtitleStyle,
+            Boolean keepProtagonist,
+            Boolean includeEndingCard
     ) {
         Map<String, List<String>> merged = new LinkedHashMap<>();
         if (existingRawJson != null && !existingRawJson.isBlank()) {
@@ -3021,6 +3064,11 @@ public class ContentRequestService {
             merged.put("_keepProtagonist", List.of("false"));
         } else if (Boolean.TRUE.equals(keepProtagonist)) {
             merged.remove("_keepProtagonist");
+        }
+        if (Boolean.TRUE.equals(includeEndingCard)) {
+            merged.put("_endingCard", List.of("true"));
+        } else if (Boolean.FALSE.equals(includeEndingCard)) {
+            merged.remove("_endingCard");
         }
         return toJson(merged);
     }
