@@ -47,39 +47,75 @@ public class PublicPublicationController {
     private final MediaUrlSigner mediaUrlSigner;
     private final ObjectMapper objectMapper;
 
+    private static final String SELECT_PUBLIC_COLUMNS =
+            "SELECT p.id AS pub_id, r.id AS req_id, r.title, r.dept, r.aspect_ratio, r.resolution, "
+                    + "r.duration_sec, r.current_version, r.subtitle_style, r.clarify_answers_json::text AS qa, "
+                    + "r.show_ai_watermark, p.published_at, p.external_url "
+                    + "FROM publications p "
+                    + "JOIN content_requests r ON r.id = p.request_id ";
+
+    /** 최근 공개 배포 완료된 입시 홍보영상 목록 (최대 12건, 내부 개인정보 미노출 · v2.20) */
+    @GetMapping
+    @Transactional(readOnly = true)
+    public List<PublicPublicationResponseDto> listPublished() {
+        List<PublicRow> rows = jdbcTemplate.query(
+                SELECT_PUBLIC_COLUMNS
+                        + "WHERE p.status = 'PUBLISHED' AND r.status = 'PUBLISHED' "
+                        + "ORDER BY p.published_at DESC NULLS LAST, p.id DESC LIMIT 24",
+                (rs, rowNum) -> mapPublicRow(rs));
+        if (rows.isEmpty()) {
+            return List.of();
+        }
+        SystemPolicyDto policy = policyService.get();
+        List<PublicPublicationResponseDto> result = new ArrayList<>();
+        java.util.Set<Long> seenRequestIds = new java.util.HashSet<>();
+        for (PublicRow row : rows) {
+            if (seenRequestIds.add(row.requestId())) {
+                result.add(toPublicResponse(row, policy));
+                if (result.size() >= 12) {
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
     @GetMapping("/{requestId}")
     @Transactional(readOnly = true)
     public PublicPublicationResponseDto getPublished(@PathVariable Long requestId) {
+        // requestId 우선 조회 + publicationId(p.id) 폴백 조회로 외부 공유 링크 호환성 보장 (v2.20)
         List<PublicRow> rows = jdbcTemplate.query(
-                "SELECT p.id AS pub_id, r.id AS req_id, r.title, r.dept, r.aspect_ratio, r.resolution, "
-                        + "r.duration_sec, r.current_version, r.subtitle_style, r.clarify_answers_json::text AS qa, "
-                        + "r.show_ai_watermark, p.published_at, p.external_url "
-                        + "FROM publications p "
-                        + "JOIN content_requests r ON r.id = p.request_id "
-                        + "WHERE p.request_id = ? AND p.status = 'PUBLISHED' AND r.status = 'PUBLISHED' "
-                        + "ORDER BY p.published_at DESC NULLS LAST, p.id DESC LIMIT 1",
-                (rs, rowNum) -> new PublicRow(
-                        rs.getLong("pub_id"),
-                        rs.getLong("req_id"),
-                        rs.getString("title"),
-                        rs.getString("dept"),
-                        AspectRatioCode.from(rs.getString("aspect_ratio")),
-                        VideoResolution.from(rs.getString("resolution")),
-                        rs.getInt("duration_sec"),
-                        rs.getInt("current_version"),
-                        SubtitleStyleCode.fromDbWithClarifyJson(rs.getString("subtitle_style"), rs.getString("qa")),
-                        rs.getBoolean("show_ai_watermark"),
-                        rs.getTimestamp("published_at"),
-                        rs.getString("external_url")
-                ),
-                requestId);
+                SELECT_PUBLIC_COLUMNS
+                        + "WHERE (p.request_id = ? OR p.id = ?) AND p.status = 'PUBLISHED' AND r.status = 'PUBLISHED' "
+                        + "ORDER BY (CASE WHEN p.request_id = ? THEN 0 ELSE 1 END), p.published_at DESC NULLS LAST, p.id DESC LIMIT 1",
+                (rs, rowNum) -> mapPublicRow(rs),
+                requestId, requestId, requestId);
 
         if (rows.isEmpty()) {
             throw new ApiException(HttpStatus.NOT_FOUND, "PUBLICATION_NOT_FOUND",
                     "공개 배포된 입시 홍보영상을 찾을 수 없습니다.");
         }
-        PublicRow row = rows.get(0);
+        return toPublicResponse(rows.get(0), policyService.get());
+    }
 
+    private static PublicRow mapPublicRow(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return new PublicRow(
+                rs.getLong("pub_id"),
+                rs.getLong("req_id"),
+                rs.getString("title"),
+                rs.getString("dept"),
+                AspectRatioCode.from(rs.getString("aspect_ratio")),
+                VideoResolution.from(rs.getString("resolution")),
+                rs.getInt("duration_sec"),
+                rs.getInt("current_version"),
+                SubtitleStyleCode.fromDbWithClarifyJson(rs.getString("subtitle_style"), rs.getString("qa")),
+                rs.getBoolean("show_ai_watermark"),
+                rs.getTimestamp("published_at"),
+                rs.getString("external_url")
+        );
+    }
+
+    private PublicPublicationResponseDto toPublicResponse(PublicRow row, SystemPolicyDto policy) {
         List<VersionRow> versions = jdbcTemplate.query(
                 "SELECT version, resolution, video_s3_key, video_url, cues_json::text AS cues "
                         + "FROM video_versions WHERE request_id = ? AND version = ? LIMIT 1",
@@ -90,7 +126,7 @@ public class PublicPublicationController {
                         rs.getString("video_url"),
                         rs.getString("cues")
                 ),
-                requestId, row.currentVersion());
+                row.requestId(), row.currentVersion());
         if (versions.isEmpty()) {
             versions = jdbcTemplate.query(
                     "SELECT version, resolution, video_s3_key, video_url, cues_json::text AS cues "
@@ -102,7 +138,7 @@ public class PublicPublicationController {
                             rs.getString("video_url"),
                             rs.getString("cues")
                     ),
-                    requestId);
+                    row.requestId());
         }
         VersionRow ver = versions.isEmpty() ? null : versions.get(0);
 
@@ -112,7 +148,6 @@ public class PublicPublicationController {
                 ? mediaUrlSigner.signUrl("/api/v1/files/" + thumbKey, MediaUrlSigner.PUBLIC_TTL_SECONDS) : null;
         List<SubtitleCueDto> cues = ver == null ? List.of() : parseCues(ver.cuesJson());
 
-        SystemPolicyDto policy = policyService.get();
         boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
 
         return new PublicPublicationResponseDto(

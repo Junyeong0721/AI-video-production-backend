@@ -65,7 +65,7 @@ public class PublicationService {
 
     @Transactional(readOnly = true)
     public List<PublicationResponseDto> list(Long actorId, String q, Integer page, Integer size) {
-        adminGuard.requireActiveAdmin(actorId);
+        adminGuard.requireActiveAdminOrReviewer(actorId);
         int pageSize = size == null || size < 1 ? 100 : Math.min(size, MAX_PAGE_SIZE);
         int pageNo = page == null || page < 0 ? 0 : page;
 

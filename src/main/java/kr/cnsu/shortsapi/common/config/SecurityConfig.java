@@ -109,12 +109,14 @@ public class SecurityConfig {
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(PUBLIC_PATHS.toArray(String[]::new)).permitAll()
-                        // Presigned 단건 업로드(토큰 검증), 공개 배포 영상 조회, 미디어 파일 조회(GET/HEAD 모두 허용 — QA10 P2-1)
+                        // Presigned 단건 업로드(토큰 검증), 공개 배포 영상 조회(목록·단건), 미디어 파일 조회(GET/HEAD 모두 허용)
                         .requestMatchers(HttpMethod.PUT, "/api/v1/uploads/direct/**").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/v1/files/**", "/api/v1/public/publications/**").permitAll()
-                        .requestMatchers(HttpMethod.HEAD, "/api/v1/files/**", "/api/v1/public/publications/**").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/files/**", "/api/v1/public/publications", "/api/v1/public/publications/**").permitAll()
+                        .requestMatchers(HttpMethod.HEAD, "/api/v1/files/**", "/api/v1/public/publications", "/api/v1/public/publications/**").permitAll()
                         // 홈 화면이 모든 역할에게 보여주는 조회 API
                         .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules", "/api/v1/admin/policy").authenticated()
+                        // 검수자(REVIEWER)도 승인한 영상의 게시 현황·링크를 읽기 전용으로 확인할 수 있도록 GET 목록 허용 (v2.20)
+                        .requestMatchers(HttpMethod.GET, "/api/v1/publications").hasAnyRole("ADMIN", "REVIEWER")
                         .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**", "/api/v1/publications/**").hasRole("ADMIN")
                         .anyRequest().authenticated()
                 )

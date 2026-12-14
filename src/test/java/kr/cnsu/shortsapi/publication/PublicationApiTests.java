@@ -26,6 +26,16 @@ class PublicationApiTests extends ApiTestSupport {
         User requester = createUser(UserRole.REQUESTER);
         mockMvc.perform(get("/api/v1/publications").header("Authorization", bearer(requester)))
                 .andExpect(status().isForbidden());
+
+        // v2.20: 검수자(REVIEWER)는 배포 현황 GET 목록은 읽기 전용으로 열람 가능하지만, 배포 실행 POST는 403 차단
+        User reviewer = createUser(UserRole.REVIEWER);
+        mockMvc.perform(get("/api/v1/publications").header("Authorization", bearer(reviewer)))
+                .andExpect(status().isOk());
+        mockMvc.perform(post("/api/v1/publications")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"requestId\":1,\"mode\":\"IMMEDIATE\"}"))
+                .andExpect(status().isForbidden());
     }
 
     @Test

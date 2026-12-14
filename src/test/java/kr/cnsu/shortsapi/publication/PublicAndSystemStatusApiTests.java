@@ -143,6 +143,22 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
         assertThat(body).doesNotContain("totalCostUsd");
         assertThat(body).doesNotContain("visualPromptEn");
 
+        // v2.20: publicationId(p.id) 폴백 조회 및 공개 목록 API(GET /api/v1/public/publications) 검증
+        long pubId = objectMapper.readTree(body).path("publicationId").asLong();
+        mockMvc.perform(get("/api/v1/public/publications/" + pubId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.requestId").value(reqId))
+                .andExpect(jsonPath("$.publicationId").value(pubId));
+
+        MvcResult listRes = mockMvc.perform(get("/api/v1/public/publications"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$").isArray())
+                .andReturn();
+        String listBody = listRes.getResponse().getContentAsString();
+        assertThat(listBody).contains("공개 뷰어 검증용 홍보영상");
+        assertThat(listBody).doesNotContain(admin.getEmail());
+        assertThat(listBody).doesNotContain("totalCostUsd");
+
         // HEAD /api/v1/public/publications/{id} 및 서명된 MP4 200 OK · 미서명 MP4 403 차단 검증
         mockMvc.perform(head("/api/v1/public/publications/" + reqId))
                 .andExpect(status().isOk());
@@ -189,12 +205,12 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                         .header("Authorization", bearer(reviewer)))
                 .andExpect(status().isForbidden());
 
-        // 4) 관리자 -> 200 OK + v2.19 진단 메타 확인 (Ollama exaone3.5:7.8b + Kling 4.0 연속 멀티샷 + 자막 싱크 자동정렬)
+        // 4) 관리자 -> 200 OK + v2.20 진단 메타 확인 (Ollama exaone3.5:7.8b + Kling 4.0 연속 멀티샷 + 자막 싱크 자동정렬)
         User admin = createUser(UserRole.ADMIN);
         MvcResult res = mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", bearer(admin)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.19"))
+                .andExpect(jsonPath("$.appVersion").value("v2.20"))
                 .andExpect(jsonPath("$.aiMode").value("stub"))
                 .andExpect(jsonPath("$.providers.llmProvider").value("ollama"))
                 .andExpect(jsonPath("$.providers.llmModel").value("exaone3.5:7.8b"))
