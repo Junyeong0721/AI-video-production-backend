@@ -319,11 +319,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.24 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.25 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.24"))
+                .andExpect(jsonPath("$.appVersion").value("v2.25"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -871,6 +871,212 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         mockMvc.perform(get("/api/v1/publications")
                         .header("Authorization", reviewerAuth))
                 .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    @org.junit.jupiter.api.DisplayName("v2.25 심층 내구성·보안: cancel v2 컷 정리, BoundedHttpReader 바디 데드라인, duplicate RBAC, JSON 구조 파싱, NUL 자막·SRT 비중첩·IPv6 매핑·승인 reasonCode 정리")
+    void v225DeepResilienceAndValidationTests() throws Exception {
+        // 1) SubtitleStyleCode 구조 파싱: 일반 답변 값 스푸핑 차단 vs 최상위 _subtitleMode 정상 복원
+        assertThat(kr.cnsu.shortsapi.common.enums.SubtitleStyleCode.fromDbWithClarifyJson(
+                "clean_white", "{\"q1\":[\"_subtitleMode\",\"none\"]}"))
+                .isEqualTo(kr.cnsu.shortsapi.common.enums.SubtitleStyleCode.CLEAN_WHITE);
+        assertThat(kr.cnsu.shortsapi.common.enums.SubtitleStyleCode.fromDbWithClarifyJson(
+                "clean_white", "{\"_subtitleMode\":\"none\"}"))
+                .isEqualTo(kr.cnsu.shortsapi.common.enums.SubtitleStyleCode.NONE);
+
+        // 2) ApiRateLimitFilter: 비압축 IPv4-mapped IPv6 정규화
+        assertThat(kr.cnsu.shortsapi.common.config.ApiRateLimitFilter.normalizeClientIp("0:0:0:0:0:ffff:192.0.2.1"))
+                .isEqualTo("192.0.2.1");
+
+        // 3) SubtitleSrtService: 0.4s 미만 인접 큐 비중첩 클램핑 + 부동소수 0.2+0.1 경계 비중첩 검증
+        var srtSvc = new kr.cnsu.shortsapi.ai.service.SubtitleSrtService();
+        String srt = srtSvc.renderSrt(List.of(
+                new SubtitleCueDto(1, 0.0, 0.2, "1컷", "짧은 인사"),
+                new SubtitleCueDto(2, 0.2, 0.5, "2컷", "겹침 테스트"),
+                new SubtitleCueDto(3, 0.3, 1.0, "3컷", "충남도립대학교")
+        ));
+        assertThat(srt).contains("00:00:00,000 --> 00:00:00,200");
+        assertThat(srt).contains("00:00:00,200 --> 00:00:00,300");
+        assertThat(srt).contains("00:00:00,300 --> 00:00:01,000");
+
+        // 4) BoundedHttpReader: 응답 헤더 수신 후 바디가 멈춘 서버에서도 데드라인 내 HttpTimeoutException 발생
+        try (var server = new java.net.ServerSocket(0)) {
+            int port = server.getLocalPort();
+            Thread stallServer = Thread.ofVirtual().start(() -> {
+                try (var sock = server.accept()) {
+                    var in = sock.getInputStream();
+                    byte[] tmp = new byte[512];
+                    in.read(tmp);
+                    var out = sock.getOutputStream();
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nContent-Type: text/plain\r\n\r\nhello"
+                            .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                    out.flush();
+                    Thread.sleep(5_000);
+                } catch (Exception ignored) {
+                    // ignore test teardown
+                }
+            });
+            var httpClient = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofSeconds(2))
+                    .build();
+            var req = java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + port + "/stall"))
+                    .timeout(java.time.Duration.ofMillis(400))
+                    .GET()
+                    .build();
+            long t0 = System.nanoTime();
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                    () -> kr.cnsu.shortsapi.ai.adapter.BoundedHttpReader.sendBytes(httpClient, req, 4096))
+                    .isInstanceOf(java.net.http.HttpTimeoutException.class);
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            assertThat(elapsedMs).isLessThan(2_500L);
+            stallServer.interrupt();
+        }
+
+        // 5) DTO 검증: Login email > 120자 / Clarify photoCount=99 -> 400
+        mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"" + "a".repeat(120) + "@cnsu.ac.kr\",\"password\":\"cnsu2027!\"}"))
+                .andExpect(status().isBadRequest());
+
+        var admin = createUser(UserRole.ADMIN);
+        var requester = createUser(UserRole.REQUESTER);
+        var reviewer = createUser(UserRole.REVIEWER);
+
+        // 6) 요청 생성 + REVIEWER(타인)의 duplicate() 차단(403)
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "v225 소유권 복제 차단 테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "테스트",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2027-01-10",
+                                  "status": "DRAFT"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long reqId = new tools.jackson.databind.ObjectMapper()
+                .readTree(created.getResponse().getContentAsString()).path("id").asLong();
+
+        // REVIEWER에게 createRequest 임시 허용해도 타인 요청 duplicate 차단
+        jdbcTemplate.update(
+                "UPDATE system_policies SET role_permissions_json = "
+                        + "jsonb_set(COALESCE(role_permissions_json, '{}'::jsonb), '{REVIEWER,createRequest}', 'true'::jsonb) "
+                        + "WHERE id = 1");
+        try {
+            mockMvc.perform(post("/api/v1/requests/" + reqId + "/duplicate")
+                            .header("Authorization", bearer(reviewer)))
+                    .andExpect(status().isForbidden());
+        } finally {
+            jdbcTemplate.update(
+                    "UPDATE system_policies SET role_permissions_json = "
+                            + "jsonb_set(COALESCE(role_permissions_json, '{}'::jsonb), '{REVIEWER,createRequest}', 'false'::jsonb) "
+                            + "WHERE id = 1");
+        }
+
+        // Clarify photoCount > 6 -> 400
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/clarify")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "테스트",
+                                  "durationSec": 15,
+                                  "photoCount": 99
+                                }
+                                """))
+                .andExpect(status().isBadRequest());
+
+        // 7) v1 완료 + NUL 자막 거부(400) + APPROVED 시 reason_code NULL 저장 + cancel() 시 v2 고아 컷 정리 + PUT 해상도 변경 후 부분 재생성 차단
+        jdbcTemplate.update(
+                "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = 1 WHERE id = ?", reqId);
+        jdbcTemplate.update(
+                "INSERT INTO video_versions (request_id, version, resolution, video_url, video_s3_key, cues_json) "
+                        + "VALUES (?, 1, '720p', '/api/v1/files/videos/v1.mp4', 'videos/v1.mp4', '[]'::jsonb)",
+                reqId);
+        for (int sNo = 1; sNo <= 3; sNo++) {
+            jdbcTemplate.update(
+                    "INSERT INTO job_cut_tasks (request_id, version, scene_no, prompt_en, duration_str, resolution, aspect_ratio, status, clip_s3_key) "
+                            + "VALUES (?, 1, ?, 'p', '5s', '720p', '16:9', 'DONE', ?)",
+                    reqId, sNo, "clips/r" + reqId + "_v1_s" + sNo + ".mp4");
+        }
+
+        // 7a) NUL 포함 자막 -> 400 INVALID_SUBTITLE_TEXT
+        mockMvc.perform(patch("/api/v1/requests/" + reqId + "/versions/1/subtitles")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "cues": [{"index": 1, "startSec": 0.0, "endSec": 5.0, "sceneLabel": "1컷", "text": "안녕\\u0000하세요"}]
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_SUBTITLE_TEXT"));
+
+        // 7b) v2 실패 후 QUEUED 재시도 상태에서 cancel() -> version > 1 job_cut_tasks 완전 삭제
+        jdbcTemplate.update(
+                "INSERT INTO pipeline_jobs (request_id, target_version, job_type, status, resolution) "
+                        + "VALUES (?, 2, 'PARTIAL_REGEN', 'QUEUED', '720p')",
+                reqId);
+        jdbcTemplate.update(
+                "INSERT INTO job_cut_tasks (request_id, version, scene_no, prompt_en, duration_str, resolution, aspect_ratio, status) "
+                        + "VALUES (?, 2, 1, 'stale-v2', '5s', '720p', '16:9', 'DONE')",
+                reqId);
+        jdbcTemplate.update("UPDATE content_requests SET status = 'QUEUED', current_version = 2 WHERE id = ?", reqId);
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/cancel")
+                        .header("Authorization", bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.currentVersion").value(1));
+        Integer leftoverV2Cuts = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM job_cut_tasks WHERE request_id = ? AND version > 1",
+                Integer.class, reqId);
+        assertThat(leftoverV2Cuts).isEqualTo(0);
+
+        // 7c) REJECTED 상태에서 PUT으로 해상도 1080p 변경 후 기존 720p 컷 재사용 부분 재생성 -> 400 RESOLUTION_MISMATCH
+        jdbcTemplate.update("UPDATE content_requests SET status = 'REJECTED', resolution = '1080p', current_version = 1 WHERE id = ?", reqId);
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "target": "CLIPS",
+                                  "sceneNos": [1],
+                                  "comment": "1컷만 재생성 시도"
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("RESOLUTION_MISMATCH"));
+
+        // 7d) APPROVED 제출 시 잘못 딸려온 reasonCode 무시 -> DB reason_code IS NULL
+        jdbcTemplate.update("UPDATE content_requests SET status = 'REVIEW_PENDING', resolution = '720p' WHERE id = ?", reqId);
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "decision": "APPROVED",
+                                  "reasonCode": "SUBTITLE_SYNC",
+                                  "comment": "이상 없음 승인"
+                                }
+                                """))
+                .andExpect(status().isOk());
+        String storedReason = jdbcTemplate.queryForObject(
+                "SELECT reason_code FROM reviews WHERE request_id = ? AND decision = 'APPROVED' ORDER BY created_at DESC LIMIT 1",
+                String.class, reqId);
+        assertThat(storedReason).isNull();
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {

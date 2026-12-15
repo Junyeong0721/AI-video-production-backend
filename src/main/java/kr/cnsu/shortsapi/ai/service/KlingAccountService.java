@@ -45,7 +45,8 @@ public class KlingAccountService {
     private volatile KlingQuotaResponseDto cached;
     private volatile Instant cachedAt;
     private volatile Instant lastForceRefreshAt;
-    private final java.util.concurrent.atomic.AtomicBoolean refreshing = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CompletableFuture<KlingQuotaResponseDto>> inFlight =
+            new java.util.concurrent.atomic.AtomicReference<>();
 
     public KlingAccountService(AiPipelineProperties aiProperties, ObjectMapper objectMapper) {
         this.aiProperties = aiProperties;
@@ -66,12 +67,32 @@ public class KlingAccountService {
                 return snap;
             }
         }
-        // 단일 실행(single-flight) 가드: 10초 외부 HTTP 호출 동안 전역 락으로 다른 요청을 블로킹하지 않음 (v2.23)
-        if (!refreshing.compareAndSet(false, true)) {
+        // 단일 실행(single-flight) 가드: 콜드 캐시 동시 진입까지 CompletableFuture로 합쳐 외부 호출 스탬피드 차단 (v2.25)
+        java.util.concurrent.CompletableFuture<KlingQuotaResponseDto> created = new java.util.concurrent.CompletableFuture<>();
+        if (!inFlight.compareAndSet(null, created)) {
             if (snap != null) {
                 return snap;
             }
-            return fetch(now);
+            java.util.concurrent.CompletableFuture<KlingQuotaResponseDto> existing = inFlight.get();
+            if (existing != null) {
+                try {
+                    return existing.get(15, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return error(now, "Kling 잔여 유닛 조회가 중단되었습니다.");
+                } catch (Exception e) {
+                    KlingQuotaResponseDto after = cached;
+                    return after != null ? after : error(now, "Kling 잔여 유닛 조회 중 오류가 발생했습니다.");
+                }
+            }
+            KlingQuotaResponseDto after = cached;
+            if (after != null) {
+                return after;
+            }
+            // 경쟁 직후 완료되었으나 캐시가 비어 있으면 단 한 번 재시도
+            if (!inFlight.compareAndSet(null, created)) {
+                return cached != null ? cached : error(now, "Kling 잔여 유닛 조회가 진행 중입니다.");
+            }
         }
         try {
             KlingQuotaResponseDto fresh = fetch(now);
@@ -81,9 +102,14 @@ public class KlingAccountService {
             if (forceRefresh) {
                 lastForceRefreshAt = completedAt;
             }
+            created.complete(fresh);
             return fresh;
+        } catch (Throwable t) {
+            KlingQuotaResponseDto fallback = error(now, "Kling 잔여 유닛 조회 중 오류가 발생했습니다.");
+            created.complete(fallback);
+            throw t;
         } finally {
-            refreshing.set(false);
+            inFlight.compareAndSet(created, null);
         }
     }
 

@@ -319,6 +319,8 @@ public class ContentRequestService {
             enforceBudgetBeforeEnqueue(BigDecimal.ZERO, valid.resolution(), valid.durationSec(), policy);
         }
 
+        // 동시 요청·삭제 간 AB-BA 데드락 방지를 위해 uploaded_media 행 잠금을 오름차순으로 통합 선획득 (v2.25)
+        prelockUploadedMediaKeysForUpdate(null, dto.photos(), dto.proposals());
         // 요청 생성 전 첨부 사진의 교차 사용자 storage_key 하이재킹 차단 (QA13 P0-1)
         assertPhotoListAllowed(actor, null, dto.photos());
         String thumbImageUrl = resolveThumbImageUrl(dto.photos(), null);
@@ -507,7 +509,32 @@ public class ContentRequestService {
         requireCreatorRole(actor);
         // 동시 bulkDelete()의 공유 사진 조기 삭제 레이스를 막기 위해 원본 요청 행 잠금
         RequestRow src = loadRequestRowForUpdate(requestId);
-        enforceCanView(actor, src);
+        // 타인 요청의 첨부 사진·문서 복제 및 uploaded_media 소유권 승격 차단 (v2.25)
+        if (actor.getRole() != UserRole.ADMIN && !actor.getId().equals(src.requesterId())) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
+                    "본인이 작성한 요청만 복제할 수 있습니다.");
+        }
+
+        // 첨부 사진 메타데이터를 먼저 조회해 렌더 비디오 썸네일(/api/v1/files/videos/...) 오염 없이 복제 썸네일 산출 (v2.25)
+        List<Map<String, Object>> srcAssets = jdbcTemplate.queryForList(
+                "SELECT name, color, storage_key, image_url, mime_type, size_bytes, role, scene_tag, description FROM request_assets "
+                        + "WHERE request_id = ? ORDER BY sort_order ASC, created_at ASC",
+                src.id());
+        String duplicatedThumbUrl = null;
+        for (Map<String, Object> asset : srcAssets) {
+            String candidate = (String) asset.get("image_url");
+            if (candidate != null && !candidate.isBlank() && isSafeImageUrl(candidate.trim())) {
+                duplicatedThumbUrl = candidate.trim();
+                break;
+            }
+        }
+        if (duplicatedThumbUrl == null && src.thumbImageUrl() != null) {
+            String rawThumb = MediaUrlSigner.stripSignatureQuery(src.thumbImageUrl().trim());
+            if (!rawThumb.startsWith("/api/v1/files/videos/") && isSafeImageUrl(rawThumb)) {
+                duplicatedThumbUrl = rawThumb;
+            }
+        }
+        final String finalDuplicatedThumbUrl = duplicatedThumbUrl;
 
         SystemPolicyDto policy = policyService.get();
         LocalDate today = LocalDate.now(KST);
@@ -548,7 +575,7 @@ public class ContentRequestService {
             ps.setBoolean(14, policy.enforceAiWatermark() || src.showAiWatermark());
             ps.setDate(15, Date.valueOf(safeDate));
             ps.setString(16, src.thumbColor());
-            ps.setString(17, src.thumbImageUrl());
+            ps.setString(17, finalDuplicatedThumbUrl);
             ps.setString(18, srcClarifyJson);
             ps.setString(19, srcFactsJson);
             return ps;
@@ -557,10 +584,6 @@ public class ContentRequestService {
         Long newId = extractGeneratedId(keyHolder);
 
         // 첨부 사진 메타데이터 복제 (storage_key·mime_type·size_bytes·scene_tag·description 포함, 신규 고유 ID 발급)
-        List<Map<String, Object>> srcAssets = jdbcTemplate.queryForList(
-                "SELECT name, color, storage_key, image_url, mime_type, size_bytes, role, scene_tag, description FROM request_assets "
-                        + "WHERE request_id = ? ORDER BY sort_order ASC, created_at ASC",
-                src.id());
         int sort = 0;
         for (Map<String, Object> asset : srcAssets) {
             String newPhotoId = "ph-" + newId + "-" + UUID.randomUUID().toString().substring(0, 8);
@@ -751,6 +774,26 @@ public class ContentRequestService {
                     "UPDATE job_steps SET status = 'DONE', error_message = NULL, "
                             + "log = ?, updated_at = NOW() WHERE request_id = ? AND status <> 'DONE'",
                     "재생성 대기 취소 — v" + latestCompletedVer + " 버전 유지", requestId);
+            // 취소된 상위 버전(version > latestCompletedVer)의 잔존 job_cut_tasks·원본 추적 키·고아 클립 파일 정리 (v2.25)
+            Set<String> orphanCancelKeys = new LinkedHashSet<>();
+            jdbcTemplate.queryForList(
+                    "SELECT clip_s3_key FROM job_cut_tasks WHERE request_id = ? AND version > ? "
+                            + "AND clip_s3_key IS NOT NULL AND clip_s3_key <> ''",
+                    String.class, requestId, latestCompletedVer).forEach(orphanCancelKeys::add);
+            jdbcTemplate.queryForList(
+                    "SELECT source_video_key FROM pipeline_jobs WHERE request_id = ? AND target_version > ? "
+                            + "AND source_video_key IS NOT NULL AND source_video_key <> ''",
+                    String.class, requestId, latestCompletedVer).forEach(orphanCancelKeys::add);
+            jdbcTemplate.update(
+                    "DELETE FROM job_cut_tasks WHERE request_id = ? AND version > ?",
+                    requestId, latestCompletedVer);
+            jdbcTemplate.update(
+                    "UPDATE pipeline_jobs SET source_video_key = NULL, source_task_id = NULL, updated_at = NOW() "
+                            + "WHERE request_id = ? AND target_version > ? AND status IN ('CANCELED', 'FAILED')",
+                    requestId, latestCompletedVer);
+            if (!orphanCancelKeys.isEmpty()) {
+                scheduleDeleteAfterCommit(filterUnreferencedStorageKeys(orphanCancelKeys));
+            }
         } else {
             jdbcTemplate.update(
                     "UPDATE content_requests SET status = 'CANCELED', updated_at = NOW() WHERE id = ?",
@@ -900,6 +943,7 @@ public class ContentRequestService {
             }
             List<RequestPhotoDto> effectivePhotos;
             if (dto.photos() != null) {
+                prelockUploadedMediaKeysForUpdate(requestId, dto.photos(), null);
                 assertPhotoListAllowed(actor, requestId, dto.photos());
                 String syncedThumb = dto.photos().isEmpty() ? null : resolveThumbImageUrl(dto.photos(), null);
                 jdbcTemplate.update(
@@ -1023,6 +1067,7 @@ public class ContentRequestService {
                     : parseStringList(row.selectedFactsJson());
             Instant baseUpdatedAt = row.updatedAt();
             if (dto.photos() != null) {
+                prelockUploadedMediaKeysForUpdate(requestId, dto.photos(), null);
                 assertPhotoListAllowed(actor, requestId, dto.photos());
                 String syncedThumb = dto.photos().isEmpty() ? null : resolveThumbImageUrl(dto.photos(), null);
                 jdbcTemplate.update(
@@ -1435,7 +1480,13 @@ public class ContentRequestService {
             double prevEndSec = 0.0;
             for (int i = 0; i < dto.cues().size(); i++) {
                 SubtitleCueDto cue = dto.cues().get(i);
-                String text = cue.text() == null ? "" : cue.text().trim();
+                String rawText = cue.text() == null ? "" : cue.text();
+                String rawLabel = cue.sceneLabel() == null ? "" : cue.sceneLabel();
+                if (containsDisallowedControlChar(rawText) || containsDisallowedControlChar(rawLabel)) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
+                            (i + 1) + "컷 자막에 허용되지 않는 제어 문자가 포함되어 있습니다.");
+                }
+                String text = rawText.trim();
                 String visibleText = text.replaceAll("\\{[^}]*\\}|<[^>]*>", "").replace("\\", "").trim();
                 if (text.isEmpty() || text.length() > 60 || visibleText.isEmpty()) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
@@ -1699,7 +1750,7 @@ public class ContentRequestService {
                         + "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 reviewId, requestId, row.currentVersion(), actor.getId(), actor.getName(),
                 dto.decision().name(),
-                dto.reasonCode() == null ? null : dto.reasonCode().name(),
+                dto.decision() == ReviewDecision.REJECTED && dto.reasonCode() != null ? dto.reasonCode().name() : null,
                 trimmedComment);
         jdbcTemplate.update(
                 "UPDATE content_requests SET status = ?, updated_at = NOW() WHERE id = ?",
@@ -1824,6 +1875,34 @@ public class ContentRequestService {
                     && dto.resolution() != null && dto.resolution() != row.resolution()) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "RESOLUTION_MISMATCH",
                         "기존 영상 컷을 재사용하는 부분 재생성은 현재 해상도(" + row.resolution().getCode() + ")와 동일해야 합니다.");
+            }
+            // 반려 상태에서 PUT으로 해상도·화면비율을 바꾼 뒤 기존 컷을 재사용하는 부분 재생성 차단 (v2.25)
+            if (reusedCuts > 0) {
+                Set<Integer> targetSceneSet = new HashSet<>(targetScenes);
+                List<Map<String, Object>> priorCutSpecs = jdbcTemplate.queryForList(
+                        "SELECT DISTINCT ON (scene_no) scene_no, resolution, aspect_ratio "
+                                + "FROM job_cut_tasks "
+                                + "WHERE request_id = ? AND version < ? AND status = 'DONE' "
+                                + "ORDER BY scene_no ASC, version DESC",
+                        requestId, nextVersion);
+                for (Map<String, Object> spec : priorCutSpecs) {
+                    int sNo = ((Number) spec.get("scene_no")).intValue();
+                    if (sNo < 1 || sNo > cutCount) {
+                        continue;
+                    }
+                    if (targetStep == PipelineStep.CLIPS && targetSceneSet.contains(sNo)) {
+                        continue;
+                    }
+                    String prevRes = spec.get("resolution") == null ? null : String.valueOf(spec.get("resolution"));
+                    String prevAr = spec.get("aspect_ratio") == null ? null : String.valueOf(spec.get("aspect_ratio"));
+                    if ((prevRes != null && !prevRes.isBlank() && !prevRes.equalsIgnoreCase(targetRes.getCode()))
+                            || (prevAr != null && !prevAr.isBlank() && !prevAr.equalsIgnoreCase(row.aspectRatio().getCode()))) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, "RESOLUTION_MISMATCH",
+                                "기존 영상 컷의 해상도/화면비율(" + prevRes + " · " + prevAr
+                                        + ")이 현재 요청 설정(" + targetRes.getCode() + " · " + row.aspectRatio().getCode()
+                                        + ")과 달라 부분 재생성할 수 없습니다. 전체 영상 다시 만들기로 진행해 주세요.");
+                    }
+                }
             }
 
             SystemPolicyDto policy = policyService.get();
@@ -3870,6 +3949,19 @@ public class ContentRequestService {
             List<ScriptPlannerAdapter.PhotoContext> photoContexts,
             List<CutDirectiveInput> cutDirectiveInputs
     ) {}
+
+    private static boolean containsDisallowedControlChar(String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\u0000' || (c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     private record ProposalHeader(String id, ProposalCode code, String name, String tone) {}
 

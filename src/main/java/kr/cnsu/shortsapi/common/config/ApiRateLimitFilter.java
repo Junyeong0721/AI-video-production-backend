@@ -271,7 +271,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         String leftPart = doubleColon >= 0 ? s.substring(0, doubleColon) : s;
         String rightPart = doubleColon >= 0 ? s.substring(doubleColon + 2) : "";
 
-        int[] leftWords = parseIpv6SegmentList(leftPart, false);
+        int[] leftWords = parseIpv6SegmentList(leftPart, doubleColon < 0);
         if (leftWords == null) {
             return null;
         }

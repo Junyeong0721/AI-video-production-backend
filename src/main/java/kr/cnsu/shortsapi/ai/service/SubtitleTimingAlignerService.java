@@ -219,7 +219,7 @@ public class SubtitleTimingAlignerService {
             String filter = "whisper=model='" + modelEscaped + "':language=ko:queue=10:use_gpu=" + useGpu
                     + ":destination='" + destEscaped + "':format=json";
             List<String> cmd = List.of(
-                    ffmpegBinary(), "-hide_banner", "-y",
+                    ffmpegBinary(), "-nostdin", "-hide_banner", "-y",
                     "-i", audioSource.toString(),
                     "-vn",
                     "-af", filter,
@@ -248,7 +248,7 @@ public class SubtitleTimingAlignerService {
 
     private List<SpeechSegment> detectVoiceSpeechIslands(Path audioSource, double totalActualSec) {
         List<String> cmd = List.of(
-                ffmpegBinary(), "-hide_banner",
+                ffmpegBinary(), "-nostdin", "-hide_banner",
                 "-i", audioSource.toString(),
                 "-af", "highpass=f=220,lowpass=f=3400,afftdn=nf=-25,silencedetect=noise=-25dB:d=0.22",
                 "-f", "null", "-"
@@ -266,6 +266,7 @@ public class SubtitleTimingAlignerService {
             wavPath = Files.createTempFile("cnsu-voice-", ".wav");
             List<String> cmd = new ArrayList<>();
             cmd.add(ffmpegBinary());
+            cmd.add("-nostdin");
             cmd.add("-hide_banner");
             cmd.add("-y");
             for (FfmpegVideoComposerService.ClipInput clip : clips) {
@@ -891,6 +892,11 @@ public class SubtitleTimingAlignerService {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             proc = pb.start();
+            try {
+                proc.getOutputStream().close();
+            } catch (Exception ignored) {
+                // ignore stdin close failure
+            }
             final Process startedProc = proc;
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             Thread reader = Thread.ofVirtual().start(() -> {

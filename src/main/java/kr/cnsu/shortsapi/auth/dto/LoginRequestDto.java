@@ -5,7 +5,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 
 public record LoginRequestDto(
-        @NotBlank @Email String email,
+        @NotBlank @Email @Size(max = 120) String email,
         @NotBlank @Size(max = 128) String password,
         Boolean remember
 ) {}

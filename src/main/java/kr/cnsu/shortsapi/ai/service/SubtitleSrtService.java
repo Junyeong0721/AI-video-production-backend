@@ -46,8 +46,8 @@ public class SubtitleSrtService {
         if (cues == null || cues.isEmpty()) {
             return "";
         }
-        StringBuilder sb = new StringBuilder();
-        int idx = 1;
+        record RenderItem(double startSec, double endSec, String wrapped) {}
+        List<RenderItem> items = new ArrayList<>(cues.size());
         for (SubtitleCueDto cue : cues) {
             if (cue == null || cue.text() == null || cue.text().isBlank()) {
                 continue;
@@ -57,10 +57,23 @@ public class SubtitleSrtService {
                 continue;
             }
             double start = Math.max(0.0, cue.startSec());
-            double end = Math.max(start + 0.4, cue.endSec());
-            sb.append(idx++).append('\n')
+            double end = Math.max(start + 0.1, cue.endSec());
+            items.add(new RenderItem(start, end, wrapped));
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            RenderItem cur = items.get(i);
+            double start = cur.startSec();
+            double end = cur.endSec();
+            if (i + 1 < items.size()) {
+                double nextStart = items.get(i + 1).startSec();
+                if (nextStart >= start + 0.1 - 1e-6 && end > nextStart) {
+                    end = nextStart;
+                }
+            }
+            sb.append(i + 1).append('\n')
                     .append(formatSrtTimestamp(start)).append(" --> ").append(formatSrtTimestamp(end)).append('\n')
-                    .append(wrapped).append("\n\n");
+                    .append(cur.wrapped()).append("\n\n");
         }
         return sb.toString();
     }

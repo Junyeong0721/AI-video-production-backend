@@ -414,7 +414,8 @@ public class PipelineJobWorker {
         Map<Integer, PreviousCut> prevCuts = txTemplate.execute(
                 s -> loadLatestPreviousCuts(job.requestId(), job.targetVersion(), includeTargetVersionCuts));
         Map<Integer, PreviousCut> targetVersionDoneCuts = startIdx <= 2
-                ? txTemplate.execute(s -> loadDoneCutsForVersion(job.requestId(), job.targetVersion()))
+                ? txTemplate.execute(s -> loadDoneCutsForVersion(
+                        job.requestId(), job.targetVersion(), job.resolution(), ctx.aspectRatio(), scenes))
                 : Map.of();
         List<FfmpegVideoComposerService.ClipInput> clipInputs = new ArrayList<>();
         List<String> ephemeralSegmentKeys = new ArrayList<>();
@@ -939,6 +940,7 @@ public class PipelineJobWorker {
                     @Override
                     public void onTaskSubmitted(String taskId) {
                         txTemplate.executeWithoutResult(s -> {
+                            ensureJobStillRunningForUpdate(job.id());
                             markCutTaskSubmitted(job, ctx, anchorScene, finalSegDur, taskId);
                             if (finalSegIdx == 1) {
                                 persistJobSourceTaskSubmitted(job.id(), taskId, ctx.durationSec());
@@ -1123,10 +1125,13 @@ public class PipelineJobWorker {
                 "SELECT interaction_id FROM job_cut_tasks "
                         + "WHERE request_id = ? AND version = ? AND scene_no = ? AND status = 'RUNNING' "
                         + "AND interaction_id IS NOT NULL AND interaction_id <> '' "
+                        + "AND prompt_en = ? AND ref_photo_id IS NOT DISTINCT FROM ? "
                         + "AND resolution = ? AND aspect_ratio = ? AND duration_str = ? "
                         + "AND updated_at > NOW() - INTERVAL '24 hours'",
                 String.class,
                 job.requestId(), job.targetVersion(), anchorScene.sceneNo(),
+                anchorScene.visualPromptEn() == null ? "" : anchorScene.visualPromptEn(),
+                anchorScene.photoId(),
                 job.resolution().getCode(), ctx.aspectRatio().getCode(), segDurationSec + "s");
         return ids.isEmpty() ? null : ids.get(0);
     }
@@ -1412,6 +1417,7 @@ public class PipelineJobWorker {
             @Override
             public void onTaskSubmitted(String taskId) {
                 txTemplate.executeWithoutResult(s -> {
+                    ensureJobStillRunningForUpdate(job.id());
                     markCutTaskSubmitted(job, ctx, sc, cutDur, taskId);
                     touchJobHeartbeat(job.id());
                 });
@@ -1517,6 +1523,19 @@ public class PipelineJobWorker {
         }
     }
 
+    /**
+     * onTaskSubmitted() 전용 행 잠금 검증: content_requests를 만지지 않는 짧은 TX에서 pipeline_jobs 행만 잠그고
+     * RUNNING 상태를 재확인해 recoverStaleRunningJobs()·재시도와 interaction_id 덮어쓰기 경합을 차단합니다 (v2.25).
+     */
+    private void ensureJobStillRunningForUpdate(Long jobId) {
+        List<String> statuses = jdbcTemplate.queryForList(
+                "SELECT status FROM pipeline_jobs WHERE id = ? FOR UPDATE",
+                String.class, jobId);
+        if (statuses.isEmpty() || !"RUNNING".equals(statuses.get(0))) {
+            throw new JobSupersededException("잡 #" + jobId + " 이(가) 이미 중단되거나 재시도로 대체되었습니다.");
+        }
+    }
+
     private void markStepRunning(Long requestId, Long jobId, PipelineStep step, String logMsg) {
         ensureJobStillRunning(jobId);
         jdbcTemplate.update(
@@ -1564,10 +1583,8 @@ public class PipelineJobWorker {
                     String qaRaw = rs.getString("qa");
                     boolean talking = isTalkingVideoFromClarifyJson(qaRaw);
                     boolean storyMode = isStoryScenarioText(title, purpose, qaRaw);
-                    boolean keepProtagonist = qaRaw == null || !qaRaw.contains("\"_keepProtagonist\"")
-                            || !qaRaw.contains("\"false\"");
-                    boolean includeEndingCard = qaRaw != null && qaRaw.contains("\"_endingCard\"")
-                            && qaRaw.contains("\"true\"");
+                    boolean keepProtagonist = readClarifyTopLevelFlag(qaRaw, "_keepProtagonist", true);
+                    boolean includeEndingCard = readClarifyTopLevelFlag(qaRaw, "_endingCard", false);
                     List<String> selectedFacts = parseStringListQuietly(rs.getString("facts"));
                     String publishDate = rs.getDate("desired_publish_date") == null
                             ? "" : rs.getDate("desired_publish_date").toLocalDate().toString();
@@ -1754,21 +1771,83 @@ public class PipelineJobWorker {
         return map;
     }
 
-    private Map<Integer, PreviousCut> loadDoneCutsForVersion(Long requestId, int version) {
+    private Map<Integer, PreviousCut> loadDoneCutsForVersion(
+            Long requestId,
+            int version,
+            VideoResolution resolution,
+            AspectRatioCode aspectRatio,
+            List<ProposalSceneDto> currentScenes
+    ) {
+        Map<Integer, ProposalSceneDto> sceneByNo = new HashMap<>();
+        if (currentScenes != null) {
+            for (ProposalSceneDto sc : currentScenes) {
+                sceneByNo.put(sc.sceneNo(), sc);
+            }
+        }
         Map<Integer, PreviousCut> map = new HashMap<>();
         jdbcTemplate.query(
-                "SELECT scene_no, version, interaction_id, clip_s3_key, clip_public_url "
+                "SELECT scene_no, version, interaction_id, clip_s3_key, clip_public_url, duration_str "
                         + "FROM job_cut_tasks "
-                        + "WHERE request_id = ? AND version = ? AND status = 'DONE'",
+                        + "WHERE request_id = ? AND version = ? AND status = 'DONE' "
+                        + "AND resolution = ? AND aspect_ratio = ?",
                 rs -> {
-                    map.put(rs.getInt("scene_no"), new PreviousCut(
+                    int sceneNo = rs.getInt("scene_no");
+                    ProposalSceneDto sc = sceneByNo.get(sceneNo);
+                    if (sc != null) {
+                        int expectedDur = sc.durationSec() != null && sc.durationSec() > 0
+                                ? Math.min(sc.durationSec(), 5) : 5;
+                        String storedDur = rs.getString("duration_str");
+                        if (storedDur != null && !storedDur.isBlank() && !storedDur.equals(expectedDur + "s")) {
+                            return;
+                        }
+                    }
+                    map.put(sceneNo, new PreviousCut(
                             rs.getInt("version"),
                             rs.getString("interaction_id"),
                             rs.getString("clip_s3_key"),
                             rs.getString("clip_public_url")));
                 },
-                requestId, version);
+                requestId, version, resolution.getCode(), aspectRatio.getCode());
         return map;
+    }
+
+    /** clarify_answers_json 최상위 내부 플래그(_keepProtagonist, _endingCard)를 구조 파싱으로 안전 조회합니다 (v2.25). */
+    private boolean readClarifyTopLevelFlag(String qaRaw, String key, boolean defaultValue) {
+        if (qaRaw == null || qaRaw.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            tools.jackson.databind.JsonNode root = objectMapper.readTree(qaRaw);
+            if (root == null || !root.isObject()) {
+                return defaultValue;
+            }
+            tools.jackson.databind.JsonNode node = root.get(key);
+            if (node == null || node.isNull()) {
+                return defaultValue;
+            }
+            if (node.isBoolean()) {
+                return node.asBoolean();
+            }
+            if (node.isTextual()) {
+                String txt = node.asText().trim();
+                if ("true".equalsIgnoreCase(txt)) return true;
+                if ("false".equalsIgnoreCase(txt)) return false;
+            }
+            if (node.isArray() && !node.isEmpty()) {
+                for (tools.jackson.databind.JsonNode item : node) {
+                    if (item == null || item.isNull()) continue;
+                    if (item.isBoolean()) return item.asBoolean();
+                    if (item.isTextual()) {
+                        String txt = item.asText().trim();
+                        if ("true".equalsIgnoreCase(txt)) return true;
+                        if ("false".equalsIgnoreCase(txt)) return false;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // 손상된 JSON이면 기본값 폴백
+        }
+        return defaultValue;
     }
 
     private boolean wasScriptExecutedForVersion(Long requestId, int targetVersion) {

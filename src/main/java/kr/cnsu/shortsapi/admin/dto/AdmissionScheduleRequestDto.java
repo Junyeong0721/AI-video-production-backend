@@ -5,5 +5,5 @@ import jakarta.validation.constraints.Size;
 
 public record AdmissionScheduleRequestDto(
         @NotBlank @Size(max = 120) String name,
-        @NotBlank String baseDate
+        @NotBlank @Size(max = 32) String baseDate
 ) {}

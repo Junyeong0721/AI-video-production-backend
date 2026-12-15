@@ -3,6 +3,8 @@ package kr.cnsu.shortsapi.common.enums;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonValue;
 import java.util.Arrays;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 public enum SubtitleStyleCode {
     CLEAN_WHITE("clean_white"),
@@ -12,6 +14,7 @@ public enum SubtitleStyleCode {
     NONE("none");
 
     public static final String CLARIFY_SUBTITLE_MODE_KEY = "_subtitleMode";
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final String code;
 
@@ -29,11 +32,29 @@ public enum SubtitleStyleCode {
         return this == NONE ? CLEAN_WHITE.code : this.code;
     }
 
-    /** DB 컬럼값과 clarify_answers_json 내부 메타(_subtitleMode=none)를 결합해 실효 자막 스타일을 복원합니다. */
+    /** DB 컬럼값과 clarify_answers_json 최상위 내부 메타(_subtitleMode)를 JSON 구조 파싱으로 안전 복원합니다. */
     public static SubtitleStyleCode fromDbWithClarifyJson(String dbCode, String clarifyAnswersJson) {
-        if (clarifyAnswersJson != null && clarifyAnswersJson.contains("\"" + CLARIFY_SUBTITLE_MODE_KEY + "\"")
-                && clarifyAnswersJson.contains("\"none\"")) {
-            return NONE;
+        if (clarifyAnswersJson != null && !clarifyAnswersJson.isBlank()) {
+            try {
+                JsonNode root = JSON.readTree(clarifyAnswersJson);
+                if (root != null && root.isObject()) {
+                    JsonNode modeNode = root.get(CLARIFY_SUBTITLE_MODE_KEY);
+                    if (modeNode != null) {
+                        if (modeNode.isTextual() && "none".equalsIgnoreCase(modeNode.asText())) {
+                            return NONE;
+                        }
+                        if (modeNode.isArray()) {
+                            for (JsonNode item : modeNode) {
+                                if (item != null && item.isTextual() && "none".equalsIgnoreCase(item.asText())) {
+                                    return NONE;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // 손상된 JSON이면 DB 컬럼값 기준으로 안전 폴백
+            }
         }
         return dbCode == null || dbCode.isBlank() ? CLEAN_WHITE : from(dbCode);
     }

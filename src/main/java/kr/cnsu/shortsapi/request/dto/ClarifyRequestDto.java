@@ -1,6 +1,8 @@
 package kr.cnsu.shortsapi.request.dto;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -21,7 +23,7 @@ public record ClarifyRequestDto(
         @Size(max = 16) String resolution,
         @Size(max = 32) String bgmPreset,
         @Size(max = 32) String subtitleStyle,
-        Integer photoCount,
+        @Min(0) @Max(6) Integer photoCount,
         Boolean autoFillRemaining,
         @Size(max = 20) Map<@NotBlank @Size(max = 40) String, @Size(max = 400) String> currentSlots,
         @Size(max = 16) List<@NotNull @Valid PromptInterviewTurnDto> conversation,
