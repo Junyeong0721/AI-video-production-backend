@@ -72,21 +72,26 @@ public class PublicationService {
 
     @Transactional(readOnly = true)
     public List<PublicationResponseDto> list(Long actorId, String q, Integer page, Integer size) {
-        User actor = adminGuard.requireActiveAdminOrReviewer(actorId);
+        User actor = adminGuard.requireActiveUser(actorId);
         if (actor.getRole() != UserRole.ADMIN
-                && !policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_REVIEW_VIDEO)) {
+                && !(actor.getRole() == UserRole.REVIEWER
+                        && policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_REVIEW_VIDEO))) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "배포 현황 열람 권한이 없습니다.");
         }
         int pageSize = size == null || size < 1 ? 100 : Math.min(size, MAX_PAGE_SIZE);
-        int pageNo = page == null || page < 0 ? 0 : page;
+        int pageNo = page == null || page < 0 ? 0 : Math.min(page, 500);
 
         StringBuilder sql = new StringBuilder(
                 "SELECT id, request_id, request_title, dept, channel, mode, scheduled_at, published_at, status, external_url "
                         + "FROM publications");
         List<Object> args = new ArrayList<>();
         if (q != null && !q.isBlank()) {
-            sql.append(" WHERE request_title ILIKE ? OR dept ILIKE ?");
-            String like = "%" + q.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
+            String trimmedQ = q.trim();
+            if (trimmedQ.length() > 100) {
+                trimmedQ = trimmedQ.substring(0, 100);
+            }
+            sql.append(" WHERE request_title ILIKE ? ESCAPE '\\' OR dept ILIKE ? ESCAPE '\\'");
+            String like = "%" + trimmedQ.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
             args.add(like);
             args.add(like);
         }

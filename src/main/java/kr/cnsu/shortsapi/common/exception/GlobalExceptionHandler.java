@@ -77,11 +77,14 @@ public class GlobalExceptionHandler {
     @ExceptionHandler({
             MissingServletRequestPartException.class,
             MissingServletRequestParameterException.class,
-            MultipartException.class
+            MultipartException.class,
+            org.springframework.web.bind.ServletRequestBindingException.class,
+            jakarta.validation.ConstraintViolationException.class,
+            org.springframework.web.method.annotation.HandlerMethodValidationException.class
     })
     public ResponseEntity<ErrorResponseDto> handleMissingPartOrParam(Exception e) {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(ErrorResponseDto.of("BAD_REQUEST", "필수 요청 파라미터 또는 업로드 파일이 누락되었습니다."));
+                .body(ErrorResponseDto.of("BAD_REQUEST", "필수 요청 파라미터 또는 입력 형식이 올바르지 않습니다."));
     }
 
     @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
@@ -115,15 +118,33 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<ErrorResponseDto> handleUnexpected(Exception e) {
+    public ResponseEntity<ErrorResponseDto> handleUnexpected(
+            Exception e,
+            jakarta.servlet.http.HttpServletResponse response
+    ) {
         if (e instanceof AccessDeniedException ade) {
             throw ade;
         }
         if (e instanceof AuthenticationException ae) {
             throw ae;
         }
+        if ((response != null && response.isCommitted()) || isServletClientAbort(e)) {
+            log.debug("Ignoring exception on committed/aborted response: {}", e.getMessage());
+            return null;
+        }
         log.error("Unhandled API exception", e);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(ErrorResponseDto.of("INTERNAL_SERVER_ERROR", "서버 내부 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."));
+    }
+
+    private static boolean isServletClientAbort(Throwable e) {
+        Throwable cur = e;
+        for (int depth = 0; cur != null && depth < 6; depth++, cur = cur.getCause()) {
+            String name = cur.getClass().getSimpleName();
+            if ("ClientAbortException".equals(name) || "AsyncRequestNotUsableException".equals(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

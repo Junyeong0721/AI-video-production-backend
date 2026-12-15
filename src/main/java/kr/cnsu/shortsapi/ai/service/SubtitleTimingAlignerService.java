@@ -39,8 +39,8 @@ public class SubtitleTimingAlignerService {
     private static final double MERGE_PAUSE_GAP_SEC = 0.32;
     private static final double MIN_CUE_DURATION_SEC = 1.0;
     private static final int MAX_STDERR_BYTES = 512 * 1024;
-    private static final Pattern SILENCE_START_RE = Pattern.compile("silence_start:\\s*([0-9]+(?:\\.[0-9]+)?)");
-    private static final Pattern SILENCE_END_RE = Pattern.compile("silence_end:\\s*([0-9]+(?:\\.[0-9]+)?)");
+    private static final Pattern SILENCE_START_RE = Pattern.compile("silence_start:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)");
+    private static final Pattern SILENCE_END_RE = Pattern.compile("silence_end:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)");
 
     private final AiPipelineProperties aiProperties;
     private final FfmpegVideoComposerService composerService;
@@ -134,6 +134,13 @@ public class SubtitleTimingAlignerService {
         Path analysisInput = realClipPaths.get(0);
         Path tempMergedWav = null;
         try {
+            if (realClipPaths.size() == 1) {
+                FfmpegVideoComposerService.ClipInput onlyClip = clips.get(0);
+                if (onlyClip == null || !onlyClip.talkingScene() || !composerService.clipHasAudioStream(analysisInput)) {
+                    List<SubtitleCueDto> scaledOnly = scaleCuesToDuration(plannedCues, totalActualSec);
+                    return new AlignmentResult(scaledOnly, "xfade-scaled", totalActualSec, 0);
+                }
+            }
             if (realClipPaths.size() > 1) {
                 tempMergedWav = extractMergedVoiceWav(clips, clipDurations);
                 if (tempMergedWav == null) {
@@ -325,14 +332,17 @@ public class SubtitleTimingAlignerService {
         for (String line : stderr.split("\\R")) {
             Matcher ms = SILENCE_START_RE.matcher(line);
             if (ms.find()) {
-                currentStart = Double.parseDouble(ms.group(1));
+                double parsedStart = Double.parseDouble(ms.group(1));
+                if (Double.isFinite(parsedStart)) {
+                    currentStart = Math.max(0.0, parsedStart);
+                }
                 continue;
             }
             Matcher me = SILENCE_END_RE.matcher(line);
             if (me.find()) {
                 double end = Double.parseDouble(me.group(1));
                 double start = currentStart == null ? 0.0 : currentStart;
-                if (end > start) {
+                if (Double.isFinite(end) && end > start) {
                     silences.add(new double[] { Math.max(0.0, start), Math.min(totalDurationSec, end) });
                 }
                 currentStart = null;
@@ -385,19 +395,28 @@ public class SubtitleTimingAlignerService {
         }
         try {
             List<RawWhisperSeg> rawList = new ArrayList<>();
-            String trimmed = json.trim();
-            if (trimmed.startsWith("[")) {
-                collectRawArray(objectMapper.readTree(trimmed), rawList);
-            } else if (trimmed.startsWith("{") && !trimmed.contains("\n{")) {
-                JsonNode root = objectMapper.readTree(trimmed);
-                if (root.has("segments") && root.get("segments").isArray()) {
-                    collectRawArray(root.get("segments"), rawList);
-                } else if (root.has("transcription") && root.get("transcription").isArray()) {
-                    collectRawArray(root.get("transcription"), rawList);
-                } else {
-                    collectRawSingle(root, rawList);
+            String trimmed = json.replaceFirst("^\uFEFF+", "").trim();
+            boolean parsedDocument = false;
+            if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+                try {
+                    JsonNode root = objectMapper.readTree(trimmed);
+                    if (root != null) {
+                        if (root.isArray()) {
+                            collectRawArray(root, rawList);
+                        } else if (root.has("segments") && root.get("segments").isArray()) {
+                            collectRawArray(root.get("segments"), rawList);
+                        } else if (root.has("transcription") && root.get("transcription").isArray()) {
+                            collectRawArray(root.get("transcription"), rawList);
+                        } else {
+                            collectRawSingle(root, rawList);
+                        }
+                        parsedDocument = true;
+                    }
+                } catch (Exception ignoredWholeDoc) {
+                    // NDJSON(줄바꿈 구분 객체 나열) 포맷 폴백
                 }
-            } else {
+            }
+            if (!parsedDocument) {
                 for (String line : trimmed.split("\\R")) {
                     String l = line.trim();
                     if (l.startsWith("{") && l.endsWith("}")) {
@@ -524,37 +543,39 @@ public class SubtitleTimingAlignerService {
                 }
             }
 
-            double reserveAfter = (plannedCues.size() - 1 - i) * 0.4;
+            double minSlot = adaptiveMinSlot(plannedCues.size(), totalActualSec);
+            double reserveAfter = (plannedCues.size() - 1 - i) * minSlot;
             double maxEndForCue = (i == plannedCues.size() - 1)
                     ? totalActualSec
-                    : Math.max(prevEnd + 0.4, totalActualSec - reserveAfter);
-            double maxStartForCue = Math.max(prevEnd, maxEndForCue - 0.4);
+                    : Math.min(totalActualSec, Math.max(prevEnd + minSlot, totalActualSec - reserveAfter));
+            double maxStartForCue = Math.max(prevEnd, maxEndForCue - minSlot);
 
             if (bestStartIdx >= 0 && bestScore >= 0.28) {
                 matchedCuts++;
                 double s = Math.max(prevEnd, whisperSegments.get(bestStartIdx).startSec() - 0.08);
                 double e = Math.min(maxEndForCue, whisperSegments.get(bestEndIdx).endSec() + 0.18);
                 if (e < s + 0.5) {
-                    e = Math.min(maxEndForCue, s + 0.8);
+                    e = Math.min(maxEndForCue, s + Math.max(minSlot, 0.8));
                 }
                 s = round1(Math.max(prevEnd, Math.min(s, maxStartForCue)));
-                e = round1(Math.min(maxEndForCue, Math.max(s + 0.4, e)));
+                e = round1(Math.min(maxEndForCue, Math.max(s + minSlot, e)));
                 if (e <= s) {
-                    e = round1(Math.min(totalActualSec, s + 0.4));
+                    e = round1(Math.min(totalActualSec, s + minSlot));
                 }
                 prevEnd = e;
                 segCursor = bestEndIdx + 1;
                 out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text()));
             } else {
                 double s = round1(Math.max(prevEnd, Math.min(fallback.startSec(), maxStartForCue)));
-                double e = round1(Math.min(maxEndForCue, Math.max(s + 0.4, fallback.endSec())));
+                double e = round1(Math.min(maxEndForCue, Math.max(s + minSlot, fallback.endSec())));
                 if (e <= s) {
-                    e = round1(Math.min(totalActualSec, s + 0.4));
+                    e = round1(Math.min(totalActualSec, s + minSlot));
                 }
                 prevEnd = e;
                 out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text()));
             }
         }
+        List<SubtitleCueDto> safeOut = enforceMonotonicNonOverlapping(out, totalActualSec);
 
         // 자동 발음 검수 요약 (충남도립 교명 발음 여부 + 대사 감지 비율)
         String fullTranscript = whisperSegments.stream()
@@ -571,7 +592,7 @@ public class SubtitleTimingAlignerService {
         if (matchedCuts < Math.max(1, plannedCues.size() / 2)) {
             qa.append(" · 미감지 구간 확인 필요");
         }
-        return new WhisperAlignOutcome(out, qa.toString());
+        return new WhisperAlignOutcome(safeOut, qa.toString());
     }
 
     private static String normalizeHangulForMatch(String s) {
@@ -687,15 +708,16 @@ public class SubtitleTimingAlignerService {
                 }
             }
 
-            double reserveAfter = (plannedCues.size() - 1 - i) * 0.4;
+            double minSlot = adaptiveMinSlot(plannedCues.size(), totalActualSec);
+            double reserveAfter = (plannedCues.size() - 1 - i) * minSlot;
             double maxEndForCue = (i == plannedCues.size() - 1)
                     ? totalActualSec
-                    : Math.max(prevEnd + 0.4, totalActualSec - reserveAfter);
-            double maxStartForCue = Math.max(prevEnd, maxEndForCue - 0.4);
+                    : Math.min(totalActualSec, Math.max(prevEnd + minSlot, totalActualSec - reserveAfter));
+            double maxStartForCue = Math.max(prevEnd, maxEndForCue - minSlot);
             finalStart = round1(Math.max(prevEnd, Math.min(finalStart, maxStartForCue)));
-            finalEnd = round1(Math.min(maxEndForCue, Math.max(finalStart + 0.4, finalEnd)));
+            finalEnd = round1(Math.min(maxEndForCue, Math.max(finalStart + minSlot, finalEnd)));
             if (finalEnd <= finalStart) {
-                finalEnd = round1(Math.min(totalActualSec, finalStart + 0.4));
+                finalEnd = round1(Math.min(totalActualSec, finalStart + minSlot));
             }
             prevEnd = finalEnd;
 
@@ -707,7 +729,7 @@ public class SubtitleTimingAlignerService {
                     cue.text()
             ));
         }
-        return aligned;
+        return enforceMonotonicNonOverlapping(aligned, totalActualSec);
     }
 
     static double computeTimelineDuration(double[] clipDurations) {
@@ -733,28 +755,108 @@ public class SubtitleTimingAlignerService {
             return cues;
         }
         double scale = actualDurationSec / plannedMax;
+        double minSlot = adaptiveMinSlot(cues.size(), actualDurationSec);
         List<SubtitleCueDto> out = new ArrayList<>(cues.size());
         double prevEnd = 0.0;
         for (int i = 0; i < cues.size(); i++) {
             SubtitleCueDto c = cues.get(i);
-            double reserveAfter = (cues.size() - 1 - i) * 0.4;
+            double reserveAfter = (cues.size() - 1 - i) * minSlot;
             double maxEndForCue = (i == cues.size() - 1)
                     ? actualDurationSec
-                    : Math.max(prevEnd + 0.4, actualDurationSec - reserveAfter);
-            double s = round1(Math.max(prevEnd, Math.min(c.startSec() * scale, Math.max(prevEnd, maxEndForCue - 0.4))));
+                    : Math.min(actualDurationSec, Math.max(prevEnd + minSlot, actualDurationSec - reserveAfter));
+            double s = round1(Math.max(prevEnd, Math.min(c.startSec() * scale, Math.max(prevEnd, maxEndForCue - minSlot))));
             double e = (i == cues.size() - 1)
-                    ? round1(Math.max(s + 0.4, actualDurationSec))
-                    : round1(Math.min(maxEndForCue, Math.max(s + 0.4, c.endSec() * scale)));
-            if (i == cues.size() - 1) {
-                e = round1(actualDurationSec);
-                if (s >= e) {
-                    s = round1(Math.max(0.0, e - 0.4));
-                }
-            }
+                    ? round1(actualDurationSec)
+                    : round1(Math.min(maxEndForCue, Math.max(s + minSlot, c.endSec() * scale)));
             prevEnd = e;
             out.add(new SubtitleCueDto(c.index(), s, e, c.sceneLabel(), c.text()));
         }
-        return out;
+        return enforceMonotonicNonOverlapping(out, actualDurationSec);
+    }
+
+    private static double adaptiveMinSlot(int cueCount, double totalActualSec) {
+        if (cueCount <= 0 || totalActualSec <= 0.1) {
+            return 0.1;
+        }
+        double perCue = Math.floor((totalActualSec / cueCount) * 10.0) / 10.0;
+        return Math.min(0.4, Math.max(0.1, perCue));
+    }
+
+    /**
+     * 모든 자막 큐가 0.0 <= startSec < endSec <= next.startSec <= totalActualSec 를 만족하도록 최종 보정합니다 (v2.23).
+     */
+    static List<SubtitleCueDto> enforceMonotonicNonOverlapping(List<SubtitleCueDto> cues, double totalActualSec) {
+        if (cues == null || cues.isEmpty()) {
+            return List.of();
+        }
+        int n = cues.size();
+        double limit = Math.max(round1(totalActualSec), round1(n * 0.1));
+        double minSlot = adaptiveMinSlot(n, limit);
+        double[] starts = new double[n];
+        double[] ends = new double[n];
+        double prevEnd = 0.0;
+        for (int i = 0; i < n; i++) {
+            SubtitleCueDto c = cues.get(i);
+            double maxEnd = round1(Math.max(prevEnd + minSlot, limit - (n - 1 - i) * minSlot));
+            if (maxEnd > limit) {
+                maxEnd = limit;
+            }
+            double s = round1(Math.max(prevEnd, Math.min(c.startSec(), maxEnd - minSlot)));
+            if (s < prevEnd) {
+                s = prevEnd;
+            }
+            double e = (i == n - 1)
+                    ? limit
+                    : round1(Math.min(maxEnd, Math.max(s + minSlot, c.endSec())));
+            if (e <= s) {
+                e = round1(Math.min(limit, s + minSlot));
+            }
+            starts[i] = s;
+            ends[i] = e;
+            prevEnd = e;
+        }
+        // 뒤에서 앞으로 역방향 압축해 끝 구간 역전/중첩 원천 차단
+        if (ends[n - 1] > limit) {
+            ends[n - 1] = limit;
+        }
+        for (int i = n - 1; i >= 0; i--) {
+            if (i < n - 1 && ends[i] > starts[i + 1]) {
+                ends[i] = starts[i + 1];
+            }
+            if (starts[i] >= ends[i]) {
+                starts[i] = round1(Math.max(0.0, ends[i] - minSlot));
+            }
+            if (i > 0 && starts[i] < ends[i - 1]) {
+                ends[i - 1] = starts[i];
+            }
+        }
+        // 최종 밀집 구간에서 start==end 잔여 시 균등 분배 폴백
+        boolean valid = true;
+        for (int i = 0; i < n; i++) {
+            if (starts[i] < 0.0 || ends[i] <= starts[i] || (i > 0 && starts[i] < ends[i - 1])) {
+                valid = false;
+                break;
+            }
+        }
+        List<SubtitleCueDto> result = new ArrayList<>(n);
+        if (!valid) {
+            double step = Math.max(0.1, limit / n);
+            for (int i = 0; i < n; i++) {
+                SubtitleCueDto c = cues.get(i);
+                double s = round1(i * step);
+                double e = (i == n - 1) ? limit : round1((i + 1) * step);
+                if (e <= s) {
+                    e = round1(s + 0.1);
+                }
+                result.add(new SubtitleCueDto(c.index(), s, e, c.sceneLabel(), c.text()));
+            }
+            return result;
+        }
+        for (int i = 0; i < n; i++) {
+            SubtitleCueDto c = cues.get(i);
+            result.add(new SubtitleCueDto(c.index(), starts[i], ends[i], c.sceneLabel(), c.text()));
+        }
+        return result;
     }
 
     private static double round1(double value) {
@@ -777,11 +879,8 @@ public class SubtitleTimingAlignerService {
         return (b == null || b.isBlank()) ? "ffmpeg" : b.trim();
     }
 
-    private static String escapeFilterValue(Path path) {
-        return path.toAbsolutePath().toString()
-                .replace("\\", "/")
-                .replace(":", "\\:")
-                .replace("'", "\\'");
+    static String escapeFilterValue(Path path) {
+        return FfmpegVideoComposerService.escapeFilterPath(path);
     }
 
     private record ProcessRunResult(int exitCode, String stderr) {}

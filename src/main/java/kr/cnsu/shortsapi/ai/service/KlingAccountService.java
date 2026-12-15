@@ -40,26 +40,51 @@ public class KlingAccountService {
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
+    private static final Duration FORCE_REFRESH_COOLDOWN = Duration.ofSeconds(5);
+
     private volatile KlingQuotaResponseDto cached;
     private volatile Instant cachedAt;
+    private volatile Instant lastForceRefreshAt;
+    private final java.util.concurrent.atomic.AtomicBoolean refreshing = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public KlingAccountService(AiPipelineProperties aiProperties, ObjectMapper objectMapper) {
         this.aiProperties = aiProperties;
         this.objectMapper = objectMapper;
     }
 
-    public synchronized KlingQuotaResponseDto getQuota(boolean forceRefresh) {
+    public KlingQuotaResponseDto getQuota(boolean forceRefresh) {
         Instant now = Instant.now();
-        if (!forceRefresh && cached != null && cachedAt != null) {
-            Duration ttl = "ERROR".equals(cached.state()) ? ERROR_CACHE_TTL : CACHE_TTL;
-            if (now.isBefore(cachedAt.plus(ttl))) {
-                return cached;
+        KlingQuotaResponseDto snap = cached;
+        Instant snapAt = cachedAt;
+        if (snap != null && snapAt != null) {
+            if (!forceRefresh) {
+                Duration ttl = "ERROR".equals(snap.state()) ? ERROR_CACHE_TTL : CACHE_TTL;
+                if (now.isBefore(snapAt.plus(ttl))) {
+                    return snap;
+                }
+            } else if (lastForceRefreshAt != null && now.isBefore(lastForceRefreshAt.plus(FORCE_REFRESH_COOLDOWN))) {
+                return snap;
             }
         }
-        KlingQuotaResponseDto fresh = fetch(now);
-        cached = fresh;
-        cachedAt = now;
-        return fresh;
+        // 단일 실행(single-flight) 가드: 10초 외부 HTTP 호출 동안 전역 락으로 다른 요청을 블로킹하지 않음 (v2.23)
+        if (!refreshing.compareAndSet(false, true)) {
+            if (snap != null) {
+                return snap;
+            }
+            return fetch(now);
+        }
+        try {
+            KlingQuotaResponseDto fresh = fetch(now);
+            Instant completedAt = Instant.now();
+            cached = fresh;
+            cachedAt = completedAt;
+            if (forceRefresh) {
+                lastForceRefreshAt = completedAt;
+            }
+            return fresh;
+        } finally {
+            refreshing.set(false);
+        }
     }
 
     private KlingQuotaResponseDto fetch(Instant now) {

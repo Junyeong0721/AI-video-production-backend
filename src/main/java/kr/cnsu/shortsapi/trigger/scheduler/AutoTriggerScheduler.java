@@ -182,14 +182,16 @@ public class AutoTriggerScheduler {
     }
 
     private User resolveSystemOwner() {
-        List<User> eligible = userRepository.findAll().stream()
-                .filter(u -> u.getStatus() == UserStatus.ACTIVE
-                        && (u.getRole() == UserRole.ADMIN || u.getRole() == UserRole.REQUESTER))
-                .sorted(Comparator
-                        .comparing((User u) -> u.getRole() == UserRole.ADMIN ? 0 : 1)
-                        .thenComparing(User::getId))
-                .toList();
-        return eligible.isEmpty() ? null : eligible.get(0);
+        List<Long> ownerIds = jdbcTemplate.query(
+                "SELECT id FROM users "
+                        + "WHERE role IN ('ADMIN', 'REQUESTER') "
+                        + "AND (status = 'ACTIVE' OR (status = 'LOCKED' AND locked_until IS NOT NULL AND locked_until <= NOW())) "
+                        + "ORDER BY CASE WHEN role = 'ADMIN' THEN 0 ELSE 1 END, id ASC LIMIT 1",
+                (rs, rowNum) -> rs.getLong("id"));
+        if (ownerIds.isEmpty()) {
+            return null;
+        }
+        return userRepository.findById(ownerIds.get(0)).orElse(null);
     }
 
     private static Long extractId(KeyHolder kh) {

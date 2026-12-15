@@ -1,6 +1,7 @@
 package kr.cnsu.shortsapi.storage.controller;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import java.io.IOException;
 import java.io.InputStream;
@@ -111,7 +112,9 @@ public class UploadController {
             @PathVariable String fileName,
             @RequestParam(required = false) Long exp,
             @RequestParam(required = false) String sig,
-            @RequestHeader HttpHeaders requestHeaders
+            @RequestHeader HttpHeaders requestHeaders,
+            HttpServletRequest servletRequest,
+            HttpServletResponse servletResponse
     ) throws IOException {
         // 1) 허용되지 않은 카테고리(docs 등) · 확장자(.srt 등) · 내부 클린 마스터(*-raw.mp4)는 존재 은닉을 위해 404 즉시 차단 (QA11 P0-1)
         if (!"photos".equals(category) && !"videos".equals(category)) {
@@ -148,13 +151,24 @@ public class UploadController {
         }
         CacheControl cacheControl = CacheControl.maxAge(10, TimeUnit.MINUTES).cachePrivate();
 
-        List<HttpRange> ranges;
-        try {
-            ranges = requestHeaders.getRange();
-        } catch (IllegalArgumentException e) {
-            return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                    .header(HttpHeaders.CONTENT_RANGE, "bytes */" + contentLength)
-                    .build();
+        // RFC 9110 §14.2 준수 + 악의적 대량 Range 파싱 DoS 차단 (v2.23)
+        String rawRange = requestHeaders.getFirst(HttpHeaders.RANGE);
+        List<HttpRange> ranges = null;
+        if (rawRange != null && !rawRange.isBlank()) {
+            if (rawRange.length() > 128) {
+                return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        .header(HttpHeaders.CONTENT_RANGE, "bytes */" + contentLength)
+                        .build();
+            }
+            if (!rawRange.contains(",")) {
+                try {
+                    ranges = requestHeaders.getRange();
+                } catch (IllegalArgumentException e) {
+                    return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                            .header(HttpHeaders.CONTENT_RANGE, "bytes */" + contentLength)
+                            .build();
+                }
+            }
         }
 
         if (ranges != null && !ranges.isEmpty()) {
@@ -185,6 +199,24 @@ public class UploadController {
                     .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
                     .header("X-Content-Type-Options", "nosniff")
                     .body(partial);
+        }
+
+        // 멀티 Range 요청(RFC 9110 §14.2): Spring의 Resource 자동 multipart/byteranges 변환 시 Content-Length 불일치를 방지하기 위해 직접 200 OK 스트리밍 (v2.23)
+        if (rawRange != null && rawRange.contains(",")) {
+            Path targetPath = loaded.filePath() != null ? loaded.filePath() : loaded.resource().getFile().toPath();
+            servletResponse.setStatus(HttpStatus.OK.value());
+            servletResponse.setContentType(loaded.mediaType().toString());
+            servletResponse.setContentLengthLong(contentLength);
+            servletResponse.setHeader(HttpHeaders.CACHE_CONTROL, cacheControl.getHeaderValue());
+            servletResponse.setDateHeader(HttpHeaders.LAST_MODIFIED, lastModified);
+            servletResponse.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
+            servletResponse.setHeader(HttpHeaders.CONTENT_DISPOSITION, disposition.toString());
+            servletResponse.setHeader("X-Content-Type-Options", "nosniff");
+            if (!"HEAD".equalsIgnoreCase(servletRequest.getMethod())) {
+                Files.copy(targetPath, servletResponse.getOutputStream());
+                servletResponse.flushBuffer();
+            }
+            return null;
         }
 
         return ResponseEntity.ok()

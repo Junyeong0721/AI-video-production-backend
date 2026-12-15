@@ -90,7 +90,13 @@ public class FfmpegVideoComposerService {
             boolean liveMode = "live".equalsIgnoreCase(aiProperties.getMode());
 
             if (allClipsExist && ffmpegReady) {
-                subtitleSrtService.writeSrtFile(tempSrtPath, req.cues());
+                Path activeSrtPath = null;
+                if (req.subtitleStyle() != SubtitleStyleCode.NONE && req.cues() != null && !req.cues().isEmpty()) {
+                    subtitleSrtService.writeSrtFile(tempSrtPath, req.cues());
+                    if (Files.isRegularFile(tempSrtPath) && Files.size(tempSrtPath) > 0) {
+                        activeSrtPath = tempSrtPath;
+                    }
+                }
                 // 1단계: 자막·워터마크 없는 클린 마스터 생성 (추후 $0 자막 교정 시 이중 소각 방지 — QA10 P1-3)
                 List<String> cleanCmd = buildCleanMasterCommand(req, rawMasterPath);
                 boolean cleanOk = executeFfmpeg(cleanCmd)
@@ -105,7 +111,7 @@ public class FfmpegVideoComposerService {
                 Path burnTargetPath = attachEndingCard ? storageService.resolveManagedPath(burnedTempKey) : outPath;
                 try {
                     List<String> burnCmd = buildSubtitleOnlyRecomposeCommand(
-                            rawMasterPath, tempSrtPath, req.subtitleStyle(),
+                            rawMasterPath, activeSrtPath, req.subtitleStyle(),
                             req.showAiWatermark(), req.aiWatermarkText(), wmPath, burnTargetPath);
                     boolean ok = executeFfmpeg(burnCmd)
                             && Files.isRegularFile(burnTargetPath) && Files.size(burnTargetPath) > 0;
@@ -189,6 +195,7 @@ public class FfmpegVideoComposerService {
     ) {
         List<String> cmd = new ArrayList<>();
         cmd.add(ffmpegBinary());
+        cmd.add("-nostdin");
         cmd.add("-y");
 
         List<ClipInput> clips = req.clips() == null ? List.of() : req.clips();
@@ -256,7 +263,7 @@ public class FfmpegVideoComposerService {
                 if (burnSubtitles) {
                     String escapedSrt = escapeFilterPath(srtPath);
                     vfParts.add("subtitles=filename='" + escapedSrt + "':force_style='"
-                            + forceStyleFor(req.subtitleStyle(), aiProperties.getFfmpeg().getFontPath()) + "'");
+                            + forceStyleFor(req.subtitleStyle(), resolveEffectiveFontPathString()) + "'");
                 }
                 if (burnWatermark) {
                     String fontArg = resolveFontArg();
@@ -268,18 +275,23 @@ public class FfmpegVideoComposerService {
                 filter.append("[vbase]null[vout];");
             }
 
-            // 모든 오디오 입력을 44.1kHz / stereo / fltp로 정규화한 뒤 acrossfade 및 normalize=0 amix 적용 (QA10 P1-5)
+            // 모든 오디오 입력을 44.1kHz / stereo / fltp로 정규화한 뒤 acrossfade 및 normalize=0 amix 적용 (QA10 P1-5, v2.23 길이 패딩/트림 보정)
             for (int i = 0; i < clips.size(); i++) {
                 ClipInput clip = clips.get(i);
+                String durStr = clipDurations[i] == Math.rint(clipDurations[i])
+                        ? String.valueOf((int) clipDurations[i])
+                        : String.format(java.util.Locale.US, "%.2f", clipDurations[i]);
                 if (clipHasAudioStream(clip.clipPath())) {
                     double vol = clip.talkingScene() ? 1.0 : 0.0;
                     filter.append("[").append(i).append(":a]").append(AUDIO_NORM_FILTER)
-                            .append(",volume=").append(String.format(java.util.Locale.US, "%.1f", vol))
-                            .append("[a").append(i).append("];");
+                            .append(",volume=").append(String.format(java.util.Locale.US, "%.1f", vol));
+                    if (clips.size() > 1) {
+                        filter.append(",apad=whole_dur=").append(durStr)
+                                .append(",atrim=0:").append(durStr)
+                                .append(",asetpts=PTS-STARTPTS");
+                    }
+                    filter.append("[a").append(i).append("];");
                 } else {
-                    String durStr = clipDurations[i] == Math.rint(clipDurations[i])
-                            ? String.valueOf((int) clipDurations[i])
-                            : String.format(java.util.Locale.US, "%.2f", clipDurations[i]);
                     filter.append("aevalsrc=0:c=stereo:s=44100:d=").append(durStr)
                             .append(",").append(AUDIO_NORM_FILTER)
                             .append("[a").append(i).append("];");
@@ -362,7 +374,7 @@ public class FfmpegVideoComposerService {
         boolean burnWatermark = showWatermark && watermarkText != null && !watermarkText.isBlank() && watermarkFilePath != null;
         if (!burnSubtitles && !burnWatermark) {
             return List.of(
-                    ffmpegBinary(), "-y",
+                    ffmpegBinary(), "-nostdin", "-y",
                     "-i", sourceVideo.toString(),
                     "-c:v", "copy",
                     "-c:a", "copy",
@@ -373,14 +385,14 @@ public class FfmpegVideoComposerService {
         List<String> vfParts = new ArrayList<>();
         if (burnSubtitles) {
             vfParts.add("subtitles=filename='" + escapeFilterPath(srtPath) + "':force_style='"
-                    + forceStyleFor(style, aiProperties.getFfmpeg().getFontPath()) + "'");
+                    + forceStyleFor(style, resolveEffectiveFontPathString()) + "'");
         }
         if (burnWatermark) {
             vfParts.add("drawtext=" + resolveFontArg() + "textfile='" + escapeFilterPath(watermarkFilePath)
                     + "':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8");
         }
         return List.of(
-                ffmpegBinary(), "-y",
+                ffmpegBinary(), "-nostdin", "-y",
                 "-i", sourceVideo.toString(),
                 "-vf", String.join(",", vfParts),
                 "-c:v", "libx264", "-pix_fmt", "yuv420p",
@@ -446,7 +458,9 @@ public class FfmpegVideoComposerService {
             Path activeSrtPath = null;
             if (style != SubtitleStyleCode.NONE && cues != null && !cues.isEmpty()) {
                 subtitleSrtService.writeSrtFile(tempSrtPath, cues);
-                activeSrtPath = tempSrtPath;
+                if (Files.isRegularFile(tempSrtPath) && Files.size(tempSrtPath) > 0) {
+                    activeSrtPath = tempSrtPath;
+                }
             }
             if (showWatermark && watermarkText != null && !watermarkText.isBlank()) {
                 String safeWatermark = watermarkText.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
@@ -524,25 +538,32 @@ public class FfmpegVideoComposerService {
         Path subFile = outputPath.resolveSibling(baseName + ".ec.sub.txt");
         Path ctaFile = outputPath.resolveSibling(baseName + ".ec.cta.txt");
         try {
+            boolean portrait = height > width;
+            int padX = Math.max(24, (int) Math.round(width * 0.055));
+            int padY = Math.max(24, (int) Math.round(height * 0.065));
+            int innerW = Math.max(240, width - padX * 2 - 32);
+            int barW = Math.max(96, (int) Math.round(width * (portrait ? 0.28 : 0.16)));
+            int barX = (width - barW) / 2;
+            int barH = Math.max(4, (int) Math.round(height * 0.006));
+
             String badge = sanitizeCardLine(spec.badgeLine(), "충남도립대학교  ·  CHUNGNAM STATE UNIVERSITY");
             String headline = sanitizeCardLine(spec.headline(), "2027학년도 신입생 수시모집");
             String subline = sanitizeCardLine(spec.subline(), "전액장학금(등록금 0원)  ·  신축 기숙사  ·  실무 중심 교육");
             String cta = sanitizeCardLine(spec.ctaLine(), "입학 안내  ipsi.cnsu.ac.kr");
+            if (portrait) {
+                headline = wrapCardLineForWidth(headline, 12);
+                subline = wrapCardLineForWidth(subline, 18);
+                badge = wrapCardLineForWidth(badge, 20);
+            }
             Files.writeString(badgeFile, badge, StandardCharsets.UTF_8);
             Files.writeString(headFile, headline, StandardCharsets.UTF_8);
             Files.writeString(subFile, subline, StandardCharsets.UTF_8);
             Files.writeString(ctaFile, cta, StandardCharsets.UTF_8);
 
-            boolean portrait = height > width;
-            int padX = Math.max(24, (int) Math.round(width * 0.055));
-            int padY = Math.max(24, (int) Math.round(height * 0.065));
-            int barW = Math.max(96, (int) Math.round(width * (portrait ? 0.28 : 0.16)));
-            int barX = (width - barW) / 2;
-            int barH = Math.max(4, (int) Math.round(height * 0.006));
-            int badgeSize = Math.max(16, (int) Math.round(height * (portrait ? 0.021 : 0.030)));
-            int headSize = Math.max(26, (int) Math.round(height * (portrait ? 0.042 : 0.062)));
-            int subSize = Math.max(16, (int) Math.round(height * (portrait ? 0.022 : 0.033)));
-            int ctaSize = Math.max(15, (int) Math.round(height * (portrait ? 0.020 : 0.027)));
+            int badgeSize = fitCardFontSize(badge, innerW, 13, Math.max(16, (int) Math.round(height * (portrait ? 0.021 : 0.030))));
+            int headSize = fitCardFontSize(headline, innerW, 20, Math.max(26, (int) Math.round(height * (portrait ? 0.042 : 0.062))));
+            int subSize = fitCardFontSize(subline, innerW, 14, Math.max(16, (int) Math.round(height * (portrait ? 0.022 : 0.033))));
+            int ctaSize = fitCardFontSize(cta, innerW - 24, 14, Math.max(15, (int) Math.round(height * (portrait ? 0.020 : 0.027))));
             String fontArg = resolveFontArg();
 
             StringBuilder cardVf = new StringBuilder();
@@ -597,7 +618,7 @@ public class FfmpegVideoComposerService {
             }
 
             List<String> cmd = List.of(
-                    ffmpegBinary(), "-y",
+                    ffmpegBinary(), "-nostdin", "-y",
                     "-i", mainVideoPath.toString(),
                     "-filter_complex", fc.toString(),
                     "-map", "[vout]",
@@ -651,6 +672,68 @@ public class FfmpegVideoComposerService {
             cleaned = cleaned.substring(0, 64).trim();
         }
         return cleaned.isBlank() ? fallback : cleaned;
+    }
+
+    /** 9:16 세로 엔딩카드에서 긴 한 줄이 좌우 잘리지 않도록 구분자(·, |, 공백) 기준으로 최대 2줄 줄바꿈합니다 (v2.23). */
+    public static String wrapCardLineForWidth(String line, int targetEm) {
+        if (line == null || line.isBlank() || estimateEmWidth(line) <= targetEm) {
+            return line == null ? "" : line;
+        }
+        String[] sepParts = line.split("\\s*[·|]\\s*");
+        if (sepParts.length >= 2) {
+            int mid = (sepParts.length + 1) / 2;
+            String first = String.join(" · ", java.util.Arrays.copyOfRange(sepParts, 0, mid)).trim();
+            String second = String.join(" · ", java.util.Arrays.copyOfRange(sepParts, mid, sepParts.length)).trim();
+            if (!first.isEmpty() && !second.isEmpty()) {
+                return first + "\n" + second;
+            }
+        }
+        int splitIdx = line.length() / 2;
+        int spaceLeft = line.lastIndexOf(' ', splitIdx);
+        int spaceRight = line.indexOf(' ', splitIdx);
+        int cut = -1;
+        if (spaceLeft > 2 && spaceRight > 0) {
+            cut = (splitIdx - spaceLeft <= spaceRight - splitIdx) ? spaceLeft : spaceRight;
+        } else if (spaceLeft > 2) {
+            cut = spaceLeft;
+        } else if (spaceRight > 0 && spaceRight < line.length() - 2) {
+            cut = spaceRight;
+        }
+        if (cut > 0) {
+            return line.substring(0, cut).trim() + "\n" + line.substring(cut + 1).trim();
+        }
+        return line;
+    }
+
+    /** 가장 긴 줄의 추정 em 폭이 프레임 내부 폭(innerWidthPx) 안에 들도록 fontsize를 동적 축소합니다 (v2.23). */
+    public static int fitCardFontSize(String text, int innerWidthPx, int minPx, int desiredPx) {
+        if (text == null || text.isBlank() || innerWidthPx <= 0) {
+            return Math.max(minPx, desiredPx);
+        }
+        double maxEm = 1.0;
+        for (String seg : text.split("\\R")) {
+            maxEm = Math.max(maxEm, estimateEmWidth(seg));
+        }
+        int fitted = (int) Math.floor(innerWidthPx / (maxEm * 1.04));
+        return Math.max(minPx, Math.min(desiredPx, fitted));
+    }
+
+    private static double estimateEmWidth(String s) {
+        if (s == null || s.isEmpty()) {
+            return 0.0;
+        }
+        double em = 0.0;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == ' ') {
+                em += 0.35;
+            } else if (ch < 128) {
+                em += 0.58;
+            } else {
+                em += 1.0;
+            }
+        }
+        return em;
     }
 
     /**
@@ -812,11 +895,12 @@ public class FfmpegVideoComposerService {
             int nl = res.output().indexOf('\n');
             versionLine = (nl > 0 ? res.output().substring(0, nl) : res.output()).trim();
         }
+        Path resolvedFont = resolveEffectiveFontPath();
         String configuredFont = aiProperties.getFfmpeg().getFontPath();
-        String effectiveFont = (configuredFont != null && !configuredFont.isBlank())
-                ? configuredFont.trim()
-                : DEFAULT_LINUX_CJK_FONT;
-        boolean fontExists = Files.isRegularFile(Path.of(effectiveFont));
+        String effectiveFont = resolvedFont != null
+                ? resolvedFont.toString()
+                : ((configuredFont != null && !configuredFont.isBlank()) ? configuredFont.trim() : DEFAULT_LINUX_CJK_FONT);
+        boolean fontExists = resolvedFont != null;
         return new FfmpegDiagnostics(available, bin, versionLine, effectiveFont, fontExists);
     }
 
@@ -887,11 +971,15 @@ public class FfmpegVideoComposerService {
         Process p = null;
         try {
             p = new ProcessBuilder(command).redirectErrorStream(true).start();
-            final InputStream in = p.getInputStream();
+            try {
+                p.getOutputStream().close();
+            } catch (IOException ignored) {
+            }
+            final Process started = p;
             final ByteArrayOutputStream baos = new ByteArrayOutputStream();
             Thread drainer = new Thread(() -> {
                 byte[] buf = new byte[4096];
-                try {
+                try (InputStream in = started.getInputStream()) {
                     int n;
                     while ((n = in.read(buf)) != -1) {
                         int remaining = maxOutputBytes - baos.size();
@@ -908,6 +996,7 @@ public class FfmpegVideoComposerService {
             boolean finished = p.waitFor(timeoutSeconds, TimeUnit.SECONDS);
             if (!finished) {
                 p.destroyForcibly();
+                p.waitFor(2, TimeUnit.SECONDS);
                 drainer.join(500);
                 return new ProcessResult(false, -1, "");
             }
@@ -967,14 +1056,59 @@ public class FfmpegVideoComposerService {
         };
     }
 
-    private String resolveFontArg() {
+    private static final List<String> FALLBACK_CJK_FONT_CANDIDATES = List.of(
+            "C:\\Windows\\Fonts\\malgun.ttf",
+            "C:\\Windows\\Fonts\\malgunbd.ttf",
+            DEFAULT_LINUX_CJK_FONT,
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc"
+    );
+
+    private Path resolveEffectiveFontPath() {
         String configured = aiProperties.getFfmpeg().getFontPath();
         if (configured != null && !configured.isBlank()) {
-            return "fontfile='" + escapeFilterPath(Path.of(configured.trim())) + "':";
+            try {
+                Path p = Path.of(configured.trim());
+                if (Files.isRegularFile(p)) {
+                    return p;
+                }
+            } catch (Exception ignored) {
+                // InvalidPathException 등은 아래 OS 기본 한글 폰트 폴백으로 안전 전환
+            }
         }
-        Path defaultFont = Path.of(DEFAULT_LINUX_CJK_FONT);
-        if (Files.isRegularFile(defaultFont)) {
-            return "fontfile='" + escapeFilterPath(defaultFont) + "':";
+        for (String candidate : FALLBACK_CJK_FONT_CANDIDATES) {
+            try {
+                Path p = Path.of(candidate);
+                if (Files.isRegularFile(p)) {
+                    return p;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    private String resolveEffectiveFontPathString() {
+        Path resolved = resolveEffectiveFontPath();
+        if (resolved != null) {
+            return resolved.toString();
+        }
+        String configured = aiProperties.getFfmpeg().getFontPath();
+        return (configured != null && !configured.isBlank()) ? configured.trim() : null;
+    }
+
+    private String resolveFontArg() {
+        Path resolved = resolveEffectiveFontPath();
+        if (resolved != null) {
+            return "fontfile='" + escapeFilterPath(resolved) + "':";
+        }
+        String configured = aiProperties.getFfmpeg().getFontPath();
+        if (configured != null && !configured.isBlank()) {
+            try {
+                return "fontfile='" + escapeFilterPath(Path.of(configured.trim())) + "':";
+            } catch (Exception ignored) {
+                return "";
+            }
         }
         return "";
     }

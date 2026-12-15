@@ -26,7 +26,7 @@ public record RequestUpsertRequestDto(
         @Size(max = 6) List<@NotNull @Valid RequestPhotoDto> photos,
         @Size(max = 3) List<@NotNull @Valid ProposalVariantDto> proposals,
         @Size(max = 64) String selectedProposalId,
-        @Size(max = 10) Map<String, @NotNull @Size(max = 10) List<@NotNull @Size(max = 200) String>> clarifyAnswers,
+        @Size(max = 10) Map<@NotBlank @Size(max = 64) String, @NotNull @Size(max = 10) List<@NotNull @Size(max = 200) String>> clarifyAnswers,
         @Size(max = 20) List<@NotNull @Size(max = 200) String> selectedFacts,
         RequestStatus status,
         Boolean includeEndingCard

@@ -218,9 +218,10 @@ public class PipelineJobWorker {
             log.info("Pipeline job #{} (request #{}) stopped early: {}", job.id(), job.requestId(), e.getMessage());
             return true;
         } catch (Exception e) {
-            String msg = e.getMessage() == null ? "파이프라인 처리 중 오류가 발생했습니다." : e.getMessage();
+            String rawMsg = e.getMessage() == null ? "파이프라인 처리 중 오류가 발생했습니다." : e.getMessage();
+            String safeMsg = sanitizeWorkerErrorMessage(e);
             PipelineStep failedStep = activeStep.get();
-            log.warn("Pipeline job #{} (request #{}) failed at {}: {}", job.id(), job.requestId(), failedStep, msg);
+            log.warn("Pipeline job #{} (request #{}) failed at {}: {}", job.id(), job.requestId(), failedStep, rawMsg);
             try {
                 txTemplate.executeWithoutResult(status -> {
                     // content_requests -> pipeline_jobs 순으로 잠가 AB-BA 데드락 및 타임아웃 대체 잡 덮어쓰기 차단
@@ -230,7 +231,7 @@ public class PipelineJobWorker {
                     int updatedJob = jdbcTemplate.update(
                             "UPDATE pipeline_jobs SET status = 'FAILED', error_message = ?, finished_at = NOW(), updated_at = NOW() "
                                     + "WHERE id = ? AND status IN ('QUEUED', 'RUNNING')",
-                            msg, job.id());
+                            safeMsg, job.id());
                     if (updatedJob == 0) {
                         log.info("Skipping stale FAILED mark for superseded pipeline job #{} (request #{})",
                                 job.id(), job.requestId());
@@ -243,13 +244,53 @@ public class PipelineJobWorker {
                     jdbcTemplate.update(
                             "UPDATE job_steps SET status = 'FAILED', error_message = ?, log = ?, updated_at = NOW() "
                                     + "WHERE request_id = ? AND step = ?",
-                            msg, "단계 실행 실패: " + msg, job.requestId(), failedStep.name());
+                            safeMsg, "단계 실행 실패: " + safeMsg, job.requestId(), failedStep.name());
                 });
             } catch (Exception markEx) {
                 log.error("Failed to persist FAILED state for job #{}: {}", job.id(), markEx.getMessage());
             }
             return true;
         }
+    }
+
+    /**
+     * 비관리자 사용자에게 SQL 문·서버 절대 경로·NUL(\u0000) 바이트가 노출되거나 FAILED 상태 저장이 실패하지 않도록 오류 메시지를 정제합니다 (v2.23).
+     */
+    public static String sanitizeWorkerErrorMessage(Throwable e) {
+        if (e == null) {
+            return "파이프라인 처리 중 오류가 발생했습니다.";
+        }
+        if (e instanceof org.springframework.dao.DataAccessException || e instanceof java.sql.SQLException) {
+            return "데이터베이스 처리 중 일시적인 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.";
+        }
+        String raw = e.getMessage();
+        if (raw == null || raw.isBlank()) {
+            return "파이프라인 처리 중 오류가 발생했습니다.";
+        }
+        String cleaned = raw.replace('\u0000', ' ')
+                .replaceAll("[\\p{Cntrl}]+", " ")
+                .replaceAll("[A-Za-z]:\\\\[^\\s,;\"'()]+", "[경로 숨김]")
+                .replaceAll("/(?:home|var|tmp|opt|etc|usr|srv|Users)/[^\\s,;\"'()]+", "[경로 숨김]")
+                .replaceAll("https?://[^\\s,;\"'()]+", "[URL 숨김]")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (cleaned.isEmpty()) {
+            return "파이프라인 처리 중 오류가 발생했습니다.";
+        }
+        String lower = cleaned.toLowerCase(java.util.Locale.ROOT);
+        if ((lower.contains("select ") && lower.contains(" from "))
+                || (lower.contains("update ") && lower.contains(" set "))
+                || lower.contains("insert into ")
+                || lower.contains("delete from ")
+                || lower.contains("preparedstatement")
+                || lower.contains("psqlexception")
+                || lower.matches(".*violates\\s+[^\\s]+\\s+constraint.*")) {
+            return "데이터베이스 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.";
+        }
+        if (cleaned.length() > 300) {
+            cleaned = cleaned.substring(0, 300).trim() + "…";
+        }
+        return cleaned;
     }
 
     private QueuedJob claimNextQueuedJob() {
@@ -935,21 +976,40 @@ public class PipelineJobWorker {
                         ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);
                 Path segmentClipPath = safePathOrNull(generated.clipStorageKey());
 
-                // 3) FFmpeg로 5초 단위 슬라이스를 추출해 job_cut_tasks에 보관 (추후 S06 구간별 $0 부분 재생성용)
+                // 3) FFmpeg로 실측 길이에 비례한 5초 단위 슬라이스를 추출해 job_cut_tasks에 보관 (EOF 초과 시 30초 마스터 오염 방지 — v2.23)
                 List<String> slicedKeysForCleanup = new ArrayList<>();
                 Map<Integer, String> sceneClipKeys = new LinkedHashMap<>();
+                boolean realSegmentClip = segmentClipPath != null
+                        && storageService.sizeBytes(generated.clipStorageKey()) > 256L;
+                double actualSegDur = realSegmentClip
+                        ? composerService.probeClipDurationSec(segmentClipPath, segDurationSec)
+                        : segDurationSec;
+                int totalNominalBeat = segScenes.stream()
+                        .mapToInt(sc -> (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5)
+                        .sum();
+                double durationScale = (totalNominalBeat > 0 && actualSegDur > 0.5 && actualSegDur < totalNominalBeat - 0.1)
+                        ? actualSegDur / totalNominalBeat
+                        : 1.0;
                 double offsetSec = 0.0;
-                for (ProposalSceneDto sc : segScenes) {
+                for (int idx = 0; idx < segScenes.size(); idx++) {
+                    ProposalSceneDto sc = segScenes.get(idx);
                     int beatDur = (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
+                    double scaledDur = Math.max(0.5, beatDur * durationScale);
+                    if (idx == segScenes.size() - 1 && actualSegDur > offsetSec + 0.5) {
+                        scaledDur = Math.min(scaledDur, actualSegDur - offsetSec);
+                    }
                     String candidateSliceKey = "videos/" + FfmpegVideoComposerService.newPhysicalMediaToken() + ".mp4";
-                    String actualSliceKey = composerService.sliceClipSegment(segmentClipPath, offsetSec, beatDur, candidateSliceKey);
+                    String actualSliceKey = composerService.sliceClipSegment(segmentClipPath, offsetSec, scaledDur, candidateSliceKey);
                     if (actualSliceKey != null) {
                         slicedKeysForCleanup.add(actualSliceKey);
                         sceneClipKeys.put(sc.sceneNo(), actualSliceKey);
-                    } else {
+                    } else if (!realSegmentClip || segScenes.size() == 1) {
                         sceneClipKeys.put(sc.sceneNo(), generated.clipStorageKey());
+                    } else {
+                        log.warn("Continuous clip slice failed at cut #{} (offset={}s, actualDur={}s); omitting full master from job_cut_tasks to prevent partial-regen duplication",
+                                sc.sceneNo(), offsetSec, actualSegDur);
                     }
-                    offsetSec += beatDur;
+                    offsetSec += scaledDur;
                 }
 
                 // 4) 단일 트랜잭션으로 모든 컷 행·원본 추적 컬럼(V7)·비용 원장(V6) 원자적 기록
@@ -980,11 +1040,14 @@ public class PipelineJobWorker {
                                     : perSceneBase;
                             distributed = distributed.add(sceneCost);
                             String clipKey = sceneClipKeys.get(sc.sceneNo());
-                            String oldClip = upsertCutTask(
-                                    job, ctx, sc, beatDur, generated.interactionId(),
-                                    clipKey, "/api/v1/files/" + clipKey, sceneCost);
-                            if (oldClip != null && !oldClip.equals(generated.clipStorageKey())) {
-                                replacedOldClips.add(oldClip);
+                            if (clipKey != null || !realSegmentClip) {
+                                String clipUrl = clipKey == null ? null : "/api/v1/files/" + clipKey;
+                                String oldClip = upsertCutTask(
+                                        job, ctx, sc, beatDur, generated.interactionId(),
+                                        clipKey, clipUrl, sceneCost);
+                                if (oldClip != null && !oldClip.equals(generated.clipStorageKey())) {
+                                    replacedOldClips.add(oldClip);
+                                }
                             }
                         }
                         persistJobSourceCompleted(job.id(), mergedSourceTaskId, finalPrimaryVideoKey, ctx.durationSec());

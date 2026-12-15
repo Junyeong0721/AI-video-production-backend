@@ -26,6 +26,13 @@ public class AdminGuard {
                         "접근 권한이 없습니다."));
     }
 
+    public User requireActiveUser(Long actorId) {
+        return userRepository.findById(actorId)
+                .filter(User::isActive)
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
+                        "로그인이 필요합니다."));
+    }
+
     public User requireActiveAdminOrReviewer(Long actorId) {
         return userRepository.findById(actorId)
                 .filter(User::isActive)

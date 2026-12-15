@@ -242,6 +242,7 @@ class V216CampusPhotosAnd30sApiTests extends ApiTestSupport {
                     .andExpect(jsonPath("$.refinedPromptPreview").value(org.hamcrest.Matchers.containsString("2단계 코치에서 추가한 여름 본관 항공샷")));
         } finally {
             if (reqId != null) {
+                jdbcTemplate.update("DELETE FROM ai_cost_ledger WHERE request_id = ?", reqId);
                 jdbcTemplate.update("DELETE FROM content_requests WHERE id = ?", reqId);
             }
             jdbcTemplate.update("DELETE FROM audit_logs WHERE actor_id = ?", requester.getId());

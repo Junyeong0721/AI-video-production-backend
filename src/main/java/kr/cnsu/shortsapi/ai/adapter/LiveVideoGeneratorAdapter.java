@@ -1091,12 +1091,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     return new PollResult(videoUrl, billing.costUsd(), billing.summary());
                 }
                 if ("failed".equals(normalized) || "error".equals(normalized) || "canceled".equals(normalized)) {
-                    String msg = firstNonBlank(
+                    String msg = sanitizeExternalMsg(firstNonBlank(
                             taskNode.path("message").asText(""),
                             taskNode.path("task_status_msg").asText(""),
                             root.path("message").asText(""),
                             "원인 미상"
-                    );
+                    ));
                     String failMessage = "Kling 영상 생성 실패 (" + msg + ", taskId=" + taskId + ")";
                     if (resuming) {
                         // 실패로 끝난 작업은 결과가 없으므로 새로 제출해야 합니다.
@@ -1250,9 +1250,23 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
         if (klingMsg != null && !klingMsg.isBlank()) {
             return prefix + " (HTTP " + httpStatus + (klingCode != 0 ? ", code=" + klingCode : "")
-                    + ": " + klingMsg + ")";
+                    + ": " + sanitizeExternalMsg(klingMsg) + ")";
         }
         return prefix + " (HTTP " + httpStatus + (klingCode != 0 ? ", code=" + klingCode : "") + ")";
+    }
+
+    private static String sanitizeExternalMsg(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "원인 미상";
+        }
+        String cleaned = raw.replace('\u0000', ' ')
+                .replaceAll("[\\p{Cntrl}]+", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
+        if (cleaned.length() > 200) {
+            cleaned = cleaned.substring(0, 200).trim() + "…";
+        }
+        return cleaned.isEmpty() ? "원인 미상" : cleaned;
     }
 
     private JsonNode parseJsonQuietly(String raw) {
@@ -1299,8 +1313,15 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 if (status < 200 || status >= 300) {
                     throw new IllegalStateException("생성 영상 다운로드 실패 (HTTP " + status + ")");
                 }
-                if (resp.bytesWritten() <= 0) {
-                    throw new IllegalStateException("다운로드된 생성 영상이 비어 있습니다.");
+                if (resp.bytesWritten() < 12) {
+                    throw new IllegalStateException("다운로드된 생성 영상이 비어 있거나 비정상적으로 작습니다.");
+                }
+                String ct = resp.headers().firstValue("Content-Type").orElse("").toLowerCase(Locale.ROOT);
+                if (ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain")) {
+                    throw new IllegalStateException("생성 영상 대신 비정상 응답(" + ct + ")이 반환되었습니다.");
+                }
+                if (!hasValidVideoContainerMagic(tmp)) {
+                    throw new IllegalStateException("다운로드된 파일이 유효한 MP4/WebM 영상 형식이 아닙니다.");
                 }
                 Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 tmp = null;
@@ -1402,9 +1423,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         } catch (Exception e) {
             throw new IllegalStateException("다운로드 호스트 DNS 확인에 실패했습니다.", e);
         }
+        if (!"https".equals(scheme)) {
+            throw new IllegalStateException("보안 정책상 외부 영상 다운로드는 HTTPS만 허용됩니다.");
+        }
     }
 
-    static boolean isBlockedPrivateAddress(InetAddress addr) {
+    public static boolean isBlockedPrivateAddress(InetAddress addr) {
         if (addr == null
                 || addr.isAnyLocalAddress()
                 || addr.isLoopbackAddress()
@@ -1418,24 +1442,74 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             return isBlockedIpv4Bytes(raw);
         }
         if (addr instanceof Inet6Address && raw.length == 16) {
-            int firstByte = raw[0] & 0xFF;
+            int b0 = raw[0] & 0xFF;
+            int b1 = raw[1] & 0xFF;
+            int b2 = raw[2] & 0xFF;
+            int b3 = raw[3] & 0xFF;
             // IPv6 Unique Local Address (fc00::/7)
-            if ((firstByte & 0xFE) == 0xFC) {
+            if ((b0 & 0xFE) == 0xFC) {
                 return true;
             }
-            // IPv4-mapped IPv6 (::ffff:0:0/96)
-            boolean ipv4Mapped = true;
-            for (int i = 0; i < 10; i++) {
+            // Discard-Only (100::/64)
+            if (b0 == 0x01 && b1 == 0x00 && b2 == 0x00 && b3 == 0x00
+                    && raw[4] == 0 && raw[5] == 0 && raw[6] == 0 && raw[7] == 0) {
+                return true;
+            }
+            // Teredo (2001:0000::/32) & Documentation (2001:0db8::/32)
+            if (b0 == 0x20 && b1 == 0x01 && ((b2 == 0x00 && b3 == 0x00) || (b2 == 0x0D && b3 == 0xB8))) {
+                return true;
+            }
+            // 6to4 (2002::/16) — 내장 IPv4는 바이트 2..5
+            if (b0 == 0x20 && b1 == 0x02) {
+                return isBlockedIpv4Bytes(new byte[] { raw[2], raw[3], raw[4], raw[5] });
+            }
+            // NAT64 Well-Known (64:ff9b::/96) 및 Local-Use (64:ff9b:1::/48)
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) {
+                if ((raw[4] == 0 && raw[5] == 0 && raw[6] == 0 && raw[7] == 0
+                        && raw[8] == 0 && raw[9] == 0 && raw[10] == 0 && raw[11] == 0)
+                        || (raw[4] == 0 && raw[5] == 1)) {
+                    return true;
+                }
+            }
+            // IPv4-compatible (::/96), IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96)
+            boolean first8Zero = true;
+            for (int i = 0; i < 8; i++) {
                 if (raw[i] != 0) {
-                    ipv4Mapped = false;
+                    first8Zero = false;
                     break;
                 }
             }
-            if (ipv4Mapped && (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF) {
-                return isBlockedIpv4Bytes(new byte[] { raw[12], raw[13], raw[14], raw[15] });
+            if (first8Zero) {
+                boolean compat = raw[8] == 0 && raw[9] == 0 && raw[10] == 0 && raw[11] == 0;
+                boolean mapped = raw[8] == 0 && raw[9] == 0 && (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF;
+                boolean translated = (raw[8] & 0xFF) == 0xFF && (raw[9] & 0xFF) == 0xFF && raw[10] == 0 && raw[11] == 0;
+                if (compat || mapped || translated) {
+                    return isBlockedIpv4Bytes(new byte[] { raw[12], raw[13], raw[14], raw[15] });
+                }
             }
         }
         return false;
+    }
+
+    private static boolean hasValidVideoContainerMagic(Path file) {
+        try (var in = Files.newInputStream(file)) {
+            byte[] head = in.readNBytes(12);
+            if (head.length < 8) {
+                return false;
+            }
+            // ISO-BMFF MP4/MOV ('ftyp' at offset 4..7)
+            if (head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p') {
+                return true;
+            }
+            // WebM/Matroska EBML header (1A 45 DF A3)
+            if ((head[0] & 0xFF) == 0x1A && (head[1] & 0xFF) == 0x45
+                    && (head[2] & 0xFF) == 0xDF && (head[3] & 0xFF) == 0xA3) {
+                return true;
+            }
+            return false;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private static boolean isBlockedIpv4Bytes(byte[] b) {

@@ -40,7 +40,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RequiredArgsConstructor
 public class AdminSystemStatusController {
 
-    private static final String APP_VERSION = "v2.22";
+    private static final String APP_VERSION = "v2.23";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
     private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()
@@ -169,7 +169,8 @@ public class AdminSystemStatusController {
             String normalized = baseUrl.trim().replaceAll("/+$", "");
             URI parsed = URI.create(normalized);
             String host = parsed.getHost() == null ? "" : parsed.getHost().toLowerCase(Locale.ROOT);
-            if (!"127.0.0.1".equals(host) && !"localhost".equals(host) && !"::1".equals(host)) {
+            if (!"127.0.0.1".equals(host) && !"localhost".equals(host)
+                    && !"::1".equals(host) && !"[::1]".equals(host)) {
                 return true; // 원격 사내 GPU 서버는 설정 존재로 간주(불필요한 지연/SSRF 회피)
             }
             URI modelsUri = URI.create(normalized + "/models");

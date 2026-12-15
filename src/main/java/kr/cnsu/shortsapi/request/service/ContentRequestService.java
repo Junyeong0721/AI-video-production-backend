@@ -222,7 +222,7 @@ public class ContentRequestService {
     ) {
         User actor = loadActiveUser(actorId);
         int pageSize = size == null || size < 1 ? 100 : Math.min(size, MAX_PAGE_SIZE);
-        int pageNo = page == null || page < 0 ? 0 : page;
+        int pageNo = page == null || page < 0 ? 0 : Math.min(page, 500);
 
         StringBuilder sql = new StringBuilder("SELECT * FROM content_requests WHERE 1=1");
         List<Object> args = new ArrayList<>();
@@ -240,8 +240,12 @@ public class ContentRequestService {
             args.add(status.name());
         }
         if (q != null && !q.isBlank()) {
-            sql.append(" AND (title ILIKE ? OR dept ILIKE ? OR requester_name ILIKE ? OR purpose ILIKE ?)");
-            String like = "%" + escapeLike(q.trim()) + "%";
+            String trimmedQ = q.trim();
+            if (trimmedQ.length() > 100) {
+                trimmedQ = trimmedQ.substring(0, 100);
+            }
+            sql.append(" AND (title ILIKE ? ESCAPE '\\' OR dept ILIKE ? ESCAPE '\\' OR requester_name ILIKE ? ESCAPE '\\' OR purpose ILIKE ? ESCAPE '\\')");
+            String like = "%" + escapeLike(trimmedQ) + "%";
             args.add(like);
             args.add(like);
             args.add(like);
@@ -1366,9 +1370,10 @@ public class ContentRequestService {
             for (int i = 0; i < dto.cues().size(); i++) {
                 SubtitleCueDto cue = dto.cues().get(i);
                 String text = cue.text() == null ? "" : cue.text().trim();
-                if (text.isEmpty() || text.length() > 60) {
+                String visibleText = text.replaceAll("\\{[^}]*\\}|<[^>]*>", "").replace("\\", "").trim();
+                if (text.isEmpty() || text.length() > 60 || visibleText.isEmpty()) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
-                            (i + 1) + "컷 자막은 1~60자 사이로 입력해 주세요.");
+                            (i + 1) + "컷 자막은 서식 태그 제외 1~60자 사이로 입력해 주세요.");
                 }
                 double roundedStart = Math.round(cue.startSec() * 10.0) / 10.0;
                 double roundedEnd = Math.round(cue.endSec() * 10.0) / 10.0;
@@ -2031,7 +2036,13 @@ public class ContentRequestService {
             throw new ApiException(HttpStatus.NOT_FOUND, "VIDEO_NOT_READY",
                     "해당 버전(v" + version + ")의 완성 영상 파일이 아직 준비되지 않았습니다.");
         }
-        String safeTitle = row.title().replaceAll("[\\\\/:*?\"<>|\\s]+", "_");
+        String safeTitle = row.title()
+                .replaceAll("[\\u0000-\\u001F\\u007F\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]+", "")
+                .replaceAll("[\\\\/:*?\"<>|\\s]+", "_")
+                .replaceAll("^_+|_+$", "");
+        if (safeTitle.isBlank()) {
+            safeTitle = "cnsu_shorts_" + requestId;
+        }
         String logicalFileName = safeTitle + "_v" + version + ".mp4";
         auditLogService.record(actor.getId(), actor.getName(), "MP4 파일 다운로드",
                 "#" + requestId + " v" + version + " " + row.title());
@@ -2895,10 +2906,231 @@ public class ContentRequestService {
         return list.get(0);
     }
 
+    /**
+     * 다건 목록 하이드레이션 7N+1 쿼리 폭주 해소: request_id = ANY(?) 7회 고정 배치 조회로 O(1)화 (v2.23).
+     */
     private List<ContentRequestResponseDto> hydrateAll(List<RequestRow> rows) {
+        if (rows == null || rows.isEmpty()) {
+            return List.of();
+        }
+        if (rows.size() == 1) {
+            return List.of(hydrateOne(rows.get(0)));
+        }
+
+        Long[] idArray = rows.stream().map(RequestRow::id).toArray(Long[]::new);
+        Map<Long, List<RequestDocumentDto>> docsByReq = new HashMap<>();
+        Map<Long, List<RequestPhotoDto>> photosByReq = new HashMap<>();
+        Map<Long, List<ProposalHeader>> proposalHeadersByReq = new HashMap<>();
+        Map<String, List<ProposalSceneDto>> scenesByProposal = new LinkedHashMap<>();
+        Map<Long, Map<PipelineStep, StepStateDto>> stepsByReq = new HashMap<>();
+        Map<Long, List<VideoVersionDto>> versionsByReq = new HashMap<>();
+        Map<Long, List<ReviewEntryDto>> reviewsByReq = new HashMap<>();
+
+        // 1) request_documents
+        jdbcTemplate.query(con -> {
+            var ps = con.prepareStatement(
+                    "SELECT request_id, id, name, size_label, facts_json::text AS facts FROM request_documents "
+                            + "WHERE request_id = ANY(?) ORDER BY request_id ASC, created_at ASC, id ASC");
+            ps.setArray(1, con.createArrayOf("bigint", idArray));
+            return ps;
+        }, rs -> {
+            long reqId = rs.getLong("request_id");
+            docsByReq.computeIfAbsent(reqId, k -> new ArrayList<>()).add(new RequestDocumentDto(
+                    rs.getString("id"),
+                    rs.getString("name"),
+                    rs.getString("size_label"),
+                    parseStringList(rs.getString("facts"))));
+        });
+
+        // 2) request_assets (photos)
+        jdbcTemplate.query(con -> {
+            var ps = con.prepareStatement(
+                    "SELECT request_id, id, name, color, storage_key, image_url, role, scene_tag, description "
+                            + "FROM request_assets WHERE request_id = ANY(?) ORDER BY request_id ASC, sort_order ASC, created_at ASC");
+            ps.setArray(1, con.createArrayOf("bigint", idArray));
+            return ps;
+        }, rs -> {
+            long reqId = rs.getLong("request_id");
+            String imageUrl = rs.getString("image_url");
+            String storageKey = rs.getString("storage_key");
+            String resolvedUrl = (imageUrl != null && !imageUrl.isBlank())
+                    ? imageUrl
+                    : (storageKey != null && !storageKey.isBlank()
+                            ? "/api/v1/files/" + storageKey.replaceFirst("^/+", "")
+                            : null);
+            photosByReq.computeIfAbsent(reqId, k -> new ArrayList<>()).add(new RequestPhotoDto(
+                    rs.getString("id"),
+                    rs.getString("name"),
+                    rs.getString("color"),
+                    mediaUrlSigner.signUrl(resolvedUrl, "photos", MediaUrlSigner.PORTAL_TTL_SECONDS),
+                    PhotoRole.valueOf(rs.getString("role")),
+                    rs.getString("scene_tag"),
+                    rs.getString("description")));
+        });
+
+        // 3) request_proposals
+        jdbcTemplate.query(con -> {
+            var ps = con.prepareStatement(
+                    "SELECT request_id, id, code, name, tone FROM request_proposals "
+                            + "WHERE request_id = ANY(?) ORDER BY request_id ASC, code ASC");
+            ps.setArray(1, con.createArrayOf("bigint", idArray));
+            return ps;
+        }, rs -> {
+            long reqId = rs.getLong("request_id");
+            ProposalHeader h = new ProposalHeader(
+                    rs.getString("id"),
+                    ProposalCode.valueOf(rs.getString("code").trim()),
+                    rs.getString("name"),
+                    rs.getString("tone"));
+            proposalHeadersByReq.computeIfAbsent(reqId, k -> new ArrayList<>()).add(h);
+            scenesByProposal.put(h.id(), new ArrayList<>());
+        });
+
+        // 4) proposal_scenes
+        if (!scenesByProposal.isEmpty()) {
+            jdbcTemplate.query(con -> {
+                var ps = con.prepareStatement(
+                        "SELECT ps.proposal_id, ps.scene_no, ps.duration_sec, ps.time_range_label, ps.label, "
+                                + "ps.bg, ps.image_url, ps.narration_ko, ps.visual_prompt_en, ps.photo_id "
+                                + "FROM proposal_scenes ps "
+                                + "JOIN request_proposals rp ON rp.id = ps.proposal_id "
+                                + "WHERE rp.request_id = ANY(?) ORDER BY ps.proposal_id ASC, ps.scene_no ASC");
+                ps.setArray(1, con.createArrayOf("bigint", idArray));
+                return ps;
+            }, rs -> {
+                List<ProposalSceneDto> list = scenesByProposal.get(rs.getString("proposal_id"));
+                if (list != null) {
+                    list.add(new ProposalSceneDto(
+                            rs.getInt("scene_no"),
+                            rs.getInt("duration_sec"),
+                            rs.getString("time_range_label"),
+                            rs.getString("label"),
+                            rs.getString("bg"),
+                            mediaUrlSigner.signUrl(rs.getString("image_url"), "photos", MediaUrlSigner.PORTAL_TTL_SECONDS),
+                            rs.getString("narration_ko"),
+                            rs.getString("visual_prompt_en"),
+                            rs.getString("photo_id")));
+                }
+            });
+        }
+
+        // 5) job_steps
+        jdbcTemplate.query(con -> {
+            var ps = con.prepareStatement(
+                    "SELECT request_id, step, status, attempts, cost_usd, duration_sec, log, preview_text, "
+                            + "audio_preview_url, error_message FROM job_steps WHERE request_id = ANY(?)");
+            ps.setArray(1, con.createArrayOf("bigint", idArray));
+            return ps;
+        }, rs -> {
+            long reqId = rs.getLong("request_id");
+            PipelineStep step = PipelineStep.valueOf(rs.getString("step"));
+            int dur = rs.getInt("duration_sec");
+            Integer durBoxed = rs.wasNull() ? null : dur;
+            stepsByReq.computeIfAbsent(reqId, k -> new HashMap<>()).put(step, new StepStateDto(
+                    step,
+                    StepStatus.valueOf(rs.getString("status")),
+                    rs.getInt("attempts"),
+                    rs.getBigDecimal("cost_usd"),
+                    durBoxed,
+                    rs.getString("log"),
+                    rs.getString("preview_text"),
+                    mediaUrlSigner.signUrl(rs.getString("audio_preview_url"), MediaUrlSigner.PORTAL_TTL_SECONDS),
+                    rs.getString("error_message")));
+        });
+
+        // 6) video_versions
+        jdbcTemplate.query(con -> {
+            var ps = con.prepareStatement(
+                    "SELECT request_id, version, created_at, video_s3_key, video_url, resolution, cues_json::text AS cues, note "
+                            + "FROM video_versions WHERE request_id = ANY(?) ORDER BY request_id ASC, version ASC");
+            ps.setArray(1, con.createArrayOf("bigint", idArray));
+            return ps;
+        }, rs -> {
+            long reqId = rs.getLong("request_id");
+            String videoKey = rs.getString("video_s3_key");
+            String thumbKey = FfmpegVideoComposerService.extractThumbnailKey(videoKey);
+            String thumbUrl = (thumbKey != null && storageService.exists(thumbKey))
+                    ? "/api/v1/files/" + thumbKey
+                    : null;
+            versionsByReq.computeIfAbsent(reqId, k -> new ArrayList<>()).add(new VideoVersionDto(
+                    rs.getInt("version"),
+                    formatTimestamp(rs.getTimestamp("created_at")),
+                    mediaUrlSigner.signUrl(rs.getString("video_url"), "videos", MediaUrlSigner.PORTAL_TTL_SECONDS),
+                    mediaUrlSigner.signUrl(thumbUrl, "videos", MediaUrlSigner.PORTAL_TTL_SECONDS),
+                    VideoResolution.from(rs.getString("resolution")),
+                    parseCueList(rs.getString("cues")),
+                    rs.getString("note")));
+        });
+
+        // 7) reviews
+        jdbcTemplate.query(con -> {
+            var ps = con.prepareStatement(
+                    "SELECT request_id, id, version, reviewer_name, decision, reason_code, comment, created_at "
+                            + "FROM reviews WHERE request_id = ANY(?) ORDER BY request_id ASC, created_at DESC, id DESC");
+            ps.setArray(1, con.createArrayOf("bigint", idArray));
+            return ps;
+        }, rs -> {
+            long reqId = rs.getLong("request_id");
+            String reasonRaw = rs.getString("reason_code");
+            reviewsByReq.computeIfAbsent(reqId, k -> new ArrayList<>()).add(new ReviewEntryDto(
+                    rs.getString("id"),
+                    rs.getInt("version"),
+                    rs.getString("reviewer_name"),
+                    ReviewDecision.valueOf(rs.getString("decision")),
+                    reasonRaw == null ? null : RejectReasonCode.valueOf(reasonRaw),
+                    rs.getString("comment"),
+                    formatTimestamp(rs.getTimestamp("created_at"))));
+        });
+
         List<ContentRequestResponseDto> result = new ArrayList<>(rows.size());
         for (RequestRow row : rows) {
-            result.add(hydrateOne(row));
+            List<ProposalHeader> headers = proposalHeadersByReq.getOrDefault(row.id(), List.of());
+            List<ProposalVariantDto> proposals = new ArrayList<>(headers.size());
+            for (ProposalHeader h : headers) {
+                proposals.add(new ProposalVariantDto(h.id(), h.code(), h.name(), h.tone(),
+                        scenesByProposal.getOrDefault(h.id(), List.of())));
+            }
+            Map<PipelineStep, StepStateDto> stepMap = stepsByReq.getOrDefault(row.id(), Map.of());
+            List<StepStateDto> orderedSteps = new ArrayList<>(ORDERED_STEPS.size());
+            for (PipelineStep step : ORDERED_STEPS) {
+                orderedSteps.add(stepMap.getOrDefault(step, new StepStateDto(
+                        step, StepStatus.PENDING, 0, BigDecimal.ZERO, null, "대기 중", null, null, null)));
+            }
+            result.add(new ContentRequestResponseDto(
+                    row.id(),
+                    row.title(),
+                    row.dept(),
+                    row.requesterName(),
+                    row.requesterId(),
+                    row.purpose(),
+                    row.durationSec(),
+                    row.resolution(),
+                    row.aspectRatio(),
+                    row.bgmPreset(),
+                    row.scriptMode(),
+                    row.scriptText(),
+                    row.ttsVoice(),
+                    row.subtitleStyle(),
+                    row.showAiWatermark(),
+                    row.desiredPublishDate().toString(),
+                    row.status(),
+                    row.currentVersion(),
+                    row.totalCostUsd().setScale(2, RoundingMode.HALF_UP),
+                    row.thumbColor(),
+                    mediaUrlSigner.signUrl(row.thumbImageUrl(), MediaUrlSigner.PORTAL_TTL_SECONDS),
+                    formatInstant(row.createdAt()),
+                    formatInstant(row.updatedAt()),
+                    docsByReq.getOrDefault(row.id(), List.of()),
+                    photosByReq.getOrDefault(row.id(), List.of()),
+                    proposals,
+                    row.selectedProposalId(),
+                    parseClarifyAnswers(row.clarifyAnswersJson()),
+                    parseStringList(row.selectedFactsJson()),
+                    orderedSteps,
+                    versionsByReq.getOrDefault(row.id(), List.of()),
+                    reviewsByReq.getOrDefault(row.id(), List.of()),
+                    extractIncludeEndingCard(row.clarifyAnswersJson())
+            ));
         }
         return result;
     }

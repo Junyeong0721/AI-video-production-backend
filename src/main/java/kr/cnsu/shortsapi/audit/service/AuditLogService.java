@@ -57,13 +57,17 @@ public class AuditLogService {
      */
     public List<AuditLogResponseDto> search(String q, Integer page, Integer size) {
         int pageSize = size == null || size < 1 ? 100 : Math.min(size, MAX_PAGE_SIZE);
-        int pageNo = page == null || page < 0 ? 0 : page;
+        int pageNo = page == null || page < 0 ? 0 : Math.min(page, 500);
 
         StringBuilder sql = new StringBuilder("SELECT id, actor, action, target, created_at FROM audit_logs");
         List<Object> args = new ArrayList<>();
         if (q != null && !q.isBlank()) {
-            sql.append(" WHERE actor ILIKE ? OR action ILIKE ? OR target ILIKE ?");
-            String like = "%" + q.trim().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
+            String trimmedQ = q.trim();
+            if (trimmedQ.length() > 100) {
+                trimmedQ = trimmedQ.substring(0, 100);
+            }
+            sql.append(" WHERE actor ILIKE ? ESCAPE '\\' OR action ILIKE ? ESCAPE '\\' OR target ILIKE ? ESCAPE '\\'");
+            String like = "%" + trimmedQ.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
             args.add(like);
             args.add(like);
             args.add(like);

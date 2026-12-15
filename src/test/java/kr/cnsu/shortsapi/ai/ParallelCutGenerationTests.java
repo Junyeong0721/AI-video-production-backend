@@ -85,11 +85,15 @@ class ParallelCutGenerationTests {
     @AfterEach
     void cleanUp() {
         for (Long id : createdRequestIds) {
+            jdbcTemplate.update("DELETE FROM ai_cost_ledger WHERE request_id = ?", id);
             jdbcTemplate.update("DELETE FROM content_requests WHERE id = ?", id);
         }
         for (Long id : createdUserIds) {
+            jdbcTemplate.update("DELETE FROM audit_logs WHERE actor_id = ?", id);
             jdbcTemplate.update("DELETE FROM users WHERE id = ?", id);
         }
+        createdRequestIds.clear();
+        createdUserIds.clear();
     }
 
     @Test

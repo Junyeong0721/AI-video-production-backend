@@ -115,8 +115,8 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.HEAD, "/api/v1/files/**", "/api/v1/public/publications", "/api/v1/public/publications/**").permitAll()
                         // 홈 화면이 모든 역할에게 보여주는 조회 API
                         .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules", "/api/v1/admin/policy").authenticated()
-                        // 검수자(REVIEWER)도 승인한 영상의 게시 현황·링크를 읽기 전용으로 확인할 수 있도록 GET 목록 허용 (v2.20)
-                        .requestMatchers(HttpMethod.GET, "/api/v1/publications").hasAnyRole("ADMIN", "REVIEWER")
+                        // 배포 현황(GET)은 관리자 또는 동적 검수 권한(reviewVideo)을 보유한 활성 계정에 한해 서비스 계층에서 검증 (v2.23)
+                        .requestMatchers(HttpMethod.GET, "/api/v1/publications").authenticated()
                         .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**", "/api/v1/publications/**").hasRole("ADMIN")
                         .anyRequest().authenticated()
                 )

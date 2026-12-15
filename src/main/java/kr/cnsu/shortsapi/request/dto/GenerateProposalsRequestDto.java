@@ -19,7 +19,7 @@ public record GenerateProposalsRequestDto(
         @NotNull ScriptMode scriptMode,
         @Size(max = 2000) String scriptText,
         @Size(max = 20) List<@NotNull @Size(max = 200) String> selectedFacts,
-        @Size(max = 10) Map<String, @NotNull @Size(max = 10) List<@NotNull @Size(max = 200) String>> clarifyAnswers,
+        @Size(max = 10) Map<@NotBlank @Size(max = 64) String, @NotNull @Size(max = 10) List<@NotNull @Size(max = 200) String>> clarifyAnswers,
         @Size(max = 6) List<@NotNull @Valid RequestPhotoDto> photos
 ) {
     /** 기존 11-인자 호환 생성자 */
