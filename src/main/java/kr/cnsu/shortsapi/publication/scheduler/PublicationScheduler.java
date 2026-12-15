@@ -67,8 +67,9 @@ public class PublicationScheduler {
                 "SELECT p.id, p.request_id, p.request_title, r.requester_id "
                         + "FROM publications p "
                         + "JOIN content_requests r ON r.id = p.request_id "
-                        + "WHERE p.status = 'SCHEDULED' AND p.scheduled_at IS NOT NULL AND p.scheduled_at <= ? "
-                        + "ORDER BY p.scheduled_at ASC, p.id ASC FOR UPDATE OF p SKIP LOCKED",
+                        + "WHERE p.status = 'SCHEDULED' AND r.status = 'PUBLISH_SCHEDULED' "
+                        + "AND p.scheduled_at IS NOT NULL AND p.scheduled_at <= ? "
+                        + "ORDER BY p.scheduled_at ASC, p.id ASC FOR UPDATE OF r, p SKIP LOCKED",
                 (rs, rowNum) -> new DuePublication(
                         rs.getLong("id"),
                         rs.getLong("request_id"),
@@ -83,6 +84,13 @@ public class PublicationScheduler {
         String normalizedBase = publicationBaseUrl.replaceAll("/+$", "");
         int count = 0;
         for (DuePublication item : due) {
+            int updatedReq = jdbcTemplate.update(
+                    "UPDATE content_requests SET status = 'PUBLISHED', updated_at = NOW() "
+                            + "WHERE id = ? AND status = 'PUBLISH_SCHEDULED'",
+                    item.requestId());
+            if (updatedReq == 0) {
+                continue;
+            }
             String externalUrl = normalizedBase + "/" + item.requestId();
             int updatedPub = jdbcTemplate.update(
                     "UPDATE publications SET status = 'PUBLISHED', published_at = ?, external_url = ?, updated_at = NOW() "
@@ -91,10 +99,6 @@ public class PublicationScheduler {
             if (updatedPub == 0) {
                 continue;
             }
-            jdbcTemplate.update(
-                    "UPDATE content_requests SET status = 'PUBLISHED', updated_at = NOW() "
-                            + "WHERE id = ? AND status = 'PUBLISH_SCHEDULED'",
-                    item.requestId());
 
             auditLogService.record(null, "배포 스케줄러", "예약 배포 자동 게시",
                     "#" + item.requestId() + " " + item.requestTitle() + " → " + externalUrl);

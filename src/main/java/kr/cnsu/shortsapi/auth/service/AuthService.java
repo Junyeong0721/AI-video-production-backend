@@ -172,6 +172,8 @@ public class AuthService {
         userRepository.flush();
         // 현재 호출 세션 외 이전에 발급된 모든 타 세션 토큰을 즉시 무효화
         tokenRevocationService.revokeOtherTokensForUser(user.getId(), currentRawToken);
+        auditLogService.record(user.getId(), user.getName(), "비밀번호 변경",
+                user.getName() + " (" + user.getEmail() + ")");
     }
 
     /**

@@ -1,3 +1,5 @@
 package kr.cnsu.shortsapi.request.dto;
 
-public record ToggleTriggerRequestDto(boolean active) {}
+import jakarta.validation.constraints.NotNull;
+
+public record ToggleTriggerRequestDto(@NotNull Boolean active) {}

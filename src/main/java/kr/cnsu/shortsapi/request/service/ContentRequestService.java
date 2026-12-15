@@ -146,6 +146,8 @@ public class ContentRequestService {
     private final Map<String, IdempotentEntry> idempotencyCache = new ConcurrentHashMap<>();
     /** 동일 요청에 대한 동시 POST /proposals 중복 과금 차단용 인플라이트 집합 (QA10 P2-7) */
     private final Set<Long> activeProposalRequests = ConcurrentHashMap.newKeySet();
+    /** 동일 요청에 대한 동시 POST /regenerate LLM/비용 경합 차단용 인플라이트 집합 (v2.22) */
+    private final Set<Long> activePartialRegenRequests = ConcurrentHashMap.newKeySet();
     /** 고정 크기 256-스트라이프 자막 재합성 락 (무제한 requestId 힙 고갈 DoS 원천 차단 — QA13 P1-5) */
     private final Object[] subtitleEditLockStripes = createLockStripes();
 
@@ -602,6 +604,18 @@ public class ContentRequestService {
             if (actor.getRole() != UserRole.ADMIN && !REQUESTER_DELETABLE_STATUSES.contains(row.status())) {
                 throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_DELETABLE",
                         "관리자 외 계정은 임시저장·시안준비·취소 상태의 요청만 삭제할 수 있습니다. (#" + id + ")");
+            }
+            if (actor.getRole() != UserRole.ADMIN) {
+                Integer historyCount = jdbcTemplate.queryForObject(
+                        "SELECT (SELECT COUNT(*) FROM video_versions WHERE request_id = ?) "
+                                + "+ (SELECT COUNT(*) FROM reviews WHERE request_id = ?) "
+                                + "+ (SELECT COUNT(*) FROM job_cut_tasks WHERE request_id = ?)",
+                        Integer.class, id, id, id);
+                if ((historyCount != null && historyCount > 0)
+                        || (row.totalCostUsd() != null && row.totalCostUsd().compareTo(BigDecimal.ZERO) > 0)) {
+                    throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_DELETABLE",
+                            "영상 생성·검수 이력이 존재하는 요청(#" + id + ")은 관리자만 삭제할 수 있습니다.");
+                }
             }
         }
 
@@ -1652,6 +1666,22 @@ public class ContentRequestService {
             Long requestId,
             PartialRegenRequestDto dto
     ) {
+        if (!activePartialRegenRequests.add(requestId)) {
+            throw new ApiException(HttpStatus.CONFLICT, "PARTIAL_REGEN_IN_PROGRESS",
+                    "해당 요청의 부분 재생성을 이미 처리 중입니다. 잠시 후 다시 시도해 주세요.");
+        }
+        try {
+            return executePartialRegen(actorId, requestId, dto);
+        } finally {
+            activePartialRegenRequests.remove(requestId);
+        }
+    }
+
+    private ContentRequestResponseDto executePartialRegen(
+            Long actorId,
+            Long requestId,
+            PartialRegenRequestDto dto
+    ) {
         TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
         // 1단계(짧은 읽기 TX): 전역 락 없이 사전 검증 및 수정 대상 스냅샷 로드
         PartialRegenPrecheck pre = txTemplate.execute(txStatus -> {
@@ -1784,8 +1814,9 @@ public class ContentRequestService {
 
             return new PartialRegenPrecheck(
                     row.title(), row.dept(), row.durationSec(), row.aspectRatio(),
+                    row.status(), row.resolution(), row.updatedAt(),
                     row.currentVersion(), nextVersion, targetRes, targetStep,
-                    List.copyOf(targetScenes), projectedAddCost, revisionPrompt,
+                    generatedCuts, List.copyOf(targetScenes), projectedAddCost, revisionPrompt,
                     keepProtagonist, isIterativeFullRevision, row.selectedProposalId(),
                     parseClarifyAnswers(row.clarifyAnswersJson()),
                     List.copyOf(currentScenes), List.copyOf(photoContexts), List.copyOf(cutDirectiveInputs));
@@ -1836,22 +1867,33 @@ public class ContentRequestService {
                 throw new ApiException(HttpStatus.CONFLICT, "NOT_REGENERATABLE",
                         "검수 대기(REVIEW_PENDING) 또는 반려(REJECTED) 상태에서만 부분 재생성을 요청할 수 있습니다.");
             }
-            if (row.currentVersion() != pre.baseVersion()) {
+            if (row.currentVersion() != pre.baseVersion()
+                    || row.status() != pre.baseStatus()
+                    || row.durationSec() != pre.durationSec()
+                    || row.resolution() != pre.baseResolution()
+                    || !java.util.Objects.equals(row.selectedProposalId(), pre.selectedProposalId())
+                    || !java.util.Objects.equals(row.updatedAt(), pre.baseUpdatedAt())) {
                 throw new ApiException(HttpStatus.CONFLICT, "VERSION_CONFLICT",
                         "다른 사용자가 먼저 영상을 수정했습니다. 새로고침 후 다시 시도해 주세요.");
             }
             ensureNoActivePipelineJob(requestId);
 
             SystemPolicyDto policy = policyService.get();
-            if (pre.projectedAddCost().compareTo(BigDecimal.ZERO) > 0) {
-                enforceBudgetDelta(row.totalCostUsd(), pre.projectedAddCost(), policy);
+            BigDecimal finalProjectedAddCost = calculatePartialRegenCost(
+                    pre.targetStep(), row.durationSec(), pre.generatedCuts(), pre.targetScenes(), pre.targetRes());
+            if (finalProjectedAddCost.compareTo(BigDecimal.ZERO) > 0) {
+                enforceBudgetDelta(row.totalCostUsd(), finalProjectedAddCost, policy);
             }
 
             if (pre.isIterativeFullRevision() && !finalRevisedScenes.isEmpty()
                     && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
+                Set<String> validAssetIds = new HashSet<>(jdbcTemplate.queryForList(
+                        "SELECT id FROM request_assets WHERE request_id = ?", String.class, requestId));
                 for (ProposalSceneDto sc : finalRevisedScenes) {
                     String safeVis = enforceVisualPromptSafety(sc.visualPromptEn(), row.aspectRatio());
                     String rawImg = sc.imageUrl() == null ? null : MediaUrlSigner.stripSignatureQuery(sc.imageUrl());
+                    String safePhotoId = (sc.photoId() != null && validAssetIds.contains(sc.photoId()))
+                            ? sc.photoId() : null;
                     jdbcTemplate.update(
                             "UPDATE proposal_scenes ps SET label = ?, narration_ko = ?, visual_prompt_en = ?, "
                                     + "photo_id = ?, image_url = COALESCE(?, ps.image_url) "
@@ -1861,7 +1903,7 @@ public class ContentRequestService {
                             truncate(sc.label(), 80),
                             truncate(sc.narrationKo(), 200),
                             safeVis,
-                            sc.photoId(),
+                            safePhotoId,
                             rawImg,
                             requestId, row.selectedProposalId(), sc.sceneNo());
                 }
@@ -2439,6 +2481,7 @@ public class ContentRequestService {
         if (photos == null) {
             return;
         }
+        List<String> storageKeysToValidate = new ArrayList<>();
         for (RequestPhotoDto photo : photos) {
             if (photo == null || photo.imageUrl() == null || photo.imageUrl().isBlank()
                     || photo.imageUrl().trim().startsWith("blob:")) {
@@ -2450,7 +2493,20 @@ public class ContentRequestService {
                         "허용되지 않은 사진 URL 형식입니다.");
             }
             MediaStorageService.StoredFileMeta meta = storageService.resolvePhotoMetadata(stripped);
-            assertPhotoStorageKeyAllowed(actor, requestId, meta.storageKey());
+            if (meta.storageKey() != null && !meta.storageKey().isBlank()) {
+                storageKeysToValidate.add(meta.storageKey().trim());
+            }
+        }
+        // 동시 요청·삭제 간 AB-BA 데드락 방지를 위해 uploaded_media 행 잠금을 오름차순으로 선획득 (v2.22)
+        storageKeysToValidate.stream()
+                .filter(k -> k.startsWith("photos/"))
+                .distinct()
+                .sorted()
+                .forEach(k -> jdbcTemplate.queryForList(
+                        "SELECT storage_key FROM uploaded_media WHERE storage_key = ? FOR UPDATE",
+                        String.class, k));
+        for (String key : storageKeysToValidate) {
+            assertPhotoStorageKeyAllowed(actor, requestId, key);
         }
     }
 
@@ -2461,10 +2517,16 @@ public class ContentRequestService {
         if (storageKey == null || storageKey.isBlank()) {
             return;
         }
+        String normalizedKey = storageKey.trim();
+        // 동시 bulkDelete/syncPhotos/고아회수와 물리 파일 삭제 경합을 막기 위해 uploaded_media 행 잠금 (v2.22)
+        if (normalizedKey.startsWith("photos/")) {
+            jdbcTemplate.queryForList(
+                    "SELECT storage_key FROM uploaded_media WHERE storage_key = ? FOR UPDATE",
+                    String.class, normalizedKey);
+        }
         if (actor.getRole() == UserRole.ADMIN) {
             return;
         }
-        String normalizedKey = storageKey.trim();
         if (!normalizedKey.startsWith("photos/") || normalizedKey.startsWith("photos/autoref_")) {
             throw new ApiException(HttpStatus.FORBIDDEN, "PHOTO_ACCESS_DENIED",
                     "해당 사진 파일에 대한 접근 권한이 없습니다.");
@@ -2649,10 +2711,17 @@ public class ContentRequestService {
     }
 
     private Set<String> filterUnreferencedStorageKeys(Set<String> candidateKeys) {
+        List<String> sortedKeys = candidateKeys.stream()
+                .filter(k -> k != null && !k.isBlank())
+                .distinct()
+                .sorted()
+                .toList();
         Set<String> unreferenced = new LinkedHashSet<>();
-        for (String key : candidateKeys) {
-            if (key == null || key.isBlank()) {
-                continue;
+        for (String key : sortedKeys) {
+            if (key.startsWith("photos/")) {
+                jdbcTemplate.queryForList(
+                        "SELECT storage_key FROM uploaded_media WHERE storage_key = ? FOR UPDATE",
+                        String.class, key);
             }
             String publicThumbRef = "/api/v1/files/" + key.replaceFirst("^/+", "");
             Integer refs = jdbcTemplate.queryForObject(
@@ -2716,6 +2785,9 @@ public class ContentRequestService {
             return false;
         }
         String trimmed = url.trim();
+        if (trimmed.length() > 2048) {
+            return false;
+        }
         String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
         if (trimmed.contains("..") || lower.contains("-raw.mp4")) {
             return false;
@@ -2723,22 +2795,38 @@ public class ContentRequestService {
         if (lower.startsWith("/api/v1/files/photos/") || lower.startsWith("/samples/")) {
             return true;
         }
-        // QA11 P0-1 & v2.21 SSRF 방어: 외부 URL 내 /api/v1/files/ 서명 오라클 및 비보안 HTTP·사설IP/메타데이터 주소 원천 차단
+        // QA11 P0-1 & v2.21/v2.22 SSRF 방어: 외부 URL 내 /api/v1/files/ 서명 오라클·비보안 HTTP·사설/10진수/8진수/16진수/점 없는 IP·userinfo 원천 차단
         if (lower.contains("/api/v1/files/") || !lower.startsWith("https://")) {
             return false;
         }
         try {
             java.net.URI uri = java.net.URI.create(trimmed);
+            if (uri.getRawUserInfo() != null) {
+                return false;
+            }
             String host = uri.getHost();
             if (host == null || host.isBlank()) {
                 return false;
             }
             String h = host.toLowerCase(java.util.Locale.ROOT);
-            if ("localhost".equals(h) || h.endsWith(".local") || h.endsWith(".internal")
+            while (h.endsWith(".")) {
+                h = h.substring(0, h.length() - 1);
+            }
+            if (!h.contains(".")
+                    || "localhost".equals(h) || h.endsWith(".local") || h.endsWith(".internal")
+                    || h.endsWith(".localhost") || h.endsWith(".localdomain")
                     || h.equals("0.0.0.0") || h.startsWith("127.") || h.startsWith("10.")
                     || h.startsWith("169.254.") || h.startsWith("192.168.")
                     || h.matches("^172\\.(1[6-9]|2\\d|3[01])\\..*")
-                    || h.contains(":") || h.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) {
+                    || h.contains(":") || h.matches("^[0-9.]+$")) {
+                return false;
+            }
+            // 점으로 구분된 마지막 TLD가 순수 숫자이거나 16진수(0x...) 리터럴이면 IP 우회(0177.0.0.1, 0x7f.0.0.1 등)로 차단 (IDN xn-- 허용)
+            String[] labels = h.split("\\.");
+            String tld = labels[labels.length - 1];
+            boolean validTld = tld.matches("^[a-z]{2,63}$")
+                    || (tld.matches("^xn--[a-z0-9-]{2,59}$") && !tld.endsWith("-"));
+            if (!validTld) {
                 return false;
             }
             return true;
@@ -3339,10 +3427,14 @@ public class ContentRequestService {
             String dept,
             int durationSec,
             AspectRatioCode aspectRatio,
+            RequestStatus baseStatus,
+            VideoResolution baseResolution,
+            Instant baseUpdatedAt,
             int baseVersion,
             int nextVersion,
             VideoResolution targetRes,
             PipelineStep targetStep,
+            int generatedCuts,
             List<Integer> targetScenes,
             BigDecimal projectedAddCost,
             String revisionPrompt,

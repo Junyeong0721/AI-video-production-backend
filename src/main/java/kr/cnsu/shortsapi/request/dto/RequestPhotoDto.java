@@ -4,10 +4,10 @@ import jakarta.validation.constraints.Size;
 import kr.cnsu.shortsapi.common.enums.PhotoRole;
 
 public record RequestPhotoDto(
-        String id,
-        String name,
-        String color,
-        String imageUrl,
+        @Size(max = 64) String id,
+        @Size(max = 255) String name,
+        @Size(max = 16) String color,
+        @Size(max = 2048) String imageUrl,
         PhotoRole role,
         @Size(max = 40) String sceneTag,
         @Size(max = 300) String description

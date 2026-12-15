@@ -57,7 +57,7 @@ public class AutoTriggerController {
     public AutoTriggerResponseDto toggle(
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable Long id,
-            @RequestBody ToggleTriggerRequestDto request
+            @Valid @RequestBody ToggleTriggerRequestDto request
     ) {
         return triggerService.toggle(actorId(jwt), id, request.active());
     }

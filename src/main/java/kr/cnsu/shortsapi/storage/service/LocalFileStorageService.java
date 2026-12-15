@@ -243,12 +243,17 @@ public class LocalFileStorageService implements MediaStorageService {
             Files.move(tempFile, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
             tempFile = null;
             cachedUploadsAtMs.set(0L);
-            // 교차 사용자 storage_key 하이재킹·무단 삭제 방지를 위해 업로드 소유자 기록 (QA13 P0-1)
+            // 교차 사용자 storage_key 하이재킹·무단 삭제 방지를 위해 업로드 소유자 기록 (QA13 P0-1 · v2.22 DB 실패 시 고아 파일 회수)
             if (jdbcTemplate != null && pending.actorId() != null) {
-                jdbcTemplate.update(
-                        "INSERT INTO uploaded_media (storage_key, owner_id) VALUES (?, ?) "
-                                + "ON CONFLICT (storage_key) DO NOTHING",
-                        pending.fileKey(), pending.actorId());
+                try {
+                    jdbcTemplate.update(
+                            "INSERT INTO uploaded_media (storage_key, owner_id) VALUES (?, ?) "
+                                    + "ON CONFLICT (storage_key) DO NOTHING",
+                            pending.fileKey(), pending.actorId());
+                } catch (RuntimeException e) {
+                    deleteQuietly(pending.fileKey());
+                    throw e;
+                }
             }
         } catch (ApiException e) {
             throw e;
@@ -292,6 +297,18 @@ public class LocalFileStorageService implements MediaStorageService {
         if (!matchesDocumentMagic(bytes, ext)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DOCUMENT_CONTENT",
                     "파일 확장자와 실제 내용이 일치하지 않는 문서입니다. 정상적인 PDF·DOCX·HWP·TXT 파일을 올려 주세요.");
+        }
+        // DOCX ZIP-Bomb 사전 차단: 디스크 기록 전 실제 스트림 압축 해제 크기를 검증 (v2.22 fail-closed)
+        if (".docx".equals(ext)) {
+            try {
+                if (!isDocxArchiveWithinLimits(bytes)) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DOCUMENT_CONTENT",
+                            "비정상적으로 크거나 손상된 DOCX 문서입니다. 정상적인 문서 파일을 올려 주세요.");
+                }
+            } catch (IOException | IllegalArgumentException | java.util.zip.ZipError e) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DOCUMENT_CONTENT",
+                        "손상되었거나 열 수 없는 DOCX 파일입니다.");
+            }
         }
 
         ensureSufficientDiskSpace();
@@ -704,7 +721,7 @@ public class LocalFileStorageService implements MediaStorageService {
                             + "WHERE um.created_at < ? "
                             + "AND NOT EXISTS (SELECT 1 FROM request_assets ra WHERE ra.storage_key = um.storage_key) "
                             + "AND NOT EXISTS (SELECT 1 FROM content_requests r WHERE r.thumb_image_url = '/api/v1/files/' || um.storage_key) "
-                            + "LIMIT 200",
+                            + "ORDER BY um.storage_key ASC LIMIT 200",
                     String.class, cutoff);
             int cleaned = 0;
             for (String key : orphanKeys) {
@@ -748,7 +765,8 @@ public class LocalFileStorageService implements MediaStorageService {
         try {
             Files.write(tmpZip, bytes);
             int entries = 0;
-            long totalDeclared = 0L;
+            long totalActual = 0L;
+            byte[] buf = new byte[8192];
             try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(tmpZip.toFile(), StandardCharsets.UTF_8)) {
                 java.util.Enumeration<? extends ZipEntry> en = zip.entries();
                 while (en.hasMoreElements()) {
@@ -758,18 +776,23 @@ public class LocalFileStorageService implements MediaStorageService {
                         return false;
                     }
                     long declared = entry.getSize();
-                    if (declared > MAX_DOCX_UNCOMPRESSED_BYTES) {
+                    if (declared < 0 || declared > MAX_DOCX_UNCOMPRESSED_BYTES) {
                         return false;
                     }
-                    if (declared > 0) {
-                        totalDeclared += declared;
-                        if (totalDeclared > MAX_DOCX_UNCOMPRESSED_BYTES) {
-                            return false;
+                    if (!entry.isDirectory()) {
+                        try (InputStream is = zip.getInputStream(entry)) {
+                            int n;
+                            while ((n = is.read(buf)) != -1) {
+                                totalActual += n;
+                                if (totalActual > MAX_DOCX_UNCOMPRESSED_BYTES) {
+                                    return false;
+                                }
+                            }
                         }
                     }
                 }
             }
-            return true;
+            return entries > 0;
         } finally {
             Files.deleteIfExists(tmpZip);
         }

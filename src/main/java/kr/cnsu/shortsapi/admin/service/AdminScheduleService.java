@@ -82,7 +82,13 @@ public class AdminScheduleService {
 
     private static LocalDate parseDate(String value) {
         try {
-            return LocalDate.parse(value.trim());
+            LocalDate parsed = LocalDate.parse(value.trim());
+            int year = parsed.getYear();
+            if (year < 2000 || year > 2100) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DATE",
+                        "기준일자는 2000~2100년 사이의 날짜로 입력해 주세요.");
+            }
+            return parsed;
         } catch (DateTimeParseException e) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DATE",
                     "날짜는 YYYY-MM-DD 형식으로 입력해 주세요.");

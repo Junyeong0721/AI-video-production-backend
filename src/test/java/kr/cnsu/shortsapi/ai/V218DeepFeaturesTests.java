@@ -319,11 +319,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.21 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.22 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.21"))
+                .andExpect(jsonPath("$.appVersion").value("v2.22"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -620,6 +620,81 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         String newExp = newSigned.replaceAll(".*exp=(\\d+)&.*", "$1");
         String newSig = newSigned.replaceAll(".*sig=([^&]+).*", "$1");
         assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(newExp), newSig)).isTrue();
+    }
+
+    @Test
+    void v222ContinuousDeepQaHardening() throws Exception {
+        var admin = createUser(UserRole.ADMIN);
+        var requester = createUser(UserRole.REQUESTER);
+
+        // 1) 10진수/8진수/16진수/점 없는 호스트 SSRF 사진 URL 400 차단
+        for (String badUrl : List.of(
+                "https://2130706433/secret.jpg",
+                "https://0177.0.0.1/secret.jpg",
+                "https://0x7f000001/secret.jpg",
+                "https://metadata/latest.jpg",
+                "https://user:pass@cdn.example.com/a.jpg"
+        )) {
+            mockMvc.perform(post("/api/v1/requests")
+                            .header("Authorization", bearer(requester))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "title": "SSRF 변형 차단 테스트",
+                                      "dept": "컴퓨터공학과",
+                                      "purpose": "테스트",
+                                      "durationSec": 15,
+                                      "resolution": "720p",
+                                      "aspectRatio": "16:9",
+                                      "bgmPreset": "campus_bright",
+                                      "scriptMode": "AI",
+                                      "scriptText": "",
+                                      "ttsVoice": "ko_female_bright",
+                                      "subtitleStyle": "clean_white",
+                                      "showAiWatermark": true,
+                                      "desiredPublishDate": "2027-01-10",
+                                      "status": "DRAFT",
+                                      "photos": [{"id":"p1","name":"a.jpg","imageUrl":"%s"}]
+                                    }
+                                    """.formatted(badUrl)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_IMAGE_URL"));
+        }
+
+        // 2) 입시 일정 극단 연도 400 INVALID_DATE 차단
+        mockMvc.perform(post("/api/v1/admin/schedules")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"name":"극단연도 테스트","baseDate":"+999999-01-01"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_DATE"));
+
+        // 3) 헤더만 있는 손상 JPEG (SOS 0xDA 없음) 차단
+        byte[] headerOnlyJpeg = new byte[] {
+                (byte) 0xFF, (byte) 0xD8,
+                (byte) 0xFF, (byte) 0xE1, 0x00, 0x04, 0x41, 0x42,
+                (byte) 0xFF, (byte) 0xD9
+        };
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> kr.cnsu.shortsapi.storage.service.ImageMetadataStripper.strip(headerOnlyJpeg, "image/jpeg"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // 4) 관리자 역할 변경 시 대상 사용자의 기존 JWT 즉시 무효화
+        String oldReqAuth = bearer(requester);
+        mockMvc.perform(patch("/api/v1/admin/users/" + requester.getId())
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"name":"%s","dept":"컴퓨터공학과","role":"REVIEWER"}
+                                """.formatted(requester.getName())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.role").value("REVIEWER"));
+
+        mockMvc.perform(get("/api/v1/auth/me")
+                        .header("Authorization", oldReqAuth))
+                .andExpect(status().isUnauthorized());
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {

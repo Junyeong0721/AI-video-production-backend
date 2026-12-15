@@ -376,6 +376,10 @@ public class PipelineJobWorker {
                 ? txTemplate.execute(s -> loadDoneCutsForVersion(job.requestId(), job.targetVersion()))
                 : Map.of();
         List<FfmpegVideoComposerService.ClipInput> clipInputs = new ArrayList<>();
+        List<String> ephemeralSegmentKeys = new ArrayList<>();
+        List<SubtitleCueDto> cues;
+        FfmpegVideoComposerService.ComposeResult composed;
+        try {
         if (startIdx <= 2) {
             activeStep.set(PipelineStep.CLIPS);
             Map<String, RequestPhotoRef> photoRefs = txTemplate.execute(s -> loadRequestPhotos(job.requestId()));
@@ -405,6 +409,7 @@ public class PipelineJobWorker {
                 ContinuousBatchOutcome outcome = executeContinuousSegments(
                         job, ctx, photoRefs, explicitCharRefKey, prevCuts, targetVersionDoneCuts, continuousSegments);
                 clipInputs.addAll(outcome.clipInputs());
+                ephemeralSegmentKeys.addAll(outcome.ephemeralSegmentKeys());
                 txTemplate.executeWithoutResult(s -> markStepDone(
                         job.requestId(), job.id(), PipelineStep.CLIPS, outcome.totalCost(), 12,
                         "AI 연속 멀티샷 영상 만들기 완료", outcome.previewText(), null));
@@ -517,7 +522,7 @@ public class PipelineJobWorker {
                 && carriedCues.size() <= Math.max(12, scenes.size() * 2)
                 && carriedCues.stream().allMatch(c ->
                         c != null && c.startSec() >= 0.0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec() + 1.0);
-        List<SubtitleCueDto> cues = validCarriedCues
+        cues = validCarriedCues
                 ? subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, carriedCues, ctx.durationSec())
                 : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec());
         String alignSuffix = "";
@@ -562,12 +567,18 @@ public class PipelineJobWorker {
                 ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
                         ctx.dept(), ctx.selectedFacts(), ctx.desiredPublishDate())
                 : null;
-        FfmpegVideoComposerService.ComposeResult composed = composerService.compose(
+        composed = composerService.compose(
                 new FfmpegVideoComposerService.ComposeRequest(
                         job.requestId(), job.targetVersion(), job.resolution(), ctx.aspectRatio(),
                         ctx.bgmPreset(), bgmPath, ttsPath, ctx.subtitleStyle(),
                         showWatermark, policy.aiWatermarkText(), clipInputs, cues, endingCardSpec
                 ));
+        } finally {
+            // 2막 분할(segments>=2) 연속 마스터 MP4 중 DB 미참조 임시 파일 즉시 회수 (v2.22 디스크 누수 방지)
+            for (String ephemeralKey : ephemeralSegmentKeys) {
+                storageService.deleteQuietly(ephemeralKey);
+            }
+        }
 
         final String cuesJson = objectMapper.writeValueAsString(cues);
         String versionNote = switch (job.jobType()) {
@@ -688,7 +699,8 @@ public class PipelineJobWorker {
     private record ContinuousBatchOutcome(
             List<FfmpegVideoComposerService.ClipInput> clipInputs,
             BigDecimal totalCost,
-            String previewText
+            String previewText,
+            List<String> ephemeralSegmentKeys
     ) {}
 
     /**
@@ -789,10 +801,12 @@ public class PipelineJobWorker {
     ) {
         List<FfmpegVideoComposerService.ClipInput> clipInputs = new ArrayList<>();
         List<String> sourceTaskIds = new ArrayList<>();
+        List<String> ephemeralSegmentKeys = new ArrayList<>();
         String primarySourceVideoKey = null;
         BigDecimal totalCost = BigDecimal.ZERO;
         int reusedSegments = 0;
         AtomicReference<String> autoProtagonistFrameRef = new AtomicReference<>();
+        boolean completedAllSegments = false;
 
         try {
             // v2+ 1차→2차 연속 수정 시 1차 영상의 주인공 외형(@ref_char)을 자동 추출·고정 (v2.18)
@@ -996,6 +1010,11 @@ public class PipelineJobWorker {
 
                 // 최종 합성(STEP 5)에는 5초로 자르지 않은 연속 마스터 세그먼트 클립 그대로 투입 → 5초 끊김 0회!
                 clipInputs.add(new FfmpegVideoComposerService.ClipInput(segmentClipPath, segDurationSec, anyTalking));
+                if (generated.clipStorageKey() != null
+                        && !generated.clipStorageKey().equals(primarySourceVideoKey)
+                        && !sceneClipKeys.containsValue(generated.clipStorageKey())) {
+                    ephemeralSegmentKeys.add(generated.clipStorageKey());
+                }
                 totalCost = totalCost.add(segCost);
 
                 // 2막(Flash 30초 = 15초×2막) 시 1막 후반부 주인공 프레임을 추출해 2막 @ref로 자동 체이닝
@@ -1009,10 +1028,16 @@ public class PipelineJobWorker {
                     }
                 }
             }
+            completedAllSegments = true;
         } finally {
             String extractedKey = autoProtagonistFrameRef.get();
             if (extractedKey != null) {
                 storageService.deleteQuietly(extractedKey);
+            }
+            if (!completedAllSegments) {
+                for (String ephemeralKey : ephemeralSegmentKeys) {
+                    storageService.deleteQuietly(ephemeralKey);
+                }
             }
         }
 
@@ -1027,7 +1052,7 @@ public class PipelineJobWorker {
                     ? firstDur + "초 × " + segments.size() + "막 연속 멀티샷 완료 (" + reusedSegments + "막 재사용 · " + job.resolution().getCode() + ")"
                     : firstDur + "초 × " + segments.size() + "막 연속 멀티샷 생성 완료 (" + job.resolution().getCode() + ")";
         }
-        return new ContinuousBatchOutcome(clipInputs, totalCost, previewText);
+        return new ContinuousBatchOutcome(clipInputs, totalCost, previewText, List.copyOf(ephemeralSegmentKeys));
     }
 
     private String findResumableContinuousTask(QueuedJob job, RequestContext ctx, ProposalSceneDto anchorScene, int segDurationSec) {

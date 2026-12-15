@@ -4,17 +4,23 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.crypto.Mac;
 import javax.crypto.SecretKey;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 /**
- * 비공개 사진 · 검수 중 영상 · 배포 영상의 HMAC-SHA256 만료 서명 URL 발급·검증 서비스 (v2.13).
+ * 비공개 사진 · 검수 중 영상 · 배포 영상의 HMAC-SHA256 만료 서명 URL 발급·검증 서비스 (v2.13 / v2.22).
  * - DB에는 기존 깔끔한 경로(/api/v1/files/{category}/{fileName})를 유지하고,
  *   API 응답 직렬화 시점에만 ?exp={epochSec}&sig={hmac} 서명을 부착합니다.
- * - URL이 외부로 유출되더라도 만료 시 자동 차단되며, 임의 조작·미서명 요청은 403으로 거부합니다.
+ * - 긴급 게시 철회(unpublish) 시 V1 publications 이력 기반 영속 세대(generation)와 메모리 캐시를 동기화해
+ *   서버 재기동 이후에도 기발급 2시간 서명 URL이 부활하지 않도록 보장합니다.
  */
 @Service
 public class MediaUrlSigner {
@@ -28,23 +34,35 @@ public class MediaUrlSigner {
     private static final int MAX_GENERATION_ENTRIES = 2048;
 
     private final SecretKey secretKey;
-    /** 긴급 게시 철회(unpublish) 시 키 세대(generation)를 올려 기존 서명 URL을 즉시 무효화하면서 이후 포털/재게시 서명은 정상 허용 */
-    private final Map<String, Integer> keyGenerations = new ConcurrentHashMap<>();
+    @Nullable
+    private final JdbcTemplate jdbcTemplate;
+    /** 긴급 게시 철회(unpublish) 시 키 세대(generation) 캐시 (Bounded eviction, DB 영속 카운트 연동) */
+    private final Map<String, CachedGen> keyGenerations = new ConcurrentHashMap<>();
 
-    public MediaUrlSigner(SecretKey jwtSecretKey) {
+    @Autowired
+    public MediaUrlSigner(SecretKey jwtSecretKey, @Nullable JdbcTemplate jdbcTemplate) {
         this.secretKey = jwtSecretKey;
+        this.jdbcTemplate = jdbcTemplate;
     }
 
-    /** 긴급 게시 철회 시 해당 스토리지 키의 서명 세대를 증가시켜 기발급 URL을 즉시 무효화합니다. */
+    public MediaUrlSigner(SecretKey jwtSecretKey) {
+        this(jwtSecretKey, null);
+    }
+
+    /** 긴급 게시 철회 커밋 직후 해당 스토리지 키의 서명 세대를 단조 증가시켜 기발급 URL을 즉시 무효화합니다. */
     public void revokeMediaKey(String storageKey) {
         if (storageKey == null || storageKey.isBlank()) {
             return;
         }
         String normalized = storageKey.trim().replaceFirst("^/+", "");
-        if (keyGenerations.size() >= MAX_GENERATION_ENTRIES && !keyGenerations.containsKey(normalized)) {
-            keyGenerations.clear();
-        }
-        keyGenerations.merge(normalized, 1, Integer::sum);
+        evictOldestIfNeeded(normalized);
+        long now = System.currentTimeMillis();
+        int persisted = loadPersistedUnpublishCount(normalized);
+        keyGenerations.compute(normalized, (k, prev) -> {
+            int prevGen = prev == null ? 0 : prev.generation();
+            int nextGen = persisted > 0 ? Math.max(prevGen, persisted) : prevGen + 1;
+            return new CachedGen(nextGen, now);
+        });
     }
 
     /**
@@ -127,7 +145,7 @@ public class MediaUrlSigner {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(secretKey);
-            int gen = keyGenerations.getOrDefault(category + "/" + fileName, 0);
+            int gen = resolveGeneration(category + "/" + fileName);
             String payload = DOMAIN_PREFIX + category + "/" + fileName + ":" + expEpochSec
                     + (gen > 0 ? ":g" + gen : "");
             byte[] digest = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
@@ -136,4 +154,50 @@ public class MediaUrlSigner {
             throw new IllegalStateException("미디어 URL 서명 생성에 실패했습니다.", e);
         }
     }
+
+    private int resolveGeneration(String normalizedKey) {
+        CachedGen cached = keyGenerations.get(normalizedKey);
+        if (cached != null) {
+            return cached.generation();
+        }
+        int persisted = loadPersistedUnpublishCount(normalizedKey);
+        evictOldestIfNeeded(normalizedKey);
+        keyGenerations.putIfAbsent(normalizedKey, new CachedGen(persisted, System.currentTimeMillis()));
+        return persisted;
+    }
+
+    private int loadPersistedUnpublishCount(String normalizedKey) {
+        if (jdbcTemplate == null || !normalizedKey.startsWith("videos/")) {
+            return 0;
+        }
+        try {
+            Integer count = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM publications p "
+                            + "JOIN video_versions vv ON vv.request_id = p.request_id "
+                            + "WHERE p.status = 'CANCELED' AND p.published_at IS NOT NULL "
+                            + "AND (vv.video_s3_key = ? OR regexp_replace(vv.video_s3_key, '\\.(mp4|webm)$', '.jpg', 'i') = ?)",
+                    Integer.class,
+                    normalizedKey,
+                    normalizedKey);
+            return count == null ? 0 : Math.max(0, count);
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private void evictOldestIfNeeded(String incomingKey) {
+        if (keyGenerations.size() < MAX_GENERATION_ENTRIES || keyGenerations.containsKey(incomingKey)) {
+            return;
+        }
+        List<String> oldest = keyGenerations.entrySet().stream()
+                .sorted(Comparator.comparingLong(e -> e.getValue().touchedAtMs()))
+                .limit(256)
+                .map(Map.Entry::getKey)
+                .toList();
+        for (String key : oldest) {
+            keyGenerations.remove(key);
+        }
+    }
+
+    private record CachedGen(int generation, long touchedAtMs) {}
 }

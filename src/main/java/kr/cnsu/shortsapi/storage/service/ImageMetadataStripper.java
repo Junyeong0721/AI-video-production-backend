@@ -62,11 +62,9 @@ public final class ImageMetadataStripper {
                 out.write(data, pos, data.length - pos);
                 return out.toByteArray();
             }
-            // EOI(0xD9) 또는 길이 필드가 없는 마커(RST0~7, TEM)
+            // EOI(0xD9)가 SOS(0xDA) 없이 등장하면 이미지 본문이 없는 비정상 파일
             if (marker == 0xD9) {
-                out.write(0xFF);
-                out.write(marker);
-                return out.toByteArray();
+                throw new IllegalArgumentException("이미지 본문(SOS)이 없는 손상된 JPEG 파일입니다.");
             }
             if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) {
                 out.write(0xFF);
@@ -89,7 +87,7 @@ public final class ImageMetadataStripper {
             }
             pos += segLen;
         }
-        return out.toByteArray();
+        throw new IllegalArgumentException("이미지 본문(SOS)이 없는 손상된 JPEG 파일입니다.");
     }
 
     /** PNG: eXIf, tEXt, zTXt, iTXt, tIME 보조 메타 청크만 제거 (IHDR/PLTE/IDAT/IEND/색상 청크 보존) */

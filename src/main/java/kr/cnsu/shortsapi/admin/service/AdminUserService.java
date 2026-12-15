@@ -104,7 +104,8 @@ public class AdminUserService {
                 : List.of();
         User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUserForUpdate(userId);
-        boolean roleChanged = target.getRole() != request.role();
+        UserRole prevRole = target.getRole();
+        boolean roleChanged = prevRole != request.role();
 
         if (roleChanged && target.getId().equals(actor.getId())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "CANNOT_CHANGE_OWN_ROLE",
@@ -115,7 +116,14 @@ public class AdminUserService {
         }
 
         target.updateProfile(request.name().trim(), request.dept().trim(), request.role());
-        audit(actor, "사용자 정보 수정", target);
+        if (roleChanged) {
+            userRepository.flush();
+            tokenRevocationService.revokeAllForUser(target.getId());
+            auditLogService.record(actor.getId(), actor.getName(), "사용자 역할 변경",
+                    target.getName() + " (" + target.getEmail() + ", " + prevRole + " → " + request.role() + ")");
+        } else {
+            audit(actor, "사용자 정보 수정", target);
+        }
         return UserSummaryResponseDto.from(target);
     }
 

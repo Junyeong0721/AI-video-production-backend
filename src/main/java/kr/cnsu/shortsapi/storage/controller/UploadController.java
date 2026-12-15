@@ -138,8 +138,14 @@ public class UploadController {
                 ? ContentDisposition.inline().filename(loaded.fileName(), StandardCharsets.UTF_8).build()
                 : ContentDisposition.attachment().filename(loaded.fileName(), StandardCharsets.UTF_8).build();
 
-        long contentLength = loaded.resource().contentLength();
-        long lastModified = loaded.resource().lastModified();
+        long contentLength;
+        long lastModified;
+        try {
+            contentLength = loaded.resource().contentLength();
+            lastModified = loaded.resource().lastModified();
+        } catch (java.io.FileNotFoundException | java.nio.file.NoSuchFileException e) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
+        }
         CacheControl cacheControl = CacheControl.maxAge(10, TimeUnit.MINUTES).cachePrivate();
 
         List<HttpRange> ranges;

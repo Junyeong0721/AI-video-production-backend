@@ -260,15 +260,33 @@ public class PublicationService {
                         + "WHERE id = ? AND status = 'PUBLISHED'",
                 existing.requestId());
 
-        // 긴급 게시 철회 시 기존 외부 공개용으로 발급된 2시간 서명 URL을 즉시 무효화 (v2.21)
+        // 긴급 게시 철회 시 트랜잭션 커밋 후 기존 2시간 서명 URL을 즉시 무효화 (롤백 시 오무효화 방지 — v2.22)
+        List<String> keysToRevoke = new java.util.ArrayList<>();
         List<String> videoKeys = jdbcTemplate.queryForList(
                 "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND video_s3_key IS NOT NULL",
                 String.class, existing.requestId());
         for (String vKey : videoKeys) {
-            mediaUrlSigner.revokeMediaKey(vKey);
+            keysToRevoke.add(vKey);
             String thumbKey = FfmpegVideoComposerService.extractThumbnailKey(vKey);
             if (thumbKey != null) {
-                mediaUrlSigner.revokeMediaKey(thumbKey);
+                keysToRevoke.add(thumbKey);
+            }
+        }
+        if (!keysToRevoke.isEmpty()) {
+            if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+                org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                        new org.springframework.transaction.support.TransactionSynchronization() {
+                            @Override
+                            public void afterCommit() {
+                                for (String key : keysToRevoke) {
+                                    mediaUrlSigner.revokeMediaKey(key);
+                                }
+                            }
+                        });
+            } else {
+                for (String key : keysToRevoke) {
+                    mediaUrlSigner.revokeMediaKey(key);
+                }
             }
         }
 
