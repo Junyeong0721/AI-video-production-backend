@@ -237,6 +237,10 @@ public class ContentRequestService {
             args.add(actor.getId());
         }
         if (dept != null && !dept.isBlank() && !"ALL".equalsIgnoreCase(dept)) {
+            if (dept.indexOf('\u0000') >= 0) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CHARACTER",
+                        "검색 조건에 허용되지 않는 제어 문자(NUL)가 포함되어 있습니다.");
+            }
             sql.append(" AND dept = ?");
             args.add(dept.trim());
         }
@@ -245,6 +249,10 @@ public class ContentRequestService {
             args.add(status.name());
         }
         if (q != null && !q.isBlank()) {
+            if (q.indexOf('\u0000') >= 0) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CHARACTER",
+                        "검색어에 허용되지 않는 제어 문자(NUL)가 포함되어 있습니다.");
+            }
             String trimmedQ = q.trim();
             if (trimmedQ.length() > 100) {
                 trimmedQ = trimmedQ.substring(0, 100);
@@ -788,7 +796,7 @@ public class ContentRequestService {
                     "DELETE FROM job_cut_tasks WHERE request_id = ? AND version > ?",
                     requestId, latestCompletedVer);
             jdbcTemplate.update(
-                    "UPDATE pipeline_jobs SET source_video_key = NULL, source_task_id = NULL, updated_at = NOW() "
+                    "UPDATE pipeline_jobs SET source_video_key = NULL, source_task_id = NULL, source_duration_sec = NULL, updated_at = NOW() "
                             + "WHERE request_id = ? AND target_version > ? AND status IN ('CANCELED', 'FAILED')",
                     requestId, latestCompletedVer);
             if (!orphanCancelKeys.isEmpty()) {

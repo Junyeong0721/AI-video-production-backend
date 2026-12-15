@@ -76,9 +76,11 @@ public class FfmpegVideoComposerService {
         Path wmPath = storageService.resolveManagedPath(wmKey);
         Path outPath = storageService.resolveManagedPath(outKey);
         Path rawMasterPath = storageService.resolveManagedPath(rawMasterKey);
-        subtitleSrtService.writeSrtFile(srtPath, req.cues());
-        Files.createDirectories(outPath.getParent());
+        boolean composed = false;
+        String thumbKey = null;
         try {
+            subtitleSrtService.writeSrtFile(srtPath, req.cues());
+            Files.createDirectories(outPath.getParent());
             if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank()) {
                 String safeWatermark = req.aiWatermarkText().replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
                 Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
@@ -127,8 +129,9 @@ public class FfmpegVideoComposerService {
                         }
                     }
                     if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
-                        String thumbKey = extractThumbnailKey(outKey);
+                        thumbKey = extractThumbnailKey(outKey);
                         String thumbUrl = extractThumbnailIfPossible(outPath, thumbKey);
+                        composed = true;
                         return new ComposeResult(outKey, "/api/v1/files/" + outKey, srtKey,
                                 thumbUrl != null ? thumbKey : null, thumbUrl, rawMasterKey, false,
                                 "FFmpeg 실합성 완료 (" + req.resolution().getCode() + ", " + req.aspectRatio().getCode()
@@ -139,8 +142,6 @@ public class FfmpegVideoComposerService {
                         storageService.deleteQuietly(burnedTempKey);
                     }
                 }
-                storageService.deleteQuietly(outKey);
-                storageService.deleteQuietly(rawMasterKey);
                 throw new IOException("FFmpeg 자막·워터마크 합성에 실패했습니다. (exit code 오류 또는 출력 파일 비어 있음)");
             }
 
@@ -150,6 +151,7 @@ public class FfmpegVideoComposerService {
 
             // Stub 모드에서 로컬 개발 PC에 ffmpeg/실클립이 없는 경우 최소 유효 MP4 컨테이너를 생성해 다운로드·서빙 계약을 완결
             Files.write(outPath, MINIMAL_MP4_PLACEHOLDER);
+            composed = true;
             return new ComposeResult(
                     outKey,
                     "/api/v1/files/" + outKey,
@@ -165,6 +167,14 @@ public class FfmpegVideoComposerService {
         } finally {
             storageService.deleteQuietly(wmKey);
             storageService.deleteQuietly(tempSrtKey);
+            if (!composed) {
+                storageService.deleteQuietly(outKey);
+                storageService.deleteQuietly(rawMasterKey);
+                if (thumbKey != null) {
+                    storageService.deleteQuietly(thumbKey);
+                }
+                storageService.deleteQuietly(srtKey);
+            }
         }
     }
 
@@ -453,6 +463,8 @@ public class FfmpegVideoComposerService {
         Path burnTargetPath = attachEndingCard ? storageService.resolveManagedPath(burnedTempKey) : outPath;
         Path tempSrtPath = storageService.resolveManagedPath(tempSrtKey);
         Path wmPath = storageService.resolveManagedPath(wmKey);
+        String thumbKey = null;
+        boolean recomposed = false;
         try {
             Files.createDirectories(outPath.getParent());
             Path activeSrtPath = null;
@@ -477,13 +489,12 @@ public class FfmpegVideoComposerService {
                     Path newRawPath = storageService.resolveManagedPath(newRawKey);
                     Files.copy(sourcePath, newRawPath, StandardCopyOption.REPLACE_EXISTING);
                 }
-                String thumbKey = extractThumbnailKey(outKey);
+                thumbKey = extractThumbnailKey(outKey);
                 String thumbUrl = extractThumbnailIfPossible(outPath, thumbKey);
+                recomposed = true;
                 return Optional.of(new SubtitleRecomposeResult(
                         outKey, "/api/v1/files/" + outKey, thumbUrl != null ? thumbKey : null, newRawKey));
             }
-            storageService.deleteQuietly(outKey);
-            storageService.deleteQuietly(newRawKey);
             throw new kr.cnsu.shortsapi.common.exception.ApiException(
                     org.springframework.http.HttpStatus.BAD_GATEWAY,
                     "FFMPEG_RECOMPOSE_FAILED",
@@ -491,8 +502,6 @@ public class FfmpegVideoComposerService {
         } catch (kr.cnsu.shortsapi.common.exception.ApiException e) {
             throw e;
         } catch (Exception e) {
-            storageService.deleteQuietly(outKey);
-            storageService.deleteQuietly(newRawKey);
             log.warn("Subtitle-only FFmpeg recompose failed for request #{} v{}: {}", requestId, version, e.getMessage());
             throw new kr.cnsu.shortsapi.common.exception.ApiException(
                     org.springframework.http.HttpStatus.BAD_GATEWAY,
@@ -503,6 +512,13 @@ public class FfmpegVideoComposerService {
             storageService.deleteQuietly(tempSrtKey);
             if (burnedTempKey != null) {
                 storageService.deleteQuietly(burnedTempKey);
+            }
+            if (!recomposed) {
+                storageService.deleteQuietly(outKey);
+                storageService.deleteQuietly(newRawKey);
+                if (thumbKey != null) {
+                    storageService.deleteQuietly(thumbKey);
+                }
             }
         }
     }

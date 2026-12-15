@@ -278,12 +278,14 @@ public class SubtitleTimingAlignerService {
                 FfmpegVideoComposerService.ClipInput clip = clips.get(i);
                 double dur = Math.max(0.5, clipDurations[i]);
                 boolean useClipAudio = clip.talkingScene() && composerService.clipHasAudioStream(clip.clipPath());
+                String durStr = String.format(Locale.US, "%.2f", dur);
                 if (useClipAudio) {
                     fc.append("[").append(i).append(":a]aresample=16000,aformat=channel_layouts=mono")
-                            .append(",atrim=0:").append(String.format(Locale.US, "%.2f", dur))
+                            .append(",apad=whole_dur=").append(durStr)
+                            .append(",atrim=0:").append(durStr)
                             .append(",asetpts=PTS-STARTPTS[a").append(i).append("];");
                 } else {
-                    fc.append("aevalsrc=0:c=mono:s=16000:d=").append(String.format(Locale.US, "%.2f", dur))
+                    fc.append("aevalsrc=0:c=mono:s=16000:d=").append(durStr)
                             .append(",asetpts=PTS-STARTPTS[a").append(i).append("];");
                 }
             }

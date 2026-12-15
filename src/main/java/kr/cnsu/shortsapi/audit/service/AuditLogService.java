@@ -6,7 +6,9 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import kr.cnsu.shortsapi.admin.dto.AuditLogResponseDto;
+import kr.cnsu.shortsapi.common.exception.ApiException;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -62,6 +64,10 @@ public class AuditLogService {
         StringBuilder sql = new StringBuilder("SELECT id, actor, action, target, created_at FROM audit_logs");
         List<Object> args = new ArrayList<>();
         if (q != null && !q.isBlank()) {
+            if (q.indexOf('\u0000') >= 0) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CHARACTER",
+                        "검색어에 허용되지 않는 제어 문자(NUL)가 포함되어 있습니다.");
+            }
             String trimmedQ = q.trim();
             if (trimmedQ.length() > 100) {
                 trimmedQ = trimmedQ.substring(0, 100);

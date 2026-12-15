@@ -39,6 +39,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.lang.Nullable;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 /**
@@ -87,22 +91,30 @@ public class LocalFileStorageService implements MediaStorageService {
 
     private final Path rootDir;
     private final JdbcTemplate jdbcTemplate;
+    private final PlatformTransactionManager transactionManager;
     private final Map<String, PendingUpload> pendingUploads = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicLong cachedUploadsBytes = new java.util.concurrent.atomic.AtomicLong(0L);
     private final java.util.concurrent.atomic.AtomicLong cachedUploadsAtMs = new java.util.concurrent.atomic.AtomicLong(0L);
 
     /** 단위 테스트 호환 1-인자 생성자 */
     public LocalFileStorageService(String localDir) {
-        this(localDir, null);
+        this(localDir, null, null);
+    }
+
+    /** 단위 테스트 호환 2-인자 생성자 */
+    public LocalFileStorageService(String localDir, @Nullable JdbcTemplate jdbcTemplate) {
+        this(localDir, jdbcTemplate, null);
     }
 
     @Autowired
     public LocalFileStorageService(
             @Value("${app.storage.local-dir:./uploads}") String localDir,
-            @Nullable JdbcTemplate jdbcTemplate
+            @Nullable JdbcTemplate jdbcTemplate,
+            @Nullable PlatformTransactionManager transactionManager
     ) {
         this.rootDir = Paths.get(localDir).toAbsolutePath().normalize();
         this.jdbcTemplate = jdbcTemplate;
+        this.transactionManager = transactionManager;
     }
 
     @Override
@@ -792,15 +804,13 @@ public class LocalFileStorageService implements MediaStorageService {
                             + "ORDER BY um.storage_key ASC LIMIT 200",
                     String.class, cutoff);
             int cleaned = 0;
+            TransactionTemplate txTemplate = transactionManager != null
+                    ? new TransactionTemplate(transactionManager) : null;
             for (String key : orphanKeys) {
-                int removed = jdbcTemplate.update(
-                        "DELETE FROM uploaded_media WHERE storage_key = ? "
-                                + "AND NOT EXISTS (SELECT 1 FROM request_assets ra WHERE ra.storage_key = ?) "
-                                + "AND NOT EXISTS (SELECT 1 FROM content_requests r WHERE r.thumb_image_url = '/api/v1/files/' || ?) "
-                                + "AND NOT EXISTS (SELECT 1 FROM proposal_scenes ps WHERE ps.image_url = '/api/v1/files/' || ?)",
-                        key, key, key, key);
-                if (removed > 0) {
-                    deleteQuietly(key);
+                Boolean removed = txTemplate != null
+                        ? txTemplate.execute(status -> removeSingleOrphanInTx(key, cutoff))
+                        : removeSingleOrphanInTx(key, cutoff);
+                if (Boolean.TRUE.equals(removed)) {
                     cleaned++;
                 }
             }
@@ -812,6 +822,46 @@ public class LocalFileStorageService implements MediaStorageService {
             log.warn("Orphan upload cleanup skipped: {}", e.getMessage());
             return 0;
         }
+    }
+
+    /**
+     * PostgreSQL READ COMMITTED MVCC 경합 방지 (v2.26):
+     * 1) uploaded_media 행을 FOR UPDATE SKIP LOCKED로 먼저 잠금 (진행 중인 요청 첨부 TX와 직렬화)
+     * 2) 잠금 획득 후 별도 SELECT로 3개 참조 테이블을 최신 스냅샷으로 재검증
+     * 3) 참조 0건일 때만 DB 행 삭제 및 트랜잭션 afterCommit 훅으로 물리 파일 삭제
+     */
+    private boolean removeSingleOrphanInTx(String key, java.sql.Timestamp cutoff) {
+        List<String> locked = jdbcTemplate.queryForList(
+                "SELECT storage_key FROM uploaded_media WHERE storage_key = ? AND created_at < ? FOR UPDATE SKIP LOCKED",
+                String.class, key, cutoff);
+        if (locked.isEmpty()) {
+            return false;
+        }
+        Integer refCount = jdbcTemplate.queryForObject(
+                "SELECT "
+                        + "(SELECT COUNT(*) FROM request_assets WHERE storage_key = ?) + "
+                        + "(SELECT COUNT(*) FROM content_requests WHERE thumb_image_url = '/api/v1/files/' || ?) + "
+                        + "(SELECT COUNT(*) FROM proposal_scenes WHERE image_url = '/api/v1/files/' || ?)",
+                Integer.class, key, key, key);
+        if (refCount != null && refCount > 0) {
+            return false;
+        }
+        int removed = jdbcTemplate.update("DELETE FROM uploaded_media WHERE storage_key = ?", key);
+        if (removed <= 0) {
+            return false;
+        }
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                && TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    deleteQuietly(key);
+                }
+            });
+        } else {
+            deleteQuietly(key);
+        }
+        return true;
     }
 
     private void ensureSufficientDiskSpace() {

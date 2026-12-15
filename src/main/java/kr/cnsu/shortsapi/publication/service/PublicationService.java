@@ -12,6 +12,7 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.util.regex.Pattern;
 import java.util.ArrayList;
 import java.util.List;
@@ -53,9 +54,9 @@ public class PublicationService {
     private static final DateTimeFormatter KST_MINUTE =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(KST);
     private static final DateTimeFormatter LOCAL_MINUTE =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm").withResolverStyle(ResolverStyle.STRICT);
     private static final DateTimeFormatter LOCAL_SECOND =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withResolverStyle(ResolverStyle.STRICT);
     private static final Pattern NAIVE_KST_PATTERN =
             Pattern.compile("^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}(:\\d{2})?$");
     private static final int MAX_PAGE_SIZE = 200;
@@ -86,6 +87,10 @@ public class PublicationService {
                         + "FROM publications");
         List<Object> args = new ArrayList<>();
         if (q != null && !q.isBlank()) {
+            if (q.indexOf('\u0000') >= 0) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CHARACTER",
+                        "검색어에 허용되지 않는 제어 문자(NUL)가 포함되어 있습니다.");
+            }
             String trimmedQ = q.trim();
             if (trimmedQ.length() > 100) {
                 trimmedQ = trimmedQ.substring(0, 100);

@@ -52,6 +52,10 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<ErrorResponseDto> handleUnreadable(HttpMessageNotReadableException e) {
+        ApiException apiCause = findApiExceptionCause(e);
+        if (apiCause != null) {
+            return handleApi(apiCause);
+        }
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                 .body(ErrorResponseDto.of("BAD_REQUEST", "요청 형식이 올바르지 않습니다."));
     }
@@ -107,6 +111,10 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ResponseEntity<ErrorResponseDto> handleDataIntegrity(DataIntegrityViolationException e) {
+        if (isPostgresInvalidCharacterSqlState(e)) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body(ErrorResponseDto.of("INVALID_CHARACTER", "입력값에 허용되지 않는 제어 문자가 포함되어 있습니다."));
+        }
         log.warn("Data integrity violation", e);
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(ErrorResponseDto.of("CONFLICT", "데이터 제약 조건에 위배되어 요청을 처리할 수 없습니다."));
@@ -132,9 +140,36 @@ public class GlobalExceptionHandler {
             log.debug("Ignoring exception on committed/aborted response: {}", e.getMessage());
             return null;
         }
+        if (isPostgresInvalidCharacterSqlState(e)) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body(ErrorResponseDto.of("INVALID_CHARACTER", "입력값에 허용되지 않는 제어 문자가 포함되어 있습니다."));
+        }
         log.error("Unhandled API exception", e);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(ErrorResponseDto.of("INTERNAL_SERVER_ERROR", "서버 내부 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."));
+    }
+
+    private static ApiException findApiExceptionCause(Throwable e) {
+        Throwable cur = e;
+        for (int depth = 0; cur != null && depth < 10; depth++, cur = cur.getCause()) {
+            if (cur instanceof ApiException api) {
+                return api;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isPostgresInvalidCharacterSqlState(Throwable e) {
+        Throwable cur = e;
+        for (int depth = 0; cur != null && depth < 10; depth++, cur = cur.getCause()) {
+            if (cur instanceof java.sql.SQLException sqlEx) {
+                String state = sqlEx.getSQLState();
+                if ("22021".equals(state) || "22P05".equals(state)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean isServletClientAbort(Throwable e) {

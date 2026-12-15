@@ -60,6 +60,9 @@ class V218DeepFeaturesTests extends ApiTestSupport {
     @Autowired
     private ObjectMapper json;
 
+    @Autowired
+    private kr.cnsu.shortsapi.storage.service.LocalFileStorageService localFileStorageService;
+
     private static List<ScriptPlannerAdapter.PhotoContext> officialFourPhotos() {
         return List.of(
                 new ScriptPlannerAdapter.PhotoContext("ph-summer", "충남도립대 본관·학생회관 (여름 항공).jpg",
@@ -319,11 +322,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.25 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.26 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.25"))
+                .andExpect(jsonPath("$.appVersion").value("v2.26"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -1014,13 +1017,13 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                     reqId, sNo, "clips/r" + reqId + "_v1_s" + sNo + ".mp4");
         }
 
-        // 7a) NUL 포함 자막 -> 400 INVALID_SUBTITLE_TEXT
+        // 7a) 제어문자(BEL) 포함 자막 -> 400 INVALID_SUBTITLE_TEXT (NUL은 v2.26 전역 Jackson 가드에서 INVALID_CHARACTER로 선차단)
         mockMvc.perform(patch("/api/v1/requests/" + reqId + "/versions/1/subtitles")
                         .header("Authorization", bearer(reviewer))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
-                                  "cues": [{"index": 1, "startSec": 0.0, "endSec": 5.0, "sceneLabel": "1컷", "text": "안녕\\u0000하세요"}]
+                                  "cues": [{"index": 1, "startSec": 0.0, "endSec": 5.0, "sceneLabel": "1컷", "text": "안녕\\u0007하세요"}]
                                 }
                                 """))
                 .andExpect(status().isBadRequest())
@@ -1077,6 +1080,173 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 "SELECT reason_code FROM reviews WHERE request_id = ? AND decision = 'APPROVED' ORDER BY created_at DESC LIMIT 1",
                 String.class, reqId);
         assertThat(storedReason).isNull();
+    }
+
+    @Test
+    @org.junit.jupiter.api.DisplayName("v2.26: 연속잡 cancel CHECK 준수 · 전역 NUL 400 차단 · 엄격 예약일 파싱")
+    void v226DeepDataIntegrityAndBoundaryTests() throws Exception {
+        var admin = createUser(UserRole.ADMIN);
+
+        // 1) 전역 UTF-8 NUL 바이트 차단: POST /requests 본문·맵키, POST /uploads/presign, GET /requests?q= -> 모두 400 INVALID_CHARACTER (500 금지)
+        mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "악성\\u0000제목",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "테스트",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2027-01-10",
+                                  "status": "DRAFT"
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_CHARACTER"));
+
+        mockMvc.perform(post("/api/v1/uploads/presign")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "fileName": "campus\\u0000.jpg",
+                                  "contentType": "image/jpeg",
+                                  "sizeBytes": 1024
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_CHARACTER"));
+
+        mockMvc.perform(get("/api/v1/requests")
+                        .header("Authorization", bearer(admin))
+                        .param("q", "컴공\u0000검색"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_CHARACTER"));
+
+        mockMvc.perform(get("/api/v1/publications")
+                        .header("Authorization", bearer(admin))
+                        .param("q", "배포\u0000검색"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_CHARACTER"));
+
+        mockMvc.perform(get("/api/v1/admin/audit-logs")
+                        .header("Authorization", bearer(admin))
+                        .param("q", "감사\u0000검색"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_CHARACTER"));
+
+        // 2) H-1: 실패한 v2 연속 FULL 잡(source_duration_sec=20 포함) 뒤 재시도 QUEUED 잡을 cancel() 해도 V7 ck_pipeline_jobs_source_video 위반 없이 200 OK
+        MvcResult created = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "v226 연속잡 취소 CHECK 검증",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "테스트",
+                                  "durationSec": 20,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2027-01-10",
+                                  "status": "DRAFT"
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long reqId = json.readTree(created.getResponse().getContentAsString()).path("id").asLong();
+        jdbcTemplate.update(
+                "INSERT INTO video_versions (request_id, version, resolution, video_url, video_s3_key, cues_json) "
+                        + "VALUES (?, 1, '720p', '/api/v1/files/videos/v1-cont.mp4', 'videos/v1-cont.mp4', '[]'::jsonb)",
+                reqId);
+        jdbcTemplate.update(
+                "INSERT INTO pipeline_jobs (request_id, target_version, job_type, status, resolution, source_task_id, source_video_key, source_duration_sec) "
+                        + "VALUES (?, 2, 'FULL', 'FAILED', '720p', 'kling-cont-task-1', 'videos/cont-raw.mp4', 20)",
+                reqId);
+        jdbcTemplate.update(
+                "INSERT INTO pipeline_jobs (request_id, target_version, job_type, status, resolution) "
+                        + "VALUES (?, 2, 'FULL', 'QUEUED', '720p')",
+                reqId);
+        jdbcTemplate.update("UPDATE content_requests SET status = 'QUEUED', current_version = 2 WHERE id = ?", reqId);
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/cancel")
+                        .header("Authorization", bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.currentVersion").value(1));
+
+        Map<String, Object> clearedJob = jdbcTemplate.queryForMap(
+                "SELECT source_task_id, source_video_key, source_duration_sec FROM pipeline_jobs "
+                        + "WHERE request_id = ? AND target_version = 2 AND status = 'FAILED'",
+                reqId);
+        assertThat(clearedJob.get("source_task_id")).isNull();
+        assertThat(clearedJob.get("source_video_key")).isNull();
+        assertThat(clearedJob.get("source_duration_sec")).isNull();
+
+        // 3) L-1: 존재하지 않는 날짜(2027-02-30 12:00) 예약 배포 요청 -> STRICT 파싱으로 400 INVALID_SCHEDULED_AT 거부
+        jdbcTemplate.update("UPDATE content_requests SET status = 'PUBLISH_PENDING', current_version = 1 WHERE id = ?", reqId);
+        mockMvc.perform(post("/api/v1/publications")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "requestId": %d,
+                                  "mode": "SCHEDULED",
+                                  "scheduledAt": "2027-02-30 12:00"
+                                }
+                                """.formatted(reqId)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_SCHEDULED_AT"));
+
+        // 4) H-2: cleanupOrphanUploads FOR UPDATE SKIP LOCKED + post-lock 참조 재검증 + afterCommit 물리 삭제 검증
+        String orphanKey = "photos/v226_orphan_" + System.nanoTime() + ".jpg";
+        String liveKey = "photos/v226_live_" + System.nanoTime() + ".jpg";
+        Path orphanPath = localFileStorageService.resolveManagedPath(orphanKey);
+        Path livePath = localFileStorageService.resolveManagedPath(liveKey);
+        java.nio.file.Files.createDirectories(orphanPath.getParent());
+        java.nio.file.Files.write(orphanPath, new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xD9});
+        java.nio.file.Files.write(livePath, new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xD9});
+        try {
+            jdbcTemplate.update(
+                    "INSERT INTO uploaded_media (storage_key, owner_id, created_at) "
+                            + "VALUES (?, ?, NOW() - INTERVAL '48 hours')",
+                    orphanKey, admin.getId());
+            jdbcTemplate.update(
+                    "INSERT INTO uploaded_media (storage_key, owner_id, created_at) "
+                            + "VALUES (?, ?, NOW() - INTERVAL '48 hours')",
+                    liveKey, admin.getId());
+            jdbcTemplate.update(
+                    "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, sort_order) "
+                            + "VALUES (?, ?, 'live.jpg', '#1B365D', ?, ?, 'image/jpeg', 4, 'I2V_REF', 0)",
+                    "ph-v226-live-" + System.nanoTime(), reqId, liveKey, "/api/v1/files/" + liveKey);
+
+            int cleaned = localFileStorageService.cleanupOrphanUploads(java.time.Duration.ofHours(24));
+            assertThat(cleaned).isGreaterThanOrEqualTo(1);
+            Integer orphanRowCount = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM uploaded_media WHERE storage_key = ?", Integer.class, orphanKey);
+            Integer liveRowCount = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM uploaded_media WHERE storage_key = ?", Integer.class, liveKey);
+            assertThat(orphanRowCount).isEqualTo(0);
+            assertThat(liveRowCount).isEqualTo(1);
+            // @Transactional 테스트 트랜잭션은 미커밋 상태이므로 afterCommit() 훅에 의해 물리 파일이 조기 삭제되지 않음
+            assertThat(java.nio.file.Files.exists(orphanPath)).isTrue();
+            assertThat(java.nio.file.Files.exists(livePath)).isTrue();
+        } finally {
+            localFileStorageService.deleteQuietly(orphanKey);
+            localFileStorageService.deleteQuietly(liveKey);
+        }
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {
