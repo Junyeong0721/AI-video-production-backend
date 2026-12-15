@@ -135,11 +135,15 @@ public class AuthService {
 
     @Transactional
     public void changePassword(Long userId, ChangePasswordRequestDto request, String currentRawToken) {
-        // 관리자 resetPassword()/동시 로그인과 직렬화하기 위해 행 락 확보 후 변경·폐기
-        User user = userRepository.findForUpdateById(userId)
-                .filter(User::isActive)
-                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
-                        "로그인이 필요합니다."));
+        // 관리자 resetPassword()/동시 로그인과 직렬화하기 위해 행 락 확보 후 만료 잠금 정리 및 변경·폐기 (v2.24)
+        User user = userRepository.findForUpdateById(userId).orElse(null);
+        if (user != null) {
+            user.releaseExpiredLock(Instant.now());
+        }
+        if (user == null || !user.isActive()) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
+                    "로그인이 필요합니다.");
+        }
 
         if (!safeMatches(request.currentPassword(), user.getPasswordHash())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CURRENT_PASSWORD",

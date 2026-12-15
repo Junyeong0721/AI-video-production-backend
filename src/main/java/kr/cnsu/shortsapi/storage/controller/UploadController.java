@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.admin.dto.RolePermissionsDto;
 import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
@@ -57,6 +58,7 @@ import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 public class UploadController {
 
     private static final long MAX_RANGE_CHUNK_BYTES = 2L * 1024 * 1024;
+    private static final Pattern SAFE_FILENAME_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,120}$");
 
     private final MediaStorageService storageService;
     private final MediaUrlSigner mediaUrlSigner;
@@ -121,12 +123,14 @@ public class UploadController {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
         String lowerName = fileName == null ? "" : fileName.toLowerCase(java.util.Locale.ROOT);
-        if (MediaUrlSigner.isBlockedInternalFile(lowerName)) {
+        if (fileName == null || fileName.contains("..")
+                || !SAFE_FILENAME_PATTERN.matcher(fileName).matches()
+                || MediaUrlSigner.isBlockedInternalFile(lowerName)) {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
         boolean allowedExt = "photos".equals(category)
                 ? (lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || lowerName.endsWith(".png") || lowerName.endsWith(".webp"))
-                : (lowerName.endsWith(".mp4") || lowerName.endsWith(".webm") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || lowerName.endsWith(".mp3"));
+                : (lowerName.endsWith(".mp4") || lowerName.endsWith(".webm") || lowerName.endsWith(".jpg") || lowerName.endsWith(".mp3"));
         if (!allowedExt) {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
         }
@@ -151,23 +155,42 @@ public class UploadController {
         }
         CacheControl cacheControl = CacheControl.maxAge(10, TimeUnit.MINUTES).cachePrivate();
 
-        // RFC 9110 §14.2 준수 + 악의적 대량 Range 파싱 DoS 차단 (v2.23)
-        String rawRange = requestHeaders.getFirst(HttpHeaders.RANGE);
-        List<HttpRange> ranges = null;
-        if (rawRange != null && !rawRange.isBlank()) {
-            if (rawRange.length() > 128) {
-                return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                        .header(HttpHeaders.CONTENT_RANGE, "bytes */" + contentLength)
-                        .build();
-            }
-            if (!rawRange.contains(",")) {
-                try {
-                    ranges = requestHeaders.getRange();
-                } catch (IllegalArgumentException e) {
+        // RFC 9110 §14.2 준수 + 다중 Range 헤더 우회 및 대량 파싱 DoS 차단 (v2.23/v2.24)
+        List<String> rangeHeaders = requestHeaders.get(HttpHeaders.RANGE);
+        boolean hasRange = false;
+        boolean isMultiRange = false;
+        String singleRangeHeader = null;
+        if (rangeHeaders != null && !rangeHeaders.isEmpty()) {
+            int totalRangeLen = 0;
+            int nonBlankHeaders = 0;
+            for (String h : rangeHeaders) {
+                if (h == null || h.isBlank()) {
+                    continue;
+                }
+                totalRangeLen += h.length();
+                if (totalRangeLen > 128) {
                     return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                             .header(HttpHeaders.CONTENT_RANGE, "bytes */" + contentLength)
                             .build();
                 }
+                nonBlankHeaders++;
+                if (h.contains(",") || nonBlankHeaders > 1) {
+                    isMultiRange = true;
+                } else {
+                    singleRangeHeader = h;
+                }
+            }
+            hasRange = nonBlankHeaders > 0;
+        }
+
+        List<HttpRange> ranges = null;
+        if (hasRange && !isMultiRange && singleRangeHeader != null) {
+            try {
+                ranges = HttpRange.parseRanges(singleRangeHeader);
+            } catch (IllegalArgumentException e) {
+                return ResponseEntity.status(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        .header(HttpHeaders.CONTENT_RANGE, "bytes */" + contentLength)
+                        .build();
             }
         }
 
@@ -201,8 +224,8 @@ public class UploadController {
                     .body(partial);
         }
 
-        // 멀티 Range 요청(RFC 9110 §14.2): Spring의 Resource 자동 multipart/byteranges 변환 시 Content-Length 불일치를 방지하기 위해 직접 200 OK 스트리밍 (v2.23)
-        if (rawRange != null && rawRange.contains(",")) {
+        // 멀티 Range 요청(RFC 9110 §14.2): Spring의 Resource 자동 multipart/byteranges 변환 시 Content-Length 불일치를 방지하기 위해 직접 200 OK 스트리밍 (v2.23/v2.24)
+        if (isMultiRange) {
             Path targetPath = loaded.filePath() != null ? loaded.filePath() : loaded.resource().getFile().toPath();
             servletResponse.setStatus(HttpStatus.OK.value());
             servletResponse.setContentType(loaded.mediaType().toString());

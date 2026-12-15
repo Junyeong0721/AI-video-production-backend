@@ -298,16 +298,16 @@ public class LocalFileStorageService implements MediaStorageService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DOCUMENT_CONTENT",
                     "파일 확장자와 실제 내용이 일치하지 않는 문서입니다. 정상적인 PDF·DOCX·HWP·TXT 파일을 올려 주세요.");
         }
-        // DOCX ZIP-Bomb 사전 차단: 디스크 기록 전 실제 스트림 압축 해제 크기를 검증 (v2.22 fail-closed)
-        if (".docx".equals(ext)) {
+        // DOCX/HWPX ZIP-Bomb 사전 차단: 디스크 기록 전 실제 스트림 압축 해제 크기를 검증 (v2.22/v2.24 fail-closed)
+        if (".docx".equals(ext) || ".hwpx".equals(ext)) {
             try {
                 if (!isDocxArchiveWithinLimits(bytes)) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DOCUMENT_CONTENT",
-                            "비정상적으로 크거나 손상된 DOCX 문서입니다. 정상적인 문서 파일을 올려 주세요.");
+                            "비정상적으로 크거나 손상된 문서 파일입니다. 정상적인 문서 파일을 올려 주세요.");
                 }
             } catch (IOException | IllegalArgumentException | java.util.zip.ZipError e) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DOCUMENT_CONTENT",
-                        "손상되었거나 열 수 없는 DOCX 파일입니다.");
+                        "손상되었거나 열 수 없는 압축 문서 파일입니다.");
             }
         }
 
@@ -610,14 +610,37 @@ public class LocalFileStorageService implements MediaStorageService {
                 try (PDDocument pdf = Loader.loadPDF(bytes)) {
                     PDFTextStripper stripper = new PDFTextStripper();
                     stripper.setEndPage(Math.min(pdf.getNumberOfPages(), 20));
-                    return stripper.getText(pdf);
+                    // 16,384자 상한 스트리밍 Writer로 Flate 폭탄 PDF의 힙 OOM 차단 (v2.24)
+                    final int maxPdfChars = 16_384;
+                    StringBuilder pdfBuf = new StringBuilder(4096);
+                    RuntimeException stopSentinel = new RuntimeException("PDF_CHAR_LIMIT");
+                    java.io.Writer boundedWriter = new java.io.Writer() {
+                        @Override
+                        public void write(char[] cbuf, int off, int len) {
+                            int remaining = maxPdfChars - pdfBuf.length();
+                            if (remaining <= 0) {
+                                throw stopSentinel;
+                            }
+                            int take = Math.min(len, remaining);
+                            pdfBuf.append(cbuf, off, take);
+                            if (pdfBuf.length() >= maxPdfChars) {
+                                throw stopSentinel;
+                            }
+                        }
+                        @Override public void flush() {}
+                        @Override public void close() {}
+                    };
+                    try {
+                        stripper.writeText(pdf, boundedWriter);
+                    } catch (RuntimeException ex) {
+                        if (ex != stopSentinel) {
+                            throw ex;
+                        }
+                    }
+                    return pdfBuf.toString();
                 }
             }
             if (".docx".equals(ext)) {
-                if (!isDocxArchiveWithinLimits(bytes)) {
-                    log.warn("Rejected oversized/suspicious DOCX archive before POI parsing");
-                    return null;
-                }
                 try (XWPFDocument doc = new XWPFDocument(new ByteArrayInputStream(bytes));
                      XWPFWordExtractor extractor = new XWPFWordExtractor(doc)) {
                     return extractor.getText();
@@ -676,15 +699,7 @@ public class LocalFileStorageService implements MediaStorageService {
                         }
                     }
                     String xml = sectionOut.toString(StandardCharsets.UTF_8);
-                    String text = xml
-                            .replaceAll("</(?:hp:)?p>", "\n")
-                            .replaceAll("<[^>]+>", " ")
-                            .replace("&amp;", "&")
-                            .replace("&lt;", "<")
-                            .replace("&gt;", ">")
-                            .replace("&quot;", "\"")
-                            .replace("&apos;", "'")
-                            .replaceAll("[ \\t]+", " ");
+                    String text = stripHwpxXmlTagsLinear(xml, maxChars - sb.length());
                     if (!text.isBlank()) {
                         if (!sb.isEmpty()) {
                             sb.append('\n');
@@ -700,6 +715,58 @@ public class LocalFileStorageService implements MediaStorageService {
         } finally {
             Files.deleteIfExists(tmpZip);
         }
+    }
+
+    /**
+     * 선형 O(N) HWPX XML 태그 제거기 (v2.24):
+     * - `<[^>]+>` 정규식의 2차 ReDoS('<' 반복 시 O(N^2) 백트래킹)를 원천 차단합니다.
+     * - `&amp;`는 `&lt;`/`&gt;` 등 다른 엔티티 복원 이후 마지막에 해제해 이중 언이스케이프를 방지합니다.
+     */
+    public static String stripHwpxXmlTagsLinear(String xml, int maxChars) {
+        if (xml == null || xml.isEmpty() || maxChars <= 0) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(Math.min(xml.length(), maxChars));
+        boolean inTag = false;
+        boolean lastWasSpace = false;
+        int len = xml.length();
+        for (int i = 0; i < len && out.length() < maxChars; i++) {
+            char ch = xml.charAt(i);
+            if (ch == '<') {
+                // 문단 종료 태그(</p>, </hp:p>)는 줄바꿈으로 보존
+                if (xml.regionMatches(true, i, "</p>", 0, 4)
+                        || xml.regionMatches(true, i, "</hp:p>", 0, 7)) {
+                    out.append('\n');
+                    lastWasSpace = true;
+                } else if (!lastWasSpace && !out.isEmpty()) {
+                    out.append(' ');
+                    lastWasSpace = true;
+                }
+                inTag = true;
+                continue;
+            }
+            if (inTag) {
+                if (ch == '>') {
+                    inTag = false;
+                }
+                continue;
+            }
+            if (ch == ' ' || ch == '\t') {
+                if (!lastWasSpace) {
+                    out.append(' ');
+                    lastWasSpace = true;
+                }
+            } else {
+                out.append(ch);
+                lastWasSpace = (ch == '\n' || ch == '\r');
+            }
+        }
+        return out.toString()
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&");
     }
 
     /**
@@ -721,6 +788,7 @@ public class LocalFileStorageService implements MediaStorageService {
                             + "WHERE um.created_at < ? "
                             + "AND NOT EXISTS (SELECT 1 FROM request_assets ra WHERE ra.storage_key = um.storage_key) "
                             + "AND NOT EXISTS (SELECT 1 FROM content_requests r WHERE r.thumb_image_url = '/api/v1/files/' || um.storage_key) "
+                            + "AND NOT EXISTS (SELECT 1 FROM proposal_scenes ps WHERE ps.image_url = '/api/v1/files/' || um.storage_key) "
                             + "ORDER BY um.storage_key ASC LIMIT 200",
                     String.class, cutoff);
             int cleaned = 0;
@@ -728,8 +796,9 @@ public class LocalFileStorageService implements MediaStorageService {
                 int removed = jdbcTemplate.update(
                         "DELETE FROM uploaded_media WHERE storage_key = ? "
                                 + "AND NOT EXISTS (SELECT 1 FROM request_assets ra WHERE ra.storage_key = ?) "
-                                + "AND NOT EXISTS (SELECT 1 FROM content_requests r WHERE r.thumb_image_url = '/api/v1/files/' || ?)",
-                        key, key, key);
+                                + "AND NOT EXISTS (SELECT 1 FROM content_requests r WHERE r.thumb_image_url = '/api/v1/files/' || ?) "
+                                + "AND NOT EXISTS (SELECT 1 FROM proposal_scenes ps WHERE ps.image_url = '/api/v1/files/' || ?)",
+                        key, key, key, key);
                 if (removed > 0) {
                     deleteQuietly(key);
                     cleaned++;

@@ -43,6 +43,27 @@ public class TokenRevocationService {
 
     public TokenRevocationService(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
+        seedMonotonicClockFromDb();
+    }
+
+    /**
+     * 서버 재시작 또는 NTP 시계 역행 직후 발급되는 토큰(iat_ms)이나 신규 폐기 컷오프가
+     * DB에 저장된 기존 tokens_revoked_before_ms보다 작아지지 않도록 단조 시계를 시드합니다. (v2.24)
+     */
+    private void seedMonotonicClockFromDb() {
+        if (jdbcTemplate == null) {
+            return;
+        }
+        try {
+            Long maxCutoff = jdbcTemplate.queryForObject(
+                    "SELECT COALESCE(MAX(tokens_revoked_before_ms), 0) FROM users",
+                    Long.class);
+            if (maxCutoff != null && maxCutoff > 0L) {
+                monotonicEpochMs.accumulateAndGet(maxCutoff, Math::max);
+            }
+        } catch (RuntimeException ignored) {
+            // 단위 테스트 등 DB 미초기화 환경에서는 시스템 시계로 폴백
+        }
     }
 
     /**
@@ -174,8 +195,15 @@ public class TokenRevocationService {
     /** JPA가 매핑하지 않는 컬럼이라 엔티티 저장 시 덮어써지지 않습니다. 호출한 쪽 트랜잭션에 함께 묶입니다. */
     private void persistCutoff(Long userId, long cutoffMs, String exemptDigest) {
         jdbcTemplate.update(
-                "UPDATE users SET tokens_revoked_before_ms = ?, token_exempt_digest = ? WHERE id = ?",
-                cutoffMs, exemptDigest, userId);
+                "UPDATE users "
+                        + "SET token_exempt_digest = CASE "
+                        + "        WHEN COALESCE(tokens_revoked_before_ms, 0) > ? THEN token_exempt_digest "
+                        + "        WHEN COALESCE(tokens_revoked_before_ms, 0) = ? AND token_exempt_digest IS NULL THEN NULL "
+                        + "        ELSE ? "
+                        + "    END, "
+                        + "    tokens_revoked_before_ms = GREATEST(COALESCE(tokens_revoked_before_ms, 0), ?) "
+                        + "WHERE id = ?",
+                cutoffMs, cutoffMs, exemptDigest, cutoffMs, userId);
     }
 
     private UserRevocation loadCutoff(Long userId) {

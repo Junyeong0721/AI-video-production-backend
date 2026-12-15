@@ -319,11 +319,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.23 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.24 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.23"))
+                .andExpect(jsonPath("$.appVersion").value("v2.24"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -758,6 +758,119 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         String sanitizedSql = kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.sanitizeWorkerErrorMessage(
                 new RuntimeException("PSQLException: SELECT * FROM users WHERE constraint failed"));
         assertThat(sanitizedSql).doesNotContain("SELECT").doesNotContain("PSQLException");
+    }
+
+    @Test
+    void v224DeepSecurityAndWorkflowTests() throws Exception {
+        // 1) HWPX 선형 XML 태그 제거(ReDoS 차단 + &amp; 최종 복원 순서)
+        String redosPayload = "<".repeat(60_000) + "<t>충남도립대 &amp;lt;수시&amp;gt;</t>";
+        long t0 = System.nanoTime();
+        String stripped = kr.cnsu.shortsapi.storage.service.LocalFileStorageService.stripHwpxXmlTagsLinear(redosPayload, 16_384);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        assertThat(elapsedMs).isLessThan(1_000L);
+        assertThat(stripped).contains("충남도립대 &lt;수시&gt;");
+
+        // 2) IPv4-mapped IPv6 언래핑 & IPv6 /64 프리픽스 정규화
+        assertThat(kr.cnsu.shortsapi.common.config.ApiRateLimitFilter.normalizeClientIp("::ffff:203.0.113.5"))
+                .isEqualTo("203.0.113.5");
+        String ipv6A = kr.cnsu.shortsapi.common.config.ApiRateLimitFilter.normalizeClientIp("2001:db8:1234:5678::1");
+        String ipv6B = kr.cnsu.shortsapi.common.config.ApiRateLimitFilter.normalizeClientIp("2001:db8:1234:5678:abcd::ffff");
+        assertThat(ipv6A).isEqualTo(ipv6B).endsWith("/64");
+        // 콜론 포함 비-IP 문자열에 대해 DNS 조회 없이 즉시 원문 반환
+        long dnsT0 = System.nanoTime();
+        assertThat(kr.cnsu.shortsapi.common.config.ApiRateLimitFilter.normalizeClientIp("nonexistent.invalid:8080"))
+                .isEqualTo("nonexistent.invalid:8080");
+        assertThat(kr.cnsu.shortsapi.common.config.ApiRateLimitFilter.normalizeClientIp("dead:beef"))
+                .isEqualTo("dead:beef");
+        assertThat((System.nanoTime() - dnsT0) / 1_000_000L).isLessThan(100L);
+
+        // 3) ImageMetadataStripper: 프로그레시브 JPEG SOS 이후 APP1/COM 및 post-EOI 꼬리 제거 + EOI 누락/이미지 청크 없는 WebP·PNG 차단
+        byte[] progressiveWithPostSosMetaAndTail = new byte[] {
+                (byte) 0xFF, (byte) 0xD8, // SOI
+                (byte) 0xFF, (byte) 0xDA, 0x00, 0x04, 0x01, 0x02, // SOS 1
+                0x11, (byte) 0xFF, 0x00, 0x22, (byte) 0xFF, (byte) 0xD0, 0x33, // entropy + stuffed FF00 + RST0
+                (byte) 0xFF, (byte) 0xE1, 0x00, 0x06, 'E', 'X', 'I', 'F', // APP1 between scans
+                (byte) 0xFF, (byte) 0xFE, 0x00, 0x05, 'C', 'O', 'M', // COM between scans
+                (byte) 0xFF, (byte) 0xDA, 0x00, 0x04, 0x03, 0x04, // SOS 2
+                0x44, 0x55,
+                (byte) 0xFF, (byte) 0xD9, // EOI
+                'P', 'O', 'L', 'Y', 'G', 'L', 'O', 'T' // trailing payload after EOI
+        };
+        byte[] cleanedJpeg = kr.cnsu.shortsapi.storage.service.ImageMetadataStripper.strip(progressiveWithPostSosMetaAndTail, "image/jpeg");
+        String cleanedStr = new String(cleanedJpeg, java.nio.charset.StandardCharsets.ISO_8859_1);
+        assertThat(cleanedStr).doesNotContain("EXIF").doesNotContain("COM").doesNotContain("POLYGLOT");
+        assertThat(cleanedJpeg[cleanedJpeg.length - 2]).isEqualTo((byte) 0xFF);
+        assertThat(cleanedJpeg[cleanedJpeg.length - 1]).isEqualTo((byte) 0xD9);
+
+        byte[] missingEoiJpeg = new byte[] {
+                (byte) 0xFF, (byte) 0xD8,
+                (byte) 0xFF, (byte) 0xDA, 0x00, 0x04, 0x01, 0x02,
+                0x11, 0x22
+        };
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> kr.cnsu.shortsapi.storage.service.ImageMetadataStripper.strip(missingEoiJpeg, "image/jpeg"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        byte[] exifOnlyWebp = new byte[] {
+                'R', 'I', 'F', 'F', 16, 0, 0, 0, 'W', 'E', 'B', 'P',
+                'E', 'X', 'I', 'F', 4, 0, 0, 0, 'a', 'b', 'c', 'd'
+        };
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> kr.cnsu.shortsapi.storage.service.ImageMetadataStripper.strip(exifOnlyWebp, "image/webp"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        byte[] vp8xHeaderOnlyWebp = new byte[] {
+                'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P',
+                'V', 'P', '8', 'X', 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        };
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> kr.cnsu.shortsapi.storage.service.ImageMetadataStripper.strip(vp8xHeaderOnlyWebp, "image/webp"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // 4) NotificationService 프로토콜 상대 URL 차단 및 길이 제한
+        assertThat(kr.cnsu.shortsapi.notification.service.NotificationService.sanitizeTargetUrl("//evil.example/phish"))
+                .isEqualTo("/");
+        assertThat(kr.cnsu.shortsapi.notification.service.NotificationService.sanitizeTargetUrl("/\\evil.example"))
+                .isEqualTo("/");
+        assertThat(kr.cnsu.shortsapi.notification.service.NotificationService.sanitizeTargetUrl("/" + "a".repeat(300)).length())
+                .isEqualTo(255);
+
+        // 5) 대문자·확장자 위변조 로컬 사진 URL 차단 + 비활성 REVIEWER의 GET /api/v1/publications -> 401
+        var requester = createUser(UserRole.REQUESTER);
+        for (String badLocal : List.of("/API/V1/FILES/PHOTOS/a.jpg", "/api/v1/files/photos/evil.html", "/api/v1/files/photos/sub/a.jpg")) {
+            mockMvc.perform(post("/api/v1/requests")
+                            .header("Authorization", bearer(requester))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "title": "로컬 이미지 검증 테스트",
+                                      "dept": "컴퓨터공학과",
+                                      "purpose": "테스트",
+                                      "durationSec": 15,
+                                      "resolution": "720p",
+                                      "aspectRatio": "16:9",
+                                      "bgmPreset": "campus_bright",
+                                      "scriptMode": "AI",
+                                      "scriptText": "",
+                                      "ttsVoice": "ko_female_bright",
+                                      "subtitleStyle": "clean_white",
+                                      "showAiWatermark": true,
+                                      "desiredPublishDate": "2027-01-10",
+                                      "status": "DRAFT",
+                                      "photos": [{"id":"p1","name":"a.jpg","imageUrl":"%s"}]
+                                    }
+                                    """.formatted(badLocal)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_IMAGE_URL"));
+        }
+
+        var inactiveReviewer = createUser(UserRole.REVIEWER);
+        String reviewerAuth = bearer(inactiveReviewer);
+        inactiveReviewer.changeStatus(kr.cnsu.shortsapi.common.enums.UserStatus.INACTIVE);
+        userRepository.saveAndFlush(inactiveReviewer);
+        mockMvc.perform(get("/api/v1/publications")
+                        .header("Authorization", reviewerAuth))
+                .andExpect(status().isUnauthorized());
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {

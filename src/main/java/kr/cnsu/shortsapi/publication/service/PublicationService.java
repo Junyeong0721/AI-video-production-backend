@@ -202,6 +202,15 @@ public class PublicationService {
     @Transactional
     public PublicationResponseDto cancel(Long actorId, Long publicationId) {
         User admin = adminGuard.requireActiveAdmin(actorId);
+        // create()/PublicationScheduler와 락 순서를 content_requests -> publications로 통일해 AB-BA 데드락 방지 (v2.24)
+        List<Long> reqIds = jdbcTemplate.queryForList(
+                "SELECT request_id FROM publications WHERE id = ?", Long.class, publicationId);
+        if (reqIds.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "PUBLICATION_NOT_FOUND",
+                    "배포 이력을 찾을 수 없습니다.");
+        }
+        jdbcTemplate.queryForList(
+                "SELECT id FROM content_requests WHERE id = ? FOR UPDATE", Long.class, reqIds.get(0));
         List<PublicationResponseDto> locked = jdbcTemplate.query(
                 "SELECT id, request_id, request_title, dept, channel, mode, scheduled_at, published_at, status, external_url "
                         + "FROM publications WHERE id = ? FOR UPDATE",
@@ -238,6 +247,15 @@ public class PublicationService {
     @Transactional
     public PublicationResponseDto unpublish(Long actorId, Long publicationId) {
         User admin = adminGuard.requireActiveAdmin(actorId);
+        // create()/PublicationScheduler와 락 순서를 content_requests -> publications로 통일해 AB-BA 데드락 방지 (v2.24)
+        List<Long> reqIds = jdbcTemplate.queryForList(
+                "SELECT request_id FROM publications WHERE id = ?", Long.class, publicationId);
+        if (reqIds.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "PUBLICATION_NOT_FOUND",
+                    "배포 이력을 찾을 수 없습니다.");
+        }
+        jdbcTemplate.queryForList(
+                "SELECT id FROM content_requests WHERE id = ? FOR UPDATE", Long.class, reqIds.get(0));
         List<PublicationResponseDto> locked = jdbcTemplate.query(
                 "SELECT id, request_id, request_title, dept, channel, mode, scheduled_at, published_at, status, external_url "
                         + "FROM publications WHERE id = ? FOR UPDATE",

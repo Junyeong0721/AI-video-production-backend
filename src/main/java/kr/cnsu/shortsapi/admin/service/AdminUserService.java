@@ -1,6 +1,7 @@
 package kr.cnsu.shortsapi.admin.service;
 
 import java.security.SecureRandom;
+import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
@@ -98,9 +99,9 @@ public class AdminUserService {
 
     @Transactional
     public UserSummaryResponseDto updateUser(Long actorId, Long userId, UpdateUserRequestDto request) {
-        // 마지막 활성 관리자 강등 경합 및 AB-BA 데드락 방지를 위해 활성 관리자 행을 id 오름차순으로 선잠금 (QA10 P3-5)
+        // 마지막 활성 관리자 강등 경합 및 AB-BA 데드락 방지를 위해 실질 활성 관리자(잠금 만료 포함) 행을 id 오름차순으로 선잠금 (v2.24)
         List<User> lockedAdmins = request.role() != UserRole.ADMIN
-                ? userRepository.findForUpdateByRoleAndStatusOrderByIdAsc(UserRole.ADMIN, UserStatus.ACTIVE)
+                ? userRepository.findEffectivelyActiveForUpdateByRoleOrderByIdAsc(UserRole.ADMIN, Instant.now())
                 : List.of();
         User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUserForUpdate(userId);
@@ -135,7 +136,7 @@ public class AdminUserService {
                     "계정 상태는 ACTIVE 또는 INACTIVE로만 바꿀 수 있습니다.");
         }
         List<User> lockedAdmins = newStatus == UserStatus.INACTIVE
-                ? userRepository.findForUpdateByRoleAndStatusOrderByIdAsc(UserRole.ADMIN, UserStatus.ACTIVE)
+                ? userRepository.findEffectivelyActiveForUpdateByRoleOrderByIdAsc(UserRole.ADMIN, Instant.now())
                 : List.of();
         User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUserForUpdate(userId);
@@ -197,7 +198,7 @@ public class AdminUserService {
 
     private boolean isLastActiveAdmin(User target, List<User> lockedAdmins) {
         return target.getRole() == UserRole.ADMIN
-                && target.getStatus() == UserStatus.ACTIVE
+                && target.isActive()
                 && lockedAdmins.size() <= 1;
     }
 

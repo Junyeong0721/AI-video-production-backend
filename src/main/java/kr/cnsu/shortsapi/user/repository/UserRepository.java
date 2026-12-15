@@ -1,6 +1,7 @@
 package kr.cnsu.shortsapi.user.repository;
 
 import jakarta.persistence.LockModeType;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import kr.cnsu.shortsapi.common.enums.UserRole;
@@ -28,6 +29,16 @@ public interface UserRepository extends JpaRepository<User, Long> {
     List<User> findForUpdateByRoleAndStatusOrderByIdAsc(
             @Param("role") UserRole role,
             @Param("status") UserStatus status);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT u FROM User u WHERE u.role = :role "
+            + "AND (u.status = kr.cnsu.shortsapi.common.enums.UserStatus.ACTIVE "
+            + "OR (u.status = kr.cnsu.shortsapi.common.enums.UserStatus.LOCKED "
+            + "AND u.lockedUntil IS NOT NULL AND u.lockedUntil <= :now)) "
+            + "ORDER BY u.id ASC")
+    List<User> findEffectivelyActiveForUpdateByRoleOrderByIdAsc(
+            @Param("role") UserRole role,
+            @Param("now") Instant now);
 
     boolean existsByEmailIgnoreCase(String email);
 

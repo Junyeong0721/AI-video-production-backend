@@ -4,10 +4,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.Comparator;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import javax.crypto.Mac;
 import javax.crypto.SecretKey;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -31,13 +30,15 @@ public class MediaUrlSigner {
 
     private static final String DOMAIN_PREFIX = "cnsu-media-sign-v1:";
     private static final String FILES_PREFIX = "/api/v1/files/";
-    private static final int MAX_GENERATION_ENTRIES = 2048;
+    private static final Pattern SAFE_FILENAME_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,120}$");
 
     private final SecretKey secretKey;
     @Nullable
     private final JdbcTemplate jdbcTemplate;
-    /** 긴급 게시 철회(unpublish) 시 키 세대(generation) 캐시 (Bounded eviction, DB 영속 카운트 연동) */
+    /** 긴급 게시 철회(unpublish)된 실제 키 세대(generation)만 메모리에 유지 (미존재 임의 키 DB 증폭·캐시 오염 DoS 차단 — v2.24) */
     private final Map<String, CachedGen> keyGenerations = new ConcurrentHashMap<>();
+    private final Object hydrationLock = new Object();
+    private volatile boolean hydratedUnpublishedKeys = false;
 
     @Autowired
     public MediaUrlSigner(SecretKey jwtSecretKey, @Nullable JdbcTemplate jdbcTemplate) {
@@ -55,7 +56,6 @@ public class MediaUrlSigner {
             return;
         }
         String normalized = storageKey.trim().replaceFirst("^/+", "");
-        evictOldestIfNeeded(normalized);
         long now = System.currentTimeMillis();
         int persisted = loadPersistedUnpublishCount(normalized);
         keyGenerations.compute(normalized, (k, prev) -> {
@@ -98,7 +98,9 @@ public class MediaUrlSigner {
         if (expectedCategory != null && !expectedCategory.equals(category)) {
             return clean;
         }
-        if (fileName.contains("/") || fileName.contains("..") || isBlockedInternalFile(fileName)) {
+        if (fileName.contains("/") || fileName.contains("..")
+                || !SAFE_FILENAME_PATTERN.matcher(fileName).matches()
+                || isBlockedInternalFile(fileName)) {
             return clean;
         }
         long exp = Instant.now().getEpochSecond() + Math.max(30L, ttlSeconds);
@@ -156,14 +158,54 @@ public class MediaUrlSigner {
     }
 
     private int resolveGeneration(String normalizedKey) {
-        CachedGen cached = keyGenerations.get(normalizedKey);
-        if (cached != null) {
-            return cached.generation();
+        if (!normalizedKey.startsWith("videos/")) {
+            return 0;
         }
-        int persisted = loadPersistedUnpublishCount(normalizedKey);
-        evictOldestIfNeeded(normalizedKey);
-        keyGenerations.putIfAbsent(normalizedKey, new CachedGen(persisted, System.currentTimeMillis()));
-        return persisted;
+        ensureUnpublishedKeysHydrated();
+        CachedGen cached = keyGenerations.get(normalizedKey);
+        return cached == null ? 0 : cached.generation();
+    }
+
+    /**
+     * 실제로 게시 철회(CANCELED & published_at IS NOT NULL) 이력이 있는 영상 키만 1회 일괄 적재합니다 (v2.24).
+     * Double-checked locking으로 콜드스타트 동시 요청이 적재 완료 전 세대 0으로 우회 검증되는 경합을 차단합니다.
+     */
+    private void ensureUnpublishedKeysHydrated() {
+        if (jdbcTemplate == null || hydratedUnpublishedKeys) {
+            return;
+        }
+        synchronized (hydrationLock) {
+            if (hydratedUnpublishedKeys) {
+                return;
+            }
+            try {
+                long now = System.currentTimeMillis();
+                jdbcTemplate.query(
+                        "SELECT vv.video_s3_key, COUNT(*) AS cnt "
+                                + "FROM publications p "
+                                + "JOIN video_versions vv ON vv.request_id = p.request_id "
+                                + "WHERE p.status = 'CANCELED' AND p.published_at IS NOT NULL "
+                                + "AND vv.video_s3_key IS NOT NULL AND vv.video_s3_key <> '' "
+                                + "GROUP BY vv.video_s3_key",
+                        rs -> {
+                            String videoKey = rs.getString("video_s3_key");
+                            int count = Math.max(0, rs.getInt("cnt"));
+                            if (videoKey != null && !videoKey.isBlank() && count > 0) {
+                                String norm = videoKey.trim().replaceFirst("^/+", "");
+                                keyGenerations.merge(norm, new CachedGen(count, now),
+                                        (a, b) -> new CachedGen(Math.max(a.generation(), b.generation()), now));
+                                String thumbKey = norm.replaceFirst("(?i)\\.(mp4|webm)$", ".jpg");
+                                if (!thumbKey.equals(norm)) {
+                                    keyGenerations.merge(thumbKey, new CachedGen(count, now),
+                                            (a, b) -> new CachedGen(Math.max(a.generation(), b.generation()), now));
+                                }
+                            }
+                        });
+                hydratedUnpublishedKeys = true;
+            } catch (Exception ignored) {
+                // DB 조회 일시 실패 시 다음 요청에서 재시도 가능하도록 false 유지
+            }
+        }
     }
 
     private int loadPersistedUnpublishCount(String normalizedKey) {
@@ -182,20 +224,6 @@ public class MediaUrlSigner {
             return count == null ? 0 : Math.max(0, count);
         } catch (Exception ignored) {
             return 0;
-        }
-    }
-
-    private void evictOldestIfNeeded(String incomingKey) {
-        if (keyGenerations.size() < MAX_GENERATION_ENTRIES || keyGenerations.containsKey(incomingKey)) {
-            return;
-        }
-        List<String> oldest = keyGenerations.entrySet().stream()
-                .sorted(Comparator.comparingLong(e -> e.getValue().touchedAtMs()))
-                .limit(256)
-                .map(Map.Entry::getKey)
-                .toList();
-        for (String key : oldest) {
-            keyGenerations.remove(key);
         }
     }
 

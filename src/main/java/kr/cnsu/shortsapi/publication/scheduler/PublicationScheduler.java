@@ -63,13 +63,14 @@ public class PublicationScheduler {
     }
 
     private int doPublishDueScheduled(Instant now) {
-        List<DuePublication> due = jdbcTemplate.query(
+        // PublicationService와 동일하게 content_requests -> publications 순으로 락 획득 (AB-BA 데드락 차단 — v2.24)
+        List<DuePublication> candidates = jdbcTemplate.query(
                 "SELECT p.id, p.request_id, p.request_title, r.requester_id "
                         + "FROM publications p "
                         + "JOIN content_requests r ON r.id = p.request_id "
                         + "WHERE p.status = 'SCHEDULED' AND r.status = 'PUBLISH_SCHEDULED' "
                         + "AND p.scheduled_at IS NOT NULL AND p.scheduled_at <= ? "
-                        + "ORDER BY p.scheduled_at ASC, p.id ASC FOR UPDATE OF r, p SKIP LOCKED",
+                        + "ORDER BY p.request_id ASC, p.id ASC",
                 (rs, rowNum) -> new DuePublication(
                         rs.getLong("id"),
                         rs.getLong("request_id"),
@@ -77,13 +78,28 @@ public class PublicationScheduler {
                         rs.getLong("requester_id")),
                 Timestamp.from(now));
 
-        if (due.isEmpty()) {
+        if (candidates.isEmpty()) {
             return 0;
         }
 
         String normalizedBase = publicationBaseUrl.replaceAll("/+$", "");
         int count = 0;
-        for (DuePublication item : due) {
+        for (DuePublication item : candidates) {
+            List<Long> lockedReq = jdbcTemplate.queryForList(
+                    "SELECT id FROM content_requests WHERE id = ? AND status = 'PUBLISH_SCHEDULED' "
+                            + "FOR UPDATE SKIP LOCKED",
+                    Long.class, item.requestId());
+            if (lockedReq.isEmpty()) {
+                continue;
+            }
+            List<Long> lockedPub = jdbcTemplate.queryForList(
+                    "SELECT id FROM publications WHERE id = ? AND status = 'SCHEDULED' "
+                            + "AND scheduled_at IS NOT NULL AND scheduled_at <= ? "
+                            + "FOR UPDATE SKIP LOCKED",
+                    Long.class, item.id(), Timestamp.from(now));
+            if (lockedPub.isEmpty()) {
+                continue;
+            }
             int updatedReq = jdbcTemplate.update(
                     "UPDATE content_requests SET status = 'PUBLISHED', updated_at = NOW() "
                             + "WHERE id = ? AND status = 'PUBLISH_SCHEDULED'",

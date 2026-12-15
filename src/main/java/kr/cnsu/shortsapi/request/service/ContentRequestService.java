@@ -24,9 +24,11 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.admin.dto.RolePermissionsDto;
 import kr.cnsu.shortsapi.admin.dto.SystemPolicyDto;
 import kr.cnsu.shortsapi.admin.service.AdminGuard;
@@ -126,6 +128,9 @@ public class ContentRequestService {
     private static final int MAX_IDEMPOTENCY_KEY_LEN = 128;
     private static final int SUBTITLE_LOCK_STRIPES = 256;
     private static final BigDecimal PROPOSAL_GENERATION_EST_COST = new BigDecimal("0.01");
+    private static final Pattern SAFE_LOCAL_IMAGE_FILENAME = Pattern.compile("^[A-Za-z0-9._-]{1,120}$");
+    private static final Set<String> SAFE_PHOTO_EXTENSIONS = Set.of(".jpg", ".jpeg", ".png", ".webp");
+    private static final Set<String> SAFE_SAMPLE_EXTENSIONS = Set.of(".jpg", ".jpeg", ".png", ".webp", ".svg");
 
     private final JdbcTemplate jdbcTemplate;
     private final UserRepository userRepository;
@@ -400,7 +405,10 @@ public class ContentRequestService {
             enforceBudgetBeforeEnqueue(row.totalCostUsd(), valid.resolution(), valid.durationSec(), policy);
         }
 
-        // 커버 사진(thumb_image_url) 교체를 먼저 반영해야 syncPhotos의 미참조 파일 즉시 정리에서 걸리지 않음 (QA14 P2-3)
+        // 교차 단계 AB-BA 데드락 차단: dto.photos(), 기존 request_assets, dto.proposals()의 모든 photos/* 키를 단일 오름차순으로 선잠금 (v2.24)
+        prelockUploadedMediaKeysForUpdate(requestId, dto.photos(), dto.proposals());
+
+        // 커버 사진(thumb_image_url) 교체를 먼저 반영해야 미참조 파일 즉시 정리에서 걸리지 않음 (QA14 P2-3)
         String thumbImageUrl;
         if (dto.photos() == null) {
             thumbImageUrl = row.thumbImageUrl();
@@ -415,8 +423,9 @@ public class ContentRequestService {
                     "UPDATE content_requests SET thumb_image_url = ?, updated_at = NOW() WHERE id = ?",
                     thumbImageUrl, requestId);
         }
+        Set<String> deferredRemovedPhotoKeys = new LinkedHashSet<>();
         Map<String, String> photoIdMap = dto.photos() != null
-                ? syncPhotos(actor, requestId, dto.photos())
+                ? syncPhotos(actor, requestId, dto.photos(), deferredRemovedPhotoKeys)
                 : Map.of();
 
         String mappedSelectedProposalId = row.selectedProposalId();
@@ -447,6 +456,8 @@ public class ContentRequestService {
                 }
             }
         }
+        // syncProposals 완료 후 제거된 사진의 미참조 여부를 판정해 proposal_scenes 구 참조로 인한 지연 정리 해소 (v2.24)
+        cleanupUnreferencedRemovedPhotos(deferredRemovedPhotoKeys);
 
         String clarifyJson = serializeClarifyWithMeta(
                 dto.clarifyAnswers() != null ? dto.clarifyAnswers() : parseClarifyAnswers(row.clarifyAnswersJson()),
@@ -735,6 +746,11 @@ public class ContentRequestService {
                     "UPDATE content_requests SET status = ?, current_version = ?, resolution = ?, updated_at = NOW() "
                             + "WHERE id = ?",
                     restoredStatus, latestCompletedVer, restoredRes, requestId);
+            // v2+ 부분 재생성 대기 취소 시 PENDING으로 리셋된 job_steps를 직전 완료 상태로 복원 (v2.24)
+            jdbcTemplate.update(
+                    "UPDATE job_steps SET status = 'DONE', error_message = NULL, "
+                            + "log = ?, updated_at = NOW() WHERE request_id = ? AND status <> 'DONE'",
+                    "재생성 대기 취소 — v" + latestCompletedVer + " 버전 유지", requestId);
         } else {
             jdbcTemplate.update(
                     "UPDATE content_requests SET status = 'CANCELED', updated_at = NOW() WHERE id = ?",
@@ -750,40 +766,67 @@ public class ContentRequestService {
     // S03 참고 문서 업로드 / 삭제
     // =========================================================================
 
-    @Transactional
+    /**
+     * 참고 문서 업로드 (3단계 트랜잭션 분리 — v2.24):
+     * 1단계(읽기 TX) 권한·첨부 상한 사전 검증 → 2단계(TX 밖) PDF/DOCX/HWPX 파싱·디스크 저장
+     * → 3단계(FOR UPDATE 쓰기 TX) 재검증 및 INSERT (실패·롤백 시 저장 파일 즉시 정리).
+     */
     public RequestDocumentDto uploadDocument(Long actorId, Long requestId, MultipartFile file) {
-        User actor = loadActiveUser(actorId);
-        requireCreatorRole(actor);
-        RequestRow row = loadRequestRowForUpdate(requestId);
-        enforceCanEdit(actor, row);
+        TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+        txTemplate.executeWithoutResult(status -> {
+            User actor = loadActiveUser(actorId);
+            requireCreatorRole(actor);
+            RequestRow row = loadRequestRow(requestId);
+            enforceCanEdit(actor, row);
 
-        Integer existingCount = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM request_documents WHERE request_id = ?", Integer.class, requestId);
-        if (existingCount != null && existingCount >= 3) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "MAX_DOCUMENTS_EXCEEDED",
-                    "참고 문서는 요청당 최대 3건까지 첨부할 수 있습니다.");
-        }
+            Integer existingCount = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM request_documents WHERE request_id = ?", Integer.class, requestId);
+            if (existingCount != null && existingCount >= 3) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "MAX_DOCUMENTS_EXCEEDED",
+                        "참고 문서는 요청당 최대 3건까지 첨부할 수 있습니다.");
+            }
+        });
 
         MediaStorageService.StoredDocument stored = storageService.storeDocument(file);
-        if (TransactionSynchronizationManager.isSynchronizationActive() && stored.storageKey() != null) {
-            final String storedKey = stored.storageKey();
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCompletion(int status) {
-                    if (status != STATUS_COMMITTED) {
-                        storageService.deleteQuietly(storedKey);
-                    }
+        try {
+            return txTemplate.execute(status -> {
+                if (TransactionSynchronizationManager.isSynchronizationActive() && stored.storageKey() != null) {
+                    final String storedKey = stored.storageKey();
+                    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                        @Override
+                        public void afterCompletion(int completionStatus) {
+                            if (completionStatus != STATUS_COMMITTED) {
+                                storageService.deleteQuietly(storedKey);
+                            }
+                        }
+                    });
                 }
-            });
-        }
-        jdbcTemplate.update(
-                "INSERT INTO request_documents (id, request_id, name, size_label, storage_key, extracted_text, facts_json) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)",
-                stored.id(), requestId, stored.name(), stored.sizeLabel(),
-                stored.storageKey(), stored.extractedText(), toJson(stored.facts()));
-        jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
+                User actor = loadActiveUser(actorId);
+                requireCreatorRole(actor);
+                RequestRow lockedRow = loadRequestRowForUpdate(requestId);
+                enforceCanEdit(actor, lockedRow);
 
-        return new RequestDocumentDto(stored.id(), stored.name(), stored.sizeLabel(), stored.facts());
+                Integer existingCount = jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM request_documents WHERE request_id = ?", Integer.class, requestId);
+                if (existingCount != null && existingCount >= 3) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "MAX_DOCUMENTS_EXCEEDED",
+                            "참고 문서는 요청당 최대 3건까지 첨부할 수 있습니다.");
+                }
+                jdbcTemplate.update(
+                        "INSERT INTO request_documents (id, request_id, name, size_label, storage_key, extracted_text, facts_json) "
+                                + "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb)",
+                        stored.id(), requestId, stored.name(), stored.sizeLabel(),
+                        stored.storageKey(), stored.extractedText(), toJson(stored.facts()));
+                jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
+
+                return new RequestDocumentDto(stored.id(), stored.name(), stored.sizeLabel(), stored.facts());
+            });
+        } catch (RuntimeException | Error e) {
+            if (stored.storageKey() != null) {
+                storageService.deleteQuietly(stored.storageKey());
+            }
+            throw e;
+        }
     }
 
     @Transactional
@@ -972,8 +1015,13 @@ public class ContentRequestService {
             VideoResolution resolution = dto.resolution() != null ? dto.resolution() : row.resolution();
             AspectRatioCode aspectRatio = dto.aspectRatio() != null ? dto.aspectRatio() : row.aspectRatio();
             BgmPresetCode bgmPreset = dto.bgmPreset() != null ? dto.bgmPreset() : row.bgmPreset();
-            Map<String, List<String>> clarifyAnswers = dto.clarifyAnswers() == null ? Map.of() : dto.clarifyAnswers();
-            List<String> selectedFacts = dto.selectedFacts() == null ? List.of() : dto.selectedFacts();
+            Map<String, List<String>> clarifyAnswers = dto.clarifyAnswers() != null
+                    ? dto.clarifyAnswers()
+                    : parseClarifyAnswers(row.clarifyAnswersJson());
+            List<String> selectedFacts = dto.selectedFacts() != null
+                    ? dto.selectedFacts()
+                    : parseStringList(row.selectedFactsJson());
+            Instant baseUpdatedAt = row.updatedAt();
             if (dto.photos() != null) {
                 assertPhotoListAllowed(actor, requestId, dto.photos());
                 String syncedThumb = dto.photos().isEmpty() ? null : resolveThumbImageUrl(dto.photos(), null);
@@ -981,11 +1029,12 @@ public class ContentRequestService {
                         "UPDATE content_requests SET thumb_image_url = ?, updated_at = NOW() WHERE id = ?",
                         syncedThumb, requestId);
                 syncPhotos(actor, requestId, dto.photos());
+                baseUpdatedAt = loadRequestRow(requestId).updatedAt();
             }
             List<ScriptPlannerAdapter.PhotoContext> photoContexts = toPhotoContexts(loadPhotos(requestId));
             return new ProposalPrecheck(
                     durationSec, scriptText, resolution, aspectRatio, bgmPreset,
-                    clarifyAnswers, selectedFacts, photoContexts);
+                    clarifyAnswers, selectedFacts, photoContexts, baseUpdatedAt);
         });
 
         // 2단계(트랜잭션 밖): 외부 AI 시안 기획 호출 — DB 커넥션/락 점유 0ms
@@ -1008,12 +1057,16 @@ public class ContentRequestService {
                 )
         );
 
-        // 3단계(짧은 쓰기 TX): 요청 행 잠금 + 최신 예산 재검증(FOR UPDATE) + 시안 저장 및 과금 원자 커밋
+        // 3단계(짧은 쓰기 TX): 요청 행 잠금 + 동시 수정 충돌 감지(updatedAt) + 최신 예산 재검증(FOR UPDATE) + 시안 저장
         return txTemplate.execute(status -> {
             User actor = loadActiveUser(actorId);
             requireCreatorRole(actor);
             RequestRow lockedRow = loadRequestRowForUpdate(requestId);
             enforceCanEdit(actor, lockedRow);
+            if (pre.baseUpdatedAt() != null && !Objects.equals(lockedRow.updatedAt(), pre.baseUpdatedAt())) {
+                throw new ApiException(HttpStatus.CONFLICT, "VERSION_CONFLICT",
+                        "시안 생성 중 요청 내용이 다른 작업에 의해 변경되었습니다. 새로고침 후 다시 시도해 주세요.");
+            }
 
             BigDecimal planCost = plan.generationCostUsd() == null ? BigDecimal.ZERO : plan.generationCostUsd();
             BigDecimal budgetCheckDelta = planCost.compareTo(BigDecimal.ZERO) > 0
@@ -1085,20 +1138,33 @@ public class ContentRequestService {
                     "시안을 찾을 수 없습니다.");
         }
 
-        Set<String> validPhotoIds = new HashSet<>(jdbcTemplate.queryForList(
-                "SELECT id FROM request_assets WHERE request_id = ?", String.class, requestId));
+        Map<String, String> photoUrlById = new HashMap<>();
+        jdbcTemplate.query(
+                "SELECT id, image_url, storage_key FROM request_assets WHERE request_id = ?",
+                rs -> {
+                    String imgUrl = rs.getString("image_url");
+                    String storageKey = rs.getString("storage_key");
+                    String resolved = (imgUrl != null && !imgUrl.isBlank())
+                            ? imgUrl
+                            : (storageKey != null && !storageKey.isBlank()
+                                    ? "/api/v1/files/" + storageKey.replaceFirst("^/+", "")
+                                    : null);
+                    photoUrlById.put(rs.getString("id"), resolved);
+                },
+                requestId);
 
         for (UpdateProposalSceneItemDto scene : dto.scenes()) {
-            String safePhotoId = scene.photoId() != null && validPhotoIds.contains(scene.photoId())
+            String safePhotoId = scene.photoId() != null && photoUrlById.containsKey(scene.photoId())
                     ? scene.photoId()
                     : null;
+            String syncedImageUrl = safePhotoId == null ? null : photoUrlById.get(safePhotoId);
             String safeVisualPrompt = scene.visualPromptEn() == null
                     ? null
                     : enforceVisualPromptSafety(scene.visualPromptEn(), row.aspectRatio());
             int updated = jdbcTemplate.update(
                     "UPDATE proposal_scenes SET narration_ko = ?, visual_prompt_en = COALESCE(?, visual_prompt_en), "
-                            + "photo_id = ? WHERE proposal_id = ? AND scene_no = ?",
-                    scene.narrationKo().trim(), safeVisualPrompt, safePhotoId,
+                            + "photo_id = ?, image_url = ? WHERE proposal_id = ? AND scene_no = ?",
+                    scene.narrationKo().trim(), safeVisualPrompt, safePhotoId, syncedImageUrl,
                     proposalId, scene.sceneNo());
             if (updated == 0) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "SCENE_NOT_FOUND",
@@ -1460,11 +1526,13 @@ public class ContentRequestService {
         final List<SubtitleCueDto> cuesToPersist = finalCues;
         String endingTag = pre.includeEndingCard() ? " + 공식 엔딩카드" : "";
         String qaTag = speechQaNote.isBlank() ? "" : " · " + speechQaNote;
-        final String versionNote = pre.style() == SubtitleStyleCode.NONE
-                ? "자막 없음 반영" + endingTag + " ($0)"
-                : (alignMethod != null && !"planned-fixed".equals(alignMethod)
-                        ? "음성 싱크 자동 정렬 (" + alignMethod + qaTag + ")" + endingTag + " ($0)"
-                        : "자막 교정 반영" + endingTag + " ($0)");
+        final String versionNote = truncate(
+                pre.style() == SubtitleStyleCode.NONE
+                        ? "자막 없음 반영" + endingTag + " ($0)"
+                        : (alignMethod != null && !"planned-fixed".equals(alignMethod)
+                                ? "음성 싱크 자동 정렬 (" + alignMethod + qaTag + ")" + endingTag + " ($0)"
+                                : "자막 교정 반영" + endingTag + " ($0)"),
+                255);
 
         FfmpegVideoComposerService.EndingCardSpec endingSpec = pre.includeEndingCard()
                 ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
@@ -2380,6 +2448,15 @@ public class ContentRequestService {
     }
 
     private Map<String, String> syncPhotos(User actor, Long requestId, List<RequestPhotoDto> photos) {
+        return syncPhotos(actor, requestId, photos, null);
+    }
+
+    private Map<String, String> syncPhotos(
+            User actor,
+            Long requestId,
+            List<RequestPhotoDto> photos,
+            Set<String> deferredRemovedKeys
+    ) {
         Map<String, String> idMap = new HashMap<>();
         if (photos == null) {
             return idMap;
@@ -2478,14 +2555,78 @@ public class ContentRequestService {
                 }
             }
         }
-        if (!removedKeys.isEmpty()) {
-            Set<String> unreferenced = filterUnreferencedStorageKeys(removedKeys);
-            for (String key : unreferenced) {
-                jdbcTemplate.update("DELETE FROM uploaded_media WHERE storage_key = ?", key);
-            }
-            scheduleDeleteAfterCommit(unreferenced);
+        if (deferredRemovedKeys != null) {
+            deferredRemovedKeys.addAll(removedKeys);
+        } else {
+            cleanupUnreferencedRemovedPhotos(removedKeys);
         }
         return idMap;
+    }
+
+    private void cleanupUnreferencedRemovedPhotos(Set<String> removedKeys) {
+        if (removedKeys == null || removedKeys.isEmpty()) {
+            return;
+        }
+        Set<String> unreferenced = filterUnreferencedStorageKeys(removedKeys);
+        for (String key : unreferenced) {
+            jdbcTemplate.update("DELETE FROM uploaded_media WHERE storage_key = ?", key);
+        }
+        scheduleDeleteAfterCommit(unreferenced);
+    }
+
+    private void prelockUploadedMediaKeysForUpdate(
+            Long requestId,
+            List<RequestPhotoDto> incomingPhotos,
+            List<ProposalVariantDto> incomingProposals
+    ) {
+        Set<String> keys = new LinkedHashSet<>();
+        if (requestId != null) {
+            List<String> existingKeys = jdbcTemplate.queryForList(
+                    "SELECT storage_key FROM request_assets WHERE request_id = ? AND storage_key IS NOT NULL",
+                    String.class, requestId);
+            for (String k : existingKeys) {
+                if (k != null && k.trim().startsWith("photos/")) {
+                    keys.add(k.trim());
+                }
+            }
+        }
+        if (incomingPhotos != null) {
+            for (RequestPhotoDto p : incomingPhotos) {
+                if (p == null || p.imageUrl() == null || p.imageUrl().isBlank()
+                        || p.imageUrl().trim().startsWith("blob:")) {
+                    continue;
+                }
+                String stripped = MediaUrlSigner.stripSignatureQuery(p.imageUrl().trim());
+                if (isSafeImageUrl(stripped)) {
+                    MediaStorageService.StoredFileMeta meta = storageService.resolvePhotoMetadata(stripped);
+                    if (meta.storageKey() != null && meta.storageKey().trim().startsWith("photos/")) {
+                        keys.add(meta.storageKey().trim());
+                    }
+                }
+            }
+        }
+        if (incomingProposals != null) {
+            for (ProposalVariantDto v : incomingProposals) {
+                if (v == null || v.scenes() == null) {
+                    continue;
+                }
+                for (ProposalSceneDto sc : v.scenes()) {
+                    if (sc == null || sc.imageUrl() == null || sc.imageUrl().isBlank()) {
+                        continue;
+                    }
+                    String stripped = MediaUrlSigner.stripSignatureQuery(sc.imageUrl().trim());
+                    if (isSafeImageUrl(stripped)) {
+                        MediaStorageService.StoredFileMeta meta = storageService.resolvePhotoMetadata(stripped);
+                        if (meta.storageKey() != null && meta.storageKey().trim().startsWith("photos/")) {
+                            keys.add(meta.storageKey().trim());
+                        }
+                    }
+                }
+            }
+        }
+        keys.stream().sorted().forEach(k -> jdbcTemplate.queryForList(
+                "SELECT storage_key FROM uploaded_media WHERE storage_key = ? FOR UPDATE",
+                String.class, k));
     }
 
     private void assertPhotoListAllowed(User actor, Long requestId, List<RequestPhotoDto> photos) {
@@ -2610,6 +2751,34 @@ public class ContentRequestService {
             }
         }
 
+        // 씬 이미지 storage_key를 오름차순으로 선잠금·권한검증해 AB-BA 데드락 차단 (v2.24)
+        List<String> scenePhotoKeysToValidate = new ArrayList<>();
+        for (ProposalVariantDto variant : proposals) {
+            if (variant.scenes() == null) {
+                continue;
+            }
+            for (ProposalSceneDto sc : variant.scenes()) {
+                String strippedSceneImg = sc.imageUrl() == null
+                        ? null : MediaUrlSigner.stripSignatureQuery(sc.imageUrl().trim());
+                if (strippedSceneImg != null && isSafeImageUrl(strippedSceneImg)) {
+                    MediaStorageService.StoredFileMeta meta = storageService.resolvePhotoMetadata(strippedSceneImg);
+                    if (meta.storageKey() != null && !meta.storageKey().isBlank()) {
+                        scenePhotoKeysToValidate.add(meta.storageKey().trim());
+                    }
+                }
+            }
+        }
+        scenePhotoKeysToValidate.stream()
+                .filter(k -> k.startsWith("photos/"))
+                .distinct()
+                .sorted()
+                .forEach(k -> jdbcTemplate.queryForList(
+                        "SELECT storage_key FROM uploaded_media WHERE storage_key = ? FOR UPDATE",
+                        String.class, k));
+        for (String key : scenePhotoKeysToValidate.stream().distinct().sorted().toList()) {
+            assertPhotoStorageKeyAllowed(actor, requestId, key);
+        }
+
         Set<String> validPhotoIds = new HashSet<>(jdbcTemplate.queryForList(
                 "SELECT id FROM request_assets WHERE request_id = ?", String.class, requestId));
         jdbcTemplate.update("DELETE FROM request_proposals WHERE request_id = ?", requestId);
@@ -2644,10 +2813,6 @@ public class ContentRequestService {
                     String safeSceneImg = (strippedSceneImg != null && isSafeImageUrl(strippedSceneImg))
                             ? strippedSceneImg
                             : null;
-                    if (safeSceneImg != null) {
-                        MediaStorageService.StoredFileMeta sceneImgMeta = storageService.resolvePhotoMetadata(safeSceneImg);
-                        assertPhotoStorageKeyAllowed(actor, requestId, sceneImgMeta.storageKey());
-                    }
                     String safePrompt = sc.visualPromptEn() == null
                             ? ""
                             : enforceVisualPromptSafety(sc.visualPromptEn(), aspectRatio);
@@ -2742,8 +2907,9 @@ public class ContentRequestService {
                             + "(SELECT COUNT(*) FROM video_versions WHERE video_s3_key = ?) + "
                             + "(SELECT COUNT(*) FROM job_cut_tasks WHERE clip_s3_key = ?) + "
                             + "(SELECT COUNT(*) FROM pipeline_jobs WHERE source_video_key = ?) + "
-                            + "(SELECT COUNT(*) FROM content_requests WHERE thumb_image_url = ?)",
-                    Integer.class, key, key, key, key, key, publicThumbRef);
+                            + "(SELECT COUNT(*) FROM content_requests WHERE thumb_image_url = ?) + "
+                            + "(SELECT COUNT(*) FROM proposal_scenes WHERE image_url = ?)",
+                    Integer.class, key, key, key, key, key, publicThumbRef, publicThumbRef);
             if (refs == null || refs == 0) {
                 unreferenced.add(key);
             }
@@ -2803,8 +2969,14 @@ public class ContentRequestService {
         if (trimmed.contains("..") || lower.contains("-raw.mp4")) {
             return false;
         }
-        if (lower.startsWith("/api/v1/files/photos/") || lower.startsWith("/samples/")) {
-            return true;
+        if (trimmed.startsWith("/api/v1/files/photos/")) {
+            return isSafeSingleImageFilename(trimmed.substring("/api/v1/files/photos/".length()), SAFE_PHOTO_EXTENSIONS);
+        }
+        if (trimmed.startsWith("/samples/campus/")) {
+            return isSafeSingleImageFilename(trimmed.substring("/samples/campus/".length()), SAFE_SAMPLE_EXTENSIONS);
+        }
+        if (trimmed.startsWith("/samples/")) {
+            return isSafeSingleImageFilename(trimmed.substring("/samples/".length()), SAFE_SAMPLE_EXTENSIONS);
         }
         // QA11 P0-1 & v2.21/v2.22 SSRF 방어: 외부 URL 내 /api/v1/files/ 서명 오라클·비보안 HTTP·사설/10진수/8진수/16진수/점 없는 IP·userinfo 원천 차단
         if (lower.contains("/api/v1/files/") || !lower.startsWith("https://")) {
@@ -3625,7 +3797,26 @@ public class ContentRequestService {
         return normalized.replaceAll("[.\\s]+$", "") + ". " + String.join(", ", missing) + ".";
     }
 
+    private static boolean isSafeSingleImageFilename(String filename, Set<String> allowedExts) {
+        if (filename == null || filename.isBlank() || filename.contains("..")) {
+            return false;
+        }
+        if (!SAFE_LOCAL_IMAGE_FILENAME.matcher(filename).matches()) {
+            return false;
+        }
+        String lower = filename.toLowerCase(java.util.Locale.ROOT);
+        for (String ext : allowedExts) {
+            if (lower.endsWith(ext) && lower.length() > ext.length()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static String truncate(String s, int max) {
+        if (s == null) {
+            return "";
+        }
         return s.length() <= max ? s : s.substring(0, max);
     }
 
@@ -3644,7 +3835,8 @@ public class ContentRequestService {
             BgmPresetCode bgmPreset,
             Map<String, List<String>> clarifyAnswers,
             List<String> selectedFacts,
-            List<ScriptPlannerAdapter.PhotoContext> photos
+            List<ScriptPlannerAdapter.PhotoContext> photos,
+            Instant baseUpdatedAt
     ) {}
 
     private record CutDirectiveInput(
