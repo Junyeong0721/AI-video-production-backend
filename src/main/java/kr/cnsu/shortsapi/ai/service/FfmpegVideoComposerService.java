@@ -825,7 +825,7 @@ public class FfmpegVideoComposerService {
         return bin == null || bin.isBlank() ? "ffmpeg" : bin.trim();
     }
 
-    private boolean clipHasAudioStream(Path clipPath) {
+    boolean clipHasAudioStream(Path clipPath) {
         if (clipPath == null || !Files.isRegularFile(clipPath)) {
             return true;
         }
@@ -852,7 +852,7 @@ public class FfmpegVideoComposerService {
     }
 
     /** 실클립(>256B)의 정확한 재생 길이(초)를 ffprobe로 측정해 xfade ↔ acrossfade 프레임 드리프트를 방지합니다. */
-    double probeClipDurationSec(Path clipPath, int fallbackSec) {
+    public double probeClipDurationSec(Path clipPath, int fallbackSec) {
         double fallback = Math.max(1.0, fallbackSec);
         if (clipPath == null || !Files.isRegularFile(clipPath)) {
             return fallback;
@@ -927,7 +927,7 @@ public class FfmpegVideoComposerService {
         }
     }
 
-    boolean isFfmpegAvailable() {
+    public boolean isFfmpegAvailable() {
         ProcessResult res = runProcessCapture(List.of(ffmpegBinary(), "-version"), 5L, 4096);
         return res.completed() && res.exitCode() == 0;
     }

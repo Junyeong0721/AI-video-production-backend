@@ -153,7 +153,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             return new LimitRule("uploads", uploadsPerMinute);
         }
         if (("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method))
-                && path.startsWith("/api/v1/public/publications/")) {
+                && ("/api/v1/public/publications".equals(path) || path.startsWith("/api/v1/public/publications/"))) {
             return new LimitRule("public", publicPerMinute);
         }
         return null;

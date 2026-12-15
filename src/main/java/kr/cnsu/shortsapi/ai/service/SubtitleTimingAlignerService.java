@@ -267,10 +267,17 @@ public class SubtitleTimingAlignerService {
             }
             StringBuilder fc = new StringBuilder();
             for (int i = 0; i < clips.size(); i++) {
-                double dur = clipDurations[i];
-                fc.append("[").append(i).append(":a]aresample=16000,aformat=channel_layouts=mono")
-                        .append(",atrim=0:").append(String.format(Locale.US, "%.2f", dur))
-                        .append(",asetpts=PTS-STARTPTS[a").append(i).append("];");
+                FfmpegVideoComposerService.ClipInput clip = clips.get(i);
+                double dur = Math.max(0.5, clipDurations[i]);
+                boolean useClipAudio = clip.talkingScene() && composerService.clipHasAudioStream(clip.clipPath());
+                if (useClipAudio) {
+                    fc.append("[").append(i).append(":a]aresample=16000,aformat=channel_layouts=mono")
+                            .append(",atrim=0:").append(String.format(Locale.US, "%.2f", dur))
+                            .append(",asetpts=PTS-STARTPTS[a").append(i).append("];");
+                } else {
+                    fc.append("aevalsrc=0:c=mono:s=16000:d=").append(String.format(Locale.US, "%.2f", dur))
+                            .append(",asetpts=PTS-STARTPTS[a").append(i).append("];");
+                }
             }
             String prev = "[a0]";
             for (int i = 1; i < clips.size(); i++) {
@@ -394,7 +401,11 @@ public class SubtitleTimingAlignerService {
                 for (String line : trimmed.split("\\R")) {
                     String l = line.trim();
                     if (l.startsWith("{") && l.endsWith("}")) {
-                        collectRawSingle(objectMapper.readTree(l), rawList);
+                        try {
+                            collectRawSingle(objectMapper.readTree(l), rawList);
+                        } catch (Exception ignoredLine) {
+                            // 단일 손상 NDJSON 행은 건너뛰고 나머지 유효 세그먼트 유지 (v2.21)
+                        }
                     }
                 }
             }
@@ -513,21 +524,33 @@ public class SubtitleTimingAlignerService {
                 }
             }
 
+            double reserveAfter = (plannedCues.size() - 1 - i) * 0.4;
+            double maxEndForCue = (i == plannedCues.size() - 1)
+                    ? totalActualSec
+                    : Math.max(prevEnd + 0.4, totalActualSec - reserveAfter);
+            double maxStartForCue = Math.max(prevEnd, maxEndForCue - 0.4);
+
             if (bestStartIdx >= 0 && bestScore >= 0.28) {
                 matchedCuts++;
                 double s = Math.max(prevEnd, whisperSegments.get(bestStartIdx).startSec() - 0.08);
-                double e = Math.min(totalActualSec, whisperSegments.get(bestEndIdx).endSec() + 0.18);
+                double e = Math.min(maxEndForCue, whisperSegments.get(bestEndIdx).endSec() + 0.18);
                 if (e < s + 0.5) {
-                    e = Math.min(totalActualSec, s + 0.8);
+                    e = Math.min(maxEndForCue, s + 0.8);
                 }
-                s = round1(Math.max(prevEnd, Math.min(s, totalActualSec - 0.4)));
-                e = round1(Math.min(totalActualSec, Math.max(s + 0.4, e)));
+                s = round1(Math.max(prevEnd, Math.min(s, maxStartForCue)));
+                e = round1(Math.min(maxEndForCue, Math.max(s + 0.4, e)));
+                if (e <= s) {
+                    e = round1(Math.min(totalActualSec, s + 0.4));
+                }
                 prevEnd = e;
                 segCursor = bestEndIdx + 1;
                 out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text()));
             } else {
-                double s = round1(Math.max(prevEnd, Math.min(fallback.startSec(), totalActualSec - 0.4)));
-                double e = round1(Math.min(totalActualSec, Math.max(s + 0.4, fallback.endSec())));
+                double s = round1(Math.max(prevEnd, Math.min(fallback.startSec(), maxStartForCue)));
+                double e = round1(Math.min(maxEndForCue, Math.max(s + 0.4, fallback.endSec())));
+                if (e <= s) {
+                    e = round1(Math.min(totalActualSec, s + 0.4));
+                }
                 prevEnd = e;
                 out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text()));
             }
@@ -664,8 +687,16 @@ public class SubtitleTimingAlignerService {
                 }
             }
 
-            finalStart = round1(Math.max(prevEnd, Math.min(finalStart, totalActualSec - 0.4)));
-            finalEnd = round1(Math.min(totalActualSec, Math.max(finalStart + 0.4, finalEnd)));
+            double reserveAfter = (plannedCues.size() - 1 - i) * 0.4;
+            double maxEndForCue = (i == plannedCues.size() - 1)
+                    ? totalActualSec
+                    : Math.max(prevEnd + 0.4, totalActualSec - reserveAfter);
+            double maxStartForCue = Math.max(prevEnd, maxEndForCue - 0.4);
+            finalStart = round1(Math.max(prevEnd, Math.min(finalStart, maxStartForCue)));
+            finalEnd = round1(Math.min(maxEndForCue, Math.max(finalStart + 0.4, finalEnd)));
+            if (finalEnd <= finalStart) {
+                finalEnd = round1(Math.min(totalActualSec, finalStart + 0.4));
+            }
             prevEnd = finalEnd;
 
             aligned.add(new SubtitleCueDto(
@@ -706,10 +737,20 @@ public class SubtitleTimingAlignerService {
         double prevEnd = 0.0;
         for (int i = 0; i < cues.size(); i++) {
             SubtitleCueDto c = cues.get(i);
-            double s = round1(Math.max(prevEnd, c.startSec() * scale));
+            double reserveAfter = (cues.size() - 1 - i) * 0.4;
+            double maxEndForCue = (i == cues.size() - 1)
+                    ? actualDurationSec
+                    : Math.max(prevEnd + 0.4, actualDurationSec - reserveAfter);
+            double s = round1(Math.max(prevEnd, Math.min(c.startSec() * scale, Math.max(prevEnd, maxEndForCue - 0.4))));
             double e = (i == cues.size() - 1)
-                    ? round1(actualDurationSec)
-                    : round1(Math.min(actualDurationSec, Math.max(s + 0.4, c.endSec() * scale)));
+                    ? round1(Math.max(s + 0.4, actualDurationSec))
+                    : round1(Math.min(maxEndForCue, Math.max(s + 0.4, c.endSec() * scale)));
+            if (i == cues.size() - 1) {
+                e = round1(actualDurationSec);
+                if (s >= e) {
+                    s = round1(Math.max(0.0, e - 0.4));
+                }
+            }
             prevEnd = e;
             out.add(new SubtitleCueDto(c.index(), s, e, c.sceneLabel(), c.text()));
         }
@@ -746,13 +787,15 @@ public class SubtitleTimingAlignerService {
     private record ProcessRunResult(int exitCode, String stderr) {}
 
     private ProcessRunResult runProcessCapture(List<String> cmd, int timeoutSec) {
+        Process proc = null;
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
-            Process proc = pb.start();
+            proc = pb.start();
+            final Process startedProc = proc;
             ByteArrayOutputStream buf = new ByteArrayOutputStream();
             Thread reader = Thread.ofVirtual().start(() -> {
-                try (InputStream in = proc.getInputStream()) {
+                try (InputStream in = startedProc.getInputStream()) {
                     byte[] chunk = new byte[4096];
                     int read;
                     while ((read = in.read(chunk)) != -1) {
@@ -768,12 +811,32 @@ public class SubtitleTimingAlignerService {
             boolean finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS);
             if (!finished) {
                 proc.destroyForcibly();
+                proc.waitFor(2, TimeUnit.SECONDS);
                 reader.join(1000);
                 return new ProcessRunResult(-1, "");
             }
             reader.join(1500);
             return new ProcessRunResult(proc.exitValue(), buf.toString(StandardCharsets.UTF_8));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (proc != null) {
+                proc.destroyForcibly();
+                try {
+                    proc.waitFor(2, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return new ProcessRunResult(-1, "");
         } catch (Exception e) {
+            if (proc != null) {
+                proc.destroyForcibly();
+                try {
+                    proc.waitFor(2, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             return new ProcessRunResult(-1, "");
         }
     }

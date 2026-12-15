@@ -4,6 +4,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.crypto.Mac;
 import javax.crypto.SecretKey;
 import org.springframework.stereotype.Service;
@@ -23,11 +25,26 @@ public class MediaUrlSigner {
 
     private static final String DOMAIN_PREFIX = "cnsu-media-sign-v1:";
     private static final String FILES_PREFIX = "/api/v1/files/";
+    private static final int MAX_GENERATION_ENTRIES = 2048;
 
     private final SecretKey secretKey;
+    /** 긴급 게시 철회(unpublish) 시 키 세대(generation)를 올려 기존 서명 URL을 즉시 무효화하면서 이후 포털/재게시 서명은 정상 허용 */
+    private final Map<String, Integer> keyGenerations = new ConcurrentHashMap<>();
 
     public MediaUrlSigner(SecretKey jwtSecretKey) {
         this.secretKey = jwtSecretKey;
+    }
+
+    /** 긴급 게시 철회 시 해당 스토리지 키의 서명 세대를 증가시켜 기발급 URL을 즉시 무효화합니다. */
+    public void revokeMediaKey(String storageKey) {
+        if (storageKey == null || storageKey.isBlank()) {
+            return;
+        }
+        String normalized = storageKey.trim().replaceFirst("^/+", "");
+        if (keyGenerations.size() >= MAX_GENERATION_ENTRIES && !keyGenerations.containsKey(normalized)) {
+            keyGenerations.clear();
+        }
+        keyGenerations.merge(normalized, 1, Integer::sum);
     }
 
     /**
@@ -110,7 +127,9 @@ public class MediaUrlSigner {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(secretKey);
-            String payload = DOMAIN_PREFIX + category + "/" + fileName + ":" + expEpochSec;
+            int gen = keyGenerations.getOrDefault(category + "/" + fileName, 0);
+            String payload = DOMAIN_PREFIX + category + "/" + fileName + ":" + expEpochSec
+                    + (gen > 0 ? ":g" + gen : "");
             byte[] digest = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
             return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
         } catch (Exception e) {

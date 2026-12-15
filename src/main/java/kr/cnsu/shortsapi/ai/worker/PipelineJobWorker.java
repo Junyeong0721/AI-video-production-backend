@@ -521,14 +521,19 @@ public class PipelineJobWorker {
                 ? subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, carriedCues, ctx.durationSec())
                 : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec());
         String alignSuffix = "";
-        if (!validCarriedCues && startIdx <= 3 && !clipInputs.isEmpty()) {
-            SubtitleTimingAlignerService.AlignmentResult aligned =
-                    subtitleTimingAlignerService.alignCuesToClips(clipInputs, cues, ctx.durationSec());
-            cues = aligned.cues();
-            if (!"planned-fixed".equals(aligned.method())) {
-                String qaPart = (aligned.speechQaNote() != null && !aligned.speechQaNote().isBlank())
-                        ? " · " + aligned.speechQaNote() : "";
-                alignSuffix = " · 음성 싱크 자동 정렬(" + aligned.method() + qaPart + ")";
+        if (!validCarriedCues && !clipInputs.isEmpty()) {
+            if (startIdx <= 3) {
+                SubtitleTimingAlignerService.AlignmentResult aligned =
+                        subtitleTimingAlignerService.alignCuesToClips(clipInputs, cues, ctx.durationSec());
+                cues = aligned.cues();
+                if (!"planned-fixed".equals(aligned.method())) {
+                    String qaPart = (aligned.speechQaNote() != null && !aligned.speechQaNote().isBlank())
+                            ? " · " + aligned.speechQaNote() : "";
+                    alignSuffix = " · 음성 싱크 자동 정렬(" + aligned.method() + qaPart + ")";
+                }
+            } else {
+                // COMPOSE 단계 재시도 시에도 실제 컷 길이에 맞춰 자막 초과 방지 (v2.21)
+                cues = subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, cues, ctx.durationSec());
             }
         }
         if (startIdx <= 3) {
@@ -816,9 +821,6 @@ public class PipelineJobWorker {
                         boolean talking = isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn());
                         Path donePath = safePathOrNull(done.clipS3Key());
                         clipInputs.add(new FfmpegVideoComposerService.ClipInput(donePath, d, talking));
-                        if (primarySourceVideoKey == null && done.clipS3Key() != null) {
-                            primarySourceVideoKey = done.clipS3Key();
-                        }
                         if (segIdx < segments.size() && explicitCharRefKey == null && autoProtagonistFrameRef.get() == null) {
                             tryCaptureProtagonistFrame(job, explicitCharRefKey, autoProtagonistFrameRef, talking, sc.sceneNo(), donePath);
                         }
@@ -940,7 +942,8 @@ public class PipelineJobWorker {
                 if (generated.interactionId() != null && !generated.interactionId().isBlank()) {
                     sourceTaskIds.add(generated.interactionId().trim());
                 }
-                if (primarySourceVideoKey == null && generated.clipStorageKey() != null) {
+                // 2구간 분할(Flash 30s = 15s×2막) 시 15초짜리 1막 파일이 30초 전체 source_video_key로 오저장되지 않도록 단일 세그먼트일 때만 기록 (v2.21)
+                if (segments.size() == 1 && primarySourceVideoKey == null && generated.clipStorageKey() != null) {
                     primarySourceVideoKey = generated.clipStorageKey();
                 }
                 final String mergedSourceTaskId = String.join(",", sourceTaskIds);

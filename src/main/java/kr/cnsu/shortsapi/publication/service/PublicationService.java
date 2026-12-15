@@ -16,16 +16,21 @@ import java.util.regex.Pattern;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import kr.cnsu.shortsapi.admin.dto.RolePermissionsDto;
 import kr.cnsu.shortsapi.admin.service.AdminGuard;
+import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
+import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.PublicationChannel;
 import kr.cnsu.shortsapi.common.enums.PublicationMode;
 import kr.cnsu.shortsapi.common.enums.PublicationStatus;
 import kr.cnsu.shortsapi.common.enums.RequestStatus;
+import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.notification.service.NotificationService;
 import kr.cnsu.shortsapi.publication.dto.CreatePublicationRequestDto;
 import kr.cnsu.shortsapi.publication.dto.PublicationResponseDto;
+import kr.cnsu.shortsapi.storage.service.MediaUrlSigner;
 import kr.cnsu.shortsapi.user.entity.User;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
@@ -57,15 +62,21 @@ public class PublicationService {
 
     private final JdbcTemplate jdbcTemplate;
     private final AdminGuard adminGuard;
+    private final AdminPolicyService policyService;
     private final AuditLogService auditLogService;
     private final NotificationService notificationService;
+    private final MediaUrlSigner mediaUrlSigner;
 
     @Value("${app.publication.base-url:https://ipsi.cnsu.ac.kr/shorts}")
     private String publicationBaseUrl;
 
     @Transactional(readOnly = true)
     public List<PublicationResponseDto> list(Long actorId, String q, Integer page, Integer size) {
-        adminGuard.requireActiveAdminOrReviewer(actorId);
+        User actor = adminGuard.requireActiveAdminOrReviewer(actorId);
+        if (actor.getRole() != UserRole.ADMIN
+                && !policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_REVIEW_VIDEO)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "배포 현황 열람 권한이 없습니다.");
+        }
         int pageSize = size == null || size < 1 ? 100 : Math.min(size, MAX_PAGE_SIZE);
         int pageNo = page == null || page < 0 ? 0 : page;
 
@@ -249,6 +260,18 @@ public class PublicationService {
                         + "WHERE id = ? AND status = 'PUBLISHED'",
                 existing.requestId());
 
+        // 긴급 게시 철회 시 기존 외부 공개용으로 발급된 2시간 서명 URL을 즉시 무효화 (v2.21)
+        List<String> videoKeys = jdbcTemplate.queryForList(
+                "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND video_s3_key IS NOT NULL",
+                String.class, existing.requestId());
+        for (String vKey : videoKeys) {
+            mediaUrlSigner.revokeMediaKey(vKey);
+            String thumbKey = FfmpegVideoComposerService.extractThumbnailKey(vKey);
+            if (thumbKey != null) {
+                mediaUrlSigner.revokeMediaKey(thumbKey);
+            }
+        }
+
         List<Long> reqOwners = jdbcTemplate.queryForList(
                 "SELECT requester_id FROM content_requests WHERE id = ?", Long.class, existing.requestId());
         if (!reqOwners.isEmpty() && reqOwners.get(0) != null) {
@@ -299,9 +322,15 @@ public class PublicationService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCHEDULED_AT",
                     "예약 배포 일시는 YYYY-MM-DD HH:mm 또는 ISO-8601 형식으로 입력해 주세요.");
         }
-        if (!target.isAfter(Instant.now())) {
+        Instant now = Instant.now();
+        if (!target.isAfter(now)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "SCHEDULED_AT_IN_PAST",
                     "예약 배포 일시는 현재 시각 이후로 지정해 주세요.");
+        }
+        Instant maxAllowed = ZonedDateTime.now(KST).plusYears(5).toInstant();
+        if (target.isAfter(maxAllowed)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCHEDULED_AT",
+                    "예약 배포 일시는 현재로부터 5년 이내로 지정해 주세요.");
         }
         return target;
     }

@@ -319,11 +319,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.20 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.21 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.20"))
+                .andExpect(jsonPath("$.appVersion").value("v2.21"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -539,6 +539,87 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         String changeOutfit = (String) buildMethod.invoke(null,
                 "Student changed into a navy college varsity jacket smiling brightly in lab", true, true, "CLASSROOM_LAB", "3D 게임 실습실");
         assertThat(changeOutfit).contains("facial features and hairstyle from @ref_2 while following the scene's specified outfit");
+    }
+
+    @Test
+    void v221DeepQaSecurityAndPipelineHardening() throws Exception {
+        // 1) 1인 선배 브이로그 프리셋("따뜻한 대화 톤")이 2인 대화로 오판되지 않고, 명시적 2인 대화는 정확히 true
+        assertThat(PromptChecklistSupport.isTwoPersonDialogue(
+                "친근한 선배 브이로그 · 따뜻한 대화 톤", "대학생(여) · 캐주얼 사복")).isFalse();
+        assertThat(PromptChecklistSupport.isTwoPersonDialogue(
+                "수험생 질문 ↔ 선배 답변 (2인 대화형)", "수험생+선배 투샷")).isTrue();
+
+        // 2) 교명 가드: "충남대/충남 대학교"는 교정하되 "충남대표/충남대전"은 훼손하지 않음
+        assertThat(kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.normalizeSchoolName("충남 대표 대학 충남 대학교"))
+                .isEqualTo("충남 대표 대학 충남도립대학교");
+        assertThat(kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.normalizeSchoolName("충남대표 학생과 충남대"))
+                .isEqualTo("충남대표 학생과 충남도립대");
+
+        // 3) SSRF 메타데이터 사진 URL 및 초대형 연도 400 차단
+        var requester = createUser(UserRole.REQUESTER);
+        mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "SSRF 차단 테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "테스트",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "2027-01-10",
+                                  "status": "DRAFT",
+                                  "photos": [{"id":"p1","name":"meta.jpg","imageUrl":"http://169.254.169.254/latest/meta-data/"}]
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_IMAGE_URL"));
+
+        mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", bearer(requester))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "연도 범위 차단 테스트",
+                                  "dept": "컴퓨터공학과",
+                                  "purpose": "테스트",
+                                  "durationSec": 15,
+                                  "resolution": "720p",
+                                  "aspectRatio": "16:9",
+                                  "bgmPreset": "campus_bright",
+                                  "scriptMode": "AI",
+                                  "scriptText": "",
+                                  "ttsVoice": "ko_female_bright",
+                                  "subtitleStyle": "clean_white",
+                                  "showAiWatermark": true,
+                                  "desiredPublishDate": "+999999999-01-01",
+                                  "status": "DRAFT"
+                                }
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_DATE"));
+
+        // 4) 긴급 철회용 MediaUrlSigner 키 세대 회전: 기발급 서명은 즉시 무효화되고 신규 서명은 정상 통과
+        javax.crypto.SecretKey key = new javax.crypto.spec.SecretKeySpec(
+                "0123456789abcdef0123456789abcdef".getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256");
+        var signer = new kr.cnsu.shortsapi.storage.service.MediaUrlSigner(key);
+        String oldSigned = signer.signUrl("/api/v1/files/videos/demo.mp4", 7200L);
+        String oldExp = oldSigned.replaceAll(".*exp=(\\d+)&.*", "$1");
+        String oldSig = oldSigned.replaceAll(".*sig=([^&]+).*", "$1");
+        assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(oldExp), oldSig)).isTrue();
+        signer.revokeMediaKey("videos/demo.mp4");
+        assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(oldExp), oldSig)).isFalse();
+        String newSigned = signer.signUrl("/api/v1/files/videos/demo.mp4", 1800L);
+        String newExp = newSigned.replaceAll(".*exp=(\\d+)&.*", "$1");
+        String newSig = newSigned.replaceAll(".*sig=([^&]+).*", "$1");
+        assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(newExp), newSig)).isTrue();
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {

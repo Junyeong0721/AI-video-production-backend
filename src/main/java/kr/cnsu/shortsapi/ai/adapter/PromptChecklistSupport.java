@@ -115,18 +115,25 @@ public final class PromptChecklistSupport {
         return true;
     }
 
-    /** 2인 대화형(수험생↔선배, 교수+대학생 멘토링 등) 여부 판별 (v2.18 — Kling 4.0 다화자 분리 연출용) */
+    /** 2인 대화형(수험생↔선배, 교수+대학생 멘토링 등) 여부 판별 (v2.21 — 1인 선배 브이로그 오판 방지) */
     public static boolean isTwoPersonDialogue(String voiceAns, String charAns) {
         String combined = ((voiceAns == null ? "" : voiceAns) + " " + (charAns == null ? "" : charAns))
                 .toLowerCase(Locale.ROOT);
-        if (combined.contains("1인 독백") || combined.contains("인물 없") || combined.contains("장비 중심")) {
+        if (combined.contains("1인 독백") || combined.contains("1인 소개")
+                || combined.contains("인물 없") || combined.contains("장비 중심")) {
+            return false;
+        }
+        if ((combined.contains("브이로그") || combined.contains("1인")) && !combined.contains("2인")) {
             return false;
         }
         return combined.contains("2인")
-                || combined.contains("대화")
+                || combined.contains("대화형")
+                || combined.contains("질문 ↔")
+                || combined.contains("번갈아")
                 || combined.contains("수험생+선배")
                 || combined.contains("선배와")
                 || combined.contains("교수님+대학생")
+                || combined.contains("투샷")
                 || combined.contains("인터뷰");
     }
 

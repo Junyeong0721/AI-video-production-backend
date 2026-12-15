@@ -50,11 +50,18 @@ public class PublicPublicationController {
     private static final String SELECT_PUBLIC_COLUMNS =
             "SELECT p.id AS pub_id, r.id AS req_id, r.title, r.dept, r.aspect_ratio, r.resolution, "
                     + "r.duration_sec, r.current_version, r.subtitle_style, r.clarify_answers_json::text AS qa, "
-                    + "r.show_ai_watermark, p.published_at, p.external_url "
+                    + "r.show_ai_watermark, p.published_at, p.external_url, "
+                    + "v.version AS ver_num, v.resolution AS ver_res, v.video_s3_key AS ver_key, "
+                    + "v.video_url AS ver_url, v.cues_json::text AS ver_cues "
                     + "FROM publications p "
-                    + "JOIN content_requests r ON r.id = p.request_id ";
+                    + "JOIN content_requests r ON r.id = p.request_id "
+                    + "LEFT JOIN LATERAL ("
+                    + "  SELECT vv.version, vv.resolution, vv.video_s3_key, vv.video_url, vv.cues_json "
+                    + "  FROM video_versions vv WHERE vv.request_id = r.id "
+                    + "  ORDER BY (CASE WHEN vv.version = r.current_version THEN 0 ELSE 1 END), vv.version DESC LIMIT 1"
+                    + ") v ON TRUE ";
 
-    /** 최근 공개 배포 완료된 입시 홍보영상 목록 (최대 12건, 내부 개인정보 미노출 · v2.20) */
+    /** 최근 공개 배포 완료된 입시 홍보영상 목록 (최대 12건, 단일 LATERAL 쿼리로 N+1 제거 · PII 미노출 · v2.21) */
     @GetMapping
     @Transactional(readOnly = true)
     public List<PublicPublicationResponseDto> listPublished() {
@@ -83,13 +90,14 @@ public class PublicPublicationController {
     @GetMapping("/{requestId}")
     @Transactional(readOnly = true)
     public PublicPublicationResponseDto getPublished(@PathVariable Long requestId) {
-        // requestId 우선 조회 + publicationId(p.id) 폴백 조회로 외부 공유 링크 호환성 보장 (v2.20)
+        // requestId 우선 조회 + publicationId(p.id) 폴백 시 동일 ID의 기존 미공개/철회 요청 가로채기 차단 (v2.21)
         List<PublicRow> rows = jdbcTemplate.query(
                 SELECT_PUBLIC_COLUMNS
-                        + "WHERE (p.request_id = ? OR p.id = ?) AND p.status = 'PUBLISHED' AND r.status = 'PUBLISHED' "
+                        + "WHERE (p.request_id = ? OR (p.id = ? AND NOT EXISTS (SELECT 1 FROM content_requests cr WHERE cr.id = ?))) "
+                        + "AND p.status = 'PUBLISHED' AND r.status = 'PUBLISHED' "
                         + "ORDER BY (CASE WHEN p.request_id = ? THEN 0 ELSE 1 END), p.published_at DESC NULLS LAST, p.id DESC LIMIT 1",
                 (rs, rowNum) -> mapPublicRow(rs),
-                requestId, requestId, requestId);
+                requestId, requestId, requestId, requestId);
 
         if (rows.isEmpty()) {
             throw new ApiException(HttpStatus.NOT_FOUND, "PUBLICATION_NOT_FOUND",
@@ -99,6 +107,8 @@ public class PublicPublicationController {
     }
 
     private static PublicRow mapPublicRow(java.sql.ResultSet rs) throws java.sql.SQLException {
+        Integer verNum = rs.getObject("ver_num") == null ? null : rs.getInt("ver_num");
+        String verResRaw = rs.getString("ver_res");
         return new PublicRow(
                 rs.getLong("pub_id"),
                 rs.getLong("req_id"),
@@ -111,42 +121,21 @@ public class PublicPublicationController {
                 SubtitleStyleCode.fromDbWithClarifyJson(rs.getString("subtitle_style"), rs.getString("qa")),
                 rs.getBoolean("show_ai_watermark"),
                 rs.getTimestamp("published_at"),
-                rs.getString("external_url")
+                rs.getString("external_url"),
+                verNum,
+                verResRaw == null ? null : VideoResolution.from(verResRaw),
+                rs.getString("ver_key"),
+                rs.getString("ver_url"),
+                rs.getString("ver_cues")
         );
     }
 
     private PublicPublicationResponseDto toPublicResponse(PublicRow row, SystemPolicyDto policy) {
-        List<VersionRow> versions = jdbcTemplate.query(
-                "SELECT version, resolution, video_s3_key, video_url, cues_json::text AS cues "
-                        + "FROM video_versions WHERE request_id = ? AND version = ? LIMIT 1",
-                (rs, rowNum) -> new VersionRow(
-                        rs.getInt("version"),
-                        VideoResolution.from(rs.getString("resolution")),
-                        rs.getString("video_s3_key"),
-                        rs.getString("video_url"),
-                        rs.getString("cues")
-                ),
-                row.requestId(), row.currentVersion());
-        if (versions.isEmpty()) {
-            versions = jdbcTemplate.query(
-                    "SELECT version, resolution, video_s3_key, video_url, cues_json::text AS cues "
-                            + "FROM video_versions WHERE request_id = ? ORDER BY version DESC LIMIT 1",
-                    (rs, rowNum) -> new VersionRow(
-                            rs.getInt("version"),
-                            VideoResolution.from(rs.getString("resolution")),
-                            rs.getString("video_s3_key"),
-                            rs.getString("video_url"),
-                            rs.getString("cues")
-                    ),
-                    row.requestId());
-        }
-        VersionRow ver = versions.isEmpty() ? null : versions.get(0);
-
-        String videoUrl = ver == null ? null : mediaUrlSigner.signUrl(ver.videoUrl(), MediaUrlSigner.PUBLIC_TTL_SECONDS);
-        String thumbKey = ver == null ? null : FfmpegVideoComposerService.extractThumbnailKey(ver.videoS3Key());
+        String videoUrl = row.verUrl() == null ? null : mediaUrlSigner.signUrl(row.verUrl(), MediaUrlSigner.PUBLIC_TTL_SECONDS);
+        String thumbKey = row.verKey() == null ? null : FfmpegVideoComposerService.extractThumbnailKey(row.verKey());
         String thumbUrl = (thumbKey != null && storageService.exists(thumbKey))
                 ? mediaUrlSigner.signUrl("/api/v1/files/" + thumbKey, MediaUrlSigner.PUBLIC_TTL_SECONDS) : null;
-        List<SubtitleCueDto> cues = ver == null ? List.of() : parseCues(ver.cuesJson());
+        List<SubtitleCueDto> cues = row.verCues() == null ? List.of() : parseCues(row.verCues());
 
         boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
 
@@ -156,9 +145,9 @@ public class PublicPublicationController {
                 row.title(),
                 row.dept(),
                 row.aspectRatio(),
-                ver != null && ver.resolution() != null ? ver.resolution() : row.resolution(),
+                row.verRes() != null ? row.verRes() : row.resolution(),
                 row.durationSec(),
-                ver != null ? ver.version() : row.currentVersion(),
+                row.verNum() != null ? row.verNum() : row.currentVersion(),
                 row.publishedAt() == null ? null : KST_MINUTE.format(row.publishedAt().toInstant()),
                 row.externalUrl(),
                 videoUrl,
@@ -212,14 +201,11 @@ public class PublicPublicationController {
             SubtitleStyleCode subtitleStyle,
             boolean showAiWatermark,
             Timestamp publishedAt,
-            String externalUrl
-    ) {}
-
-    private record VersionRow(
-            int version,
-            VideoResolution resolution,
-            String videoS3Key,
-            String videoUrl,
-            String cuesJson
+            String externalUrl,
+            Integer verNum,
+            VideoResolution verRes,
+            String verKey,
+            String verUrl,
+            String verCues
     ) {}
 }

@@ -56,11 +56,11 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             Pattern.compile("```(?:json)?\\s*([\\s\\S]*?)\\s*```", Pattern.CASE_INSENSITIVE);
     private static final Pattern RATIO_TOKEN_PATTERN = Pattern.compile("\\b(16:9|9:16)\\b");
     private static final Pattern USER_REQUEST_TAG_PATTERN =
-            Pattern.compile("</?user_request\\s*>", Pattern.CASE_INSENSITIVE);
+            Pattern.compile("</?\\s*user_request\\b[^>]*>", Pattern.CASE_INSENSITIVE);
     private static final Pattern THINK_BLOCK_PATTERN =
             Pattern.compile("<think>[\\s\\S]*?</think>", Pattern.CASE_INSENSITIVE);
     private static final Pattern HANGUL_PATTERN = Pattern.compile("[가-힣]");
-    private static final Pattern WRONG_SCHOOL_NAME_PATTERN = Pattern.compile("충남대(학교)?");
+    private static final Pattern WRONG_SCHOOL_NAME_PATTERN = Pattern.compile("충남\\s*대(학교)?(?![표전회])");
     private static final Pattern KEY_POINT_BULLET_PATTERN =
             Pattern.compile("^\\s*(?:\\d{1,2}\\s*[.)]|[-•·*▪◦])\\s*");
     /** Qwen 등 다국어 7B 모델이 간헐적으로 중국어(한자)를 혼입하는 현상을 차단하기 위한 필터 */
@@ -513,9 +513,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 variants.add(fallbackVariants.get(i));
                 continue;
             }
-            String rawName = item.path("name").asText("").trim();
+            String rawName = normalizeSchoolName(item.path("name").asText("").trim());
             String name = (hasHangul(rawName) && !containsHanzi(rawName)) ? normalizeProposalPrefix(rawName, code) : defaultNames[i];
-            String rawTone = item.path("tone").asText("").trim();
+            String rawTone = normalizeSchoolName(item.path("tone").asText("").trim());
             String tone = (hasHangul(rawTone) && !containsHanzi(rawTone)) ? rawTone : defaultTones[i];
             JsonNode scenesNode = item.path("scenes");
 
@@ -536,7 +536,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 int startSec = c * CUT_SEC;
                 int endSec = startSec + CUT_SEC;
                 String timeRange = String.format(Locale.US, "00:%02d~00:%02d", startSec, endSec);
-                String rawLabel = sc != null ? sc.path("label").asText("").trim() : "";
+                String rawLabel = sc != null ? normalizeSchoolName(sc.path("label").asText("").trim()) : "";
                 String label = (hasHangul(rawLabel) && !containsHanzi(rawLabel)) ? rawLabel : defaultCutLabel(sceneNo, cutCount);
                 // 다시 쓰기로도 못 고친 컷만 마지막 안전장치로 자르고 임의 인명·미완성 조사를 정제합니다 (v2.19).
                 String narration = clampKoreanNarration(
@@ -677,12 +677,25 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                     }
                 }
             }
+            // LLM이 일부 장면만 반환해도 sceneNo 기준으로 정확히 매칭해 1컷 오프닝이 덮어쓰이는 버그 방지 (v2.21)
+            Map<Integer, JsonNode> revisedBySceneNo = new LinkedHashMap<>();
+            for (JsonNode item : arr) {
+                int sNo = item.path("sceneNo").asInt(-1);
+                if (sNo >= 1) {
+                    revisedBySceneNo.put(sNo, item);
+                }
+            }
+            boolean positionalFallbackAllowed = revisedBySceneNo.isEmpty() && arr.size() == base.size();
+
             List<ProposalSceneDto> revised = new ArrayList<>(base.size());
             String prevPhotoId = null;
             for (int i = 0; i < base.size(); i++) {
                 ProposalSceneDto oldSc = base.get(i);
-                JsonNode scNode = i < arr.size() ? arr.get(i) : null;
-                String rawLabel = scNode != null ? scNode.path("label").asText("").trim() : "";
+                JsonNode scNode = revisedBySceneNo.get(oldSc.sceneNo());
+                if (scNode == null && positionalFallbackAllowed && i < arr.size()) {
+                    scNode = arr.get(i);
+                }
+                String rawLabel = scNode != null ? normalizeSchoolName(scNode.path("label").asText("").trim()) : "";
                 String label = (hasHangul(rawLabel) && !containsHanzi(rawLabel)) ? rawLabel : oldSc.label();
                 String rawNarration = scNode != null ? scNode.path("narrationKo").asText("").trim() : "";
                 String narration = (hasHangul(rawNarration) && !containsHanzi(rawNarration))
@@ -702,6 +715,17 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         useSecondSpeaker ? (isMale ? "She" : "He") : pronoun,
                         useSecondSpeaker ? secondVoiceProfile : voiceProfile,
                         narration);
+                if (isTwoPerson && oldSc.sceneNo() > 1) {
+                    String lowerVis = safeVisual.toLowerCase(Locale.ROOT);
+                    if (!lowerVis.contains("remains silent") && !lowerVis.contains("listens silently")) {
+                        String speakerLabel = useSecondSpeaker
+                                ? "Speaker B (friendly university senior)"
+                                : "Speaker A (curious student protagonist)";
+                        safeVisual = safeVisual.replaceAll("[.\\s]+$", "")
+                                + ", two Korean university students in natural conversation where " + speakerLabel
+                                + " speaks while the other listens silently and nods";
+                    }
+                }
                 String llmPhotoId = scNode != null ? scNode.path("photoId").asText("").trim() : oldSc.photoId();
                 if (llmPhotoId == null || llmPhotoId.isBlank() || !photoById.containsKey(llmPhotoId)) {
                     llmPhotoId = oldSc.photoId();
@@ -971,7 +995,14 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             candidate = candidate.substring(firstBrace, lastBrace + 1);
         }
         try {
-            return objectMapper.readTree(candidate);
+            JsonNode parsed = objectMapper.readTree(candidate);
+            if (parsed == null || !parsed.isObject()) {
+                throw new ApiException(HttpStatus.BAD_GATEWAY, "AI_INVALID_JSON",
+                        "기획 LLM 응답이 유효한 JSON 객체 형식이 아닙니다.");
+            }
+            return parsed;
+        } catch (ApiException e) {
+            throw e;
         } catch (Exception e) {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "AI_INVALID_JSON",
                     "기획 LLM 응답을 JSON으로 파싱할 수 없습니다.");

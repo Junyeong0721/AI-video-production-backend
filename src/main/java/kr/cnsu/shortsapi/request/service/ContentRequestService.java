@@ -630,6 +630,9 @@ public class ContentRequestService {
             candidateFiles.addAll(jdbcTemplate.queryForList(
                     "SELECT clip_s3_key FROM job_cut_tasks WHERE request_id = ? AND clip_s3_key IS NOT NULL",
                     String.class, id));
+            candidateFiles.addAll(jdbcTemplate.queryForList(
+                    "SELECT source_video_key FROM pipeline_jobs WHERE request_id = ? AND source_video_key IS NOT NULL",
+                    String.class, id));
             Set<Integer> versionsToClean = new LinkedHashSet<>(jdbcTemplate.queryForList(
                     "SELECT version FROM video_versions WHERE request_id = ?", Integer.class, id));
             versionsToClean.addAll(jdbcTemplate.queryForList(
@@ -1353,23 +1356,25 @@ public class ContentRequestService {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
                             (i + 1) + "컷 자막은 1~60자 사이로 입력해 주세요.");
                 }
-                if (cue.startSec() < 0.0 || cue.endSec() <= cue.startSec()) {
+                double roundedStart = Math.round(cue.startSec() * 10.0) / 10.0;
+                double roundedEnd = Math.round(cue.endSec() * 10.0) / 10.0;
+                if (roundedStart < 0.0 || roundedEnd <= roundedStart) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
                             (i + 1) + "컷 종료 시점은 시작 시점보다 커야 합니다.");
                 }
-                if (cue.startSec() + 0.001 < prevEndSec) {
+                if (roundedStart + 0.001 < prevEndSec) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
-                            (i + 1) + "컷 시작 시점(" + cue.startSec() + "초)이 이전 컷 종료 시점(" + prevEndSec + "초)과 겹칩니다.");
+                            (i + 1) + "컷 시작 시점(" + roundedStart + "초)이 이전 컷 종료 시점(" + prevEndSec + "초)과 겹칩니다.");
                 }
-                if (cue.endSec() > row.durationSec() + 0.6) {
+                if (roundedEnd > row.durationSec() + 0.6) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
-                            (i + 1) + "컷 종료 시점(" + cue.endSec() + "초)이 영상 길이(" + row.durationSec() + "초)를 초과합니다.");
+                            (i + 1) + "컷 종료 시점(" + roundedEnd + "초)이 영상 길이(" + row.durationSec() + "초)를 초과합니다.");
                 }
-                prevEndSec = cue.endSec();
+                prevEndSec = roundedEnd;
                 normalized.add(new SubtitleCueDto(
                         i + 1,
-                        Math.round(cue.startSec() * 10.0) / 10.0,
-                        Math.round(cue.endSec() * 10.0) / 10.0,
+                        roundedStart,
+                        roundedEnd,
                         cue.sceneLabel() == null || cue.sceneLabel().isBlank() ? (i + 1) + "컷" : cue.sceneLabel(),
                         text
                 ));
@@ -1413,6 +1418,14 @@ public class ContentRequestService {
         String speechQaNote = "";
         if (pre.autoAlignRequested()) {
             String audioKey = pre.sourceAudioKey();
+            // 2구간/5초 슬라이스 등이 source_video_key로 잘못 기록된 경우 전체 길이(-raw.mp4)로 안전 폴백 (v2.21)
+            if (audioKey != null && storageService.sizeBytes(audioKey) > 256L && composerService.isFfmpegAvailable()) {
+                double probedSec = composerService.probeClipDurationSec(
+                        storageService.resolveManagedPath(audioKey), pre.durationSec());
+                if (probedSec < pre.durationSec() - 3.5) {
+                    audioKey = null;
+                }
+            }
             if (audioKey == null || storageService.sizeBytes(audioKey) <= 256L) {
                 String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
                 audioKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.existingVideoKey();
@@ -1628,111 +1641,215 @@ public class ContentRequestService {
         return hydrateOne(loadRequestRow(requestId));
     }
 
-    @Transactional
+    /**
+     * S06 부분 재생성 / 1차→2차 텍스트 지시 전체 수정 (v2.21 3단계 txTemplate 분리).
+     * - 1단계(짧은 읽기 TX): 권한·상태·예산 사전 검증 및 LLM 입력 로드 (system_policies 전역 락 미점유)
+     * - 2단계(TX 밖): 20~240초 걸릴 수 있는 로컬/외부 LLM 호출을 DB 커넥션 없이 수행
+     * - 3단계(짧은 쓰기 TX): 행 잠금·버전 재확인·최종 예산 락·DB 반영 및 워커 잡 등록
+     */
     public ContentRequestResponseDto requestPartialRegen(
             Long actorId,
             Long requestId,
             PartialRegenRequestDto dto
     ) {
-        User actor = loadActiveUser(actorId);
-        requireReviewerOrAdmin(actor);
-        RequestRow row = loadRequestRowForUpdate(requestId);
-        enforceCanView(actor, row);
-        if (row.status() != RequestStatus.REVIEW_PENDING && row.status() != RequestStatus.REJECTED) {
-            throw new ApiException(HttpStatus.CONFLICT, "NOT_REGENERATABLE",
-                    "검수 대기(REVIEW_PENDING) 또는 반려(REJECTED) 상태에서만 부분 재생성을 요청할 수 있습니다.");
-        }
-        ensureNoActivePipelineJob(requestId);
+        TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+        // 1단계(짧은 읽기 TX): 전역 락 없이 사전 검증 및 수정 대상 스냅샷 로드
+        PartialRegenPrecheck pre = txTemplate.execute(txStatus -> {
+            User actor = loadActiveUser(actorId);
+            requireReviewerOrAdmin(actor);
+            RequestRow row = loadRequestRow(requestId);
+            enforceCanView(actor, row);
+            if (row.status() != RequestStatus.REVIEW_PENDING && row.status() != RequestStatus.REJECTED) {
+                throw new ApiException(HttpStatus.CONFLICT, "NOT_REGENERATABLE",
+                        "검수 대기(REVIEW_PENDING) 또는 반려(REJECTED) 상태에서만 부분 재생성을 요청할 수 있습니다.");
+            }
+            ensureNoActivePipelineJob(requestId);
 
-        VideoResolution targetRes = dto.resolution() != null ? dto.resolution() : row.resolution();
-        PipelineStep targetStep = PipelineStep.valueOf(dto.target().name());
-        int cutCount = resolveActiveCutCount(requestId, row.selectedProposalId(), row.durationSec());
-        int nextVersion = row.currentVersion() + 1;
+            VideoResolution targetRes = dto.resolution() != null ? dto.resolution() : row.resolution();
+            PipelineStep targetStep = PipelineStep.valueOf(dto.target().name());
+            int cutCount = resolveActiveCutCount(requestId, row.selectedProposalId(), row.durationSec());
+            int nextVersion = row.currentVersion() + 1;
 
-        List<Integer> targetScenes = List.of();
-        if (targetStep == PipelineStep.CLIPS && dto.sceneNos() != null && !dto.sceneNos().isEmpty()) {
-            targetScenes = dto.sceneNos().stream().distinct().sorted().toList();
-            for (Integer sceneNo : targetScenes) {
-                if (sceneNo == null || sceneNo < 1 || sceneNo > cutCount) {
-                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCENE_NOS",
-                            "유효한 장면 번호(1~" + cutCount + ")만 선택할 수 있습니다.");
+            List<Integer> targetScenes = List.of();
+            if (targetStep == PipelineStep.CLIPS && dto.sceneNos() != null && !dto.sceneNos().isEmpty()) {
+                targetScenes = dto.sceneNos().stream().distinct().sorted().toList();
+                for (Integer sceneNo : targetScenes) {
+                    if (sceneNo == null || sceneNo < 1 || sceneNo > cutCount) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCENE_NOS",
+                                "유효한 장면 번호(1~" + cutCount + ")만 선택할 수 있습니다.");
+                    }
                 }
             }
-        }
 
-        // 직전 버전까지 실제 완료(DONE)된 컷 목록을 조회해 누락 컷(예: REJECTED 후 길이 확장)의 실제 생성 비용·해상도 일관성 강제 (QA13 P1-3)
-        Set<Integer> existingPriorScenes = new HashSet<>(jdbcTemplate.queryForList(
-                "SELECT DISTINCT scene_no FROM job_cut_tasks "
-                        + "WHERE request_id = ? AND version < ? AND status = 'DONE'",
-                Integer.class, requestId, nextVersion));
-        int reusedCuts = 0;
-        int generatedCuts = 0;
-        if (targetStep == PipelineStep.SUBTITLE || targetStep == PipelineStep.COMPOSE) {
-            // REJECTED 상태 길이 확장(예: 15초->30초) 뒤 누락된 컷이 있는 상태에서 $0 SUBTITLE/COMPOSE만 실행 차단 (QA14 P2-2)
-            for (int sNo = 1; sNo <= cutCount; sNo++) {
-                if (!existingPriorScenes.contains(sNo)) {
-                    throw new ApiException(HttpStatus.CONFLICT, "MISSING_PRIOR_CLIPS",
-                            "전체 장면(1~" + cutCount + "컷)의 기존 완성 영상이 없어 자막·합성만 재생성할 수 없습니다. 전체 영상 다시 만들기로 진행해 주세요.");
+            Set<Integer> existingPriorScenes = new HashSet<>(jdbcTemplate.queryForList(
+                    "SELECT DISTINCT scene_no FROM job_cut_tasks "
+                            + "WHERE request_id = ? AND version < ? AND status = 'DONE'",
+                    Integer.class, requestId, nextVersion));
+            int reusedCuts = 0;
+            int generatedCuts = 0;
+            if (targetStep == PipelineStep.SUBTITLE || targetStep == PipelineStep.COMPOSE) {
+                for (int sNo = 1; sNo <= cutCount; sNo++) {
+                    if (!existingPriorScenes.contains(sNo)) {
+                        throw new ApiException(HttpStatus.CONFLICT, "MISSING_PRIOR_CLIPS",
+                                "전체 장면(1~" + cutCount + "컷)의 기존 완성 영상이 없어 자막·합성만 재생성할 수 없습니다. 전체 영상 다시 만들기로 진행해 주세요.");
+                    }
+                }
+                reusedCuts = cutCount;
+                generatedCuts = 0;
+            } else if (targetStep == PipelineStep.TTS) {
+                for (int sNo = 1; sNo <= cutCount; sNo++) {
+                    if (existingPriorScenes.contains(sNo)) {
+                        reusedCuts++;
+                    } else {
+                        generatedCuts++;
+                    }
+                }
+            } else if (targetStep == PipelineStep.CLIPS && !targetScenes.isEmpty()) {
+                Set<Integer> targetSet = new HashSet<>(targetScenes);
+                for (int sNo = 1; sNo <= cutCount; sNo++) {
+                    if (!targetSet.contains(sNo) && existingPriorScenes.contains(sNo)) {
+                        reusedCuts++;
+                    } else {
+                        generatedCuts++;
+                    }
+                }
+            } else {
+                generatedCuts = cutCount;
+            }
+
+            if ((reusedCuts > 0 || (targetStep == PipelineStep.CLIPS && !targetScenes.isEmpty()))
+                    && dto.resolution() != null && dto.resolution() != row.resolution()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "RESOLUTION_MISMATCH",
+                        "기존 영상 컷을 재사용하는 부분 재생성은 현재 해상도(" + row.resolution().getCode() + ")와 동일해야 합니다.");
+            }
+
+            SystemPolicyDto policy = policyService.get();
+            BigDecimal projectedAddCost = calculatePartialRegenCost(
+                    targetStep, row.durationSec(), generatedCuts, targetScenes, targetRes);
+            if (projectedAddCost.compareTo(BigDecimal.ZERO) > 0) {
+                precheckBudgetDelta(row.totalCostUsd(), projectedAddCost, policy);
+            }
+
+            String revisionPrompt = dto.revisionPrompt() == null ? "" : dto.revisionPrompt().trim();
+            boolean keepProtagonist = dto.keepProtagonist() == null || dto.keepProtagonist();
+            boolean isIterativeFullRevision = !revisionPrompt.isEmpty()
+                    && (targetStep == PipelineStep.SCRIPT || (targetStep == PipelineStep.CLIPS && targetScenes.isEmpty()));
+
+            List<ProposalSceneDto> currentScenes = List.of();
+            List<ScriptPlannerAdapter.PhotoContext> photoContexts = List.of();
+            List<CutDirectiveInput> cutDirectiveInputs = new ArrayList<>();
+
+            if (isIterativeFullRevision && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
+                List<ProposalVariantDto> allProps = loadProposals(requestId);
+                currentScenes = allProps.stream()
+                        .filter(p -> row.selectedProposalId().equals(p.id()))
+                        .findFirst()
+                        .map(ProposalVariantDto::scenes)
+                        .orElse(List.of());
+                if (!currentScenes.isEmpty()) {
+                    photoContexts = toPhotoContexts(loadPhotos(requestId));
+                }
+            } else if (targetStep == PipelineStep.CLIPS && dto.cutPrompts() != null && !dto.cutPrompts().isEmpty()
+                    && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
+                Set<Integer> allowedScenes = targetScenes.isEmpty() ? null : new HashSet<>(targetScenes);
+                for (Map.Entry<Integer, String> entry : dto.cutPrompts().entrySet()) {
+                    Integer sceneNo = entry.getKey();
+                    String rawDir = entry.getValue();
+                    if (sceneNo == null || sceneNo < 1 || sceneNo > cutCount || rawDir == null || rawDir.isBlank()) {
+                        continue;
+                    }
+                    if (allowedScenes != null && !allowedScenes.contains(sceneNo)) {
+                        continue;
+                    }
+                    String cleanedDir = rawDir.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ")
+                            .replace('[', '(').replace(']', ')').trim();
+                    if (cleanedDir.isEmpty()) {
+                        continue;
+                    }
+                    List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(
+                            "SELECT ps.visual_prompt_en, ps.narration_ko FROM proposal_scenes ps "
+                                    + "JOIN request_proposals rp ON rp.id = ps.proposal_id "
+                                    + "WHERE rp.request_id = ? AND ps.proposal_id = ? AND ps.scene_no = ?",
+                            requestId, row.selectedProposalId(), sceneNo);
+                    if (existingRows.isEmpty()) {
+                        continue;
+                    }
+                    String existing = existingRows.get(0).get("visual_prompt_en") == null
+                            ? "" : existingRows.get(0).get("visual_prompt_en").toString().trim();
+                    String existingNarration = existingRows.get(0).get("narration_ko") == null
+                            ? "" : existingRows.get(0).get("narration_ko").toString().trim();
+                    cutDirectiveInputs.add(new CutDirectiveInput(sceneNo, existing, existingNarration, cleanedDir));
                 }
             }
-            reusedCuts = cutCount;
-            generatedCuts = 0;
-        } else if (targetStep == PipelineStep.TTS) {
-            for (int sNo = 1; sNo <= cutCount; sNo++) {
-                if (existingPriorScenes.contains(sNo)) {
-                    reusedCuts++;
-                } else {
-                    generatedCuts++;
-                }
-            }
-        } else if (targetStep == PipelineStep.CLIPS && !targetScenes.isEmpty()) {
-            Set<Integer> targetSet = new HashSet<>(targetScenes);
-            for (int sNo = 1; sNo <= cutCount; sNo++) {
-                if (!targetSet.contains(sNo) && existingPriorScenes.contains(sNo)) {
-                    reusedCuts++;
-                } else {
-                    generatedCuts++;
-                }
-            }
-        } else {
-            generatedCuts = cutCount;
-        }
 
-        // 기존 컷을 1개라도 재사용하는 재생성에서는 해상도 불일치·예산 우회를 막기 위해 해상도 변경 차단
-        if ((reusedCuts > 0 || (targetStep == PipelineStep.CLIPS && !targetScenes.isEmpty()))
-                && dto.resolution() != null && dto.resolution() != row.resolution()) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "RESOLUTION_MISMATCH",
-                    "기존 영상 컷을 재사용하는 부분 재생성은 현재 해상도(" + row.resolution().getCode() + ")와 동일해야 합니다.");
-        }
+            return new PartialRegenPrecheck(
+                    row.title(), row.dept(), row.durationSec(), row.aspectRatio(),
+                    row.currentVersion(), nextVersion, targetRes, targetStep,
+                    List.copyOf(targetScenes), projectedAddCost, revisionPrompt,
+                    keepProtagonist, isIterativeFullRevision, row.selectedProposalId(),
+                    parseClarifyAnswers(row.clarifyAnswersJson()),
+                    List.copyOf(currentScenes), List.copyOf(photoContexts), List.copyOf(cutDirectiveInputs));
+        });
 
-        SystemPolicyDto policy = policyService.get();
-        BigDecimal projectedAddCost = calculatePartialRegenCost(
-                targetStep, row.durationSec(), generatedCuts, targetScenes, targetRes);
-        if (projectedAddCost.compareTo(BigDecimal.ZERO) > 0) {
-            enforceBudgetDelta(row.totalCostUsd(), projectedAddCost, policy);
-        }
-        String revisionPrompt = dto.revisionPrompt() == null ? "" : dto.revisionPrompt().trim();
-        boolean keepProtagonist = dto.keepProtagonist() == null || dto.keepProtagonist();
-        boolean isIterativeFullRevision = !revisionPrompt.isEmpty()
-                && (targetStep == PipelineStep.SCRIPT || (targetStep == PipelineStep.CLIPS && targetScenes.isEmpty()));
-
+        // 2단계(TX 밖): LLM 호출 수행 (DB 커넥션·전역 락 무점유)
+        List<ProposalSceneDto> revisedScenes = List.of();
+        Map<Integer, String> refinedCutMap = new LinkedHashMap<>();
         List<String> cutPromptLog = new ArrayList<>();
-        if (isIterativeFullRevision && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
-            // 1차→2차 텍스트 지시 기반 전체 수정 (v2.18): 로컬 LLM($0)으로 시나리오·연출을 갱신하고 주인공 외형(@ref_char) 유지
-            List<ProposalVariantDto> allProps = loadProposals(requestId);
-            List<ProposalSceneDto> currentScenes = allProps.stream()
-                    .filter(p -> row.selectedProposalId().equals(p.id()))
-                    .findFirst()
-                    .map(ProposalVariantDto::scenes)
-                    .orElse(List.of());
-            if (!currentScenes.isEmpty()) {
-                List<ScriptPlannerAdapter.PhotoContext> photoContexts = toPhotoContexts(loadPhotos(requestId));
-                List<ProposalSceneDto> revisedScenes = scriptPlannerAdapter.reviseProposalScenes(
-                        new ScriptPlannerAdapter.RevisionCommand(
-                                requestId, row.title(), row.dept(), row.durationSec(), row.aspectRatio(),
-                                revisionPrompt, keepProtagonist, currentScenes,
-                                parseClarifyAnswers(row.clarifyAnswersJson()), photoContexts));
-                for (ProposalSceneDto sc : revisedScenes) {
+
+        if (pre.isIterativeFullRevision() && !pre.currentScenes().isEmpty()) {
+            revisedScenes = scriptPlannerAdapter.reviseProposalScenes(
+                    new ScriptPlannerAdapter.RevisionCommand(
+                            requestId, pre.title(), pre.dept(), pre.durationSec(), pre.aspectRatio(),
+                            pre.revisionPrompt(), pre.keepProtagonist(), pre.currentScenes(),
+                            pre.clarifyAnswers(), pre.photoContexts()));
+            cutPromptLog.add("2차 전체 수정(" + (pre.keepProtagonist() ? "주인공 유지" : "새 인물") + "): "
+                    + truncate(pre.revisionPrompt(), 160));
+        } else if (!pre.cutDirectiveInputs().isEmpty()) {
+            for (CutDirectiveInput inp : pre.cutDirectiveInputs()) {
+                String refinedDir = scriptPlannerAdapter.refineCutRevisionDirective(
+                        new ScriptPlannerAdapter.CutDirectiveCommand(
+                                requestId, pre.dept(), inp.sceneNo(),
+                                inp.existingNarration(), inp.existingPrompt(), inp.cleanedDir()));
+                String safeRefined = (refinedDir == null || refinedDir.isBlank() ? inp.cleanedDir() : refinedDir)
+                        .replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ")
+                        .replace('[', '(').replace(']', ')').trim();
+                String basePrompt = inp.existingPrompt().replaceAll("\\s*\\[Revision directive:[^\\]]*\\]", "").trim();
+                String merged = basePrompt.isEmpty()
+                        ? safeRefined
+                        : basePrompt + " [Revision directive: " + safeRefined + "]";
+                refinedCutMap.put(inp.sceneNo(), enforceVisualPromptSafety(merged, pre.aspectRatio()));
+                cutPromptLog.add(inp.sceneNo() + "컷: " + truncate(inp.cleanedDir(), 120));
+            }
+        }
+
+        final List<ProposalSceneDto> finalRevisedScenes = revisedScenes;
+        final Map<Integer, String> finalRefinedCutMap = refinedCutMap;
+        final List<String> finalCutPromptLog = cutPromptLog;
+
+        // 3단계(짧은 쓰기 TX): 행 잠금·버전 재검증·최종 예산 락·DB 반영 및 워커 등록
+        return txTemplate.execute(txStatus -> {
+            User actor = loadActiveUser(actorId);
+            requireReviewerOrAdmin(actor);
+            RequestRow row = loadRequestRowForUpdate(requestId);
+            enforceCanView(actor, row);
+            if (row.status() != RequestStatus.REVIEW_PENDING && row.status() != RequestStatus.REJECTED) {
+                throw new ApiException(HttpStatus.CONFLICT, "NOT_REGENERATABLE",
+                        "검수 대기(REVIEW_PENDING) 또는 반려(REJECTED) 상태에서만 부분 재생성을 요청할 수 있습니다.");
+            }
+            if (row.currentVersion() != pre.baseVersion()) {
+                throw new ApiException(HttpStatus.CONFLICT, "VERSION_CONFLICT",
+                        "다른 사용자가 먼저 영상을 수정했습니다. 새로고침 후 다시 시도해 주세요.");
+            }
+            ensureNoActivePipelineJob(requestId);
+
+            SystemPolicyDto policy = policyService.get();
+            if (pre.projectedAddCost().compareTo(BigDecimal.ZERO) > 0) {
+                enforceBudgetDelta(row.totalCostUsd(), pre.projectedAddCost(), policy);
+            }
+
+            if (pre.isIterativeFullRevision() && !finalRevisedScenes.isEmpty()
+                    && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
+                for (ProposalSceneDto sc : finalRevisedScenes) {
                     String safeVis = enforceVisualPromptSafety(sc.visualPromptEn(), row.aspectRatio());
                     String rawImg = sc.imageUrl() == null ? null : MediaUrlSigner.stripSignatureQuery(sc.imageUrl());
                     jdbcTemplate.update(
@@ -1748,122 +1865,81 @@ public class ContentRequestService {
                             rawImg,
                             requestId, row.selectedProposalId(), sc.sceneNo());
                 }
-                cutPromptLog.add("2차 전체 수정(" + (keepProtagonist ? "주인공 유지" : "새 인물") + "): " + truncate(revisionPrompt, 160));
-            }
-        } else if (targetStep == PipelineStep.CLIPS && dto.cutPrompts() != null && !dto.cutPrompts().isEmpty()
-                && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
-            // S06 플레이어 연동 5초 컷별 수정 프롬프트 반영 (소유 요청 시안 조인 검증 + 로컬 LLM 영문 보정 + 안전 정규화 — v2.18)
-            Set<Integer> allowedScenes = targetScenes.isEmpty() ? null : new HashSet<>(targetScenes);
-            for (Map.Entry<Integer, String> entry : dto.cutPrompts().entrySet()) {
-                Integer sceneNo = entry.getKey();
-                String rawDir = entry.getValue();
-                if (sceneNo == null || sceneNo < 1 || sceneNo > cutCount
-                        || rawDir == null || rawDir.isBlank()) {
-                    continue;
+            } else if (!finalRefinedCutMap.isEmpty()
+                    && row.selectedProposalId() != null && !row.selectedProposalId().isBlank()) {
+                for (Map.Entry<Integer, String> entry : finalRefinedCutMap.entrySet()) {
+                    jdbcTemplate.update(
+                            "UPDATE proposal_scenes ps SET visual_prompt_en = ? "
+                                    + "FROM request_proposals rp "
+                                    + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? "
+                                    + "AND ps.proposal_id = ? AND ps.scene_no = ?",
+                            entry.getValue(), requestId, row.selectedProposalId(), entry.getKey());
                 }
-                if (allowedScenes != null && !allowedScenes.contains(sceneNo)) {
-                    continue;
-                }
-                // 대괄호는 [Revision directive: ...] 꼬리표를 깨뜨려 다음 수정 때 지난 지시가 지워지지 않고 쌓이므로 소괄호로 바꿈
-                String cleanedDir = rawDir.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ")
-                        .replace('[', '(').replace(']', ')').trim();
-                if (cleanedDir.isEmpty()) {
-                    continue;
-                }
-                List<Map<String, Object>> existingRows = jdbcTemplate.queryForList(
-                        "SELECT ps.visual_prompt_en, ps.narration_ko FROM proposal_scenes ps "
-                                + "JOIN request_proposals rp ON rp.id = ps.proposal_id "
-                                + "WHERE rp.request_id = ? AND ps.proposal_id = ? AND ps.scene_no = ?",
-                        requestId, row.selectedProposalId(), sceneNo);
-                if (existingRows.isEmpty()) {
-                    continue;
-                }
-                String existing = existingRows.get(0).get("visual_prompt_en") == null
-                        ? "" : existingRows.get(0).get("visual_prompt_en").toString().trim();
-                String existingNarration = existingRows.get(0).get("narration_ko") == null
-                        ? "" : existingRows.get(0).get("narration_ko").toString().trim();
-                String refinedDir = scriptPlannerAdapter.refineCutRevisionDirective(
-                        new ScriptPlannerAdapter.CutDirectiveCommand(
-                                requestId, row.dept(), sceneNo, existingNarration, existing, cleanedDir));
-                String safeRefined = (refinedDir == null || refinedDir.isBlank() ? cleanedDir : refinedDir)
-                        .replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ")
-                        .replace('[', '(').replace(']', ')').trim();
-                // 이전 [Revision directive: ...] 꼬리표가 누적되지 않도록 교체
-                String basePrompt = existing.replaceAll("\\s*\\[Revision directive:[^\\]]*\\]", "").trim();
-                String merged = basePrompt.isEmpty()
-                        ? safeRefined
-                        : basePrompt + " [Revision directive: " + safeRefined + "]";
-                String safeUpdated = enforceVisualPromptSafety(merged, row.aspectRatio());
-                jdbcTemplate.update(
-                        "UPDATE proposal_scenes ps SET visual_prompt_en = ? "
-                                + "FROM request_proposals rp "
-                                + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? "
-                                + "AND ps.proposal_id = ? AND ps.scene_no = ?",
-                        safeUpdated, requestId, row.selectedProposalId(), sceneNo);
-                cutPromptLog.add(sceneNo + "컷: " + truncate(cleanedDir, 120));
             }
-        }
 
-        String comment;
-        if (dto.comment() != null && !dto.comment().isBlank()) {
-            comment = dto.comment().trim();
-            if (!cutPromptLog.isEmpty()) {
-                comment = truncate(comment + "\n[컷 수정 지시] " + String.join(" / ", cutPromptLog), 2000);
+            String comment;
+            if (dto.comment() != null && !dto.comment().isBlank()) {
+                comment = dto.comment().trim();
+                if (!finalCutPromptLog.isEmpty()) {
+                    comment = truncate(comment + "\n[컷 수정 지시] " + String.join(" / ", finalCutPromptLog), 2000);
+                }
+            } else if (!finalCutPromptLog.isEmpty()) {
+                comment = truncate("[컷 수정 지시] " + String.join(" / ", finalCutPromptLog), 2000);
+            } else {
+                comment = pre.targetStep().name()
+                        + (pre.targetScenes().isEmpty() ? "" : " " + pre.targetScenes() + "컷")
+                        + " 부분 재생성 요청";
             }
-        } else if (!cutPromptLog.isEmpty()) {
-            comment = truncate("[컷 수정 지시] " + String.join(" / ", cutPromptLog), 2000);
-        } else {
-            comment = targetStep.name() + (targetScenes.isEmpty() ? "" : " " + targetScenes + "컷") + " 부분 재생성 요청";
-        }
 
-        String reviewId = "rv-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-        jdbcTemplate.update(
-                "INSERT INTO reviews (id, request_id, version, reviewer_id, reviewer_name, decision, reason_code, comment) "
-                        + "VALUES (?, ?, ?, ?, ?, 'PARTIAL_REGEN', NULL, ?)",
-                reviewId, requestId, row.currentVersion(), actor.getId(), actor.getName(), comment);
+            String reviewId = "rv-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+            jdbcTemplate.update(
+                    "INSERT INTO reviews (id, request_id, version, reviewer_id, reviewer_name, decision, reason_code, comment) "
+                            + "VALUES (?, ?, ?, ?, ?, 'PARTIAL_REGEN', NULL, ?)",
+                    reviewId, requestId, row.currentVersion(), actor.getId(), actor.getName(), comment);
 
-        int startIdx = isIterativeFullRevision ? 0 : ORDERED_STEPS.indexOf(targetStep);
-        for (int i = 0; i < ORDERED_STEPS.size(); i++) {
-            PipelineStep s = ORDERED_STEPS.get(i);
-            if (i >= startIdx) {
-                jdbcTemplate.update(
-                        "INSERT INTO job_steps (request_id, step, status, attempts, cost_usd, log) "
-                                + "VALUES (?, ?, 'PENDING', 0, 0.0000, '부분 재생성 대기 중') "
-                                + "ON CONFLICT (request_id, step) DO UPDATE SET "
-                                + "status = 'PENDING', cost_usd = 0.0000, duration_sec = NULL, "
-                                + "preview_text = NULL, error_message = NULL, "
-                                + "log = '부분 재생성 대기 중', updated_at = NOW()",
-                        requestId, s.name());
+            int startIdx = pre.isIterativeFullRevision() ? 0 : ORDERED_STEPS.indexOf(pre.targetStep());
+            for (int i = 0; i < ORDERED_STEPS.size(); i++) {
+                PipelineStep s = ORDERED_STEPS.get(i);
+                if (i >= startIdx) {
+                    jdbcTemplate.update(
+                            "INSERT INTO job_steps (request_id, step, status, attempts, cost_usd, log) "
+                                    + "VALUES (?, ?, 'PENDING', 0, 0.0000, '부분 재생성 대기 중') "
+                                    + "ON CONFLICT (request_id, step) DO UPDATE SET "
+                                    + "status = 'PENDING', cost_usd = 0.0000, duration_sec = NULL, "
+                                    + "preview_text = NULL, error_message = NULL, "
+                                    + "log = '부분 재생성 대기 중', updated_at = NOW()",
+                            requestId, s.name());
+                }
             }
-        }
 
-        // 1차→2차 전체 수정은 FULL 연속 멀티샷 잡으로 등록해 5초 끊김 없이 v1 주인공 외형(@ref_char)을 유지
-        String jobType = isIterativeFullRevision
-                ? "FULL"
-                : (targetStep == PipelineStep.SUBTITLE ? "SUBTITLE_ONLY" : "PARTIAL_REGEN");
-        PipelineStep queuedTargetStep = isIterativeFullRevision ? null : targetStep;
-        List<Integer> queuedTargetScenes = isIterativeFullRevision ? List.of() : targetScenes;
-        String updatedClarify = serializeClarifyWithMeta(
-                parseClarifyAnswers(row.clarifyAnswersJson()),
-                row.clarifyAnswersJson(),
-                null,
-                keepProtagonist);
-        jdbcTemplate.update(
-                "UPDATE content_requests SET status = 'QUEUED', current_version = ?, resolution = ?, "
-                        + "clarify_answers_json = ?::jsonb, updated_at = NOW() "
-                        + "WHERE id = ?",
-                nextVersion, targetRes.getCode(), updatedClarify, requestId);
-        enqueuePipelineJob(requestId, nextVersion, jobType, queuedTargetStep, queuedTargetScenes, targetRes);
+            String jobType = pre.isIterativeFullRevision()
+                    ? "FULL"
+                    : (pre.targetStep() == PipelineStep.SUBTITLE ? "SUBTITLE_ONLY" : "PARTIAL_REGEN");
+            PipelineStep queuedTargetStep = pre.isIterativeFullRevision() ? null : pre.targetStep();
+            List<Integer> queuedTargetScenes = pre.isIterativeFullRevision() ? List.of() : pre.targetScenes();
+            String updatedClarify = serializeClarifyWithMeta(
+                    parseClarifyAnswers(row.clarifyAnswersJson()),
+                    row.clarifyAnswersJson(),
+                    null,
+                    pre.keepProtagonist());
+            jdbcTemplate.update(
+                    "UPDATE content_requests SET status = 'QUEUED', current_version = ?, resolution = ?, "
+                            + "clarify_answers_json = ?::jsonb, updated_at = NOW() "
+                            + "WHERE id = ?",
+                    pre.nextVersion(), pre.targetRes().getCode(), updatedClarify, requestId);
+            enqueuePipelineJob(requestId, pre.nextVersion(), jobType, queuedTargetStep, queuedTargetScenes, pre.targetRes());
 
-        auditLogService.record(actor.getId(), actor.getName(), "부분 재생성 요청",
-                "#" + requestId + " v" + nextVersion + " " + targetStep.name()
-                        + (targetScenes.isEmpty() ? "" : " cuts=" + targetScenes));
-        notificationService.notifyUser(
-                row.requesterId(),
-                "‘" + row.title() + "’ 영상의 부분 재생성(v" + nextVersion + ")이 대기열에 등록되었습니다: " + truncate(comment, 70),
-                "/requests/" + requestId + "/progress");
+            auditLogService.record(actor.getId(), actor.getName(), "부분 재생성 요청",
+                    "#" + requestId + " v" + pre.nextVersion() + " " + pre.targetStep().name()
+                            + (pre.targetScenes().isEmpty() ? "" : " cuts=" + pre.targetScenes()));
+            notificationService.notifyUser(
+                    row.requesterId(),
+                    "‘" + row.title() + "’ 영상의 부분 재생성(v" + pre.nextVersion() + ")이 대기열에 등록되었습니다: "
+                            + truncate(comment, 70),
+                    "/requests/" + requestId + "/progress");
 
-        return hydrateOne(loadRequestRow(requestId));
+            return hydrateOne(loadRequestRow(requestId));
+        });
     }
 
     private BigDecimal calculatePartialRegenCost(
@@ -2585,8 +2661,9 @@ public class ContentRequestService {
                             + "(SELECT COUNT(*) FROM request_assets WHERE storage_key = ?) + "
                             + "(SELECT COUNT(*) FROM video_versions WHERE video_s3_key = ?) + "
                             + "(SELECT COUNT(*) FROM job_cut_tasks WHERE clip_s3_key = ?) + "
+                            + "(SELECT COUNT(*) FROM pipeline_jobs WHERE source_video_key = ?) + "
                             + "(SELECT COUNT(*) FROM content_requests WHERE thumb_image_url = ?)",
-                    Integer.class, key, key, key, key, publicThumbRef);
+                    Integer.class, key, key, key, key, key, publicThumbRef);
             if (refs == null || refs == 0) {
                 unreferenced.add(key);
             }
@@ -2646,11 +2723,28 @@ public class ContentRequestService {
         if (lower.startsWith("/api/v1/files/photos/") || lower.startsWith("/samples/")) {
             return true;
         }
-        // QA11 P0-1: 외부 URL에 내부 /api/v1/files/ 경로를 끼워 넣어 HMAC 서명 오라클로 악용하는 공격 차단
-        if (lower.contains("/api/v1/files/")) {
+        // QA11 P0-1 & v2.21 SSRF 방어: 외부 URL 내 /api/v1/files/ 서명 오라클 및 비보안 HTTP·사설IP/메타데이터 주소 원천 차단
+        if (lower.contains("/api/v1/files/") || !lower.startsWith("https://")) {
             return false;
         }
-        return lower.startsWith("https://") || lower.startsWith("http://");
+        try {
+            java.net.URI uri = java.net.URI.create(trimmed);
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                return false;
+            }
+            String h = host.toLowerCase(java.util.Locale.ROOT);
+            if ("localhost".equals(h) || h.endsWith(".local") || h.endsWith(".internal")
+                    || h.equals("0.0.0.0") || h.startsWith("127.") || h.startsWith("10.")
+                    || h.startsWith("169.254.") || h.startsWith("192.168.")
+                    || h.matches("^172\\.(1[6-9]|2\\d|3[01])\\..*")
+                    || h.contains(":") || h.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) {
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private List<Integer> parseIntList(String json) {
@@ -3114,7 +3208,12 @@ public class ContentRequestService {
                     "희망 배포일을 YYYY-MM-DD 형식으로 입력해 주세요.");
         }
         try {
-            return LocalDate.parse(value.trim());
+            LocalDate parsed = LocalDate.parse(value.trim());
+            if (parsed.getYear() < 2000 || parsed.getYear() > 2100) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DATE",
+                        "희망 배포일은 2000~2100년 사이의 날짜로 입력해 주세요.");
+            }
+            return parsed;
         } catch (DateTimeParseException e) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DATE",
                     "날짜는 YYYY-MM-DD 형식으로 입력해 주세요.");
@@ -3226,6 +3325,34 @@ public class ContentRequestService {
             Map<String, List<String>> clarifyAnswers,
             List<String> selectedFacts,
             List<ScriptPlannerAdapter.PhotoContext> photos
+    ) {}
+
+    private record CutDirectiveInput(
+            int sceneNo,
+            String existingPrompt,
+            String existingNarration,
+            String cleanedDir
+    ) {}
+
+    private record PartialRegenPrecheck(
+            String title,
+            String dept,
+            int durationSec,
+            AspectRatioCode aspectRatio,
+            int baseVersion,
+            int nextVersion,
+            VideoResolution targetRes,
+            PipelineStep targetStep,
+            List<Integer> targetScenes,
+            BigDecimal projectedAddCost,
+            String revisionPrompt,
+            boolean keepProtagonist,
+            boolean isIterativeFullRevision,
+            String selectedProposalId,
+            Map<String, List<String>> clarifyAnswers,
+            List<ProposalSceneDto> currentScenes,
+            List<ScriptPlannerAdapter.PhotoContext> photoContexts,
+            List<CutDirectiveInput> cutDirectiveInputs
     ) {}
 
     private record ProposalHeader(String id, ProposalCode code, String name, String tone) {}
