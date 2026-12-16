@@ -119,6 +119,10 @@ public class MediaUrlSigner {
         if (Instant.now().getEpochSecond() > expEpochSec) {
             return false;
         }
+        // Fail-closed: 게시 철회(unpublish) 이력이 DB에서 적재되지 않은 상태(일시 DB 장애 등)에서는 videos/ 서명을 세대 0으로 우회 승인하지 않음 (v2.27)
+        if ("videos".equals(category) && !ensureUnpublishedKeysHydrated()) {
+            return false;
+        }
         String expected = computeHmac(category, fileName, expEpochSec);
         return MessageDigest.isEqual(
                 expected.getBytes(StandardCharsets.UTF_8),
@@ -170,13 +174,13 @@ public class MediaUrlSigner {
      * 실제로 게시 철회(CANCELED & published_at IS NOT NULL) 이력이 있는 영상 키만 1회 일괄 적재합니다 (v2.24).
      * Double-checked locking으로 콜드스타트 동시 요청이 적재 완료 전 세대 0으로 우회 검증되는 경합을 차단합니다.
      */
-    private void ensureUnpublishedKeysHydrated() {
+    private boolean ensureUnpublishedKeysHydrated() {
         if (jdbcTemplate == null || hydratedUnpublishedKeys) {
-            return;
+            return true;
         }
         synchronized (hydrationLock) {
             if (hydratedUnpublishedKeys) {
-                return;
+                return true;
             }
             try {
                 long now = System.currentTimeMillis();
@@ -202,8 +206,10 @@ public class MediaUrlSigner {
                             }
                         });
                 hydratedUnpublishedKeys = true;
+                return true;
             } catch (Exception ignored) {
-                // DB 조회 일시 실패 시 다음 요청에서 재시도 가능하도록 false 유지
+                // DB 조회 일시 실패 시 다음 요청에서 재시도 가능하도록 false 유지 (verify()는 fail-closed 처리)
+                return false;
             }
         }
     }

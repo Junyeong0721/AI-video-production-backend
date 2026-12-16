@@ -292,13 +292,19 @@ class LiveAiAdaptersTests {
                     "Campus", "안녕", null, "none", false
             );
 
-            // 1) 루프백 127.0.0.1 차단
+            // 1) 평문 HTTP는 DNS 해석 전 HTTPS 정책으로 즉시 차단 (v2.27)
+            assertThatThrownBy(() -> adapter.generateCut(cmd))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("HTTPS");
+
+            // 1-b) HTTPS 루프백 127.0.0.1 차단
+            returnedVideoUrl.set("https://127.0.0.1:" + port + "/secret.mp4");
             assertThatThrownBy(() -> adapter.generateCut(cmd))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("내부망/사설 IP");
 
-            // 2) 클라우드 메타데이터 169.254.169.254 차단
-            returnedVideoUrl.set("http://169.254.169.254/latest/meta-data/");
+            // 2) HTTPS 클라우드 메타데이터 169.254.169.254 차단
+            returnedVideoUrl.set("https://169.254.169.254/latest/meta-data/");
             assertThatThrownBy(() -> adapter.generateCut(cmd))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("내부망/사설 IP");

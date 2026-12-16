@@ -44,12 +44,16 @@ public class BgmAssetResolver {
         // 1) 외부 커스텀 BGM 디렉터리 확인
         String customDir = aiProperties.getBgm().getDir();
         if (customDir != null && !customDir.isBlank()) {
-            Path dir = Path.of(customDir.trim()).toAbsolutePath().normalize();
-            for (String ext : List.of(".mp3", ".wav", ".m4a")) {
-                Path candidate = dir.resolve(code + ext).normalize();
-                if (candidate.startsWith(dir) && Files.isRegularFile(candidate)) {
-                    return candidate;
+            try {
+                Path dir = Path.of(customDir.trim()).toAbsolutePath().normalize();
+                for (String ext : List.of(".mp3", ".wav", ".m4a")) {
+                    Path candidate = dir.resolve(code + ext).normalize();
+                    if (candidate.startsWith(dir) && Files.isRegularFile(candidate)) {
+                        return candidate;
+                    }
                 }
+            } catch (java.nio.file.InvalidPathException | SecurityException e) {
+                log.warn("Invalid custom BGM dir '{}'; falling back to built-in ambient loop: {}", customDir, e.getMessage());
             }
         }
 

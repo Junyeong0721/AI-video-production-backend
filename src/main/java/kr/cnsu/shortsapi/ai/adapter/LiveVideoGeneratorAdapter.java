@@ -60,6 +60,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     private static final long MAX_DOWNLOAD_BYTES = 100L * 1024 * 1024;
     private static final long MAX_JSON_BYTES = 10L * 1024 * 1024;
     private static final long MAX_REF_IMAGE_BYTES = 30L * 1024 * 1024;
+    private static final long MAX_TOTAL_REF_BASE64_BYTES = 24L * 1024 * 1024;
+    private static final int MAX_KLING4_PROMPT_CHARS = 2400;
+    private static final int MAX_CONTINUOUS_CUT_NARRATION_CHARS = 80;
     private static final int MIN_REF_IMAGE_PX = 300;
     private static final int MAX_REDIRECTS = 3;
     private static final int MAX_CONSECUTIVE_POLL_ERRORS = 3;
@@ -250,6 +253,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
         String authHeader = resolveAuthHeader(true);
         List<PreparedRefImage> preparedRefs = new ArrayList<>();
+        long totalRefB64Bytes = 0L;
         if (command.refImages() != null) {
             for (MultiShotRefImage ref : command.refImages()) {
                 if (preparedRefs.size() >= 10) {
@@ -260,10 +264,16 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 }
                 String b64 = prepareReferenceImageBase64(ref.storageKey(), true);
                 if (b64 != null) {
+                    if (!preparedRefs.isEmpty() && totalRefB64Bytes + b64.length() > MAX_TOTAL_REF_BASE64_BYTES) {
+                        log.warn("Continuous Kling ref Base64 budget exceeded ({} + {} > {}), skipping extra ref {}",
+                                totalRefB64Bytes, b64.length(), MAX_TOTAL_REF_BASE64_BYTES, ref.storageKey());
+                        continue;
+                    }
                     String refId = (ref.refId() == null || ref.refId().isBlank())
                             ? "ref_" + (preparedRefs.size() + 1)
                             : ref.refId().trim();
                     preparedRefs.add(new PreparedRefImage(refId, b64, ref.sceneTag(), ref.description()));
+                    totalRefB64Bytes += b64.length();
                 }
             }
         }
@@ -528,6 +538,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             StringBuilder speech = new StringBuilder();
             String narration = sc.narrationKo() == null ? "" : sc.narrationKo().trim().replaceAll("\\s+", " ").replace("\"", "'");
             narration = LiveScriptPlannerAdapter.normalizeSchoolName(narration);
+            if (narration.length() > MAX_CONTINUOUS_CUT_NARRATION_CHARS) {
+                narration = narration.substring(0, MAX_CONTINUOUS_CUT_NARRATION_CHARS)
+                        .replaceAll("\\s+\\S*$", "").trim();
+            }
             if (command.anyTalkingScene() && !narration.isBlank()
                     && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
                 if (sc.sceneNo() <= 1) {
@@ -550,24 +564,41 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             fixedTimelineChars += prefix.length() + speech.length();
         }
 
-        // 2패스: 남은 글자 예산을 모든 컷에 균등 분배해 마지막 6컷 엔딩까지 100% 보존
+        // 2패스: 남은 글자 예산을 모든 컷에 균등 분배해 마지막 6컷 대사·따옴표까지 100% 보존 (v2.27)
+        if (header.length() + 1 + fixedTimelineChars > maxBodyChars && !roles.isEmpty()) {
+            header = (intro + voiceHeader).trim();
+        }
         int visualPool = Math.max(0, maxBodyChars - header.length() - 1 - fixedTimelineChars);
         int perCutVisualMax = scenes.isEmpty()
                 ? 120
-                : Math.max(36, Math.min(165, visualPool / scenes.size()));
+                : Math.max(0, Math.min(165, visualPool / scenes.size()));
 
         StringBuilder timeline = new StringBuilder();
         for (CutParts cp : cutPartsList) {
             String vis = cp.visual();
-            if (vis.length() > perCutVisualMax) {
+            if (perCutVisualMax <= 0) {
+                vis = "";
+            } else if (vis.length() > perCutVisualMax) {
                 vis = vis.substring(0, perCutVisualMax).replaceAll("\\s+\\S*$", "").replaceAll("[,.;\\s]+$", "").trim();
             }
-            timeline.append(cp.prefix()).append(vis).append(cp.speechSuffix());
+            timeline.append(cp.prefix());
+            if (!vis.isEmpty()) {
+                timeline.append(vis);
+            }
+            timeline.append(cp.speechSuffix());
         }
 
         String body = (header + " " + timeline.toString()).trim();
         if (body.length() > maxBodyChars) {
             body = body.substring(0, Math.max(120, maxBodyChars)).replaceAll("\\s+\\S*$", "").trim();
+            // 극단적 절단 시에도 미닫힘 따옴표가 남지 않도록 보정
+            long quoteCount = body.chars().filter(ch -> ch == '"').count();
+            if (quoteCount % 2 == 1) {
+                int lastQuote = body.lastIndexOf('"');
+                if (lastQuote > 0) {
+                    body = body.substring(0, lastQuote).replaceAll("[\\s\\[:A-Za-z0-9_-]*$", "").trim();
+                }
+            }
         }
         return (body + " " + tailGuard).trim();
     }
@@ -763,24 +794,24 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         p = LiveScriptPlannerAdapter.normalizeSchoolName(p);
         String lower = p.toLowerCase(Locale.ROOT);
         String tag = refSceneTag == null ? "" : refSceneTag.trim().toUpperCase(Locale.ROOT);
-        StringBuilder sb = new StringBuilder();
+        StringBuilder prefix = new StringBuilder();
         if (hasRef1 && !lower.contains("@ref_1")) {
             switch (tag) {
-                case "CAMPUS_AERIAL" -> sb.append(
+                case "CAMPUS_AERIAL" -> prefix.append(
                         "Using @ref_1 as exact visual reference for the Chungnam State University campus red-brick buildings, athletic field, and hillside architecture, ");
-                case "CLASSROOM_LAB" -> sb.append(
+                case "CLASSROOM_LAB" -> prefix.append(
                         "Using @ref_1 as the authentic university classroom/computer lab environment, desks, and monitor layout with a smooth slow camera push-in zoom toward the speaking student (use shallow depth of field to softly blur background banners and screen text so no warped text appears, without copying bystanders' faces), ");
-                case "CHARACTER" -> sb.append(
+                case "CHARACTER" -> prefix.append(
                         "Preserving the exact protagonist's facial features, hairstyle, and university outfit from @ref_1, ");
-                case "FACILITY" -> sb.append(
+                case "FACILITY" -> prefix.append(
                         "Using @ref_1 as authentic visual reference for the university facility interior and bright campus atmosphere, ");
-                case "EVENT" -> sb.append(
+                case "EVENT" -> prefix.append(
                         "Using @ref_1 as authentic visual reference for the university campus lecture/event atmosphere (softly blurring background banners so no text warps), ");
-                default -> sb.append(
+                default -> prefix.append(
                         "Using @ref_1 as visual reference for the authentic campus environment/subject, ");
             }
         }
-        sb.append(p.replaceAll("[\\s.,]+$", ""));
+        StringBuilder suffix = new StringBuilder();
         if (hasRef2 && !lower.contains("@ref_2")) {
             boolean explicitOutfitChange = lower.contains("varsity jacket")
                     || lower.contains("hoodie")
@@ -793,30 +824,40 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     || lower.contains("changed into")
                     || lower.contains("switch to");
             if (explicitOutfitChange) {
-                sb.append(", preserving the exact protagonist's facial features and hairstyle from @ref_2 while following the scene's specified outfit");
+                suffix.append(", preserving the exact protagonist's facial features and hairstyle from @ref_2 while following the scene's specified outfit");
             } else {
-                sb.append(", preserving the exact protagonist's facial features, hairstyle, and university outfit consistently from @ref_2");
+                suffix.append(", preserving the exact protagonist's facial features, hairstyle, and university outfit consistently from @ref_2");
             }
         }
         // Kling 4.0은 별도 negative_prompt 필드가 없으므로 필수 금지 항목이 누락된 경우 본문에 자연스럽게 보강
         if (!lower.contains("no high school uniforms") && !lower.contains("no school uniforms")) {
-            sb.append(", no high school uniforms");
+            suffix.append(", no high school uniforms");
         }
         if (!lower.contains("no text")) {
-            sb.append(", no text on screen");
+            suffix.append(", no text on screen");
         }
         if (!lower.contains("watermark")) {
-            sb.append(", no logos, no watermark");
+            suffix.append(", no logos, no watermark");
         }
         // Kling 4.0은 기본으로 배경음악을 넣을 수 있고 끄는 스위치가 없어(프롬프트 지시만 가능),
         // 빠지면 컷마다 서로 다른 음악이 생성되어 합친 영상에서 노래가 계속 바뀝니다. BGM은 FFmpeg에서 한 곡으로 깝니다.
         if (!lower.contains("no background music") && !lower.contains("no music")) {
-            sb.append(", no background music");
+            suffix.append(", no background music");
         }
         if (!p.contains("\"충남도립대학교\"")) {
-            sb.append(", if the university name appears on any sign, banner or tent, write it exactly as \"충남도립대학교\" (Chungnam State University)");
+            suffix.append(", if the university name appears on any sign, banner or tent, write it exactly as \"충남도립대학교\" (Chungnam State University)");
         }
-        return sb.toString().trim();
+        String middle = p.replaceAll("[\\s.,]+$", "");
+        // 단일 컷 / S06 부분 재생성도 Kling 4.0 2,500자 상한 이내(<= 2,400자)로 안전 클램핑 (v2.27)
+        int maxMiddle = Math.max(80, MAX_KLING4_PROMPT_CHARS - prefix.length() - suffix.length());
+        if (middle.length() > maxMiddle) {
+            middle = middle.substring(0, maxMiddle).replaceAll("\\s+\\S*$", "").replaceAll("[\\s.,]+$", "").trim();
+            long quoteCount = middle.chars().filter(ch -> ch == '"').count();
+            if (quoteCount % 2 == 1) {
+                middle = middle + "\"";
+            }
+        }
+        return (prefix.toString() + middle + suffix.toString()).trim();
     }
 
     /**
@@ -841,6 +882,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     return null;
                 }
                 Path photoPath = storageService.resolveManagedPath(refKeyOrSampleUrl);
+                long fileSize = Files.size(photoPath);
+                if (fileSize <= 0L || fileSize > MAX_REF_IMAGE_BYTES) {
+                    log.warn("Ref photo {} exceeds Kling 30MB limit or is empty (bytes={}), falling back to T2V",
+                            refKeyOrSampleUrl, fileSize);
+                    return null;
+                }
                 rawBytes = Files.readAllBytes(photoPath);
             }
             if (rawBytes.length == 0 || rawBytes.length > MAX_REF_IMAGE_BYTES) {
@@ -1054,10 +1101,21 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     }
                     throw new IllegalStateException(formatKlingError("Kling 상태 조회 실패", resp.statusCode(), code, msg));
                 }
-                consecutiveTransientErrors = 0;
-
                 JsonNode root = objectMapper.readTree(resp.bodyAsString());
                 int topCode = root.has("code") ? root.path("code").asInt(0) : 0;
+                if (topCode == 1302 || topCode == 1303) {
+                    consecutiveTransientErrors++;
+                    log.warn("Transient Kling polling rate limit (code={}) for task {} (count={})",
+                            topCode, taskId, consecutiveTransientErrors);
+                    if (consecutiveTransientErrors > MAX_CONSECUTIVE_POLL_ERRORS) {
+                        throw new IllegalStateException(formatKlingError(
+                                "Kling 상태 조회 요청 한도 초과", resp.statusCode(), topCode, root.path("message").asText("")));
+                    }
+                    if (attempt < maxAttempts) {
+                        Thread.sleep(intervalMs);
+                    }
+                    continue;
+                }
                 if (topCode != 0) {
                     // 허용 목록(명시적 작업 없음·만료 코드 1200~1203)일 때만 새 작업 제출 허용 — 미확인 오류 코드로 인한 이중 과금 차단 (QA14 P1-1)
                     if (resuming && (topCode == 1200 || topCode == 1201 || topCode == 1202 || topCode == 1203)) {
@@ -1066,6 +1124,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     throw new IllegalStateException(formatKlingError(
                             "Kling 상태 조회 실패", resp.statusCode(), topCode, root.path("message").asText("")));
                 }
+                consecutiveTransientErrors = 0;
 
                 // Kling 4.0 `GET /tasks?task_ids=...`는 data 배열 반환, 레거시 `/v1/`은 data 단일 객체 반환
                 JsonNode dataNode = root.path("data");
@@ -1110,12 +1169,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("Kling 폴링 대기 중 중단되었습니다. (taskId=" + taskId + ")", e);
-            } catch (IOException e) {
+            } catch (IOException | tools.jackson.core.JacksonException e) {
                 consecutiveTransientErrors++;
-                log.warn("Transient IO error polling Kling task {} (count={}): {}",
+                log.warn("Transient IO/JSON error polling Kling task {} (count={}): {}",
                         taskId, consecutiveTransientErrors, e.getMessage());
                 if (consecutiveTransientErrors > MAX_CONSECUTIVE_POLL_ERRORS) {
-                    throw new IllegalStateException("Kling 상태 조회 네트워크 오류가 반복되었습니다.", e);
+                    throw new IllegalStateException("Kling 상태 조회 네트워크/응답 오류가 반복되었습니다.", e);
                 }
                 try {
                     if (attempt < maxAttempts) {
@@ -1152,7 +1211,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             return dataArray;
         }
         for (JsonNode item : dataArray) {
-            if (taskId != null && taskId.equals(item.path("id").asText(""))) {
+            if (taskId != null && (taskId.equals(item.path("id").asText("")) || taskId.equals(item.path("task_id").asText("")))) {
                 return item;
             }
         }
@@ -1398,7 +1457,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         if (!"http".equals(scheme) && !"https".equals(scheme)) {
             throw new IllegalStateException("허용되지 않은 영상 다운로드 URL 스킴입니다.");
         }
-        if (uri.getUserInfo() != null && !uri.getUserInfo().isBlank()) {
+        if (uri.getUserInfo() != null) {
             throw new IllegalStateException("자격 증명이 포함된 다운로드 URL은 허용되지 않습니다.");
         }
         String host = uri.getHost();
@@ -1407,6 +1466,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
         if (aiProperties.getKling().isAllowPrivateDownloadUrls()) {
             return;
+        }
+        if (!"https".equals(scheme)) {
+            throw new IllegalStateException("보안 정책상 외부 영상 다운로드는 HTTPS만 허용됩니다.");
         }
         try {
             InetAddress[] resolved = InetAddress.getAllByName(host);
@@ -1422,9 +1484,6 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             throw e;
         } catch (Exception e) {
             throw new IllegalStateException("다운로드 호스트 DNS 확인에 실패했습니다.", e);
-        }
-        if (!"https".equals(scheme)) {
-            throw new IllegalStateException("보안 정책상 외부 영상 다운로드는 HTTPS만 허용됩니다.");
         }
     }
 
@@ -1535,8 +1594,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         if (b0 == 192 && b1 == 168) {
             return true;
         }
-        // 198.18.0.0/15 (Benchmark) & 240.0.0.0/4 (Reserved)
-        if ((b0 == 198 && (b1 == 18 || b1 == 19)) || b0 >= 240) {
+        // 198.18.0.0/15 (Benchmark), 224.0.0.0/4 (Multicast), 240.0.0.0/4 (Reserved)
+        if ((b0 == 198 && (b1 == 18 || b1 == 19)) || b0 >= 224) {
             return true;
         }
         return false;

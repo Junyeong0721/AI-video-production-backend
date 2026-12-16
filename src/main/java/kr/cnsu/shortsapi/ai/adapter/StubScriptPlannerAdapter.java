@@ -205,19 +205,20 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
             String narration = i < manualParts.size() ? manualParts.get(i) : defaultKo;
             String promptEn = bp.en();
             if (isTalking && bp.hasCharacter() && !narration.isBlank()) {
+                String safeNarration = narration.replace("\"", "'").trim();
                 if (isTwoPerson) {
                     boolean seniorTurn = ((i + 1) % 2 == 1);
                     String activeSpeaker = seniorTurn ? "Speaker B (friendly university senior)" : "Speaker A (curious prospective student)";
                     String activeVoice = seniorTurn ? secondVoiceProfile : voiceProfile;
                     promptEn = promptEn + " Two Korean university students in natural conversation; " + activeSpeaker
-                            + " says in Korean: \"" + narration + "\" / " + activeVoice
+                            + " says in Korean: \"" + safeNarration + "\" / " + activeVoice
                             + " / when one person is speaking, the other remains silent and listens attentively, precise lip sync, no subtitles, no background music, quiet room tone.";
                 } else {
                     String persona = isHighSchool
                             ? "Korean high school senior (" + (isMale ? "male" : "female") + ")"
                             : "Korean university student (" + (isMale ? "male" : "female") + ")";
                     promptEn = promptEn + " " + pronoun + " (" + persona + ") says in Korean, friendly tone: \""
-                            + narration + "\" / " + voiceProfile
+                            + safeNarration + "\" / " + voiceProfile
                             + " / clear Korean speech, precise lip sync, one speaker only, no subtitles, no background music, quiet room tone.";
                 }
             }

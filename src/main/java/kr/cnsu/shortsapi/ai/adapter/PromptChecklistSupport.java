@@ -446,16 +446,21 @@ public final class PromptChecklistSupport {
             sb.append("• 마무리 CTA: ").append(slots.get(SLOT_CALL_TO_ACTION)).append("\n");
         }
         if (cmd.photos() != null && !cmd.photos().isEmpty()) {
-            sb.append("• 첨부 참조 사진(").append(cmd.photos().size()).append("장 · Kling @ref 연동):\n");
-            int idx = 1;
-            for (ScriptPlannerAdapter.PhotoContext p : cmd.photos()) {
-                sb.append("   ").append(idx++).append(") ")
-                        .append(nonBlankOr(p.name(), "참조 사진"))
-                        .append(" [").append(sceneTagLabelKo(p.sceneTag())).append("]");
-                if (p.description() != null && !p.description().isBlank()) {
-                    sb.append(" — ").append(p.description().trim());
+            List<ScriptPlannerAdapter.PhotoContext> nonNullPhotos = cmd.photos().stream()
+                    .filter(java.util.Objects::nonNull)
+                    .toList();
+            if (!nonNullPhotos.isEmpty()) {
+                sb.append("• 첨부 참조 사진(").append(nonNullPhotos.size()).append("장 · Kling @ref 연동):\n");
+                int idx = 1;
+                for (ScriptPlannerAdapter.PhotoContext p : nonNullPhotos) {
+                    sb.append("   ").append(idx++).append(") ")
+                            .append(nonBlankOr(p.name(), "참조 사진"))
+                            .append(" [").append(sceneTagLabelKo(p.sceneTag())).append("]");
+                    if (p.description() != null && !p.description().isBlank()) {
+                        sb.append(" — ").append(p.description().trim());
+                    }
+                    sb.append("\n");
                 }
-                sb.append("\n");
             }
         }
         sb.append("• 안전 규칙: ").append(slots.getOrDefault(SLOT_SAFETY_COMPLIANCE, "교복·문자·로고 금지 + AI 기본법 표기"));
@@ -611,6 +616,7 @@ public final class PromptChecklistSupport {
         if (photos == null || photos.isEmpty()) {
             return null;
         }
+        List<ScriptPlannerAdapter.PhotoContext> validPhotos = new ArrayList<>();
         List<ScriptPlannerAdapter.PhotoContext> aerials = new ArrayList<>();
         List<ScriptPlannerAdapter.PhotoContext> labs = new ArrayList<>();
         List<ScriptPlannerAdapter.PhotoContext> facilities = new ArrayList<>();
@@ -622,6 +628,7 @@ public final class PromptChecklistSupport {
             if (p == null || p.id() == null || p.id().isBlank()) {
                 continue;
             }
+            validPhotos.add(p);
             String tag = inferEffectiveTag(p);
             switch (tag) {
                 case "CAMPUS_AERIAL" -> aerials.add(p);
@@ -632,19 +639,25 @@ public final class PromptChecklistSupport {
                 default -> others.add(p);
             }
         }
+        if (validPhotos.isEmpty()) {
+            return null;
+        }
 
-        // 1컷 오프닝: 캠퍼스 항공 전경(여름 본관 우선)
+        // 1컷 오프닝: 캠퍼스 항공 전경(여름 본관 우선) → 시설 → 실습실 → 행사 → 기타 (인물 컷은 최후순위 — v2.27)
         if (sceneNo == 1) {
             if (!aerials.isEmpty()) return pickPreferredOpeningAerial(aerials).id();
             if (!facilities.isEmpty()) return facilities.get(0).id();
-            return photos.get(0).id();
+            if (!labs.isEmpty()) return labs.get(0).id();
+            if (!events.isEmpty()) return events.get(0).id();
+            if (!others.isEmpty()) return others.get(0).id();
+            return validPhotos.get(0).id();
         }
         // 마지막 컷 엔딩: 두 번째 캠퍼스 전경(봄 벚꽃 우선) → 등장인물 → 첫 번째 캠퍼스 전경
         if (sceneNo >= cutCount) {
             if (!aerials.isEmpty()) return pickPreferredEndingAerial(aerials, prevPhotoId).id();
             if (!characters.isEmpty()) return characters.get(0).id();
             if (!labs.isEmpty()) return labs.get(labs.size() - 1).id();
-            return photos.get(photos.size() - 1).id();
+            return validPhotos.get(validPhotos.size() - 1).id();
         }
 
         // 본론 컷 (2 .. cutCount-1): 영문 일반어("Korean university campus") 함정을 피해 한국어 대본·장면명 우선 판단
@@ -689,7 +702,7 @@ public final class PromptChecklistSupport {
         if (!others.isEmpty()) {
             return others.get(middleIdx % others.size()).id();
         }
-        return !aerials.isEmpty() ? pickBestScoredPhoto(aerials, label, narrationKo, visualPromptEn, prevPhotoId).id() : photos.get(0).id();
+        return !aerials.isEmpty() ? pickBestScoredPhoto(aerials, label, narrationKo, visualPromptEn, prevPhotoId).id() : validPhotos.get(0).id();
     }
 
     private static ScriptPlannerAdapter.PhotoContext pickPreferredOpeningAerial(List<ScriptPlannerAdapter.PhotoContext> aerials) {
@@ -820,12 +833,17 @@ public final class PromptChecklistSupport {
     ) {
         String photoNote = "";
         if (cmd.photos() != null && !cmd.photos().isEmpty()) {
-            String names = cmd.photos().stream()
-                    .limit(3)
-                    .map(p -> "'" + nonBlankOr(p.name(), "참조 사진") + "'")
-                    .reduce((a, b) -> a + ", " + b)
-                    .orElse("");
-            photoNote = " 첨부하신 사진 " + cmd.photos().size() + "장(" + names + ")을 컷별 Kling 참조 이미지로 자동 반영해 구성합니다.";
+            List<ScriptPlannerAdapter.PhotoContext> nonNullPhotos = cmd.photos().stream()
+                    .filter(java.util.Objects::nonNull)
+                    .toList();
+            if (!nonNullPhotos.isEmpty()) {
+                String names = nonNullPhotos.stream()
+                        .limit(3)
+                        .map(p -> "'" + nonBlankOr(p.name(), "참조 사진") + "'")
+                        .reduce((a, b) -> a + ", " + b)
+                        .orElse("");
+                photoNote = " 첨부하신 사진 " + nonNullPhotos.size() + "장(" + names + ")을 컷별 Kling 참조 이미지로 자동 반영해 구성합니다.";
+            }
         }
         if (ready && missingOptional.isEmpty()) {
             return "10개 항목이 모두 구체화되었습니다!" + photoNote + " 아래 완성 프롬프트를 확인하고 바로 3가지 시안·Kling 영상 제작으로 넘어가실 수 있습니다.";

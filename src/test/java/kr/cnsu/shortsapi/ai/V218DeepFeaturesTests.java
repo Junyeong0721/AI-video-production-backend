@@ -322,11 +322,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.26 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.27 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.26"))
+                .andExpect(jsonPath("$.appVersion").value("v2.27"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -1247,6 +1247,174 @@ class V218DeepFeaturesTests extends ApiTestSupport {
             localFileStorageService.deleteQuietly(orphanKey);
             localFileStorageService.deleteQuietly(liveKey);
         }
+    }
+
+    @Test
+    void v227DeepAdaptersPolicyAndSignerTests() throws Exception {
+        // 1) BE H-1: MediaUrlSigner fails closed for videos/ when cold-start DB hydration fails
+        javax.crypto.SecretKey testKey = new javax.crypto.spec.SecretKeySpec(
+                "cnsu-v227-test-hmac-secret-key-32bytes!".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                "HmacSHA256");
+        var referenceSigner = new kr.cnsu.shortsapi.storage.service.MediaUrlSigner(testKey, null);
+        String signedVideo = referenceSigner.signUrl("/api/v1/files/videos/demo.mp4", 3600);
+        String signedPhoto = referenceSigner.signUrl("/api/v1/files/photos/campus.jpg", 3600);
+        long videoExp = Long.parseLong(signedVideo.split("exp=")[1].split("&")[0]);
+        String videoSig = signedVideo.split("sig=")[1];
+        long photoExp = Long.parseLong(signedPhoto.split("exp=")[1].split("&")[0]);
+        String photoSig = signedPhoto.split("sig=")[1];
+
+        org.springframework.jdbc.core.JdbcTemplate failingJdbc = new org.springframework.jdbc.core.JdbcTemplate() {
+            @Override
+            public void query(String sql, org.springframework.jdbc.core.RowCallbackHandler rch) {
+                throw new org.springframework.dao.DataAccessResourceFailureException("Simulated DB outage");
+            }
+        };
+        var failingSigner = new kr.cnsu.shortsapi.storage.service.MediaUrlSigner(testKey, failingJdbc);
+        assertThat(failingSigner.verify("videos", "demo.mp4", videoExp, videoSig)).isFalse();
+        assertThat(failingSigner.verify("photos", "campus.jpg", photoExp, photoSig)).isTrue();
+
+        // 2) BE H-2 & H-3: buildKling4Prompt <= 2400 chars & buildKling4ContinuousPrompt balanced quotes <= 2400 chars
+        var buildKling4Prompt = kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter.class.getDeclaredMethod(
+                "buildKling4Prompt", String.class, boolean.class, boolean.class, String.class, String.class);
+        buildKling4Prompt.setAccessible(true);
+        String hugeVisual = "Cinematic camera gliding across sunlit campus courtyard with students walking and talking. ".repeat(35);
+        String clampedSingle = (String) buildKling4Prompt.invoke(
+                null, hugeVisual, true, true, "CLASSROOM_LAB", "예지관 2211호 실습실 사진 설명");
+        assertThat(clampedSingle.length()).isLessThanOrEqualTo(2400);
+        assertThat(clampedSingle).contains("@ref_1").contains("@ref_2").contains("충남도립대학교");
+
+        List<ProposalSceneDto> longScenes = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) {
+            longScenes.add(new ProposalSceneDto(
+                    i, 5, "00:00~00:05", "장면" + i, "#1B365D", null,
+                    "충남도립대학교 컴퓨터공학과 전액장학금과 최신 실습실에서 꿈을 키워가는 행복한 대학 생활을 지금 바로 시작해 보세요! ".repeat(3),
+                    "Cinematic dolly shot in bright university lab with glowing monitors and students coding enthusiastically ".repeat(4),
+                    "ph-1"));
+        }
+        var preparedRefClass = Class.forName("kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter$PreparedRefImage");
+        var preparedCtor = preparedRefClass.getDeclaredConstructor(String.class, String.class, String.class, String.class);
+        preparedCtor.setAccessible(true);
+        List<Object> preparedRefs = List.of(preparedCtor.newInstance("ref_1", "AAA", "CLASSROOM_LAB", "실습실"));
+        var contCmd = new VideoGeneratorAdapter.ContinuousGenerationCommand(
+                1L, 1, 1, 30, VideoResolution.P1080, AspectRatioCode.LANDSCAPE_16_9,
+                longScenes,
+                List.of(new VideoGeneratorAdapter.MultiShotRefImage("ref_1", "photos/a.jpg", "CLASSROOM_LAB", "실습실")),
+                Map.of(1, "ref_1", 2, "ref_1", 3, "ref_1", 4, "ref_1", 5, "ref_1", 6, "ref_1"),
+                null, "kling-native", true, false);
+        var buildCont = kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter.class.getDeclaredMethod(
+                "buildKling4ContinuousPrompt", VideoGeneratorAdapter.ContinuousGenerationCommand.class,
+                List.class, int.class);
+        buildCont.setAccessible(true);
+        String clampedCont = (String) buildCont.invoke(null, contCmd, preparedRefs, 30);
+        assertThat(clampedCont.length()).isLessThanOrEqualTo(2400);
+        long quoteCount = clampedCont.chars().filter(ch -> ch == '"').count();
+        assertThat(quoteCount % 2).isZero();
+
+        // 3) BE L-2: validateDownloadUri rejects userinfo, rejects HTTP before DNS, blocks multicast IPv4/6to4
+        AiPipelineProperties props = new AiPipelineProperties();
+        props.getKling().setAllowPrivateDownloadUrls(false);
+        var liveAdapter = new kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter(props, localFileStorageService, json);
+        var validateUri = kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter.class
+                .getDeclaredMethod("validateDownloadUri", java.net.URI.class);
+        validateUri.setAccessible(true);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> validateUri.invoke(
+                        liveAdapter, java.net.URI.create("https://user@example.com/a.mp4")))
+                .hasCauseInstanceOf(IllegalStateException.class)
+                .getCause().hasMessageContaining("자격 증명");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> validateUri.invoke(
+                        liveAdapter, java.net.URI.create("http://nonexistent-v227-host.invalid/a.mp4")))
+                .hasCauseInstanceOf(IllegalStateException.class)
+                .getCause().hasMessageContaining("HTTPS");
+        assertThat(kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter.isBlockedPrivateAddress(
+                java.net.InetAddress.getByName("2002:e000:0001::1"))).isTrue();
+        assertThat(kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter.isBlockedPrivateAddress(
+                java.net.InetAddress.getByName("224.0.0.1"))).isTrue();
+
+        // 4) BE M-1 & M-2: enforceVisualPromptSafety strips speech when silent and syncs rewritten narration when talking
+        var enforceSafety = LiveScriptPlannerAdapter.class.getDeclaredMethod(
+                "enforceVisualPromptSafety",
+                String.class, AspectRatioCode.class, boolean.class, boolean.class,
+                String.class, String.class, String.class);
+        enforceSafety.setAccessible(true);
+        String silentOut = (String) enforceSafety.invoke(
+                null,
+                "Medium shot, a smiling student waves and speaks clearly in Korean (young Korean voice): \"옛날 대사입니다!\", golden light",
+                AspectRatioCode.LANDSCAPE_16_9, false, false, "She", "young Korean voice", "무음 컷");
+        assertThat(silentOut).doesNotContain("옛날 대사").doesNotContain("speaks clearly in Korean");
+
+        String talkingOut = (String) enforceSafety.invoke(
+                null,
+                "Medium shot, a smiling student looks at the camera and speaks clearly in Korean (young Korean voice): \"아주 길어서 잘렸던 구버전 대사입니다\", warm light",
+                AspectRatioCode.LANDSCAPE_16_9, true, true, "She", "young Korean voice", "짧게 다듬은 최종 대사!");
+        assertThat(talkingOut).contains("\"짧게 다듬은 최종 대사!\"").doesNotContain("구버전 대사");
+
+        // 5) BE M-3: inferAutoPhotoIdForCut skips nulls and avoids CHARACTER on Cut 1 when CLASSROOM_LAB exists
+        List<ScriptPlannerAdapter.PhotoContext> mixedPhotos = new ArrayList<>();
+        mixedPhotos.add(null);
+        mixedPhotos.add(new ScriptPlannerAdapter.PhotoContext("ph-char", "선배 인물.jpg", "CHARACTER", "학과 선배", "/a.jpg"));
+        mixedPhotos.add(new ScriptPlannerAdapter.PhotoContext("ph-lab", "실습실.jpg", "CLASSROOM_LAB", "컴퓨터 실습실", "/b.jpg"));
+        String cut1Id = PromptChecklistSupport.inferAutoPhotoIdForCut(1, 3, "오프닝", "환영합니다", "campus", mixedPhotos);
+        assertThat(cut1Id).isEqualTo("ph-lab");
+        List<ScriptPlannerAdapter.PhotoContext> onlyNull = new ArrayList<>();
+        onlyNull.add(null);
+        assertThat(PromptChecklistSupport.inferAutoPhotoIdForCut(1, 3, "오프닝", "환영합니다", "campus", onlyNull)).isNull();
+
+        // 6) BE M-5: partial rolePermissions update merges onto existing persisted flags instead of zeroing omitted flags
+        var admin = createUser(UserRole.ADMIN);
+        String adminAuth = bearer(admin);
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/v1/admin/policy")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "costLimitUsd": 10.00,
+                                  "monthlyBudgetUsd": 150.00,
+                                  "aiWatermarkEnabled": true,
+                                  "enforceAiWatermark": true,
+                                  "aiWatermarkText": "AI 생성",
+                                  "rolePermissions": {
+                                    "REQUESTER": { "createRequest": true, "downloadMp4": false, "retryFailed": true, "reviewVideo": false },
+                                    "REVIEWER": { "createRequest": false, "downloadMp4": true, "retryFailed": false, "reviewVideo": true }
+                                  }
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rolePermissions.REVIEWER.downloadMp4").value(true));
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/v1/admin/policy")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "costLimitUsd": 10.00,
+                                  "monthlyBudgetUsd": 150.00,
+                                  "aiWatermarkEnabled": true,
+                                  "enforceAiWatermark": true,
+                                  "aiWatermarkText": "AI 생성",
+                                  "rolePermissions": {
+                                    "REQUESTER": { "downloadMp4": true }
+                                  }
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rolePermissions.REQUESTER.createRequest").value(true))
+                .andExpect(jsonPath("$.rolePermissions.REQUESTER.downloadMp4").value(true))
+                .andExpect(jsonPath("$.rolePermissions.REQUESTER.retryFailed").value(true))
+                .andExpect(jsonPath("$.rolePermissions.REVIEWER.downloadMp4").value(true))
+                .andExpect(jsonPath("$.rolePermissions.REVIEWER.reviewVideo").value(true));
+
+        // 7) BE L-1: UserSummaryResponseDto projects ACTIVE + 0 failed logins when LOCKED has expired
+        var expiredLockedUser = createUser(UserRole.REQUESTER);
+        expiredLockedUser.recordLoginFailure(1, java.time.Instant.now().minusSeconds(60));
+        var projected = kr.cnsu.shortsapi.auth.dto.UserSummaryResponseDto.from(expiredLockedUser);
+        assertThat(projected.status()).isEqualTo(kr.cnsu.shortsapi.common.enums.UserStatus.ACTIVE);
+        assertThat(projected.failedLoginCount()).isZero();
+
+        // 8) BE L-4: BgmAssetResolver survives invalid custom directory path without crashing
+        AiPipelineProperties badBgmProps = new AiPipelineProperties();
+        badBgmProps.getBgm().setDir("bad|invalid\"path<>dir");
+        var badDirResolver = new kr.cnsu.shortsapi.ai.service.BgmAssetResolver(badBgmProps, localFileStorageService);
+        assertThat(badDirResolver.countReadyPresets()).isGreaterThanOrEqualTo(0);
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {

@@ -86,7 +86,11 @@ public class AdminPolicyService {
         }
 
         if (request.rolePermissions() != null) {
-            RolePermissionsDto safePerms = request.rolePermissions().sanitize();
+            String currentPermsJson = jdbcTemplate.queryForObject(
+                    "SELECT role_permissions_json::text FROM system_policies WHERE id = 1 FOR UPDATE",
+                    String.class);
+            RolePermissionsDto currentPerms = parseRolePermissions(currentPermsJson);
+            RolePermissionsDto safePerms = request.rolePermissions().mergeOnto(currentPerms).sanitize();
             String permsJson = objectMapper.writeValueAsString(safePerms);
             jdbcTemplate.update(
                     "UPDATE system_policies SET cost_limit_usd = ?, monthly_budget_usd = ?, ai_watermark_enabled = ?, "
@@ -95,8 +99,8 @@ public class AdminPolicyService {
                     costLimit, monthlyBudget, enabled, enforce, text, permsJson, actor.getId());
             auditLogService.record(actor.getId(), actor.getName(), "운영 정책 · 권한 저장",
                     "상한 $" + costLimit + " · 월 $" + monthlyBudget
-                            + " · MP4(요청자=" + (safePerms.requester().downloadMp4() ? "허용" : "제한")
-                            + ", 검수자=" + (safePerms.reviewer().downloadMp4() ? "허용" : "제한") + ")");
+                            + " · MP4(요청자=" + (Boolean.TRUE.equals(safePerms.requester().downloadMp4()) ? "허용" : "제한")
+                            + ", 검수자=" + (Boolean.TRUE.equals(safePerms.reviewer().downloadMp4()) ? "허용" : "제한") + ")");
         } else {
             jdbcTemplate.update(
                     "UPDATE system_policies SET cost_limit_usd = ?, monthly_budget_usd = ?, ai_watermark_enabled = ?, "
