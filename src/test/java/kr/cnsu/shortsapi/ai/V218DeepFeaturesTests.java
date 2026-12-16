@@ -322,11 +322,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.28 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.29 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.28"))
+                .andExpect(jsonPath("$.appVersion").value("v2.29"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -1613,6 +1613,160 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                         .content("{}"))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.code").value("PROPOSAL_NOT_FOUND"));
+    }
+
+    @Test
+    void v229DeepPipelineAlignerAndTagTests() throws Exception {
+        var admin = createUser(UserRole.ADMIN);
+        String adminAuth = bearer(admin);
+
+        // 1) BE #4: /samples/campus/ directory prefix must NOT misclassify indoor sample photos as CAMPUS_AERIAL
+        var inferTag = kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.class
+                .getDeclaredMethod("inferEffectiveTag", kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter.PhotoContext.class);
+        inferTag.setAccessible(true);
+        assertThat(inferTag.invoke(null, new kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter.PhotoContext(
+                "p1", "사진1", null, "", "/samples/campus/ai-lab.jpg"))).isEqualTo("CLASSROOM_LAB");
+        assertThat(inferTag.invoke(null, new kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter.PhotoContext(
+                "p2", "사진2", null, "", "/samples/campus/dormitory.jpg"))).isEqualTo("FACILITY");
+        assertThat(inferTag.invoke(null, new kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter.PhotoContext(
+                "p3", "사진3", null, "", "/samples/campus/cnsu-campus-summer.jpg"))).isEqualTo("CAMPUS_AERIAL");
+
+        // 2) BE #3: SubtitleTimingAlignerService clamps cues that exceed nominalDurationSec + 0.5 (including <0.25s overshoot)
+        var overCues = List.of(
+                new SubtitleCueDto(0, 0.0, 5.5, "1컷", "첫 문장입니다."),
+                new SubtitleCueDto(1, 5.5, 11.5, "2컷", "둘째 문장입니다."),
+                new SubtitleCueDto(2, 11.5, 17.4, "3컷", "셋째 문장입니다."));
+        var dummyClips = List.of(new FfmpegVideoComposerService.ClipInput(null, 18, true));
+        var clamped = timingAlignerService.clampCuesToClipsDuration(dummyClips, overCues, 15);
+        assertThat(clamped.get(clamped.size() - 1).endSec()).isLessThanOrEqualTo(15.5);
+        var slightlyOverCues = List.of(
+                new SubtitleCueDto(0, 0.0, 5.2, "1컷", "첫 문장입니다."),
+                new SubtitleCueDto(1, 5.2, 10.4, "2컷", "둘째 문장입니다."),
+                new SubtitleCueDto(2, 10.4, 15.7, "3컷", "셋째 문장입니다."));
+        var clampedSlight = timingAlignerService.clampCuesToClipsDuration(dummyClips, slightlyOverCues, 15);
+        assertThat(clampedSlight.get(clampedSlight.size() - 1).endSec()).isLessThanOrEqualTo(15.5);
+
+        // 3) BE #5: create(QUEUED) and selectProposal() reject proposals with fewer scenes than durationSec requires
+        mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"v229 컷수 부족 즉시 QUEUED 차단\",\"dept\":\"컴퓨터공학과\","
+                                + "\"purpose\":\"30초 영상\",\"durationSec\":30,\"resolution\":\"720p\","
+                                + "\"aspectRatio\":\"16:9\",\"bgmPreset\":\"campus_bright\",\"scriptMode\":\"AI\","
+                                + "\"scriptText\":\"\",\"ttsVoice\":\"ko_female_bright\",\"subtitleStyle\":\"clean_white\","
+                                + "\"showAiWatermark\":true,\"desiredPublishDate\":\"2027-09-10\",\"status\":\"QUEUED\","
+                                + "\"proposals\":[{\"id\":\"p1\",\"code\":\"A\",\"name\":\"단일컷\",\"tone\":\"안내\","
+                                + "\"scenes\":[{\"sceneNo\":1,\"durationSec\":5,\"label\":\"오프닝\",\"bg\":\"#1B365D\","
+                                + "\"narrationKo\":\"단일 컷 대본\",\"visualPromptEn\":\"campus\"}]}]}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("PROPOSAL_DURATION_MISMATCH"));
+
+        MvcResult draft30 = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"v229 컷수 부족 selectProposal 차단\",\"dept\":\"컴퓨터공학과\","
+                                + "\"purpose\":\"30초 영상\",\"durationSec\":30,\"resolution\":\"720p\","
+                                + "\"aspectRatio\":\"16:9\",\"bgmPreset\":\"campus_bright\",\"scriptMode\":\"AI\","
+                                + "\"scriptText\":\"\",\"ttsVoice\":\"ko_female_bright\",\"subtitleStyle\":\"clean_white\","
+                                + "\"showAiWatermark\":true,\"desiredPublishDate\":\"2027-09-10\",\"status\":\"PROPOSAL_READY\","
+                                + "\"photos\":[{\"id\":\"ph-1\",\"name\":\"ai-lab.jpg\",\"imageUrl\":\"/samples/campus/ai-lab.jpg\",\"sceneTag\":\"CLASSROOM_LAB\",\"description\":\"실습실\"}],"
+                                + "\"proposals\":[{\"id\":\"p1\",\"code\":\"A\",\"name\":\"단일컷\",\"tone\":\"안내\","
+                                + "\"scenes\":[{\"sceneNo\":1,\"durationSec\":5,\"label\":\"오프닝\",\"bg\":\"#1B365D\","
+                                + "\"narrationKo\":\"단일 컷 대본\",\"visualPromptEn\":\"campus\"}]}]}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        var draft30Json = json.readTree(draft30.getResponse().getContentAsString());
+        long req30Id = draft30Json.path("id").asLong();
+        String shortPropId = draft30Json.path("proposals").get(0).path("id").asText();
+        String realPhotoId = draft30Json.path("photos").get(0).path("id").asText();
+        mockMvc.perform(post("/api/v1/requests/" + req30Id + "/proposals/" + shortPropId + "/select")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("PROPOSAL_DURATION_MISMATCH"));
+
+        // 4) BE #1 & #6: continuous-mode upsertCutTask updates duration_str='5s' AND deleteStorageKeyIfUnreferenced protects shared clips
+        jdbcTemplate.update(
+                "INSERT INTO pipeline_jobs (request_id, target_version, job_type, resolution, status, source_task_id, source_video_key, source_duration_sec) "
+                        + "VALUES (?, 1, 'FULL', '720p', 'FAILED', 'kling-cont-v229', 'videos/v229_shared_clip.mp4', 30)",
+                req30Id);
+        Long jobId = jdbcTemplate.queryForObject(
+                "SELECT id FROM pipeline_jobs WHERE request_id = ? ORDER BY id DESC LIMIT 1",
+                Long.class, req30Id);
+        jdbcTemplate.update(
+                "INSERT INTO job_cut_tasks (request_id, job_id, version, scene_no, interaction_id, prompt_en, ref_photo_id, "
+                        + "duration_str, resolution, aspect_ratio, status, attempts, clip_s3_key, clip_public_url, cost_usd) "
+                        + "VALUES (?, ?, 1, 1, 'kling-cont-v229', 'old', NULL, '30s', '720p', '16:9', 'RUNNING', 1, 'videos/v229_shared_clip.mp4', '/api/v1/files/videos/v229_shared_clip.mp4', 0)",
+                req30Id, jobId);
+
+        // Simulate slice upsert overwriting scene_no=1 from RUNNING('30s') -> DONE('5s')
+        java.nio.file.Path sharedFile = localFileStorageService.resolveManagedPath("videos/v229_shared_clip.mp4");
+        java.nio.file.Files.createDirectories(sharedFile.getParent());
+        java.nio.file.Files.write(sharedFile, new byte[512]);
+        try {
+            var delIfUnref = PipelineJobWorker.class
+                    .getDeclaredMethod("deleteStorageKeyIfUnreferenced", String.class);
+            delIfUnref.setAccessible(true);
+            // Still referenced by pipeline_jobs.source_video_key -> must NOT be deleted
+            delIfUnref.invoke(pipelineJobWorker, "videos/v229_shared_clip.mp4");
+            assertThat(java.nio.file.Files.exists(sharedFile)).isTrue();
+
+            // Verify production upsertCutTask updates duration_str/resolution/aspect_ratio/ref_photo_id on conflict
+            var loadCtx = PipelineJobWorker.class.getDeclaredMethod("loadRequestContext", Long.class);
+            loadCtx.setAccessible(true);
+            Object reqCtx = loadCtx.invoke(pipelineJobWorker, req30Id);
+            Class<?> queuedJobClass = Class.forName(PipelineJobWorker.class.getName() + "$QueuedJob");
+            var jobCtor = queuedJobClass.getDeclaredConstructor(
+                    Long.class, Long.class, int.class, String.class, String.class, List.class, VideoResolution.class);
+            jobCtor.setAccessible(true);
+            Object fakeJob = jobCtor.newInstance(jobId, req30Id, 1, "FULL", "CLIPS", List.of(), VideoResolution.from("1080p"));
+            var upsertMethod = java.util.Arrays.stream(PipelineJobWorker.class.getDeclaredMethods())
+                    .filter(m -> m.getName().equals("upsertCutTask"))
+                    .findFirst()
+                    .orElseThrow();
+            upsertMethod.setAccessible(true);
+            ProposalSceneDto updatedScene = new ProposalSceneDto(
+                    1, 5, "00:00~00:05", "오프닝", "#1B365D", null, "대본", "updated", realPhotoId);
+            Object oldClipKey = upsertMethod.invoke(
+                    pipelineJobWorker, fakeJob, reqCtx, updatedScene, 5, "kling-cont-v229",
+                    "videos/v229_slice1.mp4", "/api/v1/files/videos/v229_slice1.mp4", new java.math.BigDecimal("0.5000"));
+            assertThat(oldClipKey).isEqualTo("videos/v229_shared_clip.mp4");
+
+            Map<String, Object> cutRow = jdbcTemplate.queryForMap(
+                    "SELECT duration_str, resolution, aspect_ratio, ref_photo_id FROM job_cut_tasks WHERE request_id = ? AND version = 1 AND scene_no = 1",
+                    req30Id);
+            assertThat(cutRow.get("duration_str")).isEqualTo("5s");
+            assertThat(cutRow.get("resolution")).isEqualTo("1080p");
+            assertThat(cutRow.get("aspect_ratio")).isEqualTo("16:9");
+            assertThat(cutRow.get("ref_photo_id")).isEqualTo(realPhotoId);
+
+            // 5) BE #2 Round 16 regression: PARTIAL_REGEN(SUBTITLE) retry for v2 must NOT revert paid v2 CLIPS edits back to v1 continuous master
+            jdbcTemplate.update(
+                    "UPDATE pipeline_jobs SET status = 'DONE' WHERE id = ?", jobId);
+            jdbcTemplate.update(
+                    "INSERT INTO video_versions (request_id, version, video_s3_key, video_url, resolution, cues_json, note) "
+                            + "VALUES (?, 1, 'videos/v229_shared_clip.mp4', '/api/v1/files/videos/v229_shared_clip.mp4', '720p', '[]'::jsonb, 'v1')",
+                    req30Id);
+            jdbcTemplate.update(
+                    "INSERT INTO pipeline_jobs (request_id, target_version, job_type, target_step, resolution, status) "
+                            + "VALUES (?, 2, 'PARTIAL_REGEN', 'CLIPS', '720p', 'FAILED')",
+                    req30Id);
+            Long v2RetryJobId = jdbcTemplate.queryForObject(
+                    "INSERT INTO pipeline_jobs (request_id, target_version, job_type, target_step, resolution, status) "
+                            + "VALUES (?, 2, 'PARTIAL_REGEN', 'SUBTITLE', '720p', 'RUNNING') RETURNING id",
+                    Long.class, req30Id);
+            Object v2RetryJob = jobCtor.newInstance(
+                    v2RetryJobId, req30Id, 2, "PARTIAL_REGEN", "SUBTITLE", List.of(), VideoResolution.from("720p"));
+            var loadReusable = java.util.Arrays.stream(PipelineJobWorker.class.getDeclaredMethods())
+                    .filter(m -> m.getName().equals("loadReusableContinuousSource"))
+                    .findFirst()
+                    .orElseThrow();
+            loadReusable.setAccessible(true);
+            assertThat(loadReusable.invoke(pipelineJobWorker, v2RetryJob, reqCtx)).isNull();
+        } finally {
+            java.nio.file.Files.deleteIfExists(sharedFile);
+        }
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {

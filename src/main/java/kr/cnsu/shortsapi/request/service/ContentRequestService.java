@@ -384,6 +384,7 @@ public class ContentRequestService {
         initializeSteps(requestId, initialStatus);
 
         if (initialStatus == RequestStatus.QUEUED) {
+            assertProposalMatchesDuration(requestId, mappedSelectedProposalId, valid.durationSec());
             enqueuePipelineJob(requestId, 1, "FULL", null, List.of(), valid.resolution());
             auditLogService.record(actor.getId(), actor.getName(), "영상 제작 요청", "#" + requestId + " " + valid.title());
         } else {
@@ -469,52 +470,33 @@ public class ContentRequestService {
                     mappedSelectedProposalId = candidate;
                 }
             }
-            if (valid.durationSec() > row.durationSec()) {
+            if (valid.durationSec() > row.durationSec() && !transitioningToQueued) {
                 int expectedCuts = cutCountForDuration(valid.durationSec());
-                if (transitioningToQueued) {
-                    String effectiveProposalId = mappedSelectedProposalId;
-                    if (effectiveProposalId == null || effectiveProposalId.isBlank()) {
-                        List<String> firstIds = jdbcTemplate.queryForList(
-                                "SELECT id FROM request_proposals WHERE request_id = ? ORDER BY code ASC LIMIT 1",
-                                String.class, requestId);
-                        if (!firstIds.isEmpty()) {
-                            effectiveProposalId = firstIds.get(0);
-                        }
+                // 길이 확장 저장 시 새 길이(expectedCuts)보다 컷 수가 부족한 구 시안을 정리해 selectProposal/재요청 우회 차단 (v2.28)
+                jdbcTemplate.update(
+                        "DELETE FROM request_proposals rp WHERE rp.request_id = ? "
+                                + "AND (SELECT COUNT(*) FROM proposal_scenes ps WHERE ps.proposal_id = rp.id) < ?",
+                        requestId, expectedCuts);
+                if (mappedSelectedProposalId != null) {
+                    Integer stillExists = jdbcTemplate.queryForObject(
+                            "SELECT COUNT(*) FROM request_proposals WHERE id = ? AND request_id = ?",
+                            Integer.class, mappedSelectedProposalId, requestId);
+                    if (stillExists == null || stillExists == 0) {
+                        mappedSelectedProposalId = null;
                     }
-                    if (effectiveProposalId != null && !effectiveProposalId.isBlank()) {
-                        Integer sceneCount = jdbcTemplate.queryForObject(
-                                "SELECT COUNT(*) FROM proposal_scenes WHERE proposal_id = ?",
-                                Integer.class, effectiveProposalId);
-                        if (sceneCount != null && sceneCount < expectedCuts) {
-                            throw new ApiException(HttpStatus.BAD_REQUEST, "PROPOSAL_DURATION_MISMATCH",
-                                    "현재 시안의 컷 수(" + sceneCount + "컷)가 요청 길이(" + valid.durationSec()
-                                            + "초 · " + expectedCuts + "컷)와 맞지 않습니다. 새 길이에 맞게 AI 시안을 다시 생성해 주세요.");
-                        }
-                    }
-                } else {
-                    // 길이 확장 저장 시 새 길이(expectedCuts)보다 컷 수가 부족한 구 시안을 정리해 selectProposal/재요청 우회 차단 (v2.28)
-                    jdbcTemplate.update(
-                            "DELETE FROM request_proposals rp WHERE rp.request_id = ? "
-                                    + "AND (SELECT COUNT(*) FROM proposal_scenes ps WHERE ps.proposal_id = rp.id) < ?",
-                            requestId, expectedCuts);
-                    if (mappedSelectedProposalId != null) {
-                        Integer stillExists = jdbcTemplate.queryForObject(
-                                "SELECT COUNT(*) FROM request_proposals WHERE id = ? AND request_id = ?",
-                                Integer.class, mappedSelectedProposalId, requestId);
-                        if (stillExists == null || stillExists == 0) {
-                            mappedSelectedProposalId = null;
-                        }
-                    }
-                    if (nextStatus == RequestStatus.PROPOSAL_READY) {
-                        Integer remaining = jdbcTemplate.queryForObject(
-                                "SELECT COUNT(*) FROM request_proposals WHERE request_id = ?",
-                                Integer.class, requestId);
-                        if (remaining == null || remaining == 0) {
-                            nextStatus = RequestStatus.DRAFT;
-                        }
+                }
+                if (nextStatus == RequestStatus.PROPOSAL_READY) {
+                    Integer remaining = jdbcTemplate.queryForObject(
+                            "SELECT COUNT(*) FROM request_proposals WHERE request_id = ?",
+                            Integer.class, requestId);
+                    if (remaining == null || remaining == 0) {
+                        nextStatus = RequestStatus.DRAFT;
                     }
                 }
             }
+        }
+        if (transitioningToQueued) {
+            assertProposalMatchesDuration(requestId, mappedSelectedProposalId, valid.durationSec());
         }
         // syncProposals 완료 후 제거된 사진의 미참조 여부를 판정해 proposal_scenes 구 참조로 인한 지연 정리 해소 (v2.24)
         cleanupUnreferencedRemovedPhotos(deferredRemovedPhotoKeys);
@@ -1317,6 +1299,7 @@ public class ContentRequestService {
             throw new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
                     "선택한 시안을 찾을 수 없습니다.");
         }
+        assertProposalMatchesDuration(requestId, proposalId, row.durationSec());
 
         VideoResolution resolution = dto != null && dto.resolution() != null ? dto.resolution() : row.resolution();
         AspectRatioCode aspectRatio = dto != null && dto.aspectRatio() != null ? dto.aspectRatio() : row.aspectRatio();
@@ -1343,6 +1326,30 @@ public class ContentRequestService {
         auditLogService.record(actor.getId(), actor.getName(), "시안 확정 · 제작 대기 등록",
                 "#" + requestId + " v" + targetVersion + " " + row.title() + " (" + resolution.getCode() + ")");
         return hydrateOne(loadRequestRow(requestId));
+    }
+
+    private void assertProposalMatchesDuration(Long requestId, String candidateProposalId, int durationSec) {
+        String effectiveProposalId = candidateProposalId;
+        if (effectiveProposalId == null || effectiveProposalId.isBlank()) {
+            List<String> firstIds = jdbcTemplate.queryForList(
+                    "SELECT id FROM request_proposals WHERE request_id = ? ORDER BY code ASC LIMIT 1",
+                    String.class, requestId);
+            if (!firstIds.isEmpty()) {
+                effectiveProposalId = firstIds.get(0);
+            }
+        }
+        if (effectiveProposalId == null || effectiveProposalId.isBlank()) {
+            return;
+        }
+        int expectedCuts = cutCountForDuration(durationSec);
+        Integer sceneCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM proposal_scenes WHERE proposal_id = ?",
+                Integer.class, effectiveProposalId);
+        if (sceneCount != null && sceneCount < expectedCuts) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "PROPOSAL_DURATION_MISMATCH",
+                    "현재 시안의 컷 수(" + sceneCount + "컷)가 요청 길이(" + durationSec
+                            + "초 · " + expectedCuts + "컷)와 맞지 않습니다. 새 길이에 맞게 AI 시안을 다시 생성해 주세요.");
+        }
     }
 
     private void resyncProposalSceneAspectRatio(Long requestId, AspectRatioCode aspectRatio) {
@@ -1673,13 +1680,22 @@ public class ContentRequestService {
                     audioKey = null;
                 }
             }
+            boolean fellBackToBurnedVideo = false;
             if (audioKey == null || storageService.sizeBytes(audioKey) <= 256L) {
                 String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
-                audioKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.existingVideoKey();
+                if (rawKey != null && storageService.sizeBytes(rawKey) > 256L) {
+                    audioKey = rawKey;
+                } else {
+                    audioKey = pre.existingVideoKey();
+                    fellBackToBurnedVideo = true;
+                }
             }
             if (audioKey != null && storageService.sizeBytes(audioKey) > 256L) {
                 Path audioPath = storageService.resolveManagedPath(audioKey);
-                var aligned = subtitleTimingAlignerService.alignCuesToSingleMedia(audioPath, pre.cues(), pre.durationSec());
+                // 엔딩카드(2.5초)가 포함된 최종 MP4로 폴백 정렬할 경우 자막이 엔딩카드 구간 및 S06 허용 상한(+0.6s)을 넘지 않도록 제한 (v2.29)
+                double maxAlignEnd = fellBackToBurnedVideo ? pre.durationSec() : (pre.durationSec() + 0.5);
+                var aligned = subtitleTimingAlignerService.alignCuesToSingleMedia(
+                        audioPath, pre.cues(), pre.durationSec(), maxAlignEnd);
                 finalCues = aligned.cues();
                 alignMethod = aligned.method();
                 speechQaNote = aligned.speechQaNote() == null ? "" : aligned.speechQaNote();

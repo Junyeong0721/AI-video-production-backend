@@ -243,7 +243,9 @@ class ContentRequestApiTests extends ApiTestSupport {
                       "name": "공식형",
                       "tone": "차분한 안내",
                       "scenes": [
-                        {"sceneNo": 1, "durationSec": 5, "timeRangeLabel": "00:00~00:05", "label": "오프닝", "bg": "#1B365D", "narrationKo": "초기 대본입니다.", "visualPromptEn": "campus"}
+                        {"sceneNo": 1, "durationSec": 5, "timeRangeLabel": "00:00~00:05", "label": "오프닝", "bg": "#1B365D", "narrationKo": "초기 대본입니다.", "visualPromptEn": "campus"},
+                        {"sceneNo": 2, "durationSec": 5, "timeRangeLabel": "00:05~00:10", "label": "전개", "bg": "#1E3A5F", "narrationKo": "실무 프로젝트를 함께 배웁니다.", "visualPromptEn": "lab"},
+                        {"sceneNo": 3, "durationSec": 5, "timeRangeLabel": "00:10~00:15", "label": "마무리", "bg": "#0F3D75", "narrationKo": "충남도립대 컴퓨터공학과에서 시작하세요.", "visualPromptEn": "ending"}
                       ]
                     }
                   ],

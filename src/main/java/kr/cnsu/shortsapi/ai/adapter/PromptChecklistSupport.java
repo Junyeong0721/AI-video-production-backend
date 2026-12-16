@@ -792,10 +792,27 @@ public final class PromptChecklistSupport {
         return score;
     }
 
+    private static String urlBasename(String imageUrl) {
+        if (imageUrl == null || imageUrl.isBlank()) {
+            return "";
+        }
+        String trimmed = imageUrl.trim();
+        int qIdx = trimmed.indexOf('?');
+        if (qIdx >= 0) {
+            trimmed = trimmed.substring(0, qIdx);
+        }
+        int hIdx = trimmed.indexOf('#');
+        if (hIdx >= 0) {
+            trimmed = trimmed.substring(0, hIdx);
+        }
+        int slash = trimmed.lastIndexOf('/');
+        return slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
+    }
+
     private static String photoSearchText(ScriptPlannerAdapter.PhotoContext p) {
         return ((p.name() == null ? "" : p.name()) + " "
                 + (p.description() == null ? "" : p.description()) + " "
-                + (p.imageUrl() == null ? "" : p.imageUrl())).toLowerCase(Locale.ROOT);
+                + urlBasename(p.imageUrl())).toLowerCase(Locale.ROOT);
     }
 
     private static String inferEffectiveTag(ScriptPlannerAdapter.PhotoContext p) {
@@ -804,7 +821,7 @@ public final class PromptChecklistSupport {
         }
         String text = ((p.name() == null ? "" : p.name()) + " "
                 + (p.description() == null ? "" : p.description()) + " "
-                + (p.imageUrl() == null ? "" : p.imageUrl())).toLowerCase(Locale.ROOT);
+                + urlBasename(p.imageUrl())).toLowerCase(Locale.ROOT);
         if (containsAny(text, "전경", "항공", "캠퍼스", "본관", "campus", "aerial")) {
             return "CAMPUS_AERIAL";
         }

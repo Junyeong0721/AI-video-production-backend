@@ -532,7 +532,7 @@ public class PipelineJobWorker {
                         "AI 장면 영상 만들기 완료", clipsPreview, null));
             }
         } else {
-            // SUBTITLE/COMPOSE 재시도 및 SUBTITLE_ONLY 실행 시 현재 버전(또는 직전 완료 버전)의 DONE 컷을 보존·재사용
+            // SUBTITLE/COMPOSE 재시도 및 SUBTITLE_ONLY/COMPOSE 재생성 시 직전 버전 컷 보존 + V7 연속 마스터 우선 재사용 (v2.29)
             for (ProposalSceneDto sc : scenes) {
                 int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
                 PreviousCut prev = prevCuts == null ? null : prevCuts.get(sc.sceneNo());
@@ -544,10 +544,30 @@ public class PipelineJobWorker {
                                 prev.clipPublicUrl(), BigDecimal.ZERO);
                     });
                 }
+            }
+            ReusableContinuousSource reusableSource = txTemplate.execute(s -> loadReusableContinuousSource(job, ctx));
+            Path reusableSourcePath = reusableSource == null ? null : safePathOrNull(reusableSource.videoKey());
+            if (reusableSource != null && reusableSourcePath != null) {
+                if ("FULL".equals(job.jobType())) {
+                    txTemplate.executeWithoutResult(s -> {
+                        ensureJobStillRunning(job.id());
+                        persistJobSourceCompleted(
+                                job.id(), reusableSource.taskId(), reusableSource.videoKey(), reusableSource.durationSec());
+                    });
+                }
+                boolean anyTalking = scenes.stream()
+                        .anyMatch(sc -> isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn()));
                 clipInputs.add(new FfmpegVideoComposerService.ClipInput(
-                        prev == null ? null : safePathOrNull(prev.clipS3Key()),
-                        cutDur,
-                        isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn())));
+                        reusableSourcePath, ctx.durationSec(), anyTalking));
+            } else {
+                for (ProposalSceneDto sc : scenes) {
+                    int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
+                    PreviousCut prev = prevCuts == null ? null : prevCuts.get(sc.sceneNo());
+                    clipInputs.add(new FfmpegVideoComposerService.ClipInput(
+                            prev == null ? null : safePathOrNull(prev.clipS3Key()),
+                            cutDur,
+                            isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn())));
+                }
             }
         }
 
@@ -724,7 +744,9 @@ public class PipelineJobWorker {
                         + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DONE', 1, ?, ?, ?) "
                         + "ON CONFLICT (request_id, version, scene_no) DO UPDATE SET "
                         + "job_id = EXCLUDED.job_id, interaction_id = EXCLUDED.interaction_id, "
-                        + "prompt_en = EXCLUDED.prompt_en, status = 'DONE', attempts = job_cut_tasks.attempts + 1, "
+                        + "prompt_en = EXCLUDED.prompt_en, ref_photo_id = EXCLUDED.ref_photo_id, "
+                        + "duration_str = EXCLUDED.duration_str, resolution = EXCLUDED.resolution, "
+                        + "aspect_ratio = EXCLUDED.aspect_ratio, status = 'DONE', attempts = job_cut_tasks.attempts + 1, "
                         + "clip_s3_key = EXCLUDED.clip_s3_key, clip_public_url = EXCLUDED.clip_public_url, "
                         + "cost_usd = EXCLUDED.cost_usd, error_message = NULL, updated_at = NOW()",
                 job.requestId(), job.id(), job.targetVersion(), sc.sceneNo(), interactionId,
@@ -1070,7 +1092,7 @@ public class PipelineJobWorker {
                     throw e;
                 }
                 for (String oldKey : replacedOldClips) {
-                    storageService.deleteQuietly(oldKey);
+                    deleteStorageKeyIfUnreferenced(oldKey);
                 }
 
                 // 최종 합성(STEP 5)에는 5초로 자르지 않은 연속 마스터 세그먼트 클립 그대로 투입 → 5초 끊김 0회!
@@ -1161,6 +1183,104 @@ public class PipelineJobWorker {
                 "UPDATE pipeline_jobs SET source_task_id = ?, source_video_key = ?, source_duration_sec = ?, updated_at = NOW() "
                         + "WHERE id = ? AND job_type = 'FULL' AND status = 'RUNNING'",
                 safeTask, safeKey, clampedDur, jobId);
+    }
+
+    private record ReusableContinuousSource(String taskId, String videoKey, int durationSec) {}
+
+    /**
+     * SUBTITLE/COMPOSE 재시도 또는 SUBTITLE_ONLY/COMPOSE 재생성 시 재사용 가능한 V7 연속 마스터 영상을 조회합니다 (v2.29).
+     * - FULL 재시도: 동일 버전의 직전 FAILED 잡에 저장된 연속 마스터
+     * - PARTIAL_REGEN(SUBTITLE/COMPOSE): 직전 최신 완성 버전 자체가 연속 마스터(DONE)인 경우에만 재사용 (중간 컷 수정본 덮어쓰기 방지)
+     */
+    private ReusableContinuousSource loadReusableContinuousSource(QueuedJob job, RequestContext ctx) {
+        List<Map<String, Object>> rows;
+        if ("FULL".equals(job.jobType())) {
+            rows = jdbcTemplate.queryForList(
+                    "SELECT source_task_id, source_video_key, source_duration_sec, target_version "
+                            + "FROM pipeline_jobs "
+                            + "WHERE request_id = ? AND target_version = ? AND id <> ? "
+                            + "AND job_type = 'FULL' AND status = 'FAILED' AND resolution = ? "
+                            + "AND source_task_id IS NOT NULL AND LENGTH(TRIM(source_task_id)) > 0 "
+                            + "AND source_video_key IS NOT NULL AND LENGTH(TRIM(source_video_key)) > 0 "
+                            + "AND source_duration_sec = ? "
+                            + "ORDER BY id DESC LIMIT 1",
+                    job.requestId(), job.targetVersion(), job.id(), job.resolution().getCode(), ctx.durationSec());
+        } else {
+            if (!job.targetSceneNos().isEmpty()) {
+                return null;
+            }
+            Integer clipStageJobs = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM pipeline_jobs "
+                            + "WHERE request_id = ? AND target_version = ? AND status <> 'CANCELED' "
+                            + "AND (job_type = 'FULL' OR target_step IS NULL OR target_step IN ('SCRIPT', 'TTS', 'CLIPS'))",
+                    Integer.class, job.requestId(), job.targetVersion());
+            if (clipStageJobs != null && clipStageJobs > 0) {
+                return null;
+            }
+            Integer latestPriorVer = jdbcTemplate.queryForObject(
+                    "SELECT MAX(version) FROM video_versions WHERE request_id = ? AND version < ?",
+                    Integer.class, job.requestId(), job.targetVersion());
+            if (latestPriorVer == null) {
+                return null;
+            }
+            rows = jdbcTemplate.queryForList(
+                    "SELECT source_task_id, source_video_key, source_duration_sec, target_version "
+                            + "FROM pipeline_jobs "
+                            + "WHERE request_id = ? AND target_version = ? "
+                            + "AND job_type = 'FULL' AND status = 'DONE' AND resolution = ? "
+                            + "AND source_task_id IS NOT NULL AND LENGTH(TRIM(source_task_id)) > 0 "
+                            + "AND source_video_key IS NOT NULL AND LENGTH(TRIM(source_video_key)) > 0 "
+                            + "AND source_duration_sec = ? "
+                            + "ORDER BY id DESC LIMIT 1",
+                    job.requestId(), latestPriorVer, job.resolution().getCode(), ctx.durationSec());
+        }
+        if (rows.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> r = rows.get(0);
+        String videoKey = (String) r.get("source_video_key");
+        String taskId = (String) r.get("source_task_id");
+        int srcDur = ((Number) r.get("source_duration_sec")).intValue();
+        int srcVer = ((Number) r.get("target_version")).intValue();
+        if (videoKey == null || videoKey.isBlank() || storageService.sizeBytes(videoKey) <= 256L) {
+            return null;
+        }
+        List<String> storedAspects = jdbcTemplate.queryForList(
+                "SELECT DISTINCT aspect_ratio FROM job_cut_tasks WHERE request_id = ? AND version = ? AND aspect_ratio IS NOT NULL",
+                String.class, job.requestId(), srcVer);
+        if (!storedAspects.isEmpty()
+                && storedAspects.stream().noneMatch(a -> ctx.aspectRatio().getCode().equalsIgnoreCase(a))) {
+            return null;
+        }
+        return new ReusableContinuousSource(taskId, videoKey, srcDur);
+    }
+
+    /** 다른 컷 행·연속 마스터·완성 버전에서 참조 중이지 않을 때만 교체된 물리 파일을 삭제합니다 (v2.29). */
+    private void deleteStorageKeyIfUnreferenced(String storageKey) {
+        if (storageKey == null || storageKey.isBlank()) {
+            return;
+        }
+        Boolean stillReferenced = txTemplate.execute(s -> {
+            Integer cutRefs = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM job_cut_tasks WHERE clip_s3_key = ?",
+                    Integer.class, storageKey);
+            if (cutRefs != null && cutRefs > 0) {
+                return true;
+            }
+            Integer jobRefs = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM pipeline_jobs WHERE source_video_key = ?",
+                    Integer.class, storageKey);
+            if (jobRefs != null && jobRefs > 0) {
+                return true;
+            }
+            Integer verRefs = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM video_versions WHERE video_s3_key = ?",
+                    Integer.class, storageKey);
+            return verRefs != null && verRefs > 0;
+        });
+        if (!Boolean.TRUE.equals(stillReferenced)) {
+            storageService.deleteQuietly(storageKey);
+        }
     }
 
     /**
@@ -1462,7 +1582,7 @@ public class PipelineJobWorker {
             throw e;
         }
         if (replacedClipKey != null) {
-            storageService.deleteQuietly(replacedClipKey);
+            deleteStorageKeyIfUnreferenced(replacedClipKey);
         }
         // 첫 등장 말하는 컷 완료 직후 주인공 프레임을 자동 추출해 후속 컷 @ref_2로 체이닝
         tryCaptureProtagonistFrame(

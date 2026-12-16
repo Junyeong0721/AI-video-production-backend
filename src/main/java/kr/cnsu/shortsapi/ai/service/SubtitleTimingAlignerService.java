@@ -127,6 +127,9 @@ public class SubtitleTimingAlignerService {
         }
 
         double totalActualSec = computeTimelineDuration(clipDurations);
+        if (nominalDurationSec > 0) {
+            totalActualSec = Math.min(totalActualSec, nominalDurationSec + 0.5);
+        }
         if (totalActualSec <= 1.0) {
             return new AlignmentResult(plannedCues, "planned-fixed", nominalDurationSec, 0);
         }
@@ -167,11 +170,29 @@ public class SubtitleTimingAlignerService {
             List<SubtitleCueDto> plannedCues,
             int nominalDurationSec
     ) {
+        double maxAllowed = nominalDurationSec > 0 ? nominalDurationSec + 0.5 : Double.MAX_VALUE;
+        return alignCuesToSingleMedia(mediaPath, plannedCues, nominalDurationSec, maxAllowed);
+    }
+
+    /** 단일 실영상 파일 기준으로 자막 싱크를 자동 정렬하되, 엔딩카드 침범·S06 저장 한도 초과를 막기 위해 maxAllowedEndSec 이하로 상한을 제한합니다 (v2.29). */
+    public AlignmentResult alignCuesToSingleMedia(
+            Path mediaPath,
+            List<SubtitleCueDto> plannedCues,
+            int nominalDurationSec,
+            double maxAllowedEndSec
+    ) {
         if (plannedCues == null || plannedCues.isEmpty() || !isRealMediaFile(mediaPath)
                 || !composerService.isFfmpegAvailable()) {
             return new AlignmentResult(plannedCues == null ? List.of() : plannedCues, "planned-fixed", nominalDurationSec, 0);
         }
         double totalActualSec = composerService.probeClipDurationSec(mediaPath, nominalDurationSec);
+        double effectiveCap = maxAllowedEndSec > 1.0
+                ? maxAllowedEndSec
+                : (nominalDurationSec > 0 ? nominalDurationSec + 0.5 : totalActualSec);
+        if (nominalDurationSec > 0) {
+            effectiveCap = Math.min(effectiveCap, nominalDurationSec + 0.5);
+        }
+        totalActualSec = Math.min(totalActualSec, effectiveCap);
         if (totalActualSec <= 1.0) {
             return new AlignmentResult(plannedCues, "planned-fixed", nominalDurationSec, 0);
         }
@@ -640,11 +661,12 @@ public class SubtitleTimingAlignerService {
         if (actualSec <= 0.5) {
             actualSec = nominalDurationSec;
         }
+        double maxAllowed = nominalDurationSec > 0 ? Math.min(actualSec, nominalDurationSec + 0.5) : actualSec;
         double lastEnd = cues.get(cues.size() - 1).endSec();
-        if (lastEnd <= actualSec + 0.15) {
+        if (lastEnd <= maxAllowed + 0.15 && (nominalDurationSec <= 0 || lastEnd <= nominalDurationSec + 0.5)) {
             return cues;
         }
-        return scaleCuesToDuration(cues, actualSec);
+        return scaleCuesToDuration(cues, maxAllowed);
     }
 
     /**
@@ -754,7 +776,7 @@ public class SubtitleTimingAlignerService {
             return cues == null ? List.of() : cues;
         }
         double plannedMax = cues.get(cues.size() - 1).endSec();
-        if (plannedMax <= 0.1 || Math.abs(plannedMax - actualDurationSec) < 0.25) {
+        if (plannedMax <= 0.1 || (plannedMax <= actualDurationSec && actualDurationSec - plannedMax < 0.25)) {
             return cues;
         }
         double scale = actualDurationSec / plannedMax;
