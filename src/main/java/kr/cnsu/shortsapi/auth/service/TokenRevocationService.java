@@ -9,6 +9,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -36,6 +37,7 @@ public class TokenRevocationService {
     private final Map<String, Instant> revokedUntil = new ConcurrentHashMap<>();
     private final Map<Long, UserRevocation> userRevocations = new ConcurrentHashMap<>();
     private final AtomicLong monotonicEpochMs = new AtomicLong(0L);
+    private final AtomicBoolean evicting = new AtomicBoolean(false);
     private final JdbcTemplate jdbcTemplate;
 
     /** DB에도 기준 시각이 없는 사용자를 캐시해 두기 위한 표시값 */
@@ -75,24 +77,52 @@ public class TokenRevocationService {
     }
 
     public void revoke(String rawToken, Instant expiresAt) {
+        revoke(rawToken, expiresAt, null);
+    }
+
+    /**
+     * 명시적 로그아웃 시 토큰을 즉시 폐기하고, 비밀번호 변경 예외 토큰(token_exempt_digest)과 일치하면
+     * DB·캐시 예외를 함께 해제해 서버 재시작/캐시 축출 후 로그아웃 토큰 부활을 차단합니다 (v2.28).
+     */
+    public void revoke(String rawToken, Instant expiresAt, Long userId) {
         if (rawToken == null || rawToken.isBlank()) {
             return;
         }
         Instant now = Instant.now();
         Instant until = expiresAt == null || expiresAt.isBefore(now) ? now.plusSeconds(3600) : expiresAt;
-        if (revokedUntil.size() >= MAX_ENTRIES) {
-            revokedUntil.entrySet().removeIf(e -> now.isAfter(e.getValue()));
-            if (revokedUntil.size() >= MAX_ENTRIES) {
-                // 전체 clear() 대신 만료가 가장 임박한 소수 엔트리만 선별 축출
-                List<String> soonestKeys = revokedUntil.entrySet().stream()
-                        .sorted(Comparator.comparing(Map.Entry::getValue))
-                        .limit(EVICT_BATCH)
-                        .map(Map.Entry::getKey)
-                        .toList();
-                soonestKeys.forEach(revokedUntil::remove);
+        if (revokedUntil.size() >= MAX_ENTRIES && evicting.compareAndSet(false, true)) {
+            try {
+                revokedUntil.entrySet().removeIf(e -> now.isAfter(e.getValue()));
+                if (revokedUntil.size() >= MAX_ENTRIES) {
+                    // 전체 clear() 대신 만료가 가장 임박한 소수 엔트리만 선별 축출
+                    List<String> soonestKeys = revokedUntil.entrySet().stream()
+                            .sorted(Comparator.comparing(Map.Entry::getValue))
+                            .limit(EVICT_BATCH)
+                            .map(Map.Entry::getKey)
+                            .toList();
+                    soonestKeys.forEach(revokedUntil::remove);
+                }
+            } finally {
+                evicting.set(false);
             }
         }
-        revokedUntil.put(digest(rawToken), until);
+        String tokenDigest = digest(rawToken);
+        revokedUntil.put(tokenDigest, until);
+        if (userId != null) {
+            if (jdbcTemplate != null) {
+                try {
+                    jdbcTemplate.update(
+                            "UPDATE users SET token_exempt_digest = NULL WHERE id = ? AND token_exempt_digest = ?",
+                            userId, tokenDigest);
+                } catch (RuntimeException ignored) {
+                    // DB 일시 오류 시에도 인메모리 폐기는 유지
+                }
+            }
+            userRevocations.computeIfPresent(userId, (k, prev) ->
+                    tokenDigest.equals(prev.exemptTokenDigest())
+                            ? new UserRevocation(prev.revokedBeforeEpochMs(), null)
+                            : prev);
+        }
     }
 
     /** 관리자 비밀번호 초기화·계정 비활성화 시 해당 사용자의 기존 모든 JWT를 즉시 무효화합니다. */

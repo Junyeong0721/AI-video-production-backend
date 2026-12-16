@@ -98,23 +98,27 @@ public class NotificationService {
         String safeUrl = sanitizeTargetUrl(targetUrl);
         String rolesJson = roles == null || roles.isEmpty()
                 ? "[]"
-                : "[" + roles.stream().map(r -> "\"" + r.name() + "\"").reduce((a, b) -> a + "," + b).orElse("") + "]";
+                : "[" + roles.stream()
+                        .filter(java.util.Objects::nonNull)
+                        .map(r -> "\"" + r.name() + "\"")
+                        .reduce((a, b) -> a + "," + b)
+                        .orElse("") + "]";
         jdbcTemplate.update(
                 "INSERT INTO notifications (message, target_url, is_read, audience_roles_json, target_user_id) "
                         + "VALUES (?, ?, FALSE, ?::jsonb, NULL)",
                 truncate(message.trim(), 300), safeUrl, rolesJson);
     }
 
-    /** 프로토콜 상대 URL(//evil.com) 및 길이 초과를 차단하는 알림 대상 경로 정규화 (v2.24) */
+    /** 프로토콜 상대 URL(//evil.com), 제어문자 우회(/\t/evil.com), 길이 초과를 차단하는 알림 대상 경로 정규화 (v2.24 · v2.28) */
     public static String sanitizeTargetUrl(String targetUrl) {
         if (targetUrl == null) {
             return "/";
         }
-        String trimmed = targetUrl.trim();
-        if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
+        String cleaned = targetUrl.replaceAll("[\\u0000-\\u001F\\u007F]+", "").trim();
+        if (!cleaned.startsWith("/") || cleaned.startsWith("//") || cleaned.startsWith("/\\")) {
             return "/";
         }
-        return truncate(trimmed, 255);
+        return truncate(cleaned, 255);
     }
 
     private static String truncate(String s, int max) {

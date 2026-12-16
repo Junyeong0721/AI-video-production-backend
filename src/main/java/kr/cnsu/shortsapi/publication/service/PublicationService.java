@@ -352,8 +352,15 @@ public class PublicationService {
         String trimmed = raw.trim();
         Instant target;
         try {
-            if (trimmed.endsWith("Z") || trimmed.matches(".*[+-]\\d{2}:?\\d{2}$")) {
-                target = OffsetDateTime.parse(trimmed).toInstant();
+            if (trimmed.endsWith("Z") || trimmed.endsWith("z") || trimmed.matches(".*[+-]\\d{2}:?\\d{2}$")) {
+                String isoNormalized = trimmed;
+                if (isoNormalized.endsWith("z")) {
+                    isoNormalized = isoNormalized.substring(0, isoNormalized.length() - 1) + "Z";
+                } else if (isoNormalized.matches(".*[+-]\\d{4}$")) {
+                    int n = isoNormalized.length();
+                    isoNormalized = isoNormalized.substring(0, n - 2) + ":" + isoNormalized.substring(n - 2);
+                }
+                target = OffsetDateTime.parse(isoNormalized).toInstant();
             } else if (NAIVE_KST_PATTERN.matcher(trimmed).matches()) {
                 String normalized = trimmed.replace('T', ' ');
                 LocalDateTime ldt = normalized.length() == 19

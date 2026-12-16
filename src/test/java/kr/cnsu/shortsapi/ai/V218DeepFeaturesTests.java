@@ -322,11 +322,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.27 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.28 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.27"))
+                .andExpect(jsonPath("$.appVersion").value("v2.28"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -1415,6 +1415,204 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         badBgmProps.getBgm().setDir("bad|invalid\"path<>dir");
         var badDirResolver = new kr.cnsu.shortsapi.ai.service.BgmAssetResolver(badBgmProps, localFileStorageService);
         assertThat(badDirResolver.countReadyPresets()).isGreaterThanOrEqualTo(0);
+    }
+
+    @Test
+    void v228DeepSecurityStorageAndLifecycleTests() throws Exception {
+        var admin = createUser(UserRole.ADMIN);
+        String adminAuth = bearer(admin);
+
+        // 1) BE H4: logged-out password-change session JWT stays revoked even after in-memory cache clear
+        var user = createUser(UserRole.REQUESTER);
+        String tok = bearer(user);
+        String rawTok = tok.substring("Bearer ".length());
+        mockMvc.perform(post("/api/v1/auth/change-password")
+                        .header("Authorization", tok)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"Passw0rd!\",\"newPassword\":\"ChangedV228!\"}"))
+                .andExpect(status().isNoContent());
+        mockMvc.perform(post("/api/v1/auth/logout").header("Authorization", tok))
+                .andExpect(status().isNoContent());
+        // Simulate restart / cache eviction -> exempt digest cleared in DB, so token stays rejected!
+        var revocationSvc = webApplicationContext.getBean(kr.cnsu.shortsapi.auth.service.TokenRevocationService.class);
+        revocationSvc.clearInMemoryCache();
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + rawTok))
+                .andExpect(status().isUnauthorized());
+
+        // 2) BE H2: deactivated user cannot complete pre-issued direct photo upload
+        var doomed = createUser(UserRole.REQUESTER);
+        String doomedAuth = bearer(doomed);
+        MvcResult presignRes = mockMvc.perform(post("/api/v1/uploads/presign")
+                        .header("Authorization", doomedAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fileName\":\"a.png\",\"contentType\":\"image/png\",\"sizeBytes\":68,\"portraitConsentConfirmed\":true}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String uploadUrl = json.readTree(presignRes.getResponse().getContentAsString()).path("uploadUrl").asText();
+        String directPath = java.net.URI.create(uploadUrl).getPath();
+        mockMvc.perform(patch("/api/v1/admin/users/" + doomed.getId() + "/status")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"INACTIVE\"}"))
+                .andExpect(status().isOk());
+        byte[] validPng = java.util.Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=");
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(directPath)
+                        .contentType("image/png")
+                        .content(validPng))
+                .andExpect(status().isUnauthorized());
+
+        // 3) BE M6: resetPassword rejects INACTIVE (409), unlock rejects ACTIVE (409), changeStatus rejects LOCKED->ACTIVE (409)
+        mockMvc.perform(post("/api/v1/admin/users/" + doomed.getId() + "/reset-password")
+                        .header("Authorization", adminAuth))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("ACCOUNT_INACTIVE"));
+        var activeUser = createUser(UserRole.REQUESTER);
+        mockMvc.perform(post("/api/v1/admin/users/" + activeUser.getId() + "/unlock")
+                        .header("Authorization", adminAuth))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("USER_NOT_LOCKED"));
+        var lockedUser = createUser(UserRole.REQUESTER);
+        lockedUser.recordLoginFailure(1, java.time.Instant.now().plusSeconds(900));
+        mockMvc.perform(patch("/api/v1/admin/users/" + lockedUser.getId() + "/status")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"ACTIVE\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("USER_LOCKED"));
+
+        // 4) BE M4: ImageMetadataStripper rejects >=20-byte PNG lacking IDAT/IEND
+        java.io.ByteArrayOutputStream badPng = new java.io.ByteArrayOutputStream();
+        badPng.write(new byte[] { (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A });
+        badPng.write(new byte[] { 0, 0, 0, 13, 'I', 'H', 'D', 'R' });
+        badPng.write(new byte[13 + 4]); // IHDR data + dummy CRC, no IDAT/IEND
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        kr.cnsu.shortsapi.storage.service.ImageMetadataStripper.strip(badPng.toByteArray(), "image/png"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("IHDR/IDAT/IEND");
+
+        // 5) BE L2: NotificationService.sanitizeTargetUrl strips control chars & blocks /\t/evil.com
+        assertThat(kr.cnsu.shortsapi.notification.service.NotificationService.sanitizeTargetUrl("/\t/evil.com"))
+                .isEqualTo("/");
+        assertThat(kr.cnsu.shortsapi.notification.service.NotificationService.sanitizeTargetUrl("/requests/10\r\n/review"))
+                .isEqualTo("/requests/10/review");
+
+        // 6) BE M1: ApiRateLimitFilter matches PATCH subtitles, POST duplicate, and POST logout
+        var filter = new kr.cnsu.shortsapi.common.config.ApiRateLimitFilter(true, 1, 1, 1, 1, 5, json);
+        var m1 = new org.springframework.mock.web.MockHttpServletRequest("POST", "/api/v1/auth/logout");
+        m1.setRemoteAddr("198.51.100.10");
+        var r1 = new org.springframework.mock.web.MockHttpServletResponse();
+        filter.doFilter(m1, r1, new org.springframework.mock.web.MockFilterChain());
+        assertThat(r1.getStatus()).isEqualTo(200);
+        var r2 = new org.springframework.mock.web.MockHttpServletResponse();
+        filter.doFilter(m1, r2, new org.springframework.mock.web.MockFilterChain());
+        assertThat(r2.getStatus()).isEqualTo(429);
+
+        // 7) BE L4: PublicationService parses lowercase 'z' and colonless '+0900' ISO timestamps
+        var parseFuture = kr.cnsu.shortsapi.publication.service.PublicationService.class
+                .getDeclaredMethod("parseFutureKstDateTime", String.class);
+        parseFuture.setAccessible(true);
+        assertThat(parseFuture.invoke(null, "2028-06-15T09:00:00z")).isNotNull();
+        assertThat(parseFuture.invoke(null, "2028-06-15T09:00:00+0900")).isNotNull();
+
+        // 8) Round 14 Diff Audit #1: openZipWithFallback handles CP949/MS949 Korean entry names on JDK 21 (ZipException)
+        java.nio.file.Path cp949Zip = java.nio.file.Files.createTempFile("v228-ms949-", ".hwpx");
+        try {
+            try (var zos = new java.util.zip.ZipOutputStream(
+                    java.nio.file.Files.newOutputStream(cp949Zip), java.nio.charset.Charset.forName("MS949"))) {
+                zos.putNextEntry(new java.util.zip.ZipEntry("Contents/본문안내.xml"));
+                zos.write("<hp:t>충남도립대 전액장학금</hp:t>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+            var openZip = kr.cnsu.shortsapi.storage.service.LocalFileStorageService.class
+                    .getDeclaredMethod("openZipWithFallback", java.io.File.class);
+            openZip.setAccessible(true);
+            try (var zf = (java.util.zip.ZipFile) openZip.invoke(null, cp949Zip.toFile())) {
+                assertThat(zf.size()).isEqualTo(1);
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(cp949Zip);
+        }
+
+        // 9) Round 14 Diff Audit #2 & #3: 15s->30s stale proposal blocked on BOTH update(QUEUED) & selectProposal,
+        //    and detaching an official /samples/campus/... photo clears scene imageUrl
+        MvcResult crRes = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"v228 길이확장 및 공식사진 분리 테스트\",\"dept\":\"컴퓨터공학과\","
+                                + "\"purpose\":\"2027 수시 전액장학금 안내\",\"durationSec\":15,\"resolution\":\"720p\","
+                                + "\"aspectRatio\":\"16:9\",\"bgmPreset\":\"campus_bright\",\"scriptMode\":\"AI\","
+                                + "\"scriptText\":\"\",\"ttsVoice\":\"ko_female_bright\",\"subtitleStyle\":\"clean_white\","
+                                + "\"showAiWatermark\":true,\"desiredPublishDate\":\"2027-09-10\",\"status\":\"DRAFT\","
+                                + "\"photos\":[{\"id\":\"off-1\",\"name\":\"여름캠퍼스.jpg\",\"color\":\"#0F3D75\","
+                                + "\"imageUrl\":\"/samples/campus/cnsu-campus-summer.jpg\",\"role\":\"I2V_REF\","
+                                + "\"sceneTag\":\"CAMPUS_AERIAL\",\"description\":\"공식 여름 캠퍼스\"}]}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long reqId = json.readTree(crRes.getResponse().getContentAsString()).path("id").asLong();
+        String assetId = json.readTree(crRes.getResponse().getContentAsString()).path("photos").get(0).path("id").asText();
+
+        MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"v228 길이확장 및 공식사진 분리 테스트\",\"dept\":\"컴퓨터공학과\","
+                                + "\"purpose\":\"2027 수시 전액장학금 안내\",\"durationSec\":15,\"resolution\":\"720p\","
+                                + "\"aspectRatio\":\"16:9\",\"bgmPreset\":\"campus_bright\",\"scriptMode\":\"AI\","
+                                + "\"scriptText\":\"\"}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        var propA = json.readTree(propRes.getResponse().getContentAsString()).path("proposals").get(0);
+        String propAId = propA.path("id").asText();
+
+        // Attach official campus photo to scene 1, then detach with photoId=null -> imageUrl must become null
+        mockMvc.perform(patch("/api/v1/requests/" + reqId + "/proposals/" + propAId)
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scenes\":[{\"sceneNo\":1,\"narrationKo\":\"충남도립대 여름 캠퍼스입니다.\",\"photoId\":\"" + assetId + "\"}]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.scenes[0].photoId").value(assetId))
+                .andExpect(jsonPath("$.scenes[0].imageUrl").value("/samples/campus/cnsu-campus-summer.jpg"));
+
+        mockMvc.perform(patch("/api/v1/requests/" + reqId + "/proposals/" + propAId)
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scenes\":[{\"sceneNo\":1,\"narrationKo\":\"충남도립대 여름 캠퍼스입니다.\",\"photoId\":null}]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.scenes[0].photoId").doesNotExist())
+                .andExpect(jsonPath("$.scenes[0].imageUrl").doesNotExist());
+
+        // 1-step bypass blocked: durationSec 15->30 with selectedProposalId=null & status=QUEUED -> 400
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .put("/api/v1/requests/" + reqId)
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"v228 길이확장 및 공식사진 분리 테스트\",\"dept\":\"컴퓨터공학과\","
+                                + "\"purpose\":\"2027 수시 전액장학금 안내\",\"durationSec\":30,\"resolution\":\"720p\","
+                                + "\"aspectRatio\":\"16:9\",\"bgmPreset\":\"campus_bright\",\"scriptMode\":\"AI\","
+                                + "\"scriptText\":\"\",\"ttsVoice\":\"ko_female_bright\",\"subtitleStyle\":\"clean_white\","
+                                + "\"showAiWatermark\":true,\"desiredPublishDate\":\"2027-09-10\",\"status\":\"QUEUED\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("PROPOSAL_DURATION_MISMATCH"));
+
+        // 2-step bypass blocked: lengthen to 30s as DRAFT purges stale 3-cut proposals, so selectProposal -> 404
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .put("/api/v1/requests/" + reqId)
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"v228 길이확장 및 공식사진 분리 테스트\",\"dept\":\"컴퓨터공학과\","
+                                + "\"purpose\":\"2027 수시 전액장학금 안내\",\"durationSec\":30,\"resolution\":\"720p\","
+                                + "\"aspectRatio\":\"16:9\",\"bgmPreset\":\"campus_bright\",\"scriptMode\":\"AI\","
+                                + "\"scriptText\":\"\",\"ttsVoice\":\"ko_female_bright\",\"subtitleStyle\":\"clean_white\","
+                                + "\"showAiWatermark\":true,\"desiredPublishDate\":\"2027-09-10\",\"status\":\"DRAFT\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.proposals").isEmpty());
+
+        mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals/" + propAId + "/select")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("PROPOSAL_NOT_FOUND"));
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {

@@ -61,13 +61,14 @@ public class LocalFileStorageService implements MediaStorageService {
     private static final int MAX_PENDING_PER_USER = 30;
     private static final long USAGE_CACHE_TTL_MS = 30_000L;
     private static final long MIN_FREE_DISK_BYTES = 200L * 1024 * 1024;
-    private static final long MAX_DOCX_UNCOMPRESSED_BYTES = 4L * 1024 * 1024;
-    private static final int MAX_DOCX_ENTRIES = 50;
+    private static final long MAX_DOCX_UNCOMPRESSED_BYTES = 32L * 1024 * 1024;
+    private static final long MAX_DOCX_ENTRY_BYTES = 16L * 1024 * 1024;
+    private static final int MAX_DOCX_ENTRIES = 200;
 
     static {
-        // Apache POI ZipBomb / OOM 방어 한도 강화 (QA Round 7 P1-10 · Round 13 P2-13)
-        ZipSecureFile.setMinInflateRatio(0.05d);
-        ZipSecureFile.setMaxEntrySize(MAX_DOCX_UNCOMPRESSED_BYTES);
+        // Apache POI ZipBomb / OOM 방어 한도 (15MB 실제 대학 입시요강·이미지 포함 DOCX 허용 + ZipBomb 차단 — v2.28)
+        ZipSecureFile.setMinInflateRatio(0.01d);
+        ZipSecureFile.setMaxEntrySize(MAX_DOCX_ENTRY_BYTES);
         ZipSecureFile.setMaxTextSize(1_000_000L);
         ZipSecureFile.setMaxFileCount(MAX_DOCX_ENTRIES);
     }
@@ -194,6 +195,17 @@ public class LocalFileStorageService implements MediaStorageService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_UPLOAD_TOKEN",
                     "업로드 링크가 만료되었거나 유효하지 않습니다. 다시 시도해 주세요.");
         }
+        // Presign 발급 후 비활성화/수동 잠금된 계정이 사전 서명 토큰으로 업로드를 완료하지 못하도록 재검증 (v2.28)
+        if (jdbcTemplate != null && pending.actorId() != null) {
+            Integer activeCount = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM users WHERE id = ? "
+                            + "AND (status = 'ACTIVE' OR (status = 'LOCKED' AND locked_until IS NOT NULL AND locked_until <= NOW()))",
+                    Integer.class, pending.actorId());
+            if (activeCount == null || activeCount == 0) {
+                throw new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
+                        "유효하지 않거나 비활성화된 계정의 업로드 요청입니다.");
+            }
+        }
         if (contentType != null && !contentType.isBlank()) {
             String suppliedMime = contentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
             if (!"application/octet-stream".equals(suppliedMime)
@@ -310,7 +322,8 @@ public class LocalFileStorageService implements MediaStorageService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DOCUMENT_CONTENT",
                     "파일 확장자와 실제 내용이 일치하지 않는 문서입니다. 정상적인 PDF·DOCX·HWP·TXT 파일을 올려 주세요.");
         }
-        // DOCX/HWPX ZIP-Bomb 사전 차단: 디스크 기록 전 실제 스트림 압축 해제 크기를 검증 (v2.22/v2.24 fail-closed)
+        ensureSufficientDiskSpace();
+        // DOCX/HWPX ZIP-Bomb 사전 차단: 디스크 기록 전 실제 스트림 압축 해제 크기를 검증 (v2.22/v2.24/v2.28 fail-closed)
         if (".docx".equals(ext) || ".hwpx".equals(ext)) {
             try {
                 if (!isDocxArchiveWithinLimits(bytes)) {
@@ -323,7 +336,6 @@ public class LocalFileStorageService implements MediaStorageService {
             }
         }
 
-        ensureSufficientDiskSpace();
         String storedName = UUID.randomUUID().toString().replace("-", "") + ext;
         String storageKey = "docs/" + storedName;
         Path target = resolveSafePath(storageKey);
@@ -336,7 +348,9 @@ public class LocalFileStorageService implements MediaStorageService {
                     "문서 저장에 실패했습니다.");
         }
 
-        String rawText = extractDocumentText(bytes, ext);
+        String rawText = ".hwpx".equals(ext)
+                ? extractHwpxTextSafe(target)
+                : extractDocumentText(bytes, ext);
         String extractedText = null;
         List<String> facts = new ArrayList<>();
         if (rawText != null) {
@@ -667,66 +681,88 @@ public class LocalFileStorageService implements MediaStorageService {
         return null;
     }
 
+    private static java.util.zip.ZipFile openZipWithFallback(java.io.File file) throws IOException {
+        try {
+            return new java.util.zip.ZipFile(file, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException | java.util.zip.ZipException utf8Err) {
+            // JDK 17/21+ ZipFile은 잘못된 UTF-8 CEN 엔트리명을 ZipException으로 감싸 던지므로 함께 포착해 MS949 폴백 (v2.28)
+            return new java.util.zip.ZipFile(file, java.nio.charset.Charset.forName("MS949"));
+        }
+    }
+
+    private static String extractHwpxTextSafe(Path savedHwpx) {
+        try {
+            return extractHwpxTextFromFile(savedHwpx);
+        } catch (Exception e) {
+            log.warn("Document text extraction fallback for ext=.hwpx: {}", e.getMessage());
+            return null;
+        }
+    }
+
     /**
      * HWPX(OWPML ZIP) 내 Contents/section*.xml 본문 텍스트를 ZipFile 중앙 디렉터리 기반 안전 추출 (QA11 P2-2).
      * - ZipInputStream.closeEntry()의 스킵 엔트리 무제한 압축 해제(Zip-Bomb CPU DoS)를 원천 차단합니다.
      */
     private static String extractHwpxText(byte[] bytes) throws IOException {
+        Path tmpZip = Files.createTempFile("cnsu-hwpx-", ".zip");
+        try {
+            Files.write(tmpZip, bytes);
+            return extractHwpxTextFromFile(tmpZip);
+        } finally {
+            Files.deleteIfExists(tmpZip);
+        }
+    }
+
+    private static String extractHwpxTextFromFile(Path zipPath) throws IOException {
         final int maxEntries = 200;
         final int maxSectionEntries = 30;
         final int maxTotalBytes = 2 * 1024 * 1024;
         final int maxChars = 16_000;
-        Path tmpZip = Files.createTempFile("cnsu-hwpx-", ".zip");
-        try {
-            Files.write(tmpZip, bytes);
-            StringBuilder sb = new StringBuilder();
-            int scanned = 0;
-            int extractedSections = 0;
-            int totalRead = 0;
-            byte[] buf = new byte[4096];
-            try (java.util.zip.ZipFile zipFile = new java.util.zip.ZipFile(tmpZip.toFile(), StandardCharsets.UTF_8)) {
-                java.util.Enumeration<? extends ZipEntry> en = zipFile.entries();
-                while (en.hasMoreElements() && scanned < maxEntries && extractedSections < maxSectionEntries && sb.length() < maxChars) {
-                    ZipEntry entry = en.nextElement();
-                    scanned++;
-                    String name = entry.getName();
-                    if (entry.isDirectory() || name == null
-                            || !name.toLowerCase(Locale.ROOT).matches("^contents/section\\d+\\.xml$")) {
-                        continue;
-                    }
-                    long declaredSize = entry.getSize();
-                    if (declaredSize > maxTotalBytes) {
-                        continue;
-                    }
-                    extractedSections++;
-                    java.io.ByteArrayOutputStream sectionOut = new java.io.ByteArrayOutputStream();
-                    try (InputStream is = zipFile.getInputStream(entry)) {
-                        int n;
-                        while ((n = is.read(buf)) != -1) {
-                            totalRead += n;
-                            if (totalRead > maxTotalBytes) {
-                                break;
-                            }
-                            sectionOut.write(buf, 0, n);
+        StringBuilder sb = new StringBuilder();
+        int scanned = 0;
+        int extractedSections = 0;
+        int totalRead = 0;
+        byte[] buf = new byte[4096];
+        try (java.util.zip.ZipFile zipFile = openZipWithFallback(zipPath.toFile())) {
+            java.util.Enumeration<? extends ZipEntry> en = zipFile.entries();
+            while (en.hasMoreElements() && scanned < maxEntries && extractedSections < maxSectionEntries && sb.length() < maxChars) {
+                ZipEntry entry = en.nextElement();
+                scanned++;
+                String name = entry.getName();
+                if (entry.isDirectory() || name == null
+                        || !name.toLowerCase(Locale.ROOT).matches("^contents/section\\d+\\.xml$")) {
+                    continue;
+                }
+                long declaredSize = entry.getSize();
+                if (declaredSize > maxTotalBytes) {
+                    continue;
+                }
+                extractedSections++;
+                java.io.ByteArrayOutputStream sectionOut = new java.io.ByteArrayOutputStream();
+                try (InputStream is = zipFile.getInputStream(entry)) {
+                    int n;
+                    while ((n = is.read(buf)) != -1) {
+                        totalRead += n;
+                        if (totalRead > maxTotalBytes) {
+                            break;
                         }
-                    }
-                    String xml = sectionOut.toString(StandardCharsets.UTF_8);
-                    String text = stripHwpxXmlTagsLinear(xml, maxChars - sb.length());
-                    if (!text.isBlank()) {
-                        if (!sb.isEmpty()) {
-                            sb.append('\n');
-                        }
-                        sb.append(text);
-                    }
-                    if (totalRead > maxTotalBytes) {
-                        break;
+                        sectionOut.write(buf, 0, n);
                     }
                 }
+                String xml = sectionOut.toString(StandardCharsets.UTF_8);
+                String text = stripHwpxXmlTagsLinear(xml, maxChars - sb.length());
+                if (!text.isBlank()) {
+                    if (!sb.isEmpty()) {
+                        sb.append('\n');
+                    }
+                    sb.append(text);
+                }
+                if (totalRead > maxTotalBytes) {
+                    break;
+                }
             }
-            return sb.isEmpty() ? null : sb.toString();
-        } finally {
-            Files.deleteIfExists(tmpZip);
         }
+        return sb.isEmpty() ? null : sb.toString();
     }
 
     /**
@@ -886,7 +922,7 @@ public class LocalFileStorageService implements MediaStorageService {
             int entries = 0;
             long totalActual = 0L;
             byte[] buf = new byte[8192];
-            try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(tmpZip.toFile(), StandardCharsets.UTF_8)) {
+            try (java.util.zip.ZipFile zip = openZipWithFallback(tmpZip.toFile())) {
                 java.util.Enumeration<? extends ZipEntry> en = zip.entries();
                 while (en.hasMoreElements()) {
                     ZipEntry entry = en.nextElement();
@@ -895,15 +931,17 @@ public class LocalFileStorageService implements MediaStorageService {
                         return false;
                     }
                     long declared = entry.getSize();
-                    if (declared < 0 || declared > MAX_DOCX_UNCOMPRESSED_BYTES) {
+                    if (declared < 0 || declared > MAX_DOCX_ENTRY_BYTES) {
                         return false;
                     }
                     if (!entry.isDirectory()) {
+                        long entryActual = 0L;
                         try (InputStream is = zip.getInputStream(entry)) {
                             int n;
                             while ((n = is.read(buf)) != -1) {
+                                entryActual += n;
                                 totalActual += n;
-                                if (totalActual > MAX_DOCX_UNCOMPRESSED_BYTES) {
+                                if (entryActual > MAX_DOCX_ENTRY_BYTES || totalActual > MAX_DOCX_UNCOMPRESSED_BYTES) {
                                     return false;
                                 }
                             }

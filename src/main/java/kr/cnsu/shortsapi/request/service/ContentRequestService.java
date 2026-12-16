@@ -450,6 +450,10 @@ public class ContentRequestService {
                                 + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? AND ps.scene_no > ?",
                         requestId, cutCountForDuration(valid.durationSec()));
             }
+            if (valid.aspectRatio() != row.aspectRatio()) {
+                // 화면비율(16:9 <-> 9:16) 변경 시 기존 시안 컷의 영문 프롬프트 비율 토큰 동기화 (v2.28)
+                resyncProposalSceneAspectRatio(requestId, valid.aspectRatio());
+            }
             if (dto.selectedProposalId() != null) {
                 String candidate = dto.selectedProposalId().trim();
                 if (candidate.isEmpty()) {
@@ -463,6 +467,52 @@ public class ContentRequestService {
                                 "선택한 시안을 찾을 수 없습니다.");
                     }
                     mappedSelectedProposalId = candidate;
+                }
+            }
+            if (valid.durationSec() > row.durationSec()) {
+                int expectedCuts = cutCountForDuration(valid.durationSec());
+                if (transitioningToQueued) {
+                    String effectiveProposalId = mappedSelectedProposalId;
+                    if (effectiveProposalId == null || effectiveProposalId.isBlank()) {
+                        List<String> firstIds = jdbcTemplate.queryForList(
+                                "SELECT id FROM request_proposals WHERE request_id = ? ORDER BY code ASC LIMIT 1",
+                                String.class, requestId);
+                        if (!firstIds.isEmpty()) {
+                            effectiveProposalId = firstIds.get(0);
+                        }
+                    }
+                    if (effectiveProposalId != null && !effectiveProposalId.isBlank()) {
+                        Integer sceneCount = jdbcTemplate.queryForObject(
+                                "SELECT COUNT(*) FROM proposal_scenes WHERE proposal_id = ?",
+                                Integer.class, effectiveProposalId);
+                        if (sceneCount != null && sceneCount < expectedCuts) {
+                            throw new ApiException(HttpStatus.BAD_REQUEST, "PROPOSAL_DURATION_MISMATCH",
+                                    "현재 시안의 컷 수(" + sceneCount + "컷)가 요청 길이(" + valid.durationSec()
+                                            + "초 · " + expectedCuts + "컷)와 맞지 않습니다. 새 길이에 맞게 AI 시안을 다시 생성해 주세요.");
+                        }
+                    }
+                } else {
+                    // 길이 확장 저장 시 새 길이(expectedCuts)보다 컷 수가 부족한 구 시안을 정리해 selectProposal/재요청 우회 차단 (v2.28)
+                    jdbcTemplate.update(
+                            "DELETE FROM request_proposals rp WHERE rp.request_id = ? "
+                                    + "AND (SELECT COUNT(*) FROM proposal_scenes ps WHERE ps.proposal_id = rp.id) < ?",
+                            requestId, expectedCuts);
+                    if (mappedSelectedProposalId != null) {
+                        Integer stillExists = jdbcTemplate.queryForObject(
+                                "SELECT COUNT(*) FROM request_proposals WHERE id = ? AND request_id = ?",
+                                Integer.class, mappedSelectedProposalId, requestId);
+                        if (stillExists == null || stillExists == 0) {
+                            mappedSelectedProposalId = null;
+                        }
+                    }
+                    if (nextStatus == RequestStatus.PROPOSAL_READY) {
+                        Integer remaining = jdbcTemplate.queryForObject(
+                                "SELECT COUNT(*) FROM request_proposals WHERE request_id = ?",
+                                Integer.class, requestId);
+                        if (remaining == null || remaining == 0) {
+                            nextStatus = RequestStatus.DRAFT;
+                        }
+                    }
                 }
             }
         }
@@ -1211,14 +1261,28 @@ public class ContentRequestService {
                     ? scene.photoId()
                     : null;
             String syncedImageUrl = safePhotoId == null ? null : photoUrlById.get(safePhotoId);
-            String safeVisualPrompt = scene.visualPromptEn() == null
+            String safeVisualPrompt = (scene.visualPromptEn() == null || scene.visualPromptEn().isBlank())
                     ? null
                     : enforceVisualPromptSafety(scene.visualPromptEn(), row.aspectRatio());
-            int updated = jdbcTemplate.update(
-                    "UPDATE proposal_scenes SET narration_ko = ?, visual_prompt_en = COALESCE(?, visual_prompt_en), "
-                            + "photo_id = ?, image_url = ? WHERE proposal_id = ? AND scene_no = ?",
-                    scene.narrationKo().trim(), safeVisualPrompt, safePhotoId, syncedImageUrl,
-                    proposalId, scene.sceneNo());
+            int updated;
+            if (syncedImageUrl != null) {
+                updated = jdbcTemplate.update(
+                        "UPDATE proposal_scenes SET narration_ko = ?, "
+                                + "visual_prompt_en = COALESCE(CAST(? AS text), visual_prompt_en), "
+                                + "photo_id = ?, image_url = ? "
+                                + "WHERE proposal_id = ? AND scene_no = ?",
+                        scene.narrationKo().trim(), safeVisualPrompt, safePhotoId, syncedImageUrl,
+                        proposalId, scene.sceneNo());
+            } else {
+                updated = jdbcTemplate.update(
+                        "UPDATE proposal_scenes SET narration_ko = ?, "
+                                + "visual_prompt_en = COALESCE(CAST(? AS text), visual_prompt_en), "
+                                + "photo_id = ?, "
+                                + "image_url = CASE WHEN photo_id IS NULL AND image_url LIKE '/samples/%' THEN image_url ELSE NULL END "
+                                + "WHERE proposal_id = ? AND scene_no = ?",
+                        scene.narrationKo().trim(), safeVisualPrompt, safePhotoId,
+                        proposalId, scene.sceneNo());
+            }
             if (updated == 0) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "SCENE_NOT_FOUND",
                         scene.sceneNo() + "번 컷 정보를 찾을 수 없습니다.");
@@ -1269,6 +1333,9 @@ public class ContentRequestService {
                 "UPDATE content_requests SET selected_proposal_id = ?, resolution = ?, aspect_ratio = ?, "
                         + "bgm_preset = ?, status = 'QUEUED', current_version = ?, updated_at = NOW() WHERE id = ?",
                 proposalId, resolution.getCode(), aspectRatio.getCode(), bgmPreset.getCode(), targetVersion, requestId);
+        if (aspectRatio != row.aspectRatio()) {
+            resyncProposalSceneAspectRatio(requestId, aspectRatio);
+        }
 
         initializeSteps(requestId, RequestStatus.QUEUED);
         enqueuePipelineJob(requestId, targetVersion, "FULL", null, List.of(), resolution);
@@ -1276,6 +1343,23 @@ public class ContentRequestService {
         auditLogService.record(actor.getId(), actor.getName(), "시안 확정 · 제작 대기 등록",
                 "#" + requestId + " v" + targetVersion + " " + row.title() + " (" + resolution.getCode() + ")");
         return hydrateOne(loadRequestRow(requestId));
+    }
+
+    private void resyncProposalSceneAspectRatio(Long requestId, AspectRatioCode aspectRatio) {
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT ps.id, ps.visual_prompt_en FROM proposal_scenes ps "
+                        + "JOIN request_proposals rp ON rp.id = ps.proposal_id "
+                        + "WHERE rp.request_id = ? AND ps.visual_prompt_en IS NOT NULL AND ps.visual_prompt_en <> ''",
+                requestId);
+        for (Map<String, Object> r : rows) {
+            Long sceneId = ((Number) r.get("id")).longValue();
+            String raw = (String) r.get("visual_prompt_en");
+            String updated = enforceVisualPromptSafety(raw, aspectRatio);
+            if (!Objects.equals(raw, updated)) {
+                jdbcTemplate.update("UPDATE proposal_scenes SET visual_prompt_en = ? WHERE id = ?",
+                        updated, sceneId);
+            }
+        }
     }
 
     // =========================================================================
@@ -1359,29 +1443,48 @@ public class ContentRequestService {
             retryTargetStep = failedStep;
         }
 
-        // 이미 현재 버전에서 DONE 처리·과금 완료된 컷은 재시도 예산에서 제외해 이중 예산 차단 방지
+        // 이미 현재 버전에서 동일 해상도·화면비율로 DONE 처리·과금 완료된 컷만 재시도 예산에서 제외 (v2.28)
         Set<Integer> alreadyDoneScenes = new HashSet<>(jdbcTemplate.queryForList(
-                "SELECT scene_no FROM job_cut_tasks WHERE request_id = ? AND version = ? AND status = 'DONE'",
-                Integer.class, requestId, row.currentVersion()));
+                "SELECT scene_no FROM job_cut_tasks "
+                        + "WHERE request_id = ? AND version = ? AND status = 'DONE' "
+                        + "AND resolution = ? AND aspect_ratio = ?",
+                Integer.class, requestId, row.currentVersion(), retryRes.getCode(), row.aspectRatio().getCode()));
+        Set<Integer> reusablePriorScenes = new HashSet<>(jdbcTemplate.queryForList(
+                "SELECT DISTINCT scene_no FROM job_cut_tasks "
+                        + "WHERE request_id = ? AND version < ? AND status = 'DONE' "
+                        + "AND resolution = ? AND aspect_ratio = ?",
+                Integer.class, requestId, row.currentVersion(), retryRes.getCode(), row.aspectRatio().getCode()));
         int activeCutCount = resolveActiveCutCount(requestId, row.selectedProposalId(), row.durationSec());
         BigDecimal projectedRetryCost;
         if ("SUBTITLE_ONLY".equals(retryJobType)
-                || isIntentionalTtsOnlyRegen
                 || retryTargetStep == PipelineStep.SUBTITLE
                 || retryTargetStep == PipelineStep.COMPOSE) {
             projectedRetryCost = BigDecimal.ZERO;
         } else {
-            int remainingCuts;
-            if ("PARTIAL_REGEN".equals(retryJobType) && !retrySceneNos.isEmpty()) {
-                remainingCuts = (int) retrySceneNos.stream().filter(sc -> !alreadyDoneScenes.contains(sc)).count();
-            } else {
-                int doneInRange = 0;
+            int remainingCuts = 0;
+            if (isIntentionalTtsOnlyRegen) {
                 for (int sc = 1; sc <= activeCutCount; sc++) {
-                    if (alreadyDoneScenes.contains(sc)) {
-                        doneInRange++;
+                    if (!alreadyDoneScenes.contains(sc) && !reusablePriorScenes.contains(sc)) {
+                        remainingCuts++;
                     }
                 }
-                remainingCuts = Math.max(0, activeCutCount - doneInRange);
+            } else if ("PARTIAL_REGEN".equals(retryJobType) && !retrySceneNos.isEmpty()) {
+                Set<Integer> explicitRegen = new HashSet<>(retrySceneNos);
+                for (int sc = 1; sc <= activeCutCount; sc++) {
+                    if (explicitRegen.contains(sc)) {
+                        if (!alreadyDoneScenes.contains(sc)) {
+                            remainingCuts++;
+                        }
+                    } else if (!alreadyDoneScenes.contains(sc) && !reusablePriorScenes.contains(sc)) {
+                        remainingCuts++;
+                    }
+                }
+            } else {
+                for (int sc = 1; sc <= activeCutCount; sc++) {
+                    if (!alreadyDoneScenes.contains(sc)) {
+                        remainingCuts++;
+                    }
+                }
             }
             BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(retryRes);
             BigDecimal clipCost = ratePerSec.multiply(BigDecimal.valueOf(remainingCuts * 5L))
@@ -2608,6 +2711,12 @@ public class ContentRequestService {
                         sortOrder,
                         finalId,
                         requestId);
+                // 사진 교체 시 동일 요청의 시안 컷(proposal_scenes.image_url)도 함께 동기화 (v2.28)
+                jdbcTemplate.update(
+                        "UPDATE proposal_scenes ps SET image_url = ? "
+                                + "FROM request_proposals rp "
+                                + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? AND ps.photo_id = ?",
+                        imageUrl, requestId, finalId);
             } else {
                 finalId = "ph-" + requestId + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
                 jdbcTemplate.update(
@@ -2635,10 +2744,30 @@ public class ContentRequestService {
 
         for (Map.Entry<String, String> entry : ownedStorageKeys.entrySet()) {
             if (!keptIds.contains(entry.getKey())) {
+                String removedKey = entry.getValue();
+                String removedFileUrl = (removedKey != null && !removedKey.isBlank())
+                        ? "/api/v1/files/" + removedKey.replaceFirst("^/+", "")
+                        : null;
+                // 삭제된 사진이 proposal_scenes.image_url에 남아 서명 URL 노출·고아 정리를 막지 않도록 즉시 해제 (v2.28)
+                if (removedFileUrl != null) {
+                    jdbcTemplate.update(
+                            "UPDATE proposal_scenes ps SET photo_id = NULL, image_url = NULL "
+                                    + "FROM request_proposals rp "
+                                    + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? "
+                                    + "AND (ps.photo_id = ? OR ps.image_url = ?)",
+                            requestId, entry.getKey(), removedFileUrl);
+                } else {
+                    jdbcTemplate.update(
+                            "UPDATE proposal_scenes ps SET photo_id = NULL, image_url = NULL "
+                                    + "FROM request_proposals rp "
+                                    + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? "
+                                    + "AND ps.photo_id = ?",
+                            requestId, entry.getKey());
+                }
                 jdbcTemplate.update("DELETE FROM request_assets WHERE id = ? AND request_id = ?",
                         entry.getKey(), requestId);
-                if (entry.getValue() != null && !entry.getValue().isBlank()) {
-                    removedKeys.add(entry.getValue());
+                if (removedKey != null && !removedKey.isBlank()) {
+                    removedKeys.add(removedKey);
                 }
             }
         }

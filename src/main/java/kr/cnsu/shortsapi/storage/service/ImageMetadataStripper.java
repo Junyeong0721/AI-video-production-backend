@@ -142,6 +142,8 @@ public final class ImageMetadataStripper {
         out.write(data, 0, 8);
         int pos = 8;
         boolean sawIhdr = false;
+        boolean sawIdat = false;
+        boolean sawIend = false;
         while (pos + 12 <= data.length) {
             int chunkLen = ((data[pos] & 0xFF) << 24)
                     | ((data[pos + 1] & 0xFF) << 16)
@@ -154,17 +156,20 @@ public final class ImageMetadataStripper {
             int totalChunkBytes = 12 + chunkLen;
             if ("IHDR".equals(type)) {
                 sawIhdr = true;
+            } else if ("IDAT".equals(type)) {
+                sawIdat = true;
             }
             if (!PNG_STRIPPED_CHUNKS.contains(type)) {
                 out.write(data, pos, totalChunkBytes);
             }
             pos += totalChunkBytes;
             if ("IEND".equals(type)) {
+                sawIend = true;
                 break;
             }
         }
-        if (!sawIhdr) {
-            throw new IllegalArgumentException("필수 헤더(IHDR)가 없는 손상된 PNG 파일입니다.");
+        if (!sawIhdr || !sawIdat || !sawIend) {
+            throw new IllegalArgumentException("필수 청크(IHDR/IDAT/IEND)가 누락된 손상된 PNG 파일입니다.");
         }
         return out.toByteArray();
     }

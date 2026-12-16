@@ -149,6 +149,9 @@ public class AdminUserService {
             if (isLastActiveAdmin(target, lockedAdmins)) {
                 throw lastAdminError();
             }
+        } else if (newStatus == UserStatus.ACTIVE && target.getStatus() == UserStatus.LOCKED && !target.isActive()) {
+            throw new ApiException(HttpStatus.CONFLICT, "USER_LOCKED",
+                    "잠긴 계정은 잠금 해제 메뉴를 이용해 해제해 주세요.");
         }
 
         target.changeStatus(newStatus);
@@ -165,6 +168,10 @@ public class AdminUserService {
     public UserSummaryResponseDto unlock(Long actorId, Long userId) {
         User actor = adminGuard.requireActiveAdmin(actorId);
         User target = loadUserForUpdate(userId);
+        if (target.getStatus() != UserStatus.LOCKED) {
+            throw new ApiException(HttpStatus.CONFLICT, "USER_NOT_LOCKED",
+                    "잠금 상태인 계정만 잠금을 해제할 수 있습니다.");
+        }
 
         target.unlock();
         audit(actor, "계정 잠금 해제", target);
@@ -179,6 +186,10 @@ public class AdminUserService {
         if (target.getId().equals(actor.getId())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "CANNOT_RESET_OWN_PASSWORD",
                     "본인 계정은 상단 '비밀번호 변경' 메뉴를 이용해 주세요.");
+        }
+        if (target.getStatus() == UserStatus.INACTIVE) {
+            throw new ApiException(HttpStatus.CONFLICT, "ACCOUNT_INACTIVE",
+                    "비활성화된 계정은 먼저 활성화한 뒤 임시 비밀번호를 발급해 주세요.");
         }
 
         String tempPassword = generateTempPassword();

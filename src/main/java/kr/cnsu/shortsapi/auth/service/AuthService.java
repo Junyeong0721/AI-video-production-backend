@@ -3,6 +3,7 @@ package kr.cnsu.shortsapi.auth.service;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.auth.dto.ChangePasswordRequestDto;
@@ -10,16 +11,19 @@ import kr.cnsu.shortsapi.auth.dto.LoginRequestDto;
 import kr.cnsu.shortsapi.auth.dto.LoginResponseDto;
 import kr.cnsu.shortsapi.auth.dto.UserSummaryResponseDto;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
+import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.common.enums.UserStatus;
 import kr.cnsu.shortsapi.common.exception.ApiException;
+import kr.cnsu.shortsapi.notification.service.NotificationService;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * S01 로그인 화면 업무 규칙.
@@ -44,7 +48,7 @@ public class AuthService {
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenService jwtTokenService;
-    private final JdbcTemplate jdbcTemplate;
+    private final NotificationService notificationService;
     private final AuditLogService auditLogService;
     private final TokenRevocationService tokenRevocationService;
     private final Duration lockoutDuration;
@@ -55,7 +59,7 @@ public class AuthService {
             UserRepository userRepository,
             PasswordEncoder passwordEncoder,
             JwtTokenService jwtTokenService,
-            JdbcTemplate jdbcTemplate,
+            NotificationService notificationService,
             AuditLogService auditLogService,
             TokenRevocationService tokenRevocationService,
             @Value("${app.security.lockout-minutes:15}") long lockoutMinutes
@@ -63,7 +67,7 @@ public class AuthService {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtTokenService = jwtTokenService;
-        this.jdbcTemplate = jdbcTemplate;
+        this.notificationService = notificationService;
         this.auditLogService = auditLogService;
         this.tokenRevocationService = tokenRevocationService;
         this.lockoutDuration = Duration.ofMinutes(Math.max(1L, lockoutMinutes));
@@ -109,7 +113,8 @@ public class AuthService {
         }
 
         user.recordLoginSuccess(now);
-        boolean remember = request.remember() == null || request.remember();
+        // remember 미지정(null) 시 안전 기본값(세션 12시간 TTL) 적용 (v2.28)
+        boolean remember = Boolean.TRUE.equals(request.remember());
         String accessToken = jwtTokenService.issue(user, remember);
         return new LoginResponseDto(UserSummaryResponseDto.from(user), accessToken);
     }
@@ -191,6 +196,11 @@ public class AuthService {
             resetRequestCooldowns.entrySet().removeIf(e -> now.isAfter(e.getValue()));
         }
         userRepository.findByEmailIgnoreCase(email).ifPresent(user -> {
+            // 비활성화(퇴직·중지) 계정은 관리자 초기화 알림 대상에서 제외 (응답은 동일하게 204 유지 — v2.28)
+            if (user.getStatus() == UserStatus.INACTIVE) {
+                return;
+            }
+            Instant nextUntil = now.plusSeconds(RESET_COOLDOWN_SECONDS);
             // ConcurrentHashMap.compute로 동시 비밀번호 초기화 알림 폭주 레이스 원자 차단 (QA10 P3-5)
             boolean[] allowed = { false };
             resetRequestCooldowns.compute(user.getId(), (k, existingUntil) -> {
@@ -198,17 +208,26 @@ public class AuthService {
                     return existingUntil;
                 }
                 allowed[0] = true;
-                return now.plusSeconds(RESET_COOLDOWN_SECONDS);
+                return nextUntil;
             });
             if (!allowed[0]) {
                 return;
             }
-            jdbcTemplate.update(
-                    "INSERT INTO notifications (message, target_url, audience_roles_json) VALUES (?, ?, ?::jsonb)",
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                Long uid = user.getId();
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCompletion(int status) {
+                        if (status != STATUS_COMMITTED) {
+                            resetRequestCooldowns.remove(uid, nextUntil);
+                        }
+                    }
+                });
+            }
+            notificationService.notifyRoles(
+                    List.of(UserRole.ADMIN),
                     "[비밀번호 초기화 요청] " + user.getName() + " (" + user.getDept() + ", " + user.getEmail() + ")",
-                    "/admin/settings",
-                    "[\"ADMIN\"]"
-            );
+                    "/admin/settings");
         });
     }
 

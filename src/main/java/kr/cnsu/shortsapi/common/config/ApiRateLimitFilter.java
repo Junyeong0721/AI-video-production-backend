@@ -149,6 +149,9 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         if ("POST".equalsIgnoreCase(method) && "/api/v1/auth/login".equals(path)) {
             return new LimitRule("login", loginPerMinute);
         }
+        if ("POST".equalsIgnoreCase(method) && "/api/v1/auth/logout".equals(path)) {
+            return new LimitRule("logout", loginPerMinute);
+        }
         if ("POST".equalsIgnoreCase(method) && "/api/v1/auth/password-reset-request".equals(path)) {
             return new LimitRule("reset", resetPerMinute);
         }
@@ -166,6 +169,14 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         if ("POST".equalsIgnoreCase(method)
                 && path.startsWith("/api/v1/requests/") && path.endsWith("/regenerate")) {
             return new LimitRule("regenerate", proposalsPerMinute);
+        }
+        if ("PATCH".equalsIgnoreCase(method)
+                && path.startsWith("/api/v1/requests/") && path.endsWith("/subtitles")) {
+            return new LimitRule("subtitles", proposalsPerMinute);
+        }
+        if ("POST".equalsIgnoreCase(method)
+                && path.startsWith("/api/v1/requests/") && path.endsWith("/duplicate")) {
+            return new LimitRule("duplicate", uploadsPerMinute);
         }
         if ("POST".equalsIgnoreCase(method)
                 && ("/api/v1/uploads/presign".equals(path)

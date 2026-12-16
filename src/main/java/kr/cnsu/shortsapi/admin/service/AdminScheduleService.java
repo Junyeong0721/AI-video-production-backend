@@ -60,7 +60,10 @@ public class AdminScheduleService {
     @Transactional
     public void delete(Long actorId, Long scheduleId) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        AdmissionSchedule schedule = loadSchedule(scheduleId);
+        // 동시 AutoTrigger 생성·수정과 직렬화하기 위해 일정 행 배타적 잠금 확보 (v2.28)
+        AdmissionSchedule schedule = scheduleRepository.findForUpdateById(scheduleId)
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "SCHEDULE_NOT_FOUND",
+                        "입시 일정을 찾을 수 없습니다."));
 
         Integer linkedTriggers = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM auto_triggers WHERE schedule_id = ?", Integer.class, scheduleId);

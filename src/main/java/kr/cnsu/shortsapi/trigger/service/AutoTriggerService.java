@@ -84,7 +84,7 @@ public class AutoTriggerService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
                     "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
         }
-        if (!scheduleRepository.existsById(request.scheduleId())) {
+        if (scheduleRepository.findForUpdateById(request.scheduleId()).isEmpty()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "SCHEDULE_NOT_FOUND",
                     "기준 입시 일정을 찾을 수 없습니다.");
         }

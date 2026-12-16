@@ -47,7 +47,8 @@ public class AuthController {
             if (!rawToken.isEmpty()) {
                 try {
                     Jwt decoded = jwtDecoder.decode(rawToken);
-                    tokenRevocationService.revoke(rawToken, decoded.getExpiresAt());
+                    Long uid = parseLongOrNull(decoded.getSubject());
+                    tokenRevocationService.revoke(rawToken, decoded.getExpiresAt(), uid);
                 } catch (Exception ignored) {
                     // 만료·무효 토큰도 로그아웃 자체는 항상 204
                 }
@@ -78,5 +79,16 @@ public class AuthController {
 
     private static Long userId(Jwt jwt) {
         return Long.valueOf(jwt.getSubject());
+    }
+
+    private static Long parseLongOrNull(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Long.valueOf(raw.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 }
