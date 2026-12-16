@@ -54,8 +54,9 @@ public class AutoTriggerService {
     @Transactional
     public AutoTriggerResponseDto update(Long actorId, Long triggerId, AutoTriggerRequestDto request) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        AutoTrigger trigger = loadTrigger(triggerId);
+        // 잠금 순서 통일(admission_schedules -> auto_triggers)로 데드락·last_triggered_at 유실 경합 동시 차단 (v2.30)
         validate(request);
+        AutoTrigger trigger = loadTriggerForUpdate(triggerId);
         trigger.update(request.name().trim(), request.scheduleId(), request.offsetDays(),
                 request.durationSec(), request.ttsVoice().trim(), request.active());
         audit(actor, "자동 생성 규칙 수정", trigger);
@@ -65,7 +66,7 @@ public class AutoTriggerService {
     @Transactional
     public AutoTriggerResponseDto toggle(Long actorId, Long triggerId, boolean active) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        AutoTrigger trigger = loadTrigger(triggerId);
+        AutoTrigger trigger = loadTriggerForUpdate(triggerId);
         trigger.changeActive(active);
         audit(actor, active ? "자동 생성 규칙 활성화" : "자동 생성 규칙 비활성화", trigger);
         return AutoTriggerResponseDto.from(trigger);
@@ -74,7 +75,7 @@ public class AutoTriggerService {
     @Transactional
     public void delete(Long actorId, Long triggerId) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        AutoTrigger trigger = loadTrigger(triggerId);
+        AutoTrigger trigger = loadTriggerForUpdate(triggerId);
         triggerRepository.delete(trigger);
         audit(actor, "자동 생성 규칙 삭제", trigger);
     }
@@ -90,8 +91,8 @@ public class AutoTriggerService {
         }
     }
 
-    private AutoTrigger loadTrigger(Long triggerId) {
-        return triggerRepository.findById(triggerId)
+    private AutoTrigger loadTriggerForUpdate(Long triggerId) {
+        return triggerRepository.findForUpdateById(triggerId)
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "TRIGGER_NOT_FOUND",
                         "자동 생성 규칙을 찾을 수 없습니다."));
     }

@@ -45,7 +45,7 @@ public class AutoTrigger {
     @Column(nullable = false)
     private boolean active;
 
-    @Column(name = "last_triggered_at", columnDefinition = "timestamptz")
+    @Column(name = "last_triggered_at", insertable = false, updatable = false, columnDefinition = "timestamptz")
     private Instant lastTriggeredAt;
 
     @Column(name = "created_at", nullable = false, updatable = false, columnDefinition = "timestamptz")

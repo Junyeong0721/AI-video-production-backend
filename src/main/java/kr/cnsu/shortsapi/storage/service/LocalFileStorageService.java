@@ -3,6 +3,11 @@ package kr.cnsu.shortsapi.storage.service;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,13 +22,17 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
+import java.util.zip.ZipError;
+import kr.cnsu.shortsapi.auth.service.TokenRevocationService;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.request.dto.PresignUploadRequestDto;
 import kr.cnsu.shortsapi.request.dto.PresignUploadResponseDto;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.io.IOUtils;
+import org.apache.pdfbox.io.RandomAccessReadBuffer;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
+import org.apache.pdfbox.text.TextPosition;
 import org.apache.poi.openxml4j.util.ZipSecureFile;
 import org.apache.poi.xwpf.extractor.XWPFWordExtractor;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
@@ -63,6 +72,8 @@ public class LocalFileStorageService implements MediaStorageService {
     private static final long MIN_FREE_DISK_BYTES = 200L * 1024 * 1024;
     private static final long MAX_DOCX_UNCOMPRESSED_BYTES = 32L * 1024 * 1024;
     private static final long MAX_DOCX_ENTRY_BYTES = 16L * 1024 * 1024;
+    private static final long MAX_DOCX_XML_ENTRY_BYTES = 4L * 1024 * 1024;
+    private static final long MAX_DOCX_TOTAL_XML_BYTES = 6L * 1024 * 1024;
     private static final int MAX_DOCX_ENTRIES = 200;
 
     static {
@@ -93,29 +104,41 @@ public class LocalFileStorageService implements MediaStorageService {
     private final Path rootDir;
     private final JdbcTemplate jdbcTemplate;
     private final PlatformTransactionManager transactionManager;
+    private final TokenRevocationService tokenRevocationService;
     private final Map<String, PendingUpload> pendingUploads = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicLong cachedUploadsBytes = new java.util.concurrent.atomic.AtomicLong(0L);
     private final java.util.concurrent.atomic.AtomicLong cachedUploadsAtMs = new java.util.concurrent.atomic.AtomicLong(0L);
 
     /** 단위 테스트 호환 1-인자 생성자 */
     public LocalFileStorageService(String localDir) {
-        this(localDir, null, null);
+        this(localDir, null, null, null);
     }
 
     /** 단위 테스트 호환 2-인자 생성자 */
     public LocalFileStorageService(String localDir, @Nullable JdbcTemplate jdbcTemplate) {
-        this(localDir, jdbcTemplate, null);
+        this(localDir, jdbcTemplate, null, null);
+    }
+
+    /** 단위 테스트 호환 3-인자 생성자 */
+    public LocalFileStorageService(
+            String localDir,
+            @Nullable JdbcTemplate jdbcTemplate,
+            @Nullable PlatformTransactionManager transactionManager
+    ) {
+        this(localDir, jdbcTemplate, transactionManager, null);
     }
 
     @Autowired
     public LocalFileStorageService(
             @Value("${app.storage.local-dir:./uploads}") String localDir,
             @Nullable JdbcTemplate jdbcTemplate,
-            @Nullable PlatformTransactionManager transactionManager
+            @Nullable PlatformTransactionManager transactionManager,
+            @Nullable TokenRevocationService tokenRevocationService
     ) {
         this.rootDir = Paths.get(localDir).toAbsolutePath().normalize();
         this.jdbcTemplate = jdbcTemplate;
         this.transactionManager = transactionManager;
+        this.tokenRevocationService = tokenRevocationService;
     }
 
     @Override
@@ -165,11 +188,15 @@ public class LocalFileStorageService implements MediaStorageService {
         String storedName = UUID.randomUUID().toString().replace("-", "") + ext;
         String fileKey = "photos/" + storedName;
 
+        long issuedAtMs = tokenRevocationService != null
+                ? tokenRevocationService.nextMonotonicEpochMs()
+                : System.currentTimeMillis();
         pendingUploads.put(token, new PendingUpload(
                 actorId,
                 fileKey,
                 mime,
                 MAX_PHOTO_BYTES,
+                issuedAtMs,
                 Instant.now().plusSeconds(PRESIGN_TTL_SECONDS)
         ));
 
@@ -195,12 +222,15 @@ public class LocalFileStorageService implements MediaStorageService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_UPLOAD_TOKEN",
                     "업로드 링크가 만료되었거나 유효하지 않습니다. 다시 시도해 주세요.");
         }
-        // Presign 발급 후 비활성화/수동 잠금된 계정이 사전 서명 토큰으로 업로드를 완료하지 못하도록 재검증 (v2.28)
+        // Presign 발급 후 비활성화/수동 잠금/비밀번호 초기화·변경/권한 변경된 계정이 사전 서명 토큰으로 업로드를 완료하지 못하도록 재검증 (v2.28/v2.30)
+        // 주의: token_exempt_digest는 비밀번호 변경 시 해당 JWT 1개만 예외 허용하는 값이므로 presign 업로드 토큰에는 예외를 부여하지 않는다.
         if (jdbcTemplate != null && pending.actorId() != null) {
             Integer activeCount = jdbcTemplate.queryForObject(
                     "SELECT COUNT(*) FROM users WHERE id = ? "
-                            + "AND (status = 'ACTIVE' OR (status = 'LOCKED' AND locked_until IS NOT NULL AND locked_until <= NOW()))",
-                    Integer.class, pending.actorId());
+                            + "AND (status = 'ACTIVE' OR (status = 'LOCKED' AND locked_until IS NOT NULL AND locked_until <= NOW())) "
+                            + "AND must_change_password = FALSE "
+                            + "AND (tokens_revoked_before_ms IS NULL OR tokens_revoked_before_ms < ?)",
+                    Integer.class, pending.actorId(), pending.issuedAtMs());
             if (activeCount == null || activeCount == 0) {
                 throw new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
                         "유효하지 않거나 비활성화된 계정의 업로드 요청입니다.");
@@ -348,42 +378,47 @@ public class LocalFileStorageService implements MediaStorageService {
                     "문서 저장에 실패했습니다.");
         }
 
-        String rawText = ".hwpx".equals(ext)
-                ? extractHwpxTextSafe(target)
-                : extractDocumentText(bytes, ext);
-        String extractedText = null;
-        List<String> facts = new ArrayList<>();
-        if (rawText != null) {
-            // PostgreSQL TEXT/JSONB는 NUL 바이트(\u0000)를 허용하지 않으므로 저장 전 일괄 제거
-            rawText = rawText.replace("\u0000", "");
-        }
-        if (rawText != null && !rawText.isBlank()) {
-            extractedText = rawText.length() > 8000 ? rawText.substring(0, 8000) : rawText;
-            // 15MB 전체가 아닌 8,000자 제한 extractedText에서만 팩트 라인을 추출해 CPU/힙 DoS 차단
-            for (String line : extractedText.split("\\R")) {
-                String cleaned = LINE_BULLET_PREFIX.matcher(line).replaceFirst("").trim();
-                if (cleaned.length() >= 4 && cleaned.length() <= 80 && !facts.contains(cleaned)) {
-                    facts.add(cleaned);
-                    if (facts.size() >= 5) {
-                        break;
+        try {
+            String rawText = ".hwpx".equals(ext)
+                    ? extractHwpxTextSafe(target)
+                    : extractDocumentText(bytes, ext);
+            String extractedText = null;
+            List<String> facts = new ArrayList<>();
+            if (rawText != null) {
+                // PostgreSQL TEXT/JSONB는 NUL 바이트(\u0000)를 허용하지 않으므로 저장 전 일괄 제거
+                rawText = rawText.replace("\u0000", "");
+            }
+            if (rawText != null && !rawText.isBlank()) {
+                extractedText = rawText.length() > 8000 ? rawText.substring(0, 8000) : rawText;
+                // 15MB 전체가 아닌 8,000자 제한 extractedText에서만 팩트 라인을 추출해 CPU/힙 DoS 차단
+                for (String line : extractedText.split("\\R")) {
+                    String cleaned = LINE_BULLET_PREFIX.matcher(line).replaceFirst("").trim();
+                    if (cleaned.length() >= 4 && cleaned.length() <= 80 && !facts.contains(cleaned)) {
+                        facts.add(cleaned);
+                        if (facts.size() >= 5) {
+                            break;
+                        }
                     }
                 }
             }
-        }
-        if (facts.isEmpty()) {
-            String baseTitle = originalName.substring(0, Math.max(1, originalName.length() - ext.length()));
-            facts.add("첨부 문서: " + baseTitle);
-            facts.add("충남도립대학교 입시 안내 자료 (" + formatSizeLabel(bytes.length) + ")");
-        }
+            if (facts.isEmpty()) {
+                String baseTitle = originalName.substring(0, Math.max(1, originalName.length() - ext.length()));
+                facts.add("첨부 문서: " + baseTitle);
+                facts.add("충남도립대학교 입시 안내 자료 (" + formatSizeLabel(bytes.length) + ")");
+            }
 
-        return new StoredDocument(
-                "doc-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16),
-                originalName,
-                formatSizeLabel(bytes.length),
-                storageKey,
-                extractedText,
-                facts
-        );
+            return new StoredDocument(
+                    "doc-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16),
+                    originalName,
+                    formatSizeLabel(bytes.length),
+                    storageKey,
+                    extractedText,
+                    facts
+            );
+        } catch (Throwable t) {
+            deleteQuietly(storageKey);
+            throw t;
+        }
     }
 
     public LoadedFile loadFile(String category, String fileName) {
@@ -630,16 +665,36 @@ public class LocalFileStorageService implements MediaStorageService {
     private String extractDocumentText(byte[] bytes, String ext) {
         try {
             if (".txt".equals(ext) || ".md".equals(ext)) {
-                return new String(bytes, StandardCharsets.UTF_8);
+                return decodeTextDocument(bytes);
             }
             if (".pdf".equals(ext)) {
-                try (PDDocument pdf = Loader.loadPDF(bytes)) {
-                    PDFTextStripper stripper = new PDFTextStripper();
-                    stripper.setEndPage(Math.min(pdf.getNumberOfPages(), 20));
-                    // 16,384자 상한 스트리밍 Writer로 Flate 폭탄 PDF의 힙 OOM 차단 (v2.24)
+                try (PDDocument pdf = Loader.loadPDF(
+                        new RandomAccessReadBuffer(bytes), "", null, null, IOUtils.createTempFileOnlyStreamCache())) {
+                    // 단일 페이지 Flate/글리프 폭탄 PDF의 processPage() 힙 OOM 차단: 글리프 단위로 16,384자 즉시 중단 (v2.30)
                     final int maxPdfChars = 16_384;
                     StringBuilder pdfBuf = new StringBuilder(4096);
+                    StringBuilder earlyBuf = new StringBuilder(4096);
                     RuntimeException stopSentinel = new RuntimeException("PDF_CHAR_LIMIT");
+                    PDFTextStripper stripper = new PDFTextStripper() {
+                        private int seenChars = 0;
+
+                        @Override
+                        protected void processTextPosition(TextPosition text) {
+                            String u = text == null ? null : text.getUnicode();
+                            if (u != null && !u.isEmpty()) {
+                                int rem = maxPdfChars - earlyBuf.length();
+                                if (rem > 0) {
+                                    earlyBuf.append(u, 0, Math.min(u.length(), rem));
+                                }
+                                seenChars += u.length();
+                                if (seenChars > maxPdfChars) {
+                                    throw stopSentinel;
+                                }
+                            }
+                            super.processTextPosition(text);
+                        }
+                    };
+                    stripper.setEndPage(Math.min(pdf.getNumberOfPages(), 20));
                     java.io.Writer boundedWriter = new java.io.Writer() {
                         @Override
                         public void write(char[] cbuf, int off, int len) {
@@ -663,7 +718,7 @@ public class LocalFileStorageService implements MediaStorageService {
                             throw ex;
                         }
                     }
-                    return pdfBuf.toString();
+                    return !pdfBuf.isEmpty() ? pdfBuf.toString() : earlyBuf.toString();
                 }
             }
             if (".docx".equals(ext)) {
@@ -675,7 +730,7 @@ public class LocalFileStorageService implements MediaStorageService {
             if (".hwpx".equals(ext)) {
                 return extractHwpxText(bytes);
             }
-        } catch (Exception e) {
+        } catch (Exception | ZipError e) {
             log.warn("Document text extraction fallback for ext={}: {}", ext, e.getMessage());
         }
         return null;
@@ -693,7 +748,7 @@ public class LocalFileStorageService implements MediaStorageService {
     private static String extractHwpxTextSafe(Path savedHwpx) {
         try {
             return extractHwpxTextFromFile(savedHwpx);
-        } catch (Exception e) {
+        } catch (Exception | ZipError e) {
             log.warn("Document text extraction fallback for ext=.hwpx: {}", e.getMessage());
             return null;
         }
@@ -734,7 +789,7 @@ public class LocalFileStorageService implements MediaStorageService {
                     continue;
                 }
                 long declaredSize = entry.getSize();
-                if (declaredSize > maxTotalBytes) {
+                if (declaredSize < 0) {
                     continue;
                 }
                 extractedSections++;
@@ -921,6 +976,7 @@ public class LocalFileStorageService implements MediaStorageService {
             Files.write(tmpZip, bytes);
             int entries = 0;
             long totalActual = 0L;
+            long totalXmlActual = 0L;
             byte[] buf = new byte[8192];
             try (java.util.zip.ZipFile zip = openZipWithFallback(tmpZip.toFile())) {
                 java.util.Enumeration<? extends ZipEntry> en = zip.entries();
@@ -930,8 +986,11 @@ public class LocalFileStorageService implements MediaStorageService {
                     if (entries > MAX_DOCX_ENTRIES) {
                         return false;
                     }
+                    String lowerName = entry.getName() == null ? "" : entry.getName().toLowerCase(Locale.ROOT);
+                    boolean isXmlEntry = lowerName.endsWith(".xml") || lowerName.endsWith(".rels");
+                    long entryLimit = isXmlEntry ? MAX_DOCX_XML_ENTRY_BYTES : MAX_DOCX_ENTRY_BYTES;
                     long declared = entry.getSize();
-                    if (declared < 0 || declared > MAX_DOCX_ENTRY_BYTES) {
+                    if (declared < 0 || declared > entryLimit) {
                         return false;
                     }
                     if (!entry.isDirectory()) {
@@ -941,7 +1000,12 @@ public class LocalFileStorageService implements MediaStorageService {
                             while ((n = is.read(buf)) != -1) {
                                 entryActual += n;
                                 totalActual += n;
-                                if (entryActual > MAX_DOCX_ENTRY_BYTES || totalActual > MAX_DOCX_UNCOMPRESSED_BYTES) {
+                                if (isXmlEntry) {
+                                    totalXmlActual += n;
+                                }
+                                if (entryActual > entryLimit
+                                        || totalActual > MAX_DOCX_UNCOMPRESSED_BYTES
+                                        || totalXmlActual > MAX_DOCX_TOTAL_XML_BYTES) {
                                     return false;
                                 }
                             }
@@ -1011,17 +1075,65 @@ public class LocalFileStorageService implements MediaStorageService {
             case ".hwp" -> bytes.length >= 4
                     && (bytes[0] & 0xFF) == 0xD0 && (bytes[1] & 0xFF) == 0xCF
                     && (bytes[2] & 0xFF) == 0x11 && (bytes[3] & 0xFF) == 0xE0;
-            case ".txt", ".md" -> {
-                // 4KB 이후 NUL 바이트가 섞여 PostgreSQL 저장 시 크래시 나는 경우까지 전 버퍼 차단
-                for (byte b : bytes) {
-                    if (b == 0x00) {
-                        yield false;
-                    }
-                }
-                yield true;
-            }
+            case ".txt", ".md" -> isValidTextDocument(bytes);
             default -> false;
         };
+    }
+
+    private static boolean hasUtf16LeBom(byte[] bytes) {
+        return bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE;
+    }
+
+    private static boolean hasUtf16BeBom(byte[] bytes) {
+        return bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF;
+    }
+
+    private static boolean isValidTextDocument(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return false;
+        }
+        if (hasUtf16LeBom(bytes) || hasUtf16BeBom(bytes)) {
+            if (bytes.length % 2 != 0) {
+                return false;
+            }
+            Charset cs = hasUtf16LeBom(bytes) ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_16BE;
+            String decoded = new String(bytes, 2, bytes.length - 2, cs);
+            return decoded.indexOf('\u0000') < 0;
+        }
+        // UTF-8 / MS949 텍스트: 4KB 이후 NUL 바이트가 섞인 바이너리 위장 파일까지 전 버퍼 차단
+        for (byte b : bytes) {
+            if (b == 0x00) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String decodeTextDocument(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return "";
+        }
+        String text;
+        if (hasUtf16LeBom(bytes) && bytes.length % 2 == 0) {
+            text = new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16LE);
+        } else if (hasUtf16BeBom(bytes) && bytes.length % 2 == 0) {
+            text = new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16BE);
+        } else {
+            try {
+                CharBuffer cb = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(bytes));
+                text = cb.toString();
+            } catch (CharacterCodingException e) {
+                // 한국어 레거시 MS949/CP949 .txt 문서 자동 복원 (v2.30)
+                text = new String(bytes, Charset.forName("MS949"));
+            }
+        }
+        if (!text.isEmpty() && text.charAt(0) == '\uFEFF') {
+            text = text.substring(1);
+        }
+        return text;
     }
 
     private static String sanitizeDisplayName(String raw, String fallback) {
@@ -1054,5 +1166,12 @@ public class LocalFileStorageService implements MediaStorageService {
         return String.format(Locale.US, "%.1f MB", kb / 1024.0);
     }
 
-    private record PendingUpload(Long actorId, String fileKey, String contentType, long maxBytes, Instant expiresAt) {}
+    private record PendingUpload(
+            Long actorId,
+            String fileKey,
+            String contentType,
+            long maxBytes,
+            long issuedAtMs,
+            Instant expiresAt
+    ) {}
 }

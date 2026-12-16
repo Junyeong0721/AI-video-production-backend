@@ -1566,6 +1566,8 @@ public class ContentRequestService {
                 String title,
                 String dept,
                 int durationSec,
+                AspectRatioCode aspectRatio,
+                VideoResolution resolution,
                 String desiredPublishDate,
                 List<String> selectedFacts,
                 String existingVideoKey,
@@ -1659,6 +1661,7 @@ public class ContentRequestService {
             boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
             return new SubtitlePrecheck(
                     actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
+                    row.aspectRatio(), row.resolution(),
                     row.desiredPublishDate().toString(), parseStringList(row.selectedFactsJson()),
                     existingKeys.get(0), sourceAudioKey, effectiveStyle, styleChanged,
                     effectiveEndingCard, endingCardChanged,
@@ -1718,7 +1721,8 @@ public class ContentRequestService {
                 : null;
         var recomposed = composerService.recomposeSubtitlesOnly(
                 requestId, version, pre.existingVideoKey(), pre.style(),
-                pre.showWatermark(), pre.watermarkText(), cuesToPersist, endingSpec);
+                pre.showWatermark(), pre.watermarkText(), cuesToPersist, endingSpec,
+                pre.aspectRatio(), pre.resolution(), pre.durationSec());
 
         // 3단계(짧은 쓰기 TX): 상태·버전 재검증 + DB 갱신 + 신규 videoUrl 포함 응답 반환
         String[] oldKeyToDelete = { null };

@@ -322,11 +322,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.29 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.30 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.29"))
+                .andExpect(jsonPath("$.appVersion").value("v2.30"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -1767,6 +1767,209 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         } finally {
             java.nio.file.Files.deleteIfExists(sharedFile);
         }
+    }
+
+    @Test
+    void v230DeepDocumentFfmpegAndTriggerTests() throws Exception {
+        // 1) BE #2 & #3: ffprobe path derivation, strict line parsers, and single-clip apad/atrim normalization
+        var deriveProbe = FfmpegVideoComposerService.class.getDeclaredMethod("deriveFfprobeBinary", String.class);
+        deriveProbe.setAccessible(true);
+        assertThat(deriveProbe.invoke(null, "C:\\tools\\ffmpeg-9.1-full_build\\bin\\ffmpeg.exe"))
+                .isEqualTo("C:\\tools\\ffmpeg-9.1-full_build\\bin\\ffprobe.exe");
+        assertThat(deriveProbe.invoke(null, "/usr/local/bin/ffmpeg-9.1"))
+                .isEqualTo("/usr/local/bin/ffprobe-9.1");
+
+        var parseAudio = FfmpegVideoComposerService.class.getDeclaredMethod("parseHasAudioOutput", String.class);
+        parseAudio.setAccessible(true);
+        assertThat((boolean) parseAudio.invoke(null, "[mov,mp4] warning: benign stderr\n")).isFalse();
+        assertThat((boolean) parseAudio.invoke(null, "[mov,mp4] warning\naudio\n")).isTrue();
+
+        var parseDims = FfmpegVideoComposerService.class.getDeclaredMethod("parseDimensionsOutput", String.class);
+        parseDims.setAccessible(true);
+        int[] dims = (int[]) parseDims.invoke(null, "[mov,mp4] warning\n720x1280\n");
+        assertThat(dims).containsExactly(720, 1280);
+
+        var parseDur = FfmpegVideoComposerService.class.getDeclaredMethod("parseDurationOutput", String.class);
+        parseDur.setAccessible(true);
+        assertThat((Double) parseDur.invoke(null, "warning line\n15.25\n")).isEqualTo(15.25);
+
+        List<String> singleClipCmd = composerService.buildCleanMasterCommand(
+                new FfmpegVideoComposerService.ComposeRequest(
+                        999L, 1, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                        BgmPresetCode.CAMPUS_BRIGHT, Path.of("bgm.wav"), null,
+                        SubtitleStyleCode.CLEAN_WHITE, false, "",
+                        List.of(new FfmpegVideoComposerService.ClipInput(Path.of("single.mp4"), 15, true)),
+                        List.of(), null),
+                Path.of("out.mp4"));
+        String fc = singleClipCmd.get(singleClipCmd.indexOf("-filter_complex") + 1);
+        assertThat(fc).contains("apad=whole_dur=15,atrim=0:15,asetpts=PTS-STARTPTS");
+
+        // 2) BE #4: AutoTrigger JPA update & toggle preserve last_triggered_at written by native scheduler SQL
+        var admin = createUser(UserRole.ADMIN);
+        String adminAuth = bearer(admin);
+        Long scheduleId = jdbcTemplate.queryForObject(
+                "INSERT INTO admission_schedules (name, base_date) VALUES ('v230 일정', DATE '2027-09-01') RETURNING id",
+                Long.class);
+        MvcResult trigRes = mockMvc.perform(post("/api/v1/triggers")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"v230 트리거\",\"scheduleId\":" + scheduleId
+                                + ",\"offsetDays\":7,\"durationSec\":15,\"ttsVoice\":\"ko_female_bright\",\"active\":true}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long trigId = json.readTree(trigRes.getResponse().getContentAsString()).path("id").asLong();
+        jdbcTemplate.update("UPDATE auto_triggers SET last_triggered_at = TIMESTAMPTZ '2026-12-16 01:00:00+00' WHERE id = ?", trigId);
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/v1/triggers/" + trigId)
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"v230 트리거 수정\",\"scheduleId\":" + scheduleId
+                                + ",\"offsetDays\":5,\"durationSec\":15,\"ttsVoice\":\"ko_female_bright\",\"active\":true}"))
+                .andExpect(status().isOk());
+        mockMvc.perform(patch("/api/v1/triggers/" + trigId + "/toggle")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"active\":false}"))
+                .andExpect(status().isOk());
+        Object preservedTs = jdbcTemplate.queryForObject(
+                "SELECT last_triggered_at FROM auto_triggers WHERE id = ?", Object.class, trigId);
+        assertThat(preservedTs).isNotNull();
+
+        // 3) BE #6: Admin reset-password & self change-password invalidate previously issued presigned direct upload tokens (no resurrection via token_exempt_digest), while fresh post-change presign succeeds immediately (monotonic clock)
+        java.io.ByteArrayOutputStream jpegOut = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(
+                new java.awt.image.BufferedImage(2, 2, java.awt.image.BufferedImage.TYPE_INT_RGB),
+                "jpg", jpegOut);
+        byte[] validJpeg = jpegOut.toByteArray();
+
+        var reqUser = createUser(UserRole.REQUESTER);
+        String reqAuth = bearer(reqUser);
+        MvcResult presignBeforeReset1 = mockMvc.perform(post("/api/v1/uploads/presign")
+                        .header("Authorization", reqAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fileName\":\"v230_pre1.jpg\",\"contentType\":\"image/jpeg\",\"sizeBytes\":" + validJpeg.length + ",\"portraitConsentConfirmed\":true}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String uploadPathPre1 = json.readTree(presignBeforeReset1.getResponse().getContentAsString())
+                .path("uploadUrl").asText();
+        uploadPathPre1 = uploadPathPre1.substring(uploadPathPre1.indexOf("/api/v1/"));
+
+        MvcResult presignBeforeReset2 = mockMvc.perform(post("/api/v1/uploads/presign")
+                        .header("Authorization", reqAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fileName\":\"v230_pre2.jpg\",\"contentType\":\"image/jpeg\",\"sizeBytes\":" + validJpeg.length + ",\"portraitConsentConfirmed\":true}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String uploadPathPre2 = json.readTree(presignBeforeReset2.getResponse().getContentAsString())
+                .path("uploadUrl").asText();
+        uploadPathPre2 = uploadPathPre2.substring(uploadPathPre2.indexOf("/api/v1/"));
+
+        MvcResult resetRes = mockMvc.perform(post("/api/v1/admin/users/" + reqUser.getId() + "/reset-password")
+                        .header("Authorization", adminAuth))
+                .andExpect(status().isOk())
+                .andReturn();
+        String tempPwd = json.readTree(resetRes.getResponse().getContentAsString()).path("tempPassword").asText();
+
+        // 3a) Immediately after reset-password -> pre-reset upload token is 401
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(uploadPathPre1)
+                        .contentType(MediaType.IMAGE_JPEG)
+                        .content(validJpeg))
+                .andExpect(status().isUnauthorized());
+
+        // 3b) User logs in with temp password and calls change-password (setting token_exempt_digest != NULL) -> pre-reset token 2 MUST STILL be 401 (no resurrection!)
+        MvcResult tempLoginRes = mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"" + reqUser.getEmail() + "\",\"password\":\"" + tempPwd + "\"}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String freshAuth = "Bearer " + json.readTree(tempLoginRes.getResponse().getContentAsString())
+                .path("accessToken").asText();
+        mockMvc.perform(post("/api/v1/auth/change-password")
+                        .header("Authorization", freshAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"" + tempPwd + "\",\"newPassword\":\"Recovered230!\"}"))
+                .andExpect(status().isNoContent());
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(uploadPathPre2)
+                        .contentType(MediaType.IMAGE_JPEG)
+                        .content(validJpeg))
+                .andExpect(status().isUnauthorized());
+
+        // 3c) Brand-new presign issued immediately after change-password (even in the same millisecond) succeeds with 200 OK
+        MvcResult presignAfterChange = mockMvc.perform(post("/api/v1/uploads/presign")
+                        .header("Authorization", freshAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fileName\":\"v230_post.jpg\",\"contentType\":\"image/jpeg\",\"sizeBytes\":" + validJpeg.length + ",\"portraitConsentConfirmed\":true}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        var postNode = json.readTree(presignAfterChange.getResponse().getContentAsString());
+        String uploadPathPost = postNode.path("uploadUrl").asText();
+        uploadPathPost = uploadPathPost.substring(uploadPathPost.indexOf("/api/v1/"));
+        String postFileKey = postNode.path("fileKey").asText();
+        try {
+            mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(uploadPathPost)
+                            .contentType(MediaType.IMAGE_JPEG)
+                            .content(validJpeg))
+                    .andExpect(status().isOk());
+        } finally {
+            localFileStorageService.deleteQuietly(postFileKey);
+        }
+
+        // 3d) Another pre-change-password upload token issued while active is revoked (401) once user changes password again
+        MvcResult presignBeforeSelfChange = mockMvc.perform(post("/api/v1/uploads/presign")
+                        .header("Authorization", freshAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"fileName\":\"v230_selfchg.jpg\",\"contentType\":\"image/jpeg\",\"sizeBytes\":" + validJpeg.length + ",\"portraitConsentConfirmed\":true}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String uploadPathSelfChg = json.readTree(presignBeforeSelfChange.getResponse().getContentAsString())
+                .path("uploadUrl").asText();
+        uploadPathSelfChg = uploadPathSelfChg.substring(uploadPathSelfChg.indexOf("/api/v1/"));
+        mockMvc.perform(post("/api/v1/auth/change-password")
+                        .header("Authorization", freshAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"currentPassword\":\"Recovered230!\",\"newPassword\":\"Recovered231!\"}"))
+                .andExpect(status().isNoContent());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(uploadPathSelfChg)
+                        .contentType(MediaType.IMAGE_JPEG)
+                        .content(validJpeg))
+                .andExpect(status().isUnauthorized());
+
+        // 4) BE #7: MS949 and UTF-16LE BOM Korean .txt documents upload cleanly without mojibake or 400
+        MvcResult draftRes = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"v230 문서 인코딩 테스트\",\"dept\":\"컴퓨터공학과\","
+                                + "\"purpose\":\"한글 인코딩\",\"durationSec\":15,\"resolution\":\"720p\","
+                                + "\"aspectRatio\":\"16:9\",\"bgmPreset\":\"campus_bright\",\"scriptMode\":\"AI\","
+                                + "\"scriptText\":\"\",\"ttsVoice\":\"ko_female_bright\",\"subtitleStyle\":\"clean_white\","
+                                + "\"showAiWatermark\":true,\"desiredPublishDate\":\"2027-09-10\",\"status\":\"DRAFT\"}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long draftId = json.readTree(draftRes.getResponse().getContentAsString()).path("id").asLong();
+
+        byte[] ms949Bytes = "충남도립대학교 2027 수시 전액장학금 안내\n".getBytes(java.nio.charset.Charset.forName("MS949"));
+        MvcResult ms949Res = mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .multipart("/api/v1/requests/" + draftId + "/documents")
+                        .file(new org.springframework.mock.web.MockMultipartFile("file", "legacy_ms949.txt", "text/plain", ms949Bytes))
+                        .header("Authorization", adminAuth))
+                .andExpect(status().isCreated())
+                .andReturn();
+        assertThat(ms949Res.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8))
+                .contains("충남도립대학교 2027 수시 전액장학금 안내");
+
+        byte[] utf16Body = "충남도립대학교 신축 기숙사 안내\n".getBytes(java.nio.charset.StandardCharsets.UTF_16LE);
+        byte[] utf16BomBytes = new byte[utf16Body.length + 2];
+        utf16BomBytes[0] = (byte) 0xFF;
+        utf16BomBytes[1] = (byte) 0xFE;
+        System.arraycopy(utf16Body, 0, utf16BomBytes, 2, utf16Body.length);
+        MvcResult utf16Res = mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .multipart("/api/v1/requests/" + draftId + "/documents")
+                        .file(new org.springframework.mock.web.MockMultipartFile("file", "win_utf16.txt", "text/plain", utf16BomBytes))
+                        .header("Authorization", adminAuth))
+                .andExpect(status().isCreated())
+                .andReturn();
+        assertThat(utf16Res.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8))
+                .contains("충남도립대학교 신축 기숙사 안내");
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {

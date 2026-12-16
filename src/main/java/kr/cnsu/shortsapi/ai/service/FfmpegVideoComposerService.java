@@ -15,6 +15,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
@@ -44,6 +46,8 @@ public class FfmpegVideoComposerService {
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
     private static final DateTimeFormatter PHYSICAL_TS_FMT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneId.of("Asia/Seoul"));
+    private static final Pattern DIMENSIONS_LINE_PATTERN = Pattern.compile("^(\\d+)x(\\d+)$");
+    private static final Pattern DURATION_LINE_PATTERN = Pattern.compile("^[0-9]+(?:\\.[0-9]+)?$");
 
     /** Stub/CI 환경에서 실제 MP4 바이트가 없을 때 서빙 검증용 최소 유효 ISO-BMFF(ftypisom) 헤더 */
     private static final byte[] MINIMAL_MP4_PLACEHOLDER = new byte[] {
@@ -118,9 +122,12 @@ public class FfmpegVideoComposerService {
                     boolean ok = executeFfmpeg(burnCmd)
                             && Files.isRegularFile(burnTargetPath) && Files.size(burnTargetPath) > 0;
                     if (ok && attachEndingCard) {
+                        int[] fallbackDims = dimensionsFor(req.aspectRatio(), req.resolution());
+                        int fallbackDur = Math.max(5, req.clips().stream().mapToInt(ClipInput::durationSec).sum());
                         ok = appendOfficialEndingCard(
                                 burnTargetPath, outPath, req.endingCard(),
-                                req.showAiWatermark(), wmPath);
+                                req.showAiWatermark(), wmPath,
+                                fallbackDims[0], fallbackDims[1], fallbackDur);
                         if (!ok) {
                             log.warn("Official ending card append failed for req #{} v{}, falling back to main burned video",
                                     req.requestId(), req.version());
@@ -294,13 +301,11 @@ public class FfmpegVideoComposerService {
                 if (clipHasAudioStream(clip.clipPath())) {
                     double vol = clip.talkingScene() ? 1.0 : 0.0;
                     filter.append("[").append(i).append(":a]").append(AUDIO_NORM_FILTER)
-                            .append(",volume=").append(String.format(java.util.Locale.US, "%.1f", vol));
-                    if (clips.size() > 1) {
-                        filter.append(",apad=whole_dur=").append(durStr)
-                                .append(",atrim=0:").append(durStr)
-                                .append(",asetpts=PTS-STARTPTS");
-                    }
-                    filter.append("[a").append(i).append("];");
+                            .append(",volume=").append(String.format(java.util.Locale.US, "%.1f", vol))
+                            .append(",apad=whole_dur=").append(durStr)
+                            .append(",atrim=0:").append(durStr)
+                            .append(",asetpts=PTS-STARTPTS")
+                            .append("[a").append(i).append("];");
                 } else {
                     filter.append("aevalsrc=0:c=stereo:s=44100:d=").append(durStr)
                             .append(",").append(AUDIO_NORM_FILTER)
@@ -438,6 +443,24 @@ public class FfmpegVideoComposerService {
             List<SubtitleCueDto> cues,
             EndingCardSpec endingCard
     ) {
+        return recomposeSubtitlesOnly(
+                requestId, version, existingVideoKey, style, showWatermark, watermarkText, cues,
+                endingCard, AspectRatioCode.LANDSCAPE_16_9, VideoResolution.P720, 30);
+    }
+
+    public Optional<SubtitleRecomposeResult> recomposeSubtitlesOnly(
+            Long requestId,
+            int version,
+            String existingVideoKey,
+            SubtitleStyleCode style,
+            boolean showWatermark,
+            String watermarkText,
+            List<SubtitleCueDto> cues,
+            EndingCardSpec endingCard,
+            AspectRatioCode aspectRatio,
+            VideoResolution resolution,
+            int fallbackDurationSec
+    ) {
         if (existingVideoKey == null || existingVideoKey.isBlank()) {
             return Optional.empty();
         }
@@ -482,7 +505,17 @@ public class FfmpegVideoComposerService {
                     sourcePath, activeSrtPath, style, showWatermark, watermarkText, wmPath, burnTargetPath);
             boolean ok = executeFfmpeg(cmd) && Files.isRegularFile(burnTargetPath) && Files.size(burnTargetPath) > 0;
             if (ok && attachEndingCard) {
-                ok = appendOfficialEndingCard(burnTargetPath, outPath, endingCard, showWatermark, wmPath);
+                int[] fallbackDims = dimensionsFor(aspectRatio, resolution);
+                int safeDur = Math.max(5, fallbackDurationSec);
+                ok = appendOfficialEndingCard(
+                        burnTargetPath, outPath, endingCard, showWatermark, wmPath,
+                        fallbackDims[0], fallbackDims[1], safeDur);
+                if (!ok) {
+                    log.warn("Official ending card append failed during subtitle recompose for req #{} v{}, falling back to burned video",
+                            requestId, version);
+                    Files.move(burnTargetPath, outPath, StandardCopyOption.REPLACE_EXISTING);
+                    ok = Files.isRegularFile(outPath) && Files.size(outPath) > 0;
+                }
             }
             if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
                 if (newRawKey != null) {
@@ -535,14 +568,27 @@ public class FfmpegVideoComposerService {
             boolean showWatermark,
             Path watermarkFilePath
     ) {
+        return appendOfficialEndingCard(mainVideoPath, outputPath, spec, showWatermark, watermarkFilePath, 1280, 720, 30);
+    }
+
+    public boolean appendOfficialEndingCard(
+            Path mainVideoPath,
+            Path outputPath,
+            EndingCardSpec spec,
+            boolean showWatermark,
+            Path watermarkFilePath,
+            int fallbackWidth,
+            int fallbackHeight,
+            int fallbackDurationSec
+    ) {
         if (mainVideoPath == null || outputPath == null || spec == null || !spec.enabled()
                 || !Files.isRegularFile(mainVideoPath) || !isFfmpegAvailable()) {
             return false;
         }
-        int[] dims = probeVideoDimensions(mainVideoPath);
+        int[] dims = probeVideoDimensions(mainVideoPath, fallbackWidth, fallbackHeight);
         int width = dims[0];
         int height = dims[1];
-        double mainDur = probeClipDurationSec(mainVideoPath, 30);
+        double mainDur = probeClipDurationSec(mainVideoPath, fallbackDurationSec);
         boolean hasAudio = clipHasAudioStream(mainVideoPath);
         double cardDur = 2.5;
         double xfadeDur = 0.35;
@@ -611,9 +657,12 @@ public class FfmpegVideoComposerService {
             cardVf.append(",fade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", cardDur - 0.35))
                     .append(":d=0.35[vcard];");
 
+            String mainDurStr = String.format(java.util.Locale.US, "%.2f", mainDur);
             StringBuilder fc = new StringBuilder();
             fc.append("[0:v]scale=").append(width).append(":").append(height)
-                    .append(",setsar=1,fps=30,format=yuv420p[vmain];");
+                    .append(":force_original_aspect_ratio=decrease,pad=")
+                    .append(width).append(":").append(height)
+                    .append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[vmain];");
             fc.append(cardVf);
             fc.append("[vmain][vcard]xfade=transition=fade:duration=")
                     .append(String.format(java.util.Locale.US, "%.2f", xfadeDur))
@@ -621,6 +670,9 @@ public class FfmpegVideoComposerService {
                     .append("[vout];");
             if (hasAudio) {
                 fc.append("[0:a]").append(AUDIO_NORM_FILTER)
+                        .append(",apad=whole_dur=").append(mainDurStr)
+                        .append(",atrim=0:").append(mainDurStr)
+                        .append(",asetpts=PTS-STARTPTS")
                         .append(",afade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", Math.max(0.2, mainDur - 0.8)))
                         .append(":d=0.8[amain];")
                         .append("aevalsrc=0:c=stereo:s=44100:d=").append(String.format(java.util.Locale.US, "%.2f", cardDur))
@@ -656,19 +708,40 @@ public class FfmpegVideoComposerService {
         }
     }
 
-    private int[] probeVideoDimensions(Path videoPath) {
-        String ffprobe = ffmpegBinary().replaceAll("(?i)ffmpeg(\\.exe)?$", "ffprobe$1");
-        ProcessResult res = runProcessCapture(List.of(
-                ffprobe, "-v", "error", "-select_streams", "v:0",
+    private static int[] dimensionsFor(AspectRatioCode aspectRatio, VideoResolution resolution) {
+        boolean portrait = aspectRatio == AspectRatioCode.PORTRAIT_9_16;
+        boolean fhd = resolution == VideoResolution.P1080;
+        int w = portrait ? (fhd ? 1080 : 720) : (fhd ? 1920 : 1280);
+        int h = portrait ? (fhd ? 1920 : 1280) : (fhd ? 1080 : 720);
+        return new int[] { w, h };
+    }
+
+    private int[] probeVideoDimensions(Path videoPath, int fallbackWidth, int fallbackHeight) {
+        ProcessResult res = runProbeCapture(List.of(
+                ffprobeBinary(), "-v", "quiet", "-select_streams", "v:0",
                 "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0",
                 videoPath.toAbsolutePath().toString()
         ), 5L, 4096);
-        if (res.completed() && res.exitCode() == 0 && res.output() != null) {
-            String[] parts = res.output().trim().split("x");
-            if (parts.length == 2) {
+        int[] parsed = parseDimensionsOutput(res.completed() && res.exitCode() == 0 ? res.output() : null);
+        if (parsed != null) {
+            return parsed;
+        }
+        return new int[] {
+                fallbackWidth >= 320 ? fallbackWidth : 1280,
+                fallbackHeight >= 320 ? fallbackHeight : 720
+        };
+    }
+
+    static int[] parseDimensionsOutput(String rawOutput) {
+        if (rawOutput == null || rawOutput.isBlank()) {
+            return null;
+        }
+        for (String line : rawOutput.split("\\R")) {
+            Matcher m = DIMENSIONS_LINE_PATTERN.matcher(line.trim());
+            if (m.matches()) {
                 try {
-                    int w = Integer.parseInt(parts[0].trim());
-                    int h = Integer.parseInt(parts[1].trim());
+                    int w = Integer.parseInt(m.group(1));
+                    int h = Integer.parseInt(m.group(2));
                     if (w >= 320 && h >= 320) {
                         return new int[] { w, h };
                     }
@@ -676,7 +749,33 @@ public class FfmpegVideoComposerService {
                 }
             }
         }
-        return new int[] { 1280, 720 };
+        return null;
+    }
+
+    static boolean parseHasAudioOutput(String rawOutput) {
+        if (rawOutput == null || rawOutput.isBlank()) {
+            return false;
+        }
+        return rawOutput.lines().map(String::trim).anyMatch("audio"::equalsIgnoreCase);
+    }
+
+    static Double parseDurationOutput(String rawOutput) {
+        if (rawOutput == null || rawOutput.isBlank()) {
+            return null;
+        }
+        for (String line : rawOutput.split("\\R")) {
+            String trimmed = line.trim();
+            if (DURATION_LINE_PATTERN.matcher(trimmed).matches()) {
+                try {
+                    double probed = Double.parseDouble(trimmed);
+                    if (Double.isFinite(probed) && probed >= 1.0 && probed <= 60.0) {
+                        return probed;
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return null;
     }
 
     private static String sanitizeCardLine(String raw, String fallback) {
@@ -925,6 +1024,15 @@ public class FfmpegVideoComposerService {
         return bin == null || bin.isBlank() ? "ffmpeg" : bin.trim();
     }
 
+    String ffprobeBinary() {
+        return deriveFfprobeBinary(ffmpegBinary());
+    }
+
+    static String deriveFfprobeBinary(String ffmpegBin) {
+        String safe = (ffmpegBin == null || ffmpegBin.isBlank()) ? "ffmpeg" : ffmpegBin.trim();
+        return safe.replaceAll("(?i)ffmpeg([^/\\\\]*)$", "ffprobe$1");
+    }
+
     boolean clipHasAudioStream(Path clipPath) {
         if (clipPath == null || !Files.isRegularFile(clipPath)) {
             return true;
@@ -938,17 +1046,16 @@ public class FfmpegVideoComposerService {
         if (!realMediaFile) {
             return true;
         }
-        String ffprobe = ffmpegBinary().replaceAll("(?i)ffmpeg(\\.exe)?$", "ffprobe$1");
-        ProcessResult res = runProcessCapture(List.of(
-                ffprobe, "-v", "error", "-select_streams", "a:0",
+        ProcessResult res = runProbeCapture(List.of(
+                ffprobeBinary(), "-v", "quiet", "-select_streams", "a:0",
                 "-show_entries", "stream=codec_type", "-of", "csv=p=0",
                 clipPath.toAbsolutePath().toString()
         ), 5L, 4096);
-        // 실파일(>256B)에서 ffprobe 실패/타임아웃 시 fail-safe로 무음 소스(aevalsrc) 대체 (QA10 P1-7)
+        // 실파일(>256B)에서 ffprobe 실패/타임아웃 시 fail-safe로 무음 소스(aevalsrc) 대체 (QA10 P1-7, v2.30)
         if (!res.completed() || res.exitCode() != 0) {
             return false;
         }
-        return !res.output().trim().isEmpty();
+        return parseHasAudioOutput(res.output());
     }
 
     /** 실클립(>256B)의 정확한 재생 길이(초)를 ffprobe로 측정해 xfade ↔ acrossfade 프레임 드리프트를 방지합니다. */
@@ -964,43 +1071,69 @@ public class FfmpegVideoComposerService {
         } catch (IOException e) {
             return fallback;
         }
-        String ffprobe = ffmpegBinary().replaceAll("(?i)ffmpeg(\\.exe)?$", "ffprobe$1");
-        ProcessResult res = runProcessCapture(List.of(
-                ffprobe, "-v", "error", "-show_entries", "format=duration",
+        ProcessResult res = runProbeCapture(List.of(
+                ffprobeBinary(), "-v", "quiet", "-show_entries", "format=duration",
                 "-of", "csv=p=0", clipPath.toAbsolutePath().toString()
         ), 5L, 4096);
         if (!res.completed() || res.exitCode() != 0) {
             return fallback;
         }
-        try {
-            double probed = Double.parseDouble(res.output().trim());
-            if (Double.isFinite(probed) && probed >= 1.0 && probed <= 60.0) {
-                return probed;
-            }
-        } catch (NumberFormatException ignored) {
-            // fallback
-        }
-        return fallback;
+        Double probed = parseDurationOutput(res.output());
+        return probed != null ? probed : fallback;
+    }
+
+    private ProcessResult runProbeCapture(List<String> command, long timeoutSeconds, int maxOutputBytes) {
+        return runProcessInternal(command, timeoutSeconds, maxOutputBytes, false);
     }
 
     private ProcessResult runProcessCapture(List<String> command, long timeoutSeconds, int maxOutputBytes) {
+        return runProcessInternal(command, timeoutSeconds, maxOutputBytes, true);
+    }
+
+    private ProcessResult runProcessInternal(
+            List<String> command,
+            long timeoutSeconds,
+            int maxOutputBytes,
+            boolean mergeStderr
+    ) {
         Process p = null;
+        Thread drainer = null;
         try {
-            p = new ProcessBuilder(command).redirectErrorStream(true).start();
+            ProcessBuilder pb = new ProcessBuilder(command);
+            if (mergeStderr) {
+                pb.redirectErrorStream(true);
+            } else {
+                pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            }
+            p = pb.start();
             try {
                 p.getOutputStream().close();
             } catch (IOException ignored) {
             }
             final Process started = p;
-            final ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            Thread drainer = new Thread(() -> {
+            final int cap = Math.max(1024, maxOutputBytes);
+            final byte[] ring = new byte[cap];
+            final int[] ringPos = { 0 };
+            final long[] totalWritten = { 0L };
+            drainer = new Thread(() -> {
                 byte[] buf = new byte[4096];
                 try (InputStream in = started.getInputStream()) {
                     int n;
                     while ((n = in.read(buf)) != -1) {
-                        int remaining = maxOutputBytes - baos.size();
-                        if (remaining > 0) {
-                            baos.write(buf, 0, Math.min(n, remaining));
+                        int off = 0;
+                        int len = n;
+                        if (len >= cap) {
+                            System.arraycopy(buf, off + len - cap, ring, 0, cap);
+                            ringPos[0] = 0;
+                            totalWritten[0] += len;
+                        } else {
+                            int first = Math.min(len, cap - ringPos[0]);
+                            System.arraycopy(buf, off, ring, ringPos[0], first);
+                            if (len > first) {
+                                System.arraycopy(buf, off + first, ring, 0, len - first);
+                            }
+                            ringPos[0] = (ringPos[0] + len) % cap;
+                            totalWritten[0] += len;
                         }
                     }
                 } catch (IOException ignored) {
@@ -1011,24 +1144,51 @@ public class FfmpegVideoComposerService {
 
             boolean finished = p.waitFor(timeoutSeconds, TimeUnit.SECONDS);
             if (!finished) {
-                p.destroyForcibly();
-                p.waitFor(2, TimeUnit.SECONDS);
-                drainer.join(500);
+                destroyProcessTreeQuietly(p, drainer);
                 return new ProcessResult(false, -1, "");
             }
             drainer.join(1000);
-            return new ProcessResult(true, p.exitValue(), baos.toString(StandardCharsets.UTF_8));
+            int filled = (int) Math.min(totalWritten[0], cap);
+            byte[] tailBytes = new byte[filled];
+            if (totalWritten[0] <= cap) {
+                System.arraycopy(ring, 0, tailBytes, 0, filled);
+            } else {
+                int start = ringPos[0];
+                int first = cap - start;
+                System.arraycopy(ring, start, tailBytes, 0, first);
+                System.arraycopy(ring, 0, tailBytes, first, start);
+            }
+            return new ProcessResult(true, p.exitValue(), new String(tailBytes, StandardCharsets.UTF_8));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            if (p != null) {
-                p.destroyForcibly();
-            }
+            destroyProcessTreeQuietly(p, drainer);
             return new ProcessResult(false, -1, "");
         } catch (Exception e) {
-            if (p != null) {
-                p.destroyForcibly();
-            }
+            destroyProcessTreeQuietly(p, drainer);
             return new ProcessResult(false, -1, "");
+        }
+    }
+
+    private static void destroyProcessTreeQuietly(Process p, Thread drainer) {
+        if (p != null) {
+            try {
+                p.descendants().forEach(ProcessHandle::destroyForcibly);
+            } catch (Exception ignored) {
+            }
+            p.destroyForcibly();
+            try {
+                p.waitFor(2, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+            }
+        }
+        if (drainer != null) {
+            try {
+                drainer.join(500);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
