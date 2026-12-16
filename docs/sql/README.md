@@ -1,6 +1,6 @@
 # PostgreSQL DB 구축 및 SQL 마이그레이션 가이드 (학교 리눅스 SSH 서버 · 로컬 공용)
 
-- **작성일**: 2026-12-14 (`Admission Shorts Studio v2.18`)
+- **작성일**: 2026-12-14 *(최종 최신화: `2026-12-16` · `Admission Shorts Studio v2.30`)*
 - **작성 목적**:
   1. **학교 리눅스(Ubuntu) SSH 통합 서버**에 PostgreSQL 16과 `shortsapi` 데이터베이스를 처음부터 설치·초기화하기 위한 실행 가이드
   2. **기관 평가 및 프로젝트 결과물 공유** 시 누구나 동일한 DB 구조(`V1`~`V7` + 향후 `V8`)를 5분 안에 재현할 수 있도록 절차 문서화
@@ -88,7 +88,7 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
     ```bash
     cd ~/AI-video-production-backend
     ./gradlew bootJar --no-daemon
-    java -jar build/libs/shortsapi-*.jar
+    java -jar build/libs/shortsapi-0.0.1-SNAPSHOT.jar
     ```
 
 - **② 수동 SQL 적용 (백엔드 실행 전 DB 테이블만 먼저 구축·검증할 때)**
@@ -146,7 +146,7 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
 - 정상 기준:
   - `flyway_schema_history`: `1` ~ `7` 모두 `success = t`
   - `system_policies`: 1건 존재 (`cost_limit_usd = 10.00`, `monthly_budget_usd = 150.00`)
-  - `admission_schedules`: 2027 입시 일정 시드 존재
+  - `admission_schedules`: 2027 입시 일정 기본 시드 `4건` 존재
 
 ---
 
@@ -171,7 +171,10 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
    - 백엔드 적용 경로: `AI-video-production-backend/src/main/resources/db/migration/V8__<영문_스네이크케이스>.sql`
    - 문서 동기화 경로: `docs/sql/V8__<영문_스네이크케이스>.sql` (프론트/백엔드 양쪽 동일 복사)
 3. `ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS` 구문을 사용해 재실행 안전성을 확보합니다.
-4. 새 `V8` 파일을 커밋하기 전에 로컬에서 `./gradlew test --no-daemon`을 실행해 기존 테스트(현재 153건)와 Flyway 적용이 모두 통과하는지 확인합니다.
+4. 새 `V8` 파일을 커밋하기 전에 로컬에서 `./gradlew test --no-daemon`을 실행해 기존 테스트(현재 **166건**)와 Flyway 적용이 모두 통과하는지 확인합니다.
+5. **현재 `origin/KHJ` 브랜치 병합 주의 (`2026-12-16` 점검 기준)**:
+   - `origin/KHJ`의 `2c2b780` 커밋은 불변 파일인 `V1__init.sql`을 직접 수정하면서 144행에서 파일이 절단되어 있고, `94cc5b7` 커밋의 `DB_SSH_QUICKSTART.md`가 Flyway 디렉터리(`src/main/resources/db/migration/`)에 위치해 있어 **직접 병합하면 안 됩니다.**
+   - `origin/main`의 `V1`~`V7`을 그대로 둔 상태에서, 버전별 시나리오 스냅샷(`video_versions.plan_snapshot_json`) 및 화자 메타 추가분만 신규 **`V8__video_versions_plan_snapshot.sql`**(`ADD COLUMN IF NOT EXISTS`)로 분리 작성하고, SSH 터널·DBeaver 가이드는 `docs/sql/` 아래에 정리해 PR을 올리는 방식으로 협업합니다.
 
 ---
 

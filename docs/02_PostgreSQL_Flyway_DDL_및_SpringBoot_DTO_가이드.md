@@ -1,9 +1,9 @@
 # PostgreSQL Flyway DDL(`V1__init.sql`) 및 Spring Boot 4.2 Java 21 DTO 가이드
 
-- **최종 개정일**: 2026-12-13 *(v2.17 — PostgreSQL `16.16` Flyway `V1__init.sql` 17테이블 원형 무변경 유지 + 증분 마이그레이션 `V2`~`V7` · `Kling 4.0 / 4.0 Flash` 연속 멀티샷 15~30초 생성 & 다중 참조 `@ref_1..@ref_10` · 로컬 GPU `Ollama exaone3.5:7.8b` · 백엔드 테스트 147/147 통과 반영)*
+- **최종 개정일**: 2026-12-16 *(v2.30 — PostgreSQL `16.16` Flyway `V1__init.sql` 17테이블 원형 무변경 유지 + 증분 마이그레이션 `V2`~`V7` · `Kling 4.0 / 4.0 Flash` 연속 멀티샷 15~30초 · `FFmpeg 9.1` `whisper.cpp` GPU 정밀 싱크 · 2.5초 공식 엔딩카드(`$0`) · 로컬 GPU `Ollama exaone3.5:7.8b` · 54종 DTO · 백엔드 테스트 **166/166 통과** 반영)*
 - **전달 대상**: 백엔드 개발 담당 (`https://github.com/Junyeong0721/AI-video-production-backend`, `kr.cnsu.shortsapi`)
 - **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway (`V1`~`V7`) · Jackson 3 / Spring WebMVC
-- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` · 체크섬 `88FD3F0FF71878AACC1FD7B376A23D759FD2E95736B4E92604CAB6D04E4B9AB1` 100% 보존)* + 증분 [`V2`](./sql/V2__system_policy_role_permissions.sql) · [`V3`](./sql/V3__users_locked_until.sql) · [`V4`](./sql/V4__users_token_cutoff.sql) · [`V5`](./sql/V5__request_assets_scene_meta.sql) · [`V6`](./sql/V6__security_and_cost_hardening.sql) · [`V7`](./sql/V7__continuous_video_source_columns.sql) *(PostgreSQL 통합·단위 테스트 147/147 통과)*
+- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` · 체크섬 `88FD3F0FF71878AACC1FD7B376A23D759FD2E95736B4E92604CAB6D04E4B9AB1` 100% 보존)* + 증분 [`V2`](./sql/V2__system_policy_role_permissions.sql) · [`V3`](./sql/V3__users_locked_until.sql) · [`V4`](./sql/V4__users_token_cutoff.sql) · [`V5`](./sql/V5__request_assets_scene_meta.sql) · [`V6`](./sql/V6__security_and_cost_hardening.sql) · [`V7`](./sql/V7__continuous_video_source_columns.sql) *(PostgreSQL 통합·단위 테스트 **166/166 통과**)*
 - **연계 문서**:
   - [00. 문서 변경 이력 (패치노트)](./00_문서_변경이력_패치노트.md)
   - [01. Spring Boot 4.2.0 백엔드 연동 요청서](./01_SpringBoot_백엔드_연동_요청서.md)
@@ -105,29 +105,31 @@ app:
 
 ---
 
-## 3. 실제 백엔드 패키지 구조 (`kr.cnsu.shortsapi` · `v2.13` · 2026-12-09 기준)
+## 3. 실제 백엔드 패키지 구조 (`kr.cnsu.shortsapi` · `v2.30` · 2026-12-16 기준)
 
 ```text
 src/main/java/kr/cnsu/shortsapi/
 ├── common/
-│   ├── config/         # SecurityConfig (JWT · CORS), AccountEnforcementFilter, ApiRateLimitFilter(429), CorsProperties ✅
+│   ├── config/         # SecurityConfig (JWT · CORS), AccountEnforcementFilter, ApiRateLimitFilter(429), RequestPathNormalizer, JacksonNullByteGuardConfig(\u0000 400 차단), CorsProperties ✅
 │   ├── controller/     # HealthController (/api/v1/health) ✅
-│   ├── enums/          # 공통 Enum 19종 + converter/ (JPA @Converter(autoApply=true) 5종) ✅
+│   ├── enums/          # 공통 Enum 19종(SubtitleStyleCode 4종 NONE 포함) + converter/ (JPA @Converter(autoApply=true) 5종) ✅
 │   ├── dto/            # ErrorResponseDto ✅
+│   ├── http/           # BoundedHttpReader (HTTP 스트리밍 응답 데드라인·용량 방어) ✅
 │   └── exception/      # ApiException, GlobalExceptionHandler (400/403/404/405/409/413/415/429/500) ✅
 ├── auth/               # S01 인증 (AuthController, AuthService, JwtTokenService, TokenRevocationService) ✅
-├── admin/              # S08 관리자 (사용자 · 입시 일정 · 정책 · 감사 로그 · AdminSystemStatusController 런타임 진단) ✅
-├── ai/                 # Live/StubScriptPlannerAdapter(Ollama/OpenAI 10항목 코치), PromptChecklistSupport, KlingNativeAudioAdapter($0), Live/StubVideoGeneratorAdapter(Kling SSRF 방어), BgmAssetResolver, SubtitleSrtService, FfmpegVideoComposerService, PipelineJobWorker ✅
+├── admin/              # S08 관리자 (사용자 · CreatedUserResponseDto · 정책/RolePermissionsDto · 감사 로그 · AdminSystemStatusController · KlingAccountService/KlingQuotaResponseDto) ✅
+├── schedule/           # 입시 일정 마스터 (AdmissionSchedule, AdmissionScheduleRepository 비관적 락) ✅
+├── ai/                 # Live/StubScriptPlannerAdapter(Ollama/OpenAI 10항목 코치), PromptChecklistSupport, KlingNativeAudioAdapter($0), Live/StubVideoGeneratorAdapter(Kling 연속 멀티샷 · SSRF 방어), BgmAssetResolver, SubtitleSrtService, SubtitleTimingAlignerService(whisper-gpu/silencedetect), FfmpegVideoComposerService(엔딩카드 · 꼬리 링 버퍼), PipelineJobWorker ✅
 ├── notification/       # S02 알림 API (DB 실시간 역할 기준 필터링) ✅
-├── trigger/            # S04 자동 생성 규칙 API + AutoTriggerScheduler ✅
-├── user/               # User 엔티티, UserRepository(행 락), DevSeedUsersInitializer ✅
+├── trigger/            # S04 자동 생성 규칙 API(비관적 락) + AutoTriggerScheduler ✅
+├── user/               # User 엔티티, UserRepository(행 락), DevSeedUsersInitializer(보안 일회성 패스워드) ✅
 ├── audit/              # AuditLogService (감사 로그 기록/조회) ✅
-├── storage/            # MediaStorageService, LocalFileStorageService, MediaUrlSigner(HMAC), ImageMetadataStripper(무손실 EXIF 제거), UploadController(Range 206·HEAD·미서명 403) ✅
-├── request/            # S02~S06 대시보드 · 요청 · 문서(PDF/DOCX/HWPX) · 10항목 코치(/clarify) · 3안 시안 · 진행 · 검수 · 부분 재생성 API + *Dto ✅
-└── publication/        # S07 배포 관리 API + PublicationScheduler + PublicPublicationController(비인증 /public/publications/{id}) ✅
+├── storage/            # MediaStorageService, LocalFileStorageService(PDF/DOCX/HWPX/MS949·UTF-16LE · 업로드 토큰 단조 시계 폐기), MediaUrlSigner(HMAC Fail-Closed), ImageMetadataStripper(무손실 EXIF 제거), UploadController(Range 206·HEAD·미서명 403) ✅
+├── request/            # S02~S06 대시보드 · 요청 · 문서 · 10항목 코치(/clarify) · 3안 시안 · 진행 · 검수 · 부분/2차 연속 재생성 API + *Dto ✅
+└── publication/        # S07 배포 관리 API + PublicationScheduler + PublicPublicationController(비인증 목록/단건 PublicPublicationResponseDto) ✅
 ```
 
-> **DTO 클래스 명명 규칙 (12/4 반영 완료)**: 백엔드 저장소의 모든 DTO 클래스는 끝에 `Dto`를 붙이는 규칙(`LoginRequestDto`, `UserSummaryResponseDto`, `ErrorResponseDto` 등 37종)으로 통일되었습니다. 아래 명세의 JSON 필드명·타입은 백엔드 `*Dto` 클래스와 100% 동일합니다.
+> **DTO 클래스 명명 규칙 (`v2.30` 총 54종 `*Dto.java`)**: 백엔드 저장소의 모든 DTO 클래스는 끝에 `Dto`를 붙이는 규칙(`LoginRequestDto`, `UserSummaryResponseDto`, `CreatedUserResponseDto`, `PublicPublicationResponseDto`, `KlingQuotaResponseDto`, `RolePermissionsDto`, `ErrorResponseDto` 등 **54종**)으로 통일되어 있습니다. 아래 스니펫의 JSON 필드명·타입은 백엔드 `*Dto` 레코드와 1:1 일치합니다.
 
 ---
 
@@ -227,13 +229,15 @@ public enum BgmPresetCode {
 public enum SubtitleStyleCode {
     CLEAN_WHITE("clean_white"),
     HIGHLIGHT_YELLOW("highlight_yellow"),
-    NAVY_BAR("navy_bar");
+    NAVY_BAR("navy_bar"),
+    NONE("none"); // v2.18 자막 없음 (V1 CHECK 무변경: clarify_answers_json._subtitleMode 영속화)
 
     private final String code;
     SubtitleStyleCode(String code) { this.code = code; }
 
     @JsonValue
     public String getCode() { return code; }
+    // 실제 구현에는 V1 CHECK 호환용 toDbColumnCode() / fromDbWithClarifyJson() 포함
 
     @JsonCreator
     public static SubtitleStyleCode from(String value) {
@@ -356,7 +360,9 @@ public record RequestPhotoDto(
         String name,
         String color,
         String imageUrl,
-        PhotoRole role
+        PhotoRole role,
+        String sceneTag,          // V5: CAMPUS_AERIAL | CLASSROOM_LAB | STUDENT_LIFE | DORMITORY | FREE_CUSTOM
+        String description        // V5: 사진 한 줄 설명 (최대 300자)
 ) {}
 
 public record ProposalSceneDto(
@@ -381,8 +387,8 @@ public record ProposalVariantDto(
 
 public record SubtitleCueDto(
         @Min(1) int index,        // 1-based 순번 (1, 2, 3...)
-        int startSec,
-        int endSec,
+        double startSec,          // v2.18: 0.1초 단위 소수 초 지원
+        double endSec,
         String sceneLabel,
         String text
 ) {}
@@ -390,7 +396,8 @@ public record SubtitleCueDto(
 public record VideoVersionDto(
         int version,
         String createdAt,
-        String videoUrl,          // nullable (Presigned URL 또는 CDN URL)
+        String videoUrl,          // nullable (HMAC 서명 URL)
+        String thumbnailUrl,      // nullable (대표 썸네일 서명 URL)
         VideoResolution resolution,
         List<SubtitleCueDto> cues,
         String note
@@ -450,9 +457,12 @@ public record ContentRequestResponse(
         List<RequestPhotoDto> photos,
         List<ProposalVariantDto> proposals,
         String selectedProposalId,
+        Map<String, List<String>> clarifyAnswers,
+        List<String> selectedFacts,
         List<StepStateDto> steps,
         List<VideoVersionDto> versions,
-        List<ReviewEntryDto> reviews
+        List<ReviewEntryDto> reviews,
+        boolean includeEndingCard        // v2.19: 2.5초 공식 충남도립대 그래픽 엔딩카드
 ) {}
 
 // POST /api/v1/requests, PUT /api/v1/requests/{id}
@@ -474,7 +484,10 @@ public record RequestUpsertRequest(
         List<RequestPhotoDto> photos,
         List<ProposalVariantDto> proposals,
         String selectedProposalId,
-        RequestStatus status                    // DRAFT | PROPOSAL_READY | GENERATING(서버에서 QUEUED 처리)
+        Map<String, List<String>> clarifyAnswers,
+        List<String> selectedFacts,
+        RequestStatus status,                   // DRAFT | PROPOSAL_READY | GENERATING(서버에서 QUEUED 처리)
+        Boolean includeEndingCard               // v2.19: nullable (기본 false)
 ) {}
 
 // GET /api/v1/dashboard/summary
@@ -498,7 +511,8 @@ public record BulkDeleteRequest(
 public record PresignUploadRequest(
         @NotBlank String fileName,
         @NotBlank String contentType,
-        @Min(1) @Max(15 * 1024 * 1024) long sizeBytes
+        @Min(1) @Max(10 * 1024 * 1024) long sizeBytes,
+        Boolean portraitConsentConfirmed         // 서버 강제 true 필수 (미확인 시 400 PORTRAIT_CONSENT_REQUIRED)
 ) {}
 
 public record PresignUploadResponse(
@@ -511,13 +525,23 @@ public record PresignUploadResponse(
 
 #### ③ AI 기획 질문 · 3안 시안 · 컷 편집 · 시안 확정 (S03 Step 2~3)
 ```java
-// POST /api/v1/requests/{id}/clarify
+// POST /api/v1/requests/{id}/clarify (10항목 다중 턴 코치 + 사진 연동)
 public record ClarifyRequest(
         @NotBlank String title,
         @NotBlank String dept,
         String purpose,
         @NotNull Integer durationSec,
-        List<String> documentIds
+        List<String> documentIds,
+        String draftPrompt,
+        AspectRatioCode aspectRatio,
+        VideoResolution resolution,
+        BgmPresetCode bgmPreset,
+        SubtitleStyleCode subtitleStyle,
+        Integer photoCount,
+        Boolean autoFillRemaining,
+        Map<String, String> currentSlots,
+        List<PromptInterviewTurnDto> conversation,
+        List<RequestPhotoDto> photos
 ) {}
 
 public record ClarifyQuestionDto(
@@ -532,6 +556,13 @@ public record ClarifyQuestionDto(
 public record ClarifyResponse(
         String extractedSummary,
         List<String> extractedFacts,
+        int turn,
+        int maxTurns,
+        int completionScore,
+        boolean readyForGeneration,
+        String assistantMessage,
+        List<PromptSlotStatusDto> slots,
+        String refinedPromptPreview,
         List<ClarifyQuestionDto> questions
 ) {}
 
@@ -547,7 +578,8 @@ public record GenerateProposalsRequest(
         @NotNull ScriptMode scriptMode,
         String scriptText,
         List<String> selectedFacts,
-        Map<String, List<String>> clarifyAnswers
+        Map<String, List<String>> clarifyAnswers,
+        List<RequestPhotoDto> photos
 ) {}
 
 public record GenerateProposalsResponse(
@@ -590,7 +622,10 @@ public record RequestProgressResponse(
 
 // PATCH /api/v1/requests/{id}/versions/{version}/subtitles
 public record UpdateSubtitlesRequest(
-        @NotEmpty List<@Valid SubtitleCueDto> cues
+        @NotEmpty List<@Valid SubtitleCueDto> cues,
+        SubtitleStyleCode subtitleStyle,    // 선택 (4종 none 포함)
+        Boolean autoAlignTiming,            // 선택 (whisper-gpu / silencedetect 자동 싱크)
+        Boolean includeEndingCard           // 선택 (v2.19 2.5초 공식 엔딩카드 토글)
 ) {}
 
 // POST /api/v1/requests/{id}/review
@@ -600,12 +635,15 @@ public record SubmitReviewRequest(
         String comment
 ) {}
 
-// POST /api/v1/requests/{id}/regenerate (특정 5초 컷만 재생성 가능!)
+// POST /api/v1/requests/{id}/regenerate (방안 A 부분 교체 + 방안 B 2차 연속 개편)
 public record PartialRegenRequest(
         @NotNull RegenTarget target,        // SCRIPT | TTS | CLIPS | SUBTITLE
-        List<Integer> sceneNos,             // 예: [4] → 4번 컷만 Kling으로 단독 재생성
+        List<Integer> sceneNos,             // 예: [4] → 방안 A 4번 컷 단독 재생성
         VideoResolution resolution,
-        String comment
+        String comment,
+        Map<Integer, String> cutPrompts,    // 컷별 수정 지시
+        String revisionPrompt,              // v2.18 방안 B 전체 2차 연속 수정 지시
+        Boolean keepProtagonist             // v2.18 방안 B 주인공 외형 자동 유지 (기본 true)
 ) {}
 
 // GET /api/v1/requests/{id}/versions/{version}/download
@@ -691,7 +729,7 @@ public record NotificationResponse(
         Long targetUserId
 ) {}
 
-// POST /api/v1/admin/users
+// POST /api/v1/admin/users → CreatedUserResponseDto (user + 1회용 tempPassword 반환)
 public record CreateUserRequest(
         @NotBlank @Size(max = 60) String name,
         @NotBlank @Size(max = 80) String dept,
@@ -736,8 +774,13 @@ public record SystemPolicyDto(
         @NotNull @DecimalMin("20.0") @DecimalMax("2000.0") BigDecimal monthlyBudgetUsd,
         boolean aiWatermarkEnabled,
         boolean enforceAiWatermark,
-        @NotBlank @Size(max = 120) String aiWatermarkText
+        @NotBlank @Size(max = 120) String aiWatermarkText,
+        RolePermissionsDto rolePermissions  // V2: 역할별 체크박스 권한 (부분 수정 시 기존 플래그 병합 보존)
 ) {}
+
+// 이 외 추가 실구현 DTO: PublicPublicationResponseDto(비인증 공개 목록/뷰어),
+// SystemStatusResponseDto(런타임 진단), KlingQuotaResponseDto(잔여 유닛),
+// RolePermissionsDto(역할 권한 매트릭스), PromptInterviewTurnDto / PromptSlotStatusDto(코치)
 
 // GET /api/v1/admin/audit-logs
 public record AuditLogResponse(
@@ -751,32 +794,10 @@ public record AuditLogResponse(
 
 ---
 
-## 6. 초기 개발 계정 시더 (`CommandLineRunner` 예시)
+## 6. 초기 개발 계정 시더 (`DevSeedUsersInitializer` — 실제 구현 요약)
 
-`V1__init.sql`에는 평문 비밀번호를 넣지 않고, 개발 프로필(`@Profile("local")` 등)에서 앱 기동 시 BCrypt로 기본 계정 3개를 자동 생성해 두면 프론트엔드 연동 테스트가 즉시 가능합니다.
-
-```java
-@Component
-@Profile({"local", "dev"})
-@RequiredArgsConstructor
-public class LocalUserSeeder implements CommandLineRunner {
-
-    private final UserRepository userRepository;
-    private final PasswordEncoder passwordEncoder;
-
-    @Override
-    public void run(String... args) {
-        seedIfAbsent("김진욱", "입학홍보처", "admin@cnsu.ac.kr", UserRole.ADMIN);
-        seedIfAbsent("박서윤", "입학홍보처", "requester@cnsu.ac.kr", UserRole.REQUESTER);
-        seedIfAbsent("이민호", "홍보전략팀", "reviewer@cnsu.ac.kr", UserRole.REVIEWER);
-    }
-
-    private void seedIfAbsent(String name, String dept, String email, UserRole role) {
-        if (userRepository.existsByEmail(email)) return;
-        userRepository.save(User.createActive(name, dept, email, passwordEncoder.encode("cnsu2027!"), role));
-    }
-}
-```
+`V1__init.sql`에는 평문 비밀번호를 넣지 않으며, 실제 백엔드의 `DevSeedUsersInitializer`는 **`@ConditionalOnProperty(name = "app.seed.enabled", havingValue = "true")`**일 때(`users` 테이블이 비어 있는 최초 1회 한정) **계정 4개**(`admin@cnsu.ac.kr`, `requester@cnsu.ac.kr`, `reviewer@cnsu.ac.kr`, 잠금 테스트 계정 `daeun@cnsu.ac.kr`)를 BCrypt 해시로 자동 생성합니다.
+- **보안 규칙**: `APP_SEED_PASSWORD`를 비워 두거나 공개 기본값(`cnsu2027!`)을 그대로 쓰면 하드코딩 비밀번호 유출을 막기 위해 **안전한 일회성 무작위 비밀번호를 자동 생성해 서버 시작 로그에 1회만 출력**합니다. (운영 서버 배포 후에는 반드시 `APP_SEED_ENABLED=false`로 전환)
 
 ---
 

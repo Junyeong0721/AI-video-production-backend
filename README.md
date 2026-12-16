@@ -1,6 +1,6 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.19`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.30`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
 > **처음 내려받는 팀원·개발자라면?**
 > GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
@@ -17,11 +17,13 @@
 
 ---
 
-## 최근 주요 변경 사항 (`v2.19` 기준)
+## 최근 주요 변경 사항 (`v2.30` 기준)
 
 | 날짜 | 버전 / PR | 핵심 내용 |
 | --- | --- | --- |
-| 2026-12-14 | **`v2.19`** | **30초 6컷 프롬프트 2,400자 잘림 원천 해소**(`[Voice]` 헤더 통합 + 6컷 균등 글자 예산 배분으로 6컷 엔딩 100% 보존) · **로컬 7B 대본 가드 4종**(임의 인명·미완성 조사·금지 화면 글자 제거 · 2인 화자 남/여 목소리 강제 분리) · **`FFmpeg 9.1` 내장 `whisper.cpp` GPU 정밀 싱크(`queue=10` 14.5초 · 대본 의미 정렬 · 자동 발음 검수) + `v2` 길이 보정** · **2.5초 공식 대학 그래픽 엔딩카드(`$0` 토글 · `V1`~`V7` 무변경)** |
+| 2026-12-16 | **`v2.26` ~ `v2.30`** | **연속 Round 9~18 심층 QA·2차 회귀 감사 142건 전수 해소** — 문서 PDFBox 글리프 폭주 OOM 차단·DOCX/HWPX XML 전용 상한·MS949/UTF-16LE BOM 한글 `.txt` 복구 · 사전서명 업로드 토큰 단조 시계 즉시 폐기(비밀번호 초기화·변경 후 재활성화 차단) · 전역 JSON `\u0000` NUL `400` 차단(`JacksonNullByteGuardConfig`) · 고아 업로드 MVCC 직렬화 · FFmpeg/ffprobe 경화(단일 클립 `apad/atrim`, 엔딩카드 비율 보존, 꼬리 링 버퍼·프로세스 트리 정리) · `MediaUrlSigner` Fail-Closed · `AutoTrigger`/`AdminPolicy` 비관적 락 · 연속 마스터 재사용·컷 업서트·자막 싱크 클램핑 (`V1`~`V7` 무변경) |
+| 2026-12-15 | `v2.20` ~ `v2.25` | **5-페르소나 UX 대수술 및 Round 1~8 풀스택 QA 하드닝** — 비인증 공개 목록 API(`GET /api/v1/public/publications`) 및 `publicationId` 폴백 · 검수자(`REVIEWER`) `GET /api/v1/publications` 읽기 전용 열람 · CORS `HEAD` 메서드 허용 · HTTP 응답 스트리밍 데드라인(`BoundedHttpReader`) · AI 코치 교명(`충남대`→`충남도립대`) 자동 교정 · 권한·락 순서·JSON 파싱·SSR/OG 정합성 보강 |
+| 2026-12-14 | `v2.19` | **30초 6컷 프롬프트 2,400자 잘림 원천 해소**(`[Voice]` 헤더 통합 + 6컷 균등 글자 예산 배분으로 6컷 엔딩 100% 보존) · **로컬 7B 대본 가드 4종**(임의 인명·미완성 조사·금지 화면 글자 제거 · 2인 화자 남/여 목소리 강제 분리) · **`FFmpeg 9.1` 내장 `whisper.cpp` GPU 정밀 싱크(`queue=10` 14.5초 · 대본 의미 정렬 · 자동 발음 검수) + `v2` 길이 보정** · **2.5초 공식 대학 그래픽 엔딩카드(`$0` 토글 · `V1`~`V7` 무변경)** |
 | 2026-12-14 | `v2.18` ~ `v2.18.1` | **4종 시나리오(반전/체험 × 1인 독백/2인 대화) 실측 고도화** · **주인공 외형 자동 유지(`@ref_2`/`@ref_char`, 복장 변경 인식) + `1차→2차` 반복 수정(방안 A+B)** · **`자막 없음(none)` 및 무료 음성 싱크** · **학교 리눅스 SSH·PostgreSQL(SQL) 설치 가이드(`docs/sql/README.md`) · `720p` vs `1080p` 실연동 소비량 로그 · 대표님 30분 시연 대본(`docs/09`)** |
 | 2026-12-13 | `v2.17` | **Kling 4.0 연속 멀티샷 생성(`KLING_CONTINUOUS_MODE=true`)으로 5초 끊김 원천 해소** (`kling-4.0` 최대 30초 1편 · `kling-4.0-flash` 30초 시 15초×2막 + 최대 10장 `@ref` 다중 참조) · **`V7` 원본 영상 추적(`pipeline_jobs.source_task_id`/`source_video_key`/`source_duration_sec`) + FFmpeg 5초 슬라이스 분할**로 S06 구간별 `$0` 부분재생성 100% 호환 · **스토리 시나리오(캠퍼스 드라마형) 모드** 및 S08 연속 멀티샷 진단 |
 | 2026-12-12 | `v2.16.1` ~ `v2.16.2` | **13·14차 자율 적대적 풀스택 QA 46건 전수 패치** — `V6` 업로드 소유권(`uploaded_media`)·삭제 불가 월간 비용 원장(`ai_cost_ledger`), URL 경로 정규화(`RequestPathNormalizer`)·프록시 범위 축소(`APP_TRUSTED_PROXY_REGEX`)·presign 분당 20회 제한, BCrypt 72바이트 500 차단, WebP/PNG/DOCX 파서 하드닝, MP4 힙 스트리밍·고아 파일 24시간 자동 정리·디스크 200MB 하한, Kling 알 수 없는 오류 이중 과금 차단, Step 1→2 업로드 사진 보존·`/clarify` 단일 호출 보장 |
@@ -31,7 +33,7 @@
 | 2026-12-09 | `v2.13` ~ `v2.14` | Google TTS 영구 제거(`Kling` 네이티브 음성 단일화) · 10항목 다중 턴 AI 프롬프트 코치 · HMAC 서명 미디어 URL · 무손실 EXIF/GPS 자동 제거 · MP4 관리자 전용 통제 & `V2` 역할별 체크박스 권한 매트릭스 · S06 컷별 수정 프롬프트(`cutPrompts`) |
 | 2026-12-04 ~ 12-07 | `v2.0` ~ `v2.12` | S01~S08 전체 REST API 100% 완성 · `PipelineJobWorker` 비동기 워커 · D-n 자동 트리거/예약 배포 스케줄러 · PDF/DOCX/HWPX 텍스트 추출 · FFmpeg 클린 마스터(`-raw.mp4`) `$0` 자막 재합성 · Docker Compose 배포 패키지 |
 
-- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **156/156 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
+- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **166/166 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
 
 ---
 
@@ -44,7 +46,7 @@
 | **Java (JDK)** | **필수** | **JDK 21** (Temurin / Corretto / Oracle) | Spring Boot 4.2 백엔드 실행 |
 | **PostgreSQL** | **필수** | **16.x** (팀 통일 `16.16`, 16~18 호환) | DB 저장 *(Docker Desktop이 있으면 컨테이너로 1줄 실행 가능)* |
 | **Ollama (로컬 GPU LLM)** | 선택 *(추천)* | 최신 버전 + `exaone3.5:7.8b` | `$0` 무료 프롬프트 코치·3안 6컷 기획 실연동 *(미설치 시 `stub` 모드로 무료 테스트 가능)* |
-| **FFmpeg + 한글 폰트** | 선택 *(실합성 시 필수)* | FFmpeg 7+ (`malgun.ttf` / `Noto Sans CJK`) | 컷 연결(`xfade`)·BGM 믹싱·한글 자막·AI 표기 워터마크 합성 |
+| **FFmpeg + 한글 폰트** | 선택 *(실합성 시 필수)* | FFmpeg 7+ (`whisper-gpu` 정밀 싱크 시 **FFmpeg 9.1+ `--enable-whisper`**) · `malgun.ttf` / `Noto Sans CJK` | 컷 연결(`xfade`)·BGM 믹싱·한글 자막·엔딩카드·AI 표기 워터마크·무료 음성 싱크 합성 |
 | **Node.js** | 프론트 연동 시 | **Node.js 20 LTS** 이상 | Next.js 16 프론트엔드 실행 |
 
 ---
@@ -190,10 +192,18 @@ KLING_API_KEY=
 KLING_BASE_URL=https://api-singapore.klingai.com
 # 저비용 QA: kling-4.0-flash (720p 0.6 Units/초) | 본제작: kling-4.0 (720p 1.0 / 1080p 1.5 Units/초)
 KLING_MODEL=kling-4.0-flash
+KLING_CONTINUOUS_MODE=true
 
-# Windows에서 FFmpeg 한글 자막 합성 시 주석 해제
+# FFmpeg 한글 자막 · 무료($0) 음성 싱크 자동 정렬 (whisper-gpu 사용 시 FFmpeg 9.1+ 필요)
 # APP_FFMPEG_BINARY=ffmpeg
 # APP_FFMPEG_FONT_PATH=C:/Windows/Fonts/malgun.ttf
+APP_SUBTITLE_AUTO_ALIGN=true
+# APP_FFMPEG_WHISPER_MODEL=models/whisper/ggml-small.bin
+# APP_WHISPER_USE_GPU=true
+
+# (운영 서버 선택) 리버스 프록시 신뢰 대역 및 외부 공개 Origin
+# APP_TRUSTED_PROXY_REGEX=^(127\.0\.0\.1|::1|10\..*|172\.(1[6-9]|2[0-9]|3[0-1])\..*|192\.168\..*)$
+# APP_PUBLIC_API_ORIGIN=http://<학교서버_IP>:8080
 ```
 
 > **주의 (시드 비밀번호 보안 규칙)**: `APP_SEED_PASSWORD`를 비워 두거나 공개 기본값(`cnsu2027!`)을 그대로 쓰면 보안 정책에 따라 **일회성 무작위 비밀번호가 자동 생성되어 서버 시작 로그에 1회 표시**됩니다. 로컬에서 원하는 비밀번호로 고정하려면 위 예시처럼 `APP_SEED_PASSWORD`에 다른 8자 이상 비밀번호를 직접 지정하세요.
@@ -213,7 +223,7 @@ KLING_MODEL=kling-4.0-flash
 - **정상 기동 확인**:
   ```bash
   curl http://localhost:8080/api/v1/health
-  # {"status":"UP"} 응답이 나오면 성공!
+  # {"status":"UP","service":"shortsapi","timestamp":"..."} 응답이 나오면 성공!
   ```
 - **최초 시드 계정 4개** (`users` 테이블이 비어 있고 `APP_SEED_ENABLED=true`일 때 자동 생성):
   - 관리자(`ADMIN`): `admin@cnsu.ac.kr`
@@ -237,7 +247,7 @@ npm run dev
 NEXT_PUBLIC_API_BASE_URL=http://localhost:8080/api/v1
 NEXT_PUBLIC_USE_MOCK=false
 ```
-브라우저에서 **`http://localhost:3000`**에 접속 → 관리자 로그인 → **S08 설정 (`비용·정책·권한` 탭)**에서 `AI · 서버 런타임 진단` 카드의 `LLM 연결됨` · `v2.18` · `연속 멀티샷` · `FFmpeg` 상태를 확인한 뒤, **S03 새 영상 만들기**에서 **30초 연속 멀티샷 + 충남도립대 공식 실사 4장 + 반전 스토리/캠퍼스 체험 프리셋 + 로컬 Ollama 프롬프트 코치**와 **S06 검수실**의 **자막 없음/무료 음성 싱크 자동 맞춤 · `1차→2차` 캐릭터 고정 반복 수정**을 바로 체험해 볼 수 있습니다!
+브라우저에서 **`http://localhost:3000`**에 접속 → 관리자 로그인 → **S08 시스템 설정 (`비용 · 정책 · 권한` 탭)**에서 `AI · 서버 런타임 진단` 카드의 **`v2.30`** · `대본 코치 (로컬 GPU): 연결됨` · `연속 멀티샷` · `자막 자동 정렬` (`GPU 정렬 활성` 또는 `음성 구간 정렬`) · `FFmpeg` 상태를 확인한 뒤, **S03 새 영상 만들기**에서 **30초 연속 멀티샷 + 충남도립대 공식 실사 4장 + 7종 프리셋 + 2.5초 공식 엔딩카드(무료) + 로컬 Ollama 프롬프트 코치**와 **S06 검수실**의 **`자막 · 엔딩카드 (무료)` / `영상 재생성 · 수정` 2탭(방안 A · 방안 B)**을 바로 체험해 볼 수 있습니다!
 
 ---
 
@@ -288,16 +298,17 @@ docker compose up -d --build
 ```text
 kr.cnsu.shortsapi
 ├─ auth/         로그인·JWT 인증·비밀번호 변경·토큰 영구 무효화(TokenRevocationService)
-├─ admin/        사용자 관리·입시 일정·정책/역할 권한·감사 로그·시스템 런타임 진단 & Kling 잔여 유닛 조회
-├─ ai/           Ollama/OpenAI 호환 프롬프트 코치(10항목)·Kling 4.0 다중 참조(@ref_1+@ref_2)·Kling 네이티브 음성·FFmpeg 합성·3병렬 파이프라인 워커
-├─ request/      S02 대시보드 · S03 3단계 스마트 제작(30초 6컷 · 공식 실사 4장 · 문서 추출) · S05 진행 · S06 검수·자막 교정·부분 재생성
-├─ publication/  S07 즉시/예약 배포·게시 내리기(unpublish)·비인증 공개 뷰어(/api/v1/public/publications/{id})
-├─ trigger/      S04 입시 일정 D-n 자동 요청 생성 규칙 & 스케줄러
+├─ admin/        사용자 관리·입시 일정·정책/역할 권한·감사 로그·시스템 런타임 진단 & Kling 잔여 유닛 조회(KlingAccountService)
+├─ schedule/     입시 일정 마스터(AdmissionSchedule · AdmissionScheduleRepository 비관적 락)
+├─ ai/           Ollama/OpenAI 호환 프롬프트 코치(10항목)·Kling 4.0 연속 멀티샷·Kling 네이티브 음성·FFmpeg 합성/엔딩카드·자막 자동 정렬(SubtitleTimingAlignerService)·3병렬 파이프라인 워커
+├─ request/      S02 대시보드 · S03 3단계 스마트 제작(30초 6컷 · 공식 실사 4장 · 문서 추출) · S05 진행 · S06 검수·자막 교정·부분/2차 연속 재생성
+├─ publication/  S07 즉시/예약 배포·게시 내리기(unpublish)·비인증 공개 목록/뷰어(/api/v1/public/publications/**)
+├─ trigger/      S04 입시 일정 D-n 자동 요청 생성 규칙(비관적 락) & 스케줄러
 ├─ notification/ 역할/사용자별 실시간 알림
-├─ storage/      파일시스템 스토리지 추상화·클래스패스 공식 사진 로더·무손실 EXIF 제거·HMAC-SHA256 만료 서명 URL·HTTP 206 Range 스트리밍
+├─ storage/      파일시스템 스토리지·클래스패스 공식 사진 로더·무손실 EXIF 제거·HMAC-SHA256 만료 서명 URL(Fail-Closed)·HTTP 206 Range 스트리밍·PDF/DOCX/HWPX/MS949·UTF-16LE 문서 추출
 ├─ audit/        전 도메인 감사 로그 기록
 ├─ user/         User 엔티티·Repository·개발용 시드 초기화(DevSeedUsersInitializer)
-└─ common/       SecurityConfig·AccountEnforcementFilter·ApiRateLimitFilter(429)·Enum 19종·전역 예외 처리
+└─ common/       SecurityConfig·AccountEnforcementFilter·ApiRateLimitFilter(429)·RequestPathNormalizer·JacksonNullByteGuardConfig(\u0000 차단)·BoundedHttpReader·Enum 19종·전역 예외 처리
 ```
 
 - **Flyway 마이그레이션 (`src/main/resources/db/migration/`, `V1` 17테이블 원형 불변)**:
@@ -328,8 +339,8 @@ kr.cnsu.shortsapi
 | **대시보드 · 알림** | `GET /api/v1/dashboard/summary`, `GET/PATCH /api/v1/notifications/**` |
 | **요청 · 첨부** | `GET/POST/PUT /api/v1/requests`, `POST /{id}/duplicate`, `DELETE /bulk`, `POST /{id}/documents`, `POST /api/v1/uploads/presign`(초상권 동의 강제 + 무손실 EXIF 제거) |
 | **AI 코치 · 3안 · 진행** | `POST /{id}/clarify`(10항목 코치 + 사진 동기화), `POST /{id}/proposals`(30초 6컷 자동 실사 매핑), `PATCH/POST /{id}/proposals/{pid}/select`, `GET /{id}/progress`, `POST /{id}/retry`, `POST /{id}/cancel` |
-| **검수 · 자막 · 재생성** | `PATCH /{id}/versions/{v}/subtitles`(`$0` 클린 마스터 재합성), `POST /{id}/review`(승인/반려 · 자가 승인 금지), `POST /{id}/regenerate`(컷별 `cutPrompts` 부분 재생성), `GET /{id}/versions/{v}/download`(기본 `ADMIN` 전용) |
-| **배포 · 공개 뷰어 · 규칙** | `GET/POST /api/v1/publications`, `POST /{id}/unpublish`, `GET /api/v1/public/publications/{requestId}`(비인증 공개 뷰어), `/api/v1/triggers/**` |
+| **검수 · 자막 · 재생성** | `PATCH /{id}/versions/{v}/subtitles`(`$0` 클린 마스터 재합성 · `subtitleStyle`(4종 `none` 포함) · `autoAlignTiming` · `includeEndingCard`), `POST /{id}/review`(승인/반려 · 자가 승인 금지), `POST /{id}/regenerate`(방안 A `sceneNos`/`cutPrompts` · 방안 B `revisionPrompt`/`keepProtagonist`), `GET /{id}/versions/{v}/download`(기본 `ADMIN` 전용) |
+| **배포 · 공개 뷰어 · 규칙** | `GET /api/v1/publications`(`ADMIN` 및 `reviewVideo` 보유 검수자 읽기 전용 열람), `POST /api/v1/publications`, `POST /{id}/cancel`, `POST /{id}/unpublish`, `GET /api/v1/public/publications`(비인증 공개 목록), `GET /api/v1/public/publications/{id}`(비인증 공개 뷰어 · `requestId`/`publicationId` 폴백), `/api/v1/triggers/**` |
 
 ### 시스템 관리 (S08 — 관리자 전용)
 | 메서드 | 경로 | 설명 |
@@ -344,9 +355,9 @@ kr.cnsu.shortsapi
 ## 문서 목록 (총 27종 · 양쪽 저장소 동기화)
 
 ### 문서 변경 이력 (패치노트)
-- [00. 문서 변경 이력 · 패치노트 (`v1.0` ~ `v2.19`)](./docs/00_문서_변경이력_패치노트.md)
+- [00. 문서 변경 이력 · 패치노트 (`v1.0` ~ `v2.30`)](./docs/00_문서_변경이력_패치노트.md)
 
-### 공식 프로젝트 산출물 (9종 · `v2.13` 최신화)
+### 공식 프로젝트 산출물 (9종 · `v2.13` 기준 마일스톤 산출물 — 최신 `v2.30` 반영 내역은 `docs/00`~`09` 참조)
 - **[인쇄용 기능명세 및 추진 현황 보고서 — A4 5장 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.docx)** · **[PDF](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.pdf)**
 - **[기능명세서 Excel — 48개 기능 · 10항목 코치 · 보안 매트릭스 (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세서_v2.13.xlsx)**
 - [3주 개발계획서 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_시스템_3주_개발계획서.docx) · [PDF](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템__3주_개발계획서.pdf)
