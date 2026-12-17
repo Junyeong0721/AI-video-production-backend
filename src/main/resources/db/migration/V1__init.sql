@@ -1,6 +1,8 @@
 -- =============================================================================
 -- 충남도립대학교 입시 홍보영상 자동 제작 포털 (Admission Shorts Studio)
--- PostgreSQL 16+ / Flyway 초기 스키마 마이그레이션 (V1__init.sql)
+-- PostgreSQL 16+ / 신규 설치용 V1__init.sql (16개 테이블, 183개 컬럼)
+-- V2~V5를 적용하면 189개 컬럼이 된다. V6·V7의 테이블 변경은 이미 반영했으므로 중복 적용하지 않는다.
+-- V6의 선택적 조회용 뷰 video_split_plan은 포함하지 않는다. 기존 DB에는 이 초기화 파일을 실행하지 않는다.
 --
 -- 배치 경로: src/main/resources/db/migration/V1__init.sql
 -- 기준 문서: docs/07_SpringBoot_백엔드_연동_요청서.md
@@ -9,10 +11,10 @@
 -- 설계 원칙:
 -- 1. JPA @Enumerated(EnumType.STRING)과 매끄럽게 호환되도록 PG 전용 ENUM 타입 대신
 --    VARCHAR + CHECK 제약조건을 사용합니다.
--- 2. 영상(MP4)·사진·PDF 원본 바이너리는 DB(BYTEA)에 넣지 않고 S3/Cloudflare R2 등
---    오브젝트 스토리지에 저장하며, DB에는 storage_key 및 URL 메타데이터만 보관합니다.
--- 3. Gemini Omni 1.2 Flash 5초×N컷 병렬 생성 및 특정 컷 부분 재생성을 위해
---    job_cut_tasks(interaction_id 추적) 테이블을 분리합니다.
+-- 2. 사진·영상·문서 파일은 서버 파일시스템에 저장한다.
+--    DB는 파일의 상대경로, 재생 주소, 자막과 표시 시각을 관리한다.
+-- 3. Kling에서 영상 한 편을 생성하면 서버가 원본을 5초 단위로 분할한다.
+--    수정할 구간만 다시 만들고 나머지 구간은 이전 버전의 파일을 재사용한다.
 -- =============================================================================
 
 -- =============================================================================
@@ -30,27 +32,11 @@
 -- 같은 영상에서 장면 번호가 중복되지 않도록 제약조건 변경
 
 -- [pipeline_jobs 수정]
--- source_task_id 추가: Kling 영상 생성 진행 상태 확인
--- source_video_key 추가: 영상 분할 및 수정에 사용할 원본 영상 경로 저장
--- source_duration_sec 추가: 영상 분할 기준이 되는 원본 요청 길이 저장
--- CHECK 제약조건 추가: 잘못된 원본 영상 정보 입력 방지
--- UNIQUE INDEX 추가: 동일 버전의 원본 영상 중복 등록 방지
-
--- =============================================================================
-
--- =============================================================================
--- 2026/12/14 DB수정
-
--- [video_versions 수정]
--- 영상 수정 시 이전 버전의 시나리오를 확인할 수 있도록
--- plan_snapshot_json 컬럼 추가
-
--- 여러 등장인물의 대사를 구분할 수 있도록 cues_json 저장 구조 변경
--- 기존 자막 내용과 시작·종료 시간에 화자 정보 추가
--- 누가 어떤 대사를 몇 초부터 몇 초까지 했는지 저장
-
--- CHECK 제약조건 추가
--- 잘못된 시나리오 형식 및 자막 시간 입력 방지
+-- source_task_id — Kling에서 원본 영상의 생성 상태를 조회할 때 쓰는 작업 ID
+-- source_video_key — 분할 전 원본 영상의 서버 상대경로
+-- source_duration_sec — 원본을 요청할 때 지정한 영상 길이(초)
+-- CHECK — 원본 정보를 기록할 때 전체 생성 작업인지, 작업 ID와 요청 길이가 유효한지 확인
+-- UNIQUE INDEX — 같은 요청과 버전에 원본 경로를 두 번 등록하지 못하도록 제한
 
 -- =============================================================================
 
@@ -142,3 +128,334 @@ CREATE TABLE content_requests (
     resolution           VARCHAR(10)   NOT NULL DEFAULT '720p'
                          CHECK (resolution IN ('720p', '1080p')),
     aspect_ratio         VARCHAR(10)   NOT NULL DEFAULT '16:9'
+                         CHECK (aspect_ratio IN ('16:9', '9:16')),
+    bgm_preset           VARCHAR(30)   NOT NULL DEFAULT 'campus_bright'
+                         CHECK (bgm_preset IN ('campus_bright', 'acoustic_calm', 'trendy_beat', 'none')),
+    script_mode          VARCHAR(10)   NOT NULL DEFAULT 'AI'
+                         CHECK (script_mode IN ('AI', 'MANUAL')),
+    script_text          TEXT          NOT NULL DEFAULT '',
+    tts_voice            VARCHAR(50)   NOT NULL DEFAULT 'ko_female_bright',
+    subtitle_style       VARCHAR(30)   NOT NULL DEFAULT 'clean_white'
+                         CHECK (subtitle_style IN ('clean_white', 'highlight_yellow', 'navy_bar')),
+    show_ai_watermark    BOOLEAN       NOT NULL DEFAULT TRUE,
+    desired_publish_date DATE          NOT NULL,
+    status               VARCHAR(30)   NOT NULL DEFAULT 'DRAFT'
+                         -- PROPOSAL_READY는 단일 기획 준비 완료를 뜻한다.
+                         CHECK (status IN (
+                             'DRAFT', 'PROPOSAL_READY', 'QUEUED', 'GENERATING',
+                             'REVIEW_PENDING', 'REJECTED', 'FAILED',
+                             'PUBLISH_PENDING', 'PUBLISH_SCHEDULED', 'PUBLISHED', 'CANCELED'
+                         )),
+    current_version      INTEGER       NOT NULL DEFAULT 1 CHECK (current_version >= 1),
+    total_cost_usd       NUMERIC(10,4) NOT NULL DEFAULT 0.0000 CHECK (total_cost_usd >= 0),
+    thumb_color          VARCHAR(16)   NOT NULL DEFAULT '#1B365D',
+    thumb_image_url      TEXT,
+    clarify_answers_json JSONB         NOT NULL DEFAULT '{}'::jsonb,
+    selected_facts_json  JSONB         NOT NULL DEFAULT '[]'::jsonb,
+    created_at           TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMPTZ   NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_content_requests_status_updated
+    ON content_requests (status, updated_at DESC);
+
+CREATE INDEX idx_content_requests_requester
+    ON content_requests (requester_id, updated_at DESC);
+
+CREATE INDEX idx_content_requests_dept
+    ON content_requests (dept);
+
+CREATE INDEX idx_content_requests_desired_date
+    ON content_requests (desired_publish_date);
+
+-- -----------------------------------------------------------------------------
+-- 6. 첨부 참고 문서 (PDF · DOCX · HWP · TXT, 요청당 최대 3건)
+-- -----------------------------------------------------------------------------
+CREATE TABLE request_documents (
+    id             VARCHAR(64)  PRIMARY KEY,
+    request_id     BIGINT       NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
+    name           VARCHAR(255) NOT NULL,
+    size_label     VARCHAR(32)  NOT NULL,
+    storage_key    VARCHAR(512),
+    extracted_text TEXT,
+    facts_json     JSONB        NOT NULL DEFAULT '[]'::jsonb,
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+COMMENT ON TABLE request_documents IS '모집요강·학과안내서 첨부 메타데이터 및 AI 추출 핵심 팩트 목록';
+CREATE INDEX idx_request_documents_request ON request_documents (request_id);
+
+-- -----------------------------------------------------------------------------
+-- 7. 영상 제작에 사용할 참조 사진과 엔딩 카드
+-- -----------------------------------------------------------------------------
+CREATE TABLE request_assets (
+    id          VARCHAR(64)  PRIMARY KEY,
+    request_id  BIGINT       NOT NULL
+                REFERENCES content_requests(id) ON DELETE CASCADE,
+    name        VARCHAR(255) NOT NULL,
+    color       VARCHAR(16)  NOT NULL DEFAULT '#1B365D',
+    storage_key VARCHAR(512),
+    image_url   TEXT,
+    mime_type   VARCHAR(100),
+    size_bytes  BIGINT,
+    role        VARCHAR(20)  NOT NULL DEFAULT 'I2V_REF'
+                CHECK (role IN ('I2V_REF', 'ENDING_CARD')),
+    sort_order  INTEGER      NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    CONSTRAINT request_assets_size_bytes_nonnegative
+        CHECK (size_bytes IS NULL OR size_bytes >= 0)
+);
+
+CREATE INDEX idx_request_assets_request_order
+    ON request_assets (request_id, sort_order);
+
+-- -----------------------------------------------------------------------------
+-- 8. 요청별 장면 구성 (5초 기준 15초는 3개, 20초는 4개, 30초는 6개)
+-- -----------------------------------------------------------------------------
+CREATE TABLE request_scenes (
+    id               BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    scene_no         INTEGER      NOT NULL CHECK (scene_no >= 1 AND scene_no <= 12),
+    duration_sec     SMALLINT     NOT NULL DEFAULT 5
+                     CHECK (duration_sec >= 3 AND duration_sec <= 15),
+    time_range_label VARCHAR(32)  NOT NULL,
+    label            VARCHAR(120) NOT NULL,
+    bg               VARCHAR(16)  NOT NULL DEFAULT '#1B365D',
+    image_url        TEXT,
+    narration_ko     TEXT         NOT NULL,
+    visual_prompt_en TEXT         NOT NULL DEFAULT '',
+    photo_id         VARCHAR(64)  REFERENCES request_assets (id) ON DELETE SET NULL,
+    request_id       BIGINT       NOT NULL,
+
+    CONSTRAINT fk_request_scenes_request
+        FOREIGN KEY (request_id)
+        REFERENCES content_requests (id) ON DELETE CASCADE,
+
+    CONSTRAINT uq_request_scenes_req_no
+        UNIQUE (request_id, scene_no)
+);
+
+-- -----------------------------------------------------------------------------
+-- 9. 비동기 AI 영상 제작 잡 큐 (PostgreSQL FOR UPDATE SKIP LOCKED 워커용)
+-- -----------------------------------------------------------------------------
+CREATE TABLE pipeline_jobs (
+    id                    BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    request_id            BIGINT       NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
+    target_version        INTEGER      NOT NULL DEFAULT 1,
+    job_type              VARCHAR(20)  NOT NULL DEFAULT 'FULL'
+                          CHECK (job_type IN ('FULL', 'PARTIAL_REGEN', 'SUBTITLE_ONLY')),
+    target_step           VARCHAR(20)
+                          CHECK (target_step IN ('SCRIPT', 'TTS', 'CLIPS', 'SUBTITLE', 'COMPOSE')),
+    target_scene_nos_json JSONB        NOT NULL DEFAULT '[]'::jsonb,
+    resolution            VARCHAR(10)  NOT NULL DEFAULT '720p'
+                          CHECK (resolution IN ('720p', '1080p')),
+    status                VARCHAR(20)  NOT NULL DEFAULT 'QUEUED'
+                          CHECK (status IN ('QUEUED', 'RUNNING', 'DONE', 'FAILED', 'CANCELED')),
+    error_message         TEXT,
+    started_at            TIMESTAMPTZ,
+    finished_at           TIMESTAMPTZ,
+    created_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    source_task_id        VARCHAR(160),
+    source_video_key      VARCHAR(512),
+    source_duration_sec   SMALLINT,
+
+    CONSTRAINT ck_pipeline_jobs_source_video
+        CHECK (
+            (
+                source_task_id IS NULL
+                AND source_video_key IS NULL
+                AND source_duration_sec IS NULL
+            )
+            OR (
+                job_type = 'FULL'
+                AND source_task_id IS NOT NULL
+                AND LENGTH(TRIM(source_task_id)) > 0
+                AND source_duration_sec IS NOT NULL
+                AND source_duration_sec IN (15, 20, 30)
+                AND (
+                    source_video_key IS NULL
+                    OR LENGTH(TRIM(source_video_key)) > 0
+                )
+            )
+        )
+);
+
+CREATE INDEX idx_pipeline_jobs_queue
+    ON pipeline_jobs (status, created_at);
+
+CREATE INDEX idx_pipeline_jobs_request
+    ON pipeline_jobs (request_id, created_at DESC);
+
+CREATE UNIQUE INDEX uq_pipeline_jobs_source_per_version
+    ON pipeline_jobs (request_id, target_version)
+    WHERE source_video_key IS NOT NULL;
+
+-- -----------------------------------------------------------------------------
+-- 10. 5단계 파이프라인 진행 상태 (S05 진행 현황 5초 폴링 대상)
+-- -----------------------------------------------------------------------------
+CREATE TABLE job_steps (
+    id                BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    request_id        BIGINT        NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
+    job_id            BIGINT        REFERENCES pipeline_jobs (id) ON DELETE SET NULL,
+    step              VARCHAR(20)   NOT NULL
+                      CHECK (step IN ('SCRIPT', 'TTS', 'CLIPS', 'SUBTITLE', 'COMPOSE')),
+    status            VARCHAR(20)   NOT NULL DEFAULT 'PENDING'
+                      CHECK (status IN ('PENDING', 'RUNNING', 'DONE', 'FAILED')),
+    attempts          INTEGER       NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    cost_usd          NUMERIC(10,4) NOT NULL DEFAULT 0.0000 CHECK (cost_usd >= 0),
+    duration_sec      INTEGER,
+    log               TEXT          NOT NULL DEFAULT '대기 중',
+    preview_text      TEXT,
+    audio_preview_url TEXT,
+    error_message     TEXT,
+    updated_at        TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_job_steps_request_step UNIQUE (request_id, step)
+);
+
+COMMENT ON TABLE job_steps IS '요청별 5단계(SCRIPT·TTS·CLIPS·SUBTITLE·COMPOSE) 최신 진행 상태 및 비용';
+
+-- -----------------------------------------------------------------------------
+-- 11. 구간별 영상 파일과 부분 재생성 작업 관리
+-- -----------------------------------------------------------------------------
+CREATE TABLE job_cut_tasks (
+    id              BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    request_id      BIGINT        NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
+    job_id          BIGINT        REFERENCES pipeline_jobs (id) ON DELETE SET NULL,
+    version         INTEGER       NOT NULL DEFAULT 1,
+    scene_no        INTEGER       NOT NULL CHECK (scene_no >= 1 AND scene_no <= 12),
+    interaction_id  VARCHAR(160),
+    prompt_en       TEXT          NOT NULL,
+    ref_photo_id    VARCHAR(64)   REFERENCES request_assets (id) ON DELETE SET NULL,
+    duration_str    VARCHAR(8)    NOT NULL DEFAULT '5s',
+    resolution      VARCHAR(10)   NOT NULL DEFAULT '720p' CHECK (resolution IN ('360p', '720p', '1080p')),
+    aspect_ratio    VARCHAR(10)   NOT NULL DEFAULT '16:9' CHECK (aspect_ratio IN ('16:9', '9:16')),
+    status          VARCHAR(20)   NOT NULL DEFAULT 'PENDING'
+                    CHECK (status IN ('PENDING', 'RUNNING', 'DONE', 'FAILED')),
+    attempts        INTEGER       NOT NULL DEFAULT 0,
+    clip_s3_key     VARCHAR(512),
+    clip_public_url TEXT,
+    cost_usd        NUMERIC(10,4) NOT NULL DEFAULT 0.0000,
+    error_message   TEXT,
+    created_at      TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_job_cut_tasks_req_ver_scene UNIQUE (request_id, version, scene_no)
+);
+
+COMMENT ON TABLE job_cut_tasks IS '요청 및 버전별 구간 번호, 파일 경로, 생성 작업 ID와 처리 상태를 보관한다.';
+CREATE INDEX idx_job_cut_tasks_polling ON job_cut_tasks (status, updated_at) WHERE status IN ('PENDING', 'RUNNING');
+
+-- -----------------------------------------------------------------------------
+-- 12. 완성 영상 버전 이력 (S06 검수실 v1 ↔ v2 비교 · 무료 자막 재합성)
+-- -----------------------------------------------------------------------------
+CREATE TABLE video_versions (
+    id           BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    request_id   BIGINT      NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
+    version      INTEGER     NOT NULL CHECK (version >= 1),
+    resolution   VARCHAR(10) NOT NULL DEFAULT '720p' CHECK (resolution IN ('720p', '1080p')),
+    video_s3_key VARCHAR(512),
+    video_url    TEXT,
+    cues_json    JSONB       NOT NULL DEFAULT '[]'::jsonb,
+    note         VARCHAR(255),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_video_versions_req_ver UNIQUE (request_id, version)
+);
+
+COMMENT ON TABLE video_versions IS '버전별 최종 합성 MP4 경로 및 타임코드 자막(SubtitleCue[]) 스냅샷';
+
+-- -----------------------------------------------------------------------------
+-- 13. 검수 이력 (S06 승인 · 반려 · 부분 재생성 기록)
+-- -----------------------------------------------------------------------------
+CREATE TABLE reviews (
+    id            VARCHAR(64) PRIMARY KEY,
+    request_id    BIGINT      NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
+    version       INTEGER     NOT NULL DEFAULT 1,
+    reviewer_id   BIGINT      REFERENCES users (id) ON DELETE SET NULL,
+    reviewer_name VARCHAR(60) NOT NULL,
+    decision      VARCHAR(20) NOT NULL CHECK (decision IN ('APPROVED', 'REJECTED', 'PARTIAL_REGEN')),
+    reason_code   VARCHAR(30) CHECK (reason_code IN ('SCRIPT_ERROR', 'VOICE_UNNATURAL', 'SUBTITLE_SYNC', 'VIDEO_QUALITY', 'OTHER')),
+    comment       TEXT        NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+COMMENT ON TABLE reviews IS '검수자·관리자의 승인, 반려 사유, 부분 재생성 요청 이력';
+CREATE INDEX idx_reviews_request_created ON reviews (request_id, created_at DESC);
+
+-- -----------------------------------------------------------------------------
+-- 14. 배포 관리 이력 (S07 즉시·예약 배포 · URL 발행)
+-- -----------------------------------------------------------------------------
+CREATE TABLE publications (
+    id            BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    request_id    BIGINT       NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
+    request_title VARCHAR(160) NOT NULL,
+    dept          VARCHAR(80)  NOT NULL,
+    channel       VARCHAR(20)  NOT NULL DEFAULT 'HOMEPAGE'
+                  CHECK (channel IN ('HOMEPAGE', 'YOUTUBE', 'INSTAGRAM')),
+    mode          VARCHAR(20)  NOT NULL DEFAULT 'IMMEDIATE'
+                  CHECK (mode IN ('IMMEDIATE', 'SCHEDULED')),
+    scheduled_at  TIMESTAMPTZ,
+    published_at  TIMESTAMPTZ,
+    status        VARCHAR(20)  NOT NULL DEFAULT 'PUBLISHED'
+                  CHECK (status IN ('SCHEDULED', 'PUBLISHED', 'FAILED', 'CANCELED')),
+    external_url  TEXT,
+    created_by    BIGINT       REFERENCES users (id) ON DELETE SET NULL,
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+COMMENT ON TABLE publications IS '홈페이지 URL 발행 및 예약 배포 스케줄 이력';
+CREATE INDEX idx_publications_status_scheduled ON publications (status, scheduled_at);
+CREATE INDEX idx_publications_request ON publications (request_id);
+
+-- -----------------------------------------------------------------------------
+-- 15. 포털 알림 (공통 헤더 종 아이콘)
+-- -----------------------------------------------------------------------------
+CREATE TABLE notifications (
+    id                  BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    message             VARCHAR(300) NOT NULL,
+    target_url          VARCHAR(255) NOT NULL DEFAULT '/',
+    is_read             BOOLEAN      NOT NULL DEFAULT FALSE,
+    audience_roles_json JSONB        NOT NULL DEFAULT '[]'::jsonb,
+    target_user_id      BIGINT       REFERENCES users (id) ON DELETE CASCADE,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+COMMENT ON TABLE notifications IS '역할별·개인별 스코핑 알림 (target_user_id 우선, 없으면 audience_roles_json 매칭)';
+CREATE INDEX idx_notifications_user_read ON notifications (target_user_id, is_read, created_at DESC);
+
+-- -----------------------------------------------------------------------------
+-- 16. 관리자 감사 로그 (S08 변경 이력)
+-- -----------------------------------------------------------------------------
+CREATE TABLE audit_logs (
+    id          BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    actor_id    BIGINT       REFERENCES users (id) ON DELETE SET NULL,
+    actor       VARCHAR(60)  NOT NULL,
+    action      VARCHAR(100) NOT NULL,
+    target      VARCHAR(200) NOT NULL,
+    detail_json JSONB,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+COMMENT ON TABLE audit_logs IS '계정 잠금 해제, 비밀번호 초기화, 정책 변경, 배포 등 주요 작업 감사 로그';
+CREATE INDEX idx_audit_logs_created ON audit_logs (created_at DESC);
+
+-- =============================================================================
+-- 초기 필수 시드 데이터 (시스템 정책 기본값 + 2027 입시 일정 기본값)
+-- =============================================================================
+INSERT INTO system_policies (
+    id, cost_limit_usd, monthly_budget_usd,
+    ai_watermark_enabled, enforce_ai_watermark, ai_watermark_text
+) VALUES (
+    1, 10.00, 150.00,
+    TRUE, TRUE, '본 영상은 AI 기술을 활용하여 제작되었습니다'
+) ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO admission_schedules (name, base_date) VALUES
+    ('2027 수시 1차 원서접수', DATE '2026-12-10'),
+    ('찾아가는 입시설명회',    DATE '2026-12-27'),
+    ('2027 수시 2차 모집',     DATE '2027-01-15'),
+    ('2027 정시 원서접수',     DATE '2027-02-05');
+
+-- [참고] 초기 관리자/테스트 계정은 ApplicationRunner(CommandLineRunner)에서
+-- Spring Security의 BCryptPasswordEncoder로 해싱하여 삽입하는 방식을 권장합니다.
+-- (예: admin@cnsu.ac.kr / requester@cnsu.ac.kr / reviewer@cnsu.ac.kr)
