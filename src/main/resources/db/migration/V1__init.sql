@@ -1,6 +1,8 @@
 -- =============================================================================
 -- 충남도립대학교 입시 홍보영상 자동 제작 포털 (Admission Shorts Studio)
--- PostgreSQL 16+ / Flyway 초기 스키마 마이그레이션 (V1__init.sql)
+-- PostgreSQL 16+ / 신규 설치용 V1__init.sql (16개 테이블, 183개 컬럼)
+-- V2~V5를 적용하면 189개 컬럼이 된다. V6·V7의 테이블 변경은 이미 반영했으므로 중복 적용하지 않는다.
+-- V6의 선택적 조회용 뷰 video_split_plan은 포함하지 않는다. 기존 DB에는 이 초기화 파일을 실행하지 않는다.
 --
 -- 배치 경로: src/main/resources/db/migration/V1__init.sql
 -- 기준 문서: docs/07_SpringBoot_백엔드_연동_요청서.md
@@ -9,10 +11,33 @@
 -- 설계 원칙:
 -- 1. JPA @Enumerated(EnumType.STRING)과 매끄럽게 호환되도록 PG 전용 ENUM 타입 대신
 --    VARCHAR + CHECK 제약조건을 사용합니다.
--- 2. 영상(MP4)·사진·PDF 원본 바이너리는 DB(BYTEA)에 넣지 않고 S3/Cloudflare R2 등
---    오브젝트 스토리지에 저장하며, DB에는 storage_key 및 URL 메타데이터만 보관합니다.
--- 3. Gemini Omni 1.2 Flash 5초×N컷 병렬 생성 및 특정 컷 부분 재생성을 위해
---    job_cut_tasks(interaction_id 추적) 테이블을 분리합니다.
+-- 2. 사진·영상·문서 파일은 서버 파일시스템에 저장한다.
+--    DB는 파일의 상대경로, 재생 주소, 자막과 표시 시각을 관리한다.
+-- 3. Kling에서 영상 한 편을 생성하면 서버가 원본을 5초 단위로 분할한다.
+--    수정할 구간만 다시 만들고 나머지 구간은 이전 버전의 파일을 재사용한다.
+-- =============================================================================
+
+-- =============================================================================
+-- 2026/12/12 DB수정
+
+-- [content_requests 수정]
+-- 시안 선택 기능이 없어져 selected_proposal_id 삭제
+
+-- [request_proposals 삭제]
+-- A/B/C 시안을 만들지 않고 하나의 기획안만 사용하므로 삭제
+
+-- [proposal_scenes → request_scenes 변경]
+-- 영상 요청별로 장면을 관리하기 위해 테이블명 변경
+-- 영상 요청과 직접 연결하기 위해 proposal_id를 request_id로 변경
+-- 같은 영상에서 장면 번호가 중복되지 않도록 제약조건 변경
+
+-- [pipeline_jobs 수정]
+-- source_task_id — Kling에서 원본 영상의 생성 상태를 조회할 때 쓰는 작업 ID
+-- source_video_key — 분할 전 원본 영상의 서버 상대경로
+-- source_duration_sec — 원본을 요청할 때 지정한 영상 길이(초)
+-- CHECK — 원본 정보를 기록할 때 전체 생성 작업인지, 작업 ID와 요청 길이가 유효한지 확인
+-- UNIQUE INDEX — 같은 요청과 버전에 원본 경로를 두 번 등록하지 못하도록 제한
+
 -- =============================================================================
 
 -- -----------------------------------------------------------------------------
@@ -115,6 +140,7 @@ CREATE TABLE content_requests (
     show_ai_watermark    BOOLEAN       NOT NULL DEFAULT TRUE,
     desired_publish_date DATE          NOT NULL,
     status               VARCHAR(30)   NOT NULL DEFAULT 'DRAFT'
+                         -- PROPOSAL_READY는 단일 기획 준비 완료를 뜻한다.
                          CHECK (status IN (
                              'DRAFT', 'PROPOSAL_READY', 'QUEUED', 'GENERATING',
                              'REVIEW_PENDING', 'REJECTED', 'FAILED',
@@ -124,18 +150,23 @@ CREATE TABLE content_requests (
     total_cost_usd       NUMERIC(10,4) NOT NULL DEFAULT 0.0000 CHECK (total_cost_usd >= 0),
     thumb_color          VARCHAR(16)   NOT NULL DEFAULT '#1B365D',
     thumb_image_url      TEXT,
-    selected_proposal_id VARCHAR(64),
     clarify_answers_json JSONB         NOT NULL DEFAULT '{}'::jsonb,
     selected_facts_json  JSONB         NOT NULL DEFAULT '[]'::jsonb,
     created_at           TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
     updated_at           TIMESTAMPTZ   NOT NULL DEFAULT NOW()
 );
 
-COMMENT ON TABLE content_requests IS '입시 홍보영상 제작 요청 본체';
-CREATE INDEX idx_content_requests_status_updated ON content_requests (status, updated_at DESC);
-CREATE INDEX idx_content_requests_requester ON content_requests (requester_id, updated_at DESC);
-CREATE INDEX idx_content_requests_dept ON content_requests (dept);
-CREATE INDEX idx_content_requests_desired_date ON content_requests (desired_publish_date);
+CREATE INDEX idx_content_requests_status_updated
+    ON content_requests (status, updated_at DESC);
+
+CREATE INDEX idx_content_requests_requester
+    ON content_requests (requester_id, updated_at DESC);
+
+CREATE INDEX idx_content_requests_dept
+    ON content_requests (dept);
+
+CREATE INDEX idx_content_requests_desired_date
+    ON content_requests (desired_publish_date);
 
 -- -----------------------------------------------------------------------------
 -- 6. 첨부 참고 문서 (PDF · DOCX · HWP · TXT, 요청당 최대 3건)
@@ -155,24 +186,8 @@ COMMENT ON TABLE request_documents IS '모집요강·학과안내서 첨부 메�
 CREATE INDEX idx_request_documents_request ON request_documents (request_id);
 
 -- -----------------------------------------------------------------------------
--- 7. 첨부 캠퍼스·실습실 참조 사진 (Gemini Omni I2V 최대 6장)
+-- 7. 영상 제작에 사용할 참조 사진과 엔딩 카드
 -- -----------------------------------------------------------------------------
--- CREATE TABLE request_assets (
---     id          VARCHAR(64)  PRIMARY KEY,
---     request_id  BIGINT       NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
---     name        VARCHAR(255) NOT NULL,
---     color       VARCHAR(16)  NOT NULL DEFAULT '#1B365D',
---     storage_key VARCHAR(512),
---     image_url   TEXT         NOT NULL,
---     role        VARCHAR(20)  NOT NULL DEFAULT 'I2V_REF'
---                 CHECK (role IN ('I2V_REF', 'ENDING_CARD')),
---     sort_order  INTEGER      NOT NULL DEFAULT 0,
---     created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
--- );
-
--- COMMENT ON TABLE request_assets IS '요청별 참조 사진 (S3/R2 URL 저장, 1번 사진이 대표 배경으로 사용됨)';
--- CREATE INDEX idx_request_assets_request_order ON request_assets (request_id, sort_order);
-
 CREATE TABLE request_assets (
     id          VARCHAR(64)  PRIMARY KEY,
     request_id  BIGINT       NOT NULL
@@ -195,28 +210,13 @@ CREATE INDEX idx_request_assets_request_order
     ON request_assets (request_id, sort_order);
 
 -- -----------------------------------------------------------------------------
--- 8. AI 3안 시안 헤더 (A안 · B안 · C안)
+-- 8. 요청별 장면 구성 (5초 기준 15초는 3개, 20초는 4개, 30초는 6개)
 -- -----------------------------------------------------------------------------
-CREATE TABLE request_proposals (
-    id          VARCHAR(64)  PRIMARY KEY,
-    request_id  BIGINT       NOT NULL REFERENCES content_requests (id) ON DELETE CASCADE,
-    code        CHAR(1)      NOT NULL CHECK (code IN ('A', 'B', 'C')),
-    name        VARCHAR(120) NOT NULL,
-    tone        VARCHAR(200) NOT NULL DEFAULT '',
-    created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_request_proposals_req_code UNIQUE (request_id, code)
-);
-
-COMMENT ON TABLE request_proposals IS 'Gemini 3.5 Flash-Lite로 생성된 A/B/C 3가지 시안';
-
--- -----------------------------------------------------------------------------
--- 9. 시안별 5초 단위 컷 구성 (15초=3컷 · 20초=4컷 · 30초=6컷)
--- -----------------------------------------------------------------------------
-CREATE TABLE proposal_scenes (
+CREATE TABLE request_scenes (
     id               BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-    proposal_id      VARCHAR(64)  NOT NULL REFERENCES request_proposals (id) ON DELETE CASCADE,
     scene_no         INTEGER      NOT NULL CHECK (scene_no >= 1 AND scene_no <= 12),
-    duration_sec     SMALLINT     NOT NULL DEFAULT 5 CHECK (duration_sec >= 3 AND duration_sec <= 15),
+    duration_sec     SMALLINT     NOT NULL DEFAULT 5
+                     CHECK (duration_sec >= 3 AND duration_sec <= 15),
     time_range_label VARCHAR(32)  NOT NULL,
     label            VARCHAR(120) NOT NULL,
     bg               VARCHAR(16)  NOT NULL DEFAULT '#1B365D',
@@ -224,14 +224,18 @@ CREATE TABLE proposal_scenes (
     narration_ko     TEXT         NOT NULL,
     visual_prompt_en TEXT         NOT NULL DEFAULT '',
     photo_id         VARCHAR(64)  REFERENCES request_assets (id) ON DELETE SET NULL,
-    CONSTRAINT uq_proposal_scenes_prop_no UNIQUE (proposal_id, scene_no)
+    request_id       BIGINT       NOT NULL,
+
+    CONSTRAINT fk_request_scenes_request
+        FOREIGN KEY (request_id)
+        REFERENCES content_requests (id) ON DELETE CASCADE,
+
+    CONSTRAINT uq_request_scenes_req_no
+        UNIQUE (request_id, scene_no)
 );
 
-COMMENT ON TABLE proposal_scenes IS '시안별 5초 컷: 한국어 내레이션(자막·TTS)과 영문 Omni 프롬프트 분리 저장';
-CREATE INDEX idx_proposal_scenes_proposal ON proposal_scenes (proposal_id, scene_no);
-
 -- -----------------------------------------------------------------------------
--- 10. 비동기 AI 영상 제작 잡 큐 (PostgreSQL FOR UPDATE SKIP LOCKED 워커용)
+-- 9. 비동기 AI 영상 제작 잡 큐 (PostgreSQL FOR UPDATE SKIP LOCKED 워커용)
 -- -----------------------------------------------------------------------------
 CREATE TABLE pipeline_jobs (
     id                    BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -239,24 +243,56 @@ CREATE TABLE pipeline_jobs (
     target_version        INTEGER      NOT NULL DEFAULT 1,
     job_type              VARCHAR(20)  NOT NULL DEFAULT 'FULL'
                           CHECK (job_type IN ('FULL', 'PARTIAL_REGEN', 'SUBTITLE_ONLY')),
-    target_step           VARCHAR(20)  CHECK (target_step IN ('SCRIPT', 'TTS', 'CLIPS', 'SUBTITLE', 'COMPOSE')),
+    target_step           VARCHAR(20)
+                          CHECK (target_step IN ('SCRIPT', 'TTS', 'CLIPS', 'SUBTITLE', 'COMPOSE')),
     target_scene_nos_json JSONB        NOT NULL DEFAULT '[]'::jsonb,
-    resolution            VARCHAR(10)  NOT NULL DEFAULT '720p' CHECK (resolution IN ('720p', '1080p')),
+    resolution            VARCHAR(10)  NOT NULL DEFAULT '720p'
+                          CHECK (resolution IN ('720p', '1080p')),
     status                VARCHAR(20)  NOT NULL DEFAULT 'QUEUED'
                           CHECK (status IN ('QUEUED', 'RUNNING', 'DONE', 'FAILED', 'CANCELED')),
     error_message         TEXT,
     started_at            TIMESTAMPTZ,
     finished_at           TIMESTAMPTZ,
     created_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    updated_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+    updated_at            TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    source_task_id        VARCHAR(160),
+    source_video_key      VARCHAR(512),
+    source_duration_sec   SMALLINT,
+
+    CONSTRAINT ck_pipeline_jobs_source_video
+        CHECK (
+            (
+                source_task_id IS NULL
+                AND source_video_key IS NULL
+                AND source_duration_sec IS NULL
+            )
+            OR (
+                job_type = 'FULL'
+                AND source_task_id IS NOT NULL
+                AND LENGTH(TRIM(source_task_id)) > 0
+                AND source_duration_sec IS NOT NULL
+                AND source_duration_sec IN (15, 20, 30)
+                AND (
+                    source_video_key IS NULL
+                    OR LENGTH(TRIM(source_video_key)) > 0
+                )
+            )
+        )
 );
 
-COMMENT ON TABLE pipeline_jobs IS '비동기 5단계 렌더링 작업 큐 (부분 재생성 시 target_scene_nos_json 활용)';
-CREATE INDEX idx_pipeline_jobs_queue ON pipeline_jobs (status, created_at);
-CREATE INDEX idx_pipeline_jobs_request ON pipeline_jobs (request_id, created_at DESC);
+CREATE INDEX idx_pipeline_jobs_queue
+    ON pipeline_jobs (status, created_at);
+
+CREATE INDEX idx_pipeline_jobs_request
+    ON pipeline_jobs (request_id, created_at DESC);
+
+CREATE UNIQUE INDEX uq_pipeline_jobs_source_per_version
+    ON pipeline_jobs (request_id, target_version)
+    WHERE source_video_key IS NOT NULL;
 
 -- -----------------------------------------------------------------------------
--- 11. 5단계 파이프라인 진행 상태 (S05 진행 현황 5초 폴링 대상)
+-- 10. 5단계 파이프라인 진행 상태 (S05 진행 현황 5초 폴링 대상)
 -- -----------------------------------------------------------------------------
 CREATE TABLE job_steps (
     id                BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -280,7 +316,7 @@ CREATE TABLE job_steps (
 COMMENT ON TABLE job_steps IS '요청별 5단계(SCRIPT·TTS·CLIPS·SUBTITLE·COMPOSE) 최신 진행 상태 및 비용';
 
 -- -----------------------------------------------------------------------------
--- 12. Gemini Omni 1.2 Flash 5초 컷별 비동기 Interactions API 추적 테이블
+-- 11. 구간별 영상 파일과 부분 재생성 작업 관리
 -- -----------------------------------------------------------------------------
 CREATE TABLE job_cut_tasks (
     id              BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -306,11 +342,11 @@ CREATE TABLE job_cut_tasks (
     CONSTRAINT uq_job_cut_tasks_req_ver_scene UNIQUE (request_id, version, scene_no)
 );
 
-COMMENT ON TABLE job_cut_tasks IS 'Gemini Omni 1.2 Flash background=true 호출 후 interaction_id 영속화 및 특정 컷 부분 재생성 재사용 테이블';
+COMMENT ON TABLE job_cut_tasks IS '요청 및 버전별 구간 번호, 파일 경로, 생성 작업 ID와 처리 상태를 보관한다.';
 CREATE INDEX idx_job_cut_tasks_polling ON job_cut_tasks (status, updated_at) WHERE status IN ('PENDING', 'RUNNING');
 
 -- -----------------------------------------------------------------------------
--- 13. 완성 영상 버전 이력 (S06 검수실 v1 ↔ v2 비교 · 무료 자막 재합성)
+-- 12. 완성 영상 버전 이력 (S06 검수실 v1 ↔ v2 비교 · 무료 자막 재합성)
 -- -----------------------------------------------------------------------------
 CREATE TABLE video_versions (
     id           BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -328,7 +364,7 @@ CREATE TABLE video_versions (
 COMMENT ON TABLE video_versions IS '버전별 최종 합성 MP4 경로 및 타임코드 자막(SubtitleCue[]) 스냅샷';
 
 -- -----------------------------------------------------------------------------
--- 14. 검수 이력 (S06 승인 · 반려 · 부분 재생성 기록)
+-- 13. 검수 이력 (S06 승인 · 반려 · 부분 재생성 기록)
 -- -----------------------------------------------------------------------------
 CREATE TABLE reviews (
     id            VARCHAR(64) PRIMARY KEY,
@@ -346,7 +382,7 @@ COMMENT ON TABLE reviews IS '검수자·관리자의 승인, 반려 사유, 부�
 CREATE INDEX idx_reviews_request_created ON reviews (request_id, created_at DESC);
 
 -- -----------------------------------------------------------------------------
--- 15. 배포 관리 이력 (S07 즉시·예약 배포 · URL 발행)
+-- 14. 배포 관리 이력 (S07 즉시·예약 배포 · URL 발행)
 -- -----------------------------------------------------------------------------
 CREATE TABLE publications (
     id            BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -372,7 +408,7 @@ CREATE INDEX idx_publications_status_scheduled ON publications (status, schedule
 CREATE INDEX idx_publications_request ON publications (request_id);
 
 -- -----------------------------------------------------------------------------
--- 16. 포털 알림 (공통 헤더 종 아이콘)
+-- 15. 포털 알림 (공통 헤더 종 아이콘)
 -- -----------------------------------------------------------------------------
 CREATE TABLE notifications (
     id                  BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
@@ -388,7 +424,7 @@ COMMENT ON TABLE notifications IS '역할별·개인별 스코핑 알림 (target
 CREATE INDEX idx_notifications_user_read ON notifications (target_user_id, is_read, created_at DESC);
 
 -- -----------------------------------------------------------------------------
--- 17. 관리자 감사 로그 (S08 변경 이력)
+-- 16. 관리자 감사 로그 (S08 변경 이력)
 -- -----------------------------------------------------------------------------
 CREATE TABLE audit_logs (
     id          BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
