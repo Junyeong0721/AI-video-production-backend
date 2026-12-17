@@ -12,7 +12,7 @@ sudo apt install -y openssh-server postgresql-16 postgresql-client-16
 sudo systemctl enable --now ssh.service postgresql.service
 pg_lsclusters
 sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-5. 16 / main / 5432 / online을 확인한다. 팀원에게 서버 주소, SSH 포트(공유기 내부 22 / 외부 포트포워드 시 22176 등 관리자가 지정한 포트), 마지막 줄의 SHA256 지문, 각자 사용할 계정명을 전달한다. 세 명에게 shorts01, shorts02, shorts03을 하나씩 배정한다.
+5. 16 / main / 5432 / online을 확인한다. 팀원에게 서버 주소, SSH 포트(내부 22 또는 관리자가 지정한 포트포워딩 포트), 마지막 줄의 SHA256 지문, 각자 사용할 계정명을 전달한다. 세 명에게 shorts01, shorts02, shorts03을 하나씩 배정한다.
 2. PC 프로그램 설치와 SSH 키 만들기 · 전원
 1. Windows 11에서 시작 메뉴 → Windows PowerShell → 관리자 권한으로 실행을 누른다. 아래 명령으로 Windows 기본 OpenSSH Client를 설치한다.
 Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
@@ -86,9 +86,9 @@ done
 5. SSH 터널 열기 · 전원
 교외에서 학교 VPN이 필요한 경우 먼저 VPN에 연결한다. Windows PowerShell 창 A를 열고 아래 블록을 처음 한 번만 실행한다. 서버 주소에는 https:// 없이 주소만 입력한다.
 & {
-    $Server = (Read-Host '관리자에게 받은 서버 주소 (예: 58.74.56.124 또는 192.168.30.176)').Trim()
-    $PortInput = (Read-Host 'SSH 포트 (외부 22176 / 공유기 내부 22, 기본 22176)').Trim()
-    $Port = if ($PortInput) { $PortInput } else { '22176' }
+    $Server = (Read-Host '관리자에게 받은 서버 주소 (예: db.example.kr 또는 내부 IP)').Trim()
+    $PortInput = (Read-Host '관리자에게 받은 SSH 포트 (기본 22)').Trim()
+    $Port = if ($PortInput) { $PortInput } else { '22' }
     $UserName = (Read-Host '본인 계정명 (예: shorts02)').Trim()
     $SshConfig = Join-Path $HOME '.ssh\shorts_db.conf'
     if ($Server -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]*$') { return }
