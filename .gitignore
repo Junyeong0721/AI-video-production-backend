@@ -38,8 +38,7 @@ out/
 
 ### Environment / Secrets ###
 .env
-.env.local
-.env.*.local
+.env.*
 !.env.example
 
 ### Local File Storage & Local AI Models ###

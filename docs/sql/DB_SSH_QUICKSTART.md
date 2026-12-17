@@ -12,7 +12,7 @@ sudo apt install -y openssh-server postgresql-16 postgresql-client-16
 sudo systemctl enable --now ssh.service postgresql.service
 pg_lsclusters
 sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-5. 16 / main / 5432 / online을 확인한다. 팀원에게 서버 주소, SSH 포트 22, 마지막 줄의 SHA256 지문, 각자 사용할 계정명을 전달한다. 세 명에게 shorts01, shorts02, shorts03을 하나씩 배정한다.
+5. 16 / main / 5432 / online을 확인한다. 팀원에게 서버 주소, SSH 포트(공유기 내부 22 / 외부 포트포워드 시 22176 등 관리자가 지정한 포트), 마지막 줄의 SHA256 지문, 각자 사용할 계정명을 전달한다. 세 명에게 shorts01, shorts02, shorts03을 하나씩 배정한다.
 2. PC 프로그램 설치와 SSH 키 만들기 · 전원
 1. Windows 11에서 시작 메뉴 → Windows PowerShell → 관리자 권한으로 실행을 누른다. 아래 명령으로 Windows 기본 OpenSSH Client를 설치한다.
 Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
@@ -86,16 +86,19 @@ done
 5. SSH 터널 열기 · 전원
 교외에서 학교 VPN이 필요한 경우 먼저 VPN에 연결한다. Windows PowerShell 창 A를 열고 아래 블록을 처음 한 번만 실행한다. 서버 주소에는 https:// 없이 주소만 입력한다.
 & {
-    $Server = (Read-Host '관리자에게 받은 서버 주소').Trim()
+    $Server = (Read-Host '관리자에게 받은 서버 주소 (예: 58.74.56.124 또는 192.168.30.176)').Trim()
+    $PortInput = (Read-Host 'SSH 포트 (외부 22176 / 공유기 내부 22, 기본 22176)').Trim()
+    $Port = if ($PortInput) { $PortInput } else { '22176' }
     $UserName = (Read-Host '본인 계정명 (예: shorts02)').Trim()
     $SshConfig = Join-Path $HOME '.ssh\shorts_db.conf'
     if ($Server -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]*$') { return }
+    if ($Port -notmatch '^\d{1,5}$') { return }
     if ($UserName -cnotmatch '^shorts0[123]$') { return }
 @"
 Host shorts-db
     HostName $Server
     User $UserName
-    Port 22
+    Port $Port
     IdentityFile ~/.ssh/shorts_db
     IdentitiesOnly yes
     HostKeyAlgorithms ssh-ed25519
@@ -109,8 +112,8 @@ ssh.exe -F "$HOME\.ssh\shorts_db.conf" -N -T shorts-db
 관리자가 알려 준 서버 지문과 일치하면 yes를 입력하고 2단계에서 만든 개인키 암호를 입력한다. 커서만 깜박이는 상태로 창 A를 최소화한다. 터널은 이 창을 열어 둔 동안 유지된다.
 6. 백엔드에서 테이블 생성 · 백엔드 담당자 한 명
 1. Microsoft OpenJDK 21 LTS에서 Windows x64 MSI를 설치한다. PATH와 JAVA_HOME 설정을 선택한다.
-2. 백엔드 저장소에서 팀이 정한 16개 테이블용 브랜치를 선택하고 Code → Download ZIP을 눌러 압축을 푼다.
-3. src/main/resources/db/migration에 request_scenes와 plan_snapshot_json이 반영된 V1__init.sql 및 V2~V5 파일이 있는지 확인한다. 빈 DB에 테이블은 Flyway가 자동 생성하므로 SQL을 따로 실행하지 않는다.
+2. 백엔드 저장소의 `main` 브랜치를 `git clone` / `git pull` 받거나 Code → Download ZIP으로 압축을 푼다.
+3. `src/main/resources/db/migration`에 `V1__init.sql` ~ `V8__video_version_plan_and_dialogue.sql` (`V8`에 `request_scenes` 뷰 · `plan_snapshot_json` · 화자별 `cues_json` 포함) 파일 8개가 모두 있는지 확인한다. 빈 DB에 테이블은 Flyway가 자동 생성하므로 SQL을 따로 실행하지 않는다. *(이 DB로 사이트 로그인까지 해야 한다면 첫 실행 때만 `APP_SEED_ENABLED=true`와 `APP_SEED_PASSWORD=<새 비밀번호>` (`cnsu2027!` 금지)를 함께 지정한다.)*
 4. gradlew.bat과 build.gradle이 있는 폴더를 연다. 파일 탐색기 주소창에 powershell을 입력하고 Enter를 눌러 창 B를 연다.
 5. 아래 블록을 실행한다. 비밀번호 입력란에는 shorts_app의 DB 비밀번호를 입력한다.
 & {
@@ -140,7 +143,7 @@ sudo -u postgres psql -X -v ON_ERROR_STOP=1 -p 5432 -d shortsapi <<'SQL'
 GRANT SELECT ON TABLE public.request_scenes, public.video_versions, public.job_cut_tasks TO shorts_read;
 SELECT version, success FROM public.flyway_schema_history ORDER BY installed_rank;
 SQL
-버전 1~5의 success가 모두 t이면 팀원에게 접속 준비가 끝났다고 알린다.
+버전 1~8의 success가 모두 t이면 팀원에게 접속 준비가 끝났다고 알린다.
 8. DBeaver로 공용 DB 열기 · 전원
 1. DBeaver → Database → New Database Connection → PostgreSQL → Next를 누른다.
 2. Main 탭에 아래 값을 입력한다.

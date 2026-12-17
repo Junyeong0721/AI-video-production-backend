@@ -1,14 +1,14 @@
 # PostgreSQL DB 구축 및 SQL 마이그레이션 가이드 (학교 리눅스 SSH 서버 · 로컬 공용)
 
-- **작성일**: 2026-12-14 *(최종 최신화: `2026-12-16` · `Admission Shorts Studio v2.30`)*
+- **작성일**: 2026-12-14 *(최종 최신화: `2026-12-17` · `Admission Shorts Studio v2.30` · `V1`~`V8` 및 공용 SSH 터널 DB 반영)*
 - **작성 목적**:
-  1. **학교 리눅스(Ubuntu) SSH 통합 서버**에 PostgreSQL 16과 `shortsapi` 데이터베이스를 처음부터 설치·초기화하기 위한 실행 가이드
-  2. **기관 평가 및 프로젝트 결과물 공유** 시 누구나 동일한 DB 구조(`V1`~`V7` + 향후 `V8`)를 5분 안에 재현할 수 있도록 절차 문서화
-  3. 팀원 간 스키마 수정(`V8__*.sql` 등) 시 기존 테이블·체크섬 충돌 없이 안전하게 협업하기 위한 규칙 정리
+  1. **학교 리눅스(Ubuntu) SSH 통합 서버 · 공용 DB(`shorts-db`)**에 PostgreSQL 16과 `shortsapi` 데이터베이스를 처음부터 설치·초기화하기 위한 실행 가이드 *(최소 권한 계정 `shorts_app`/`shorts_read` + SSH 터널 127.0.0.1:15432 접속 절차는 [`DB_SSH_QUICKSTART.md`](./DB_SSH_QUICKSTART.md) 참고)*
+  2. **기관 평가 및 프로젝트 결과물 공유** 시 누구나 동일한 DB 구조(`V1`~`V8`)를 5분 안에 재현할 수 있도록 절차 문서화
+  3. 팀원 간 스키마 수정(`V9__*.sql` 등) 시 기존 테이블·체크섬 충돌 없이 안전하게 협업하기 위한 규칙 정리
 
 ---
 
-## 1. SQL 파일 구성 (`V1` ~ `V7`, 총 7개)
+## 1. SQL 파일 구성 (`V1` ~ `V8`, 총 8개)
 
 백엔드 서버(`Spring Boot`)는 **Flyway**를 사용하므로, 빈 데이터베이스(`shortsapi`)만 만들어 두고 서버를 실행하면 아래 SQL 파일이 번호 순서대로 **자동 실행**됩니다. *(필요 시 `psql`로 수동 적용도 가능)*
 
@@ -21,7 +21,7 @@
 | **`V5`** | [`V5__request_assets_scene_meta.sql`](./V5__request_assets_scene_meta.sql) | `request_assets.scene_tag`, `description` (캠퍼스·실습실 사진 역할/한 줄 설명) | 증분 |
 | **`V6`** | [`V6__security_and_cost_hardening.sql`](./V6__security_and_cost_hardening.sql) | `uploaded_media`(업로드 소유권·고아 파일 정리) · `ai_cost_ledger`(삭제 불가 월 비용 원장) | 증분 |
 | **`V7`** | [`V7__continuous_video_source_columns.sql`](./V7__continuous_video_source_columns.sql) | `pipeline_jobs.source_task_id`, `source_video_key`, `source_duration_sec` (연속 멀티샷 원본 추적) | 증분 |
-| *(`V8` 예정)* | *`V8__<작업내용>.sql`* | *버전별 시나리오 링크 키 · 캐릭터별/시간대별 대사 저장 (김형준 담당)* | *신규 파일로만 추가* |
+| **`V8`** | [`V8__video_version_plan_and_dialogue.sql`](./V8__video_version_plan_and_dialogue.sql) | `request_scenes` 뷰 · `video_versions.plan_snapshot_json`(자동 스냅샷 트리거) · 화자별 `cues_json` 제약 | 증분 (`2026-12-17` 반영 완료) |
 
 > **중요**: 백엔드 실제 실행 경로는 `AI-video-production-backend/src/main/resources/db/migration/`이며, 본 `docs/sql/` 폴더는 문서 공유·수동 설치용 동일 사본입니다.
 
@@ -78,7 +78,7 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
 #### 4단계: SQL 스키마 적용 (자동 vs 수동 택 1)
 
 - **① 자동 적용 (⭐ 가장 권장 — 백엔드 실행 시 Flyway 자동 반영)**
-  - 백엔드 `.env`에 아래 3줄을 넣고 서버를 실행하면 `V1`~`V7`(및 추후 `V8`)이 자동 적용되고 `flyway_schema_history` 테이블로 버전이 관리됩니다.
+  - 백엔드 `.env`에 아래 3줄을 넣고 서버를 실행하면 `V1`~`V8`이 자동 적용되고 `flyway_schema_history` 테이블로 버전이 관리됩니다.
     ```env
     DB_URL=jdbc:postgresql://127.0.0.1:5432/shortsapi
     DB_USERNAME=postgres
@@ -100,12 +100,13 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
            V4__users_token_cutoff.sql \
            V5__request_assets_scene_meta.sql \
            V6__security_and_cost_hardening.sql \
-           V7__continuous_video_source_columns.sql; do
+           V7__continuous_video_source_columns.sql \
+           V8__video_version_plan_and_dialogue.sql; do
     echo ">>> Applying $f"
     PGPASSWORD='<강력한_DB_비밀번호>' psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d shortsapi -f "$f"
   done
   ```
-  > **주의**: 수동으로 `V1`~`V7`을 먼저 넣은 DB에 나중에 Spring Boot Flyway를 처음 연결하면 `Found non-empty schema without schema history table` 오류가 날 수 있습니다. **운영 서버에서는 백엔드 실행 시 Flyway 자동 적용(①)을 표준**으로 사용하시고, 수동 적용 후 Flyway를 켤 경우에만 `SPRING_FLYWAY_BASELINE_ON_MIGRATE=true` 또는 DB 초기화 후 ①로 실행하세요.
+  > **주의**: 수동으로 `V1`~`V8`을 먼저 넣은 DB에 나중에 Spring Boot Flyway를 처음 연결하면 `Found non-empty schema without schema history table` 오류가 날 수 있습니다. **운영 서버에서는 백엔드 실행 시 Flyway 자동 적용(①)을 표준**으로 사용하시고, 수동 적용 후 Flyway를 켤 경우에만 `SPRING_FLYWAY_BASELINE_ON_MIGRATE=true` 또는 DB 초기화 후 ①로 실행하세요.
 
 ---
 
@@ -133,7 +134,7 @@ docker run -d --name cnsu-postgres \
 # 1) 전체 테이블 목록 확인 (핵심 17개 + V6 2개 + flyway_schema_history = 총 20개)
 PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shortsapi -c "\dt"
 
-# 2) Flyway 마이그레이션 적용 이력 확인 (V1~V7 모두 success = t)
+# 2) Flyway 마이그레이션 적용 이력 확인 (V1~V8 모두 success = t)
 PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shortsapi \
   -c "SELECT version, description, success, installed_on FROM flyway_schema_history ORDER BY installed_rank;"
 
@@ -144,7 +145,8 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
 ```
 
 - 정상 기준:
-  - `flyway_schema_history`: `1` ~ `7` 모두 `success = t`
+  - `flyway_schema_history`: `1` ~ `8` 모두 `success = t`
+  - `request_scenes` 뷰 생성 및 `video_versions.plan_snapshot_json` 컬럼 존재
   - `system_policies`: 1건 존재 (`cost_limit_usd = 10.00`, `monthly_budget_usd = 150.00`)
   - `admission_schedules`: 2027 입시 일정 기본 시드 `4건` 존재
 
@@ -164,17 +166,15 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
 
 ---
 
-## 5. 스키마 수정 (`V8__*.sql` 추가) 협업 규칙
+## 5. 스키마 수정 (`V9__*.sql` 추가) 협업 규칙
 
-1. **기존 `V1` ~ `V7` 파일은 절대 수정·삭제하지 않습니다.** *(이미 실행된 DB에서 Flyway 체크섬 불일치로 서버 기동이 실패합니다.)*
+1. **기존 `V1` ~ `V8` 파일은 절대 수정·삭제하지 않습니다.** *(이미 실행된 DB에서 Flyway 체크섬 불일치로 서버 기동이 실패합니다.)*
 2. 새 컬럼이나 테이블을 추가할 때는 반드시 다음 번호 파일로 생성합니다:
-   - 백엔드 적용 경로: `AI-video-production-backend/src/main/resources/db/migration/V8__<영문_스네이크케이스>.sql`
-   - 문서 동기화 경로: `docs/sql/V8__<영문_스네이크케이스>.sql` (프론트/백엔드 양쪽 동일 복사)
+   - 백엔드 적용 경로: `AI-video-production-backend/src/main/resources/db/migration/V9__<영문_스네이크케이스>.sql`
+   - 문서 동기화 경로: `docs/sql/V9__<영문_스네이크케이스>.sql` (프론트/백엔드 양쪽 동일 복사)
 3. `ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS` 구문을 사용해 재실행 안전성을 확보합니다.
-4. 새 `V8` 파일을 커밋하기 전에 로컬에서 `./gradlew test --no-daemon`을 실행해 기존 테스트(현재 **166건**)와 Flyway 적용이 모두 통과하는지 확인합니다.
-5. **현재 `origin/KHJ` 브랜치 병합 주의 (`2026-12-16` 점검 기준)**:
-   - `origin/KHJ`의 `2c2b780` 커밋은 불변 파일인 `V1__init.sql`을 직접 수정하면서 144행에서 파일이 절단되어 있고, `94cc5b7` 커밋의 `DB_SSH_QUICKSTART.md`가 Flyway 디렉터리(`src/main/resources/db/migration/`)에 위치해 있어 **직접 병합하면 안 됩니다.**
-   - `origin/main`의 `V1`~`V7`을 그대로 둔 상태에서, 버전별 시나리오 스냅샷(`video_versions.plan_snapshot_json`) 및 화자 메타 추가분만 신규 **`V8__video_versions_plan_snapshot.sql`**(`ADD COLUMN IF NOT EXISTS`)로 분리 작성하고, SSH 터널·DBeaver 가이드는 `docs/sql/` 아래에 정리해 PR을 올리는 방식으로 협업합니다.
+4. 새 `V9` 파일을 커밋하기 전에 로컬에서 `./gradlew test --no-daemon`을 실행해 기존 테스트(현재 **166건**)와 Flyway 적용이 모두 통과하는지 확인하고, `main`에 머지된 것만 공용 DB(`shorts-db`)에 적용합니다.
+5. **공용 SSH 터널 DB(`shorts-db`) 운영 가이드**: 팀원별 SSH 공개키 등록, `127.0.0.1:15432` 터널 및 DBeaver 조회 권한(`shorts_read`), `shorts_app` 백엔드 단일 실행 원칙은 [`DB_SSH_QUICKSTART.md`](./DB_SSH_QUICKSTART.md)를 참고하세요.
 
 ---
 
@@ -182,7 +182,7 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
 
 | 오류 메시지 / 증상 | 원인 | 해결 방법 |
 | :--- | :--- | :--- |
-| `Migration checksum mismatch for migration version X` | 이미 적용된 `V1`~`V7` 파일을 수정함 | 수정된 `V1`~`V7`을 원복하고 변경 사항을 새 `V8__*.sql`로 분리 |
+| `Migration checksum mismatch for migration version X` | 이미 적용된 `V1`~`V8` 파일을 수정함 | 수정된 `V1`~`V8`을 원복하고 변경 사항을 새 `V9__*.sql`로 분리 |
 | `password authentication failed for user "postgres"` | `.env`의 `DB_PASSWORD`와 PostgreSQL 비밀번호 불일치 | `sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD '<비밀번호>';"` 후 `.env` 일치 |
 | `database "shortsapi" does not exist` | 빈 DB 미생성 | 2단계 `CREATE DATABASE shortsapi ...;` 실행 |
 | `Connection refused (127.0.0.1:5432)` | PostgreSQL 서비스 미기동 또는 포트 다름 | `sudo systemctl start postgresql` 후 `ss -tlnp \| grep 5432` 확인 |
