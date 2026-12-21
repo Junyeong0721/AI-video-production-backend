@@ -20,26 +20,53 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 무료($0) 음성 기반 자막 싱크 자동 정렬 엔진 (v2.18 — GitHub 이슈 #5 대응).
+ * 후반 제작 파이프라인 무료($0) 음성 기반 자막 싱크 자동 정렬 엔진 (v2.18 — GitHub 이슈 #5 대응).
  *
- * 3단계 계층 구조로 외부 유료 STT API 없이 모든 PC 환경에서 안전하게 동작합니다:
- *  - Tier 1 (로컬 GPU whisper.cpp): FFmpeg 9.1 내장 `whisper` 필터 + 로컬 ggml 모델(`APP_FFMPEG_WHISPER_MODEL`)로
- *    한국어 발화 타임스탬프를 직접 추출하고, 공식 대본 문구(충남도립대학교 등 고유명사 오타 방지)에 정렬합니다.
- *  - Tier 2 (무설치 FFmpeg 음성 대역 감지 + xfade 보정): 모델 파일이 없어도 BGM 믹싱 전 원본 음성 트랙에서
- *    음성 대역 필터(`highpass=220,lowpass=3400,afftdn,silencedetect`)로 실제 발화 시작·종료 구간을 찾아
- *    자막 타임코드를 소수 첫째 자리(0.1초) 단위로 자동 정렬합니다.
- *  - Tier 3 (Stub/폴백): 스텁 영상(<=256B) 또는 FFmpeg 미설치 환경에서는 기존 대본 타임코드를 그대로 보존합니다.
+ * <p><b>전체 시스템 내 역할 및 연결:</b></p>
+ * <ul>
+ *   <li>앞단: {@link SubtitleSrtService}가 기획안에서 만든 예정 자막 큐({@code plannedCues})와
+ *       실제 생성된 영상 클립(또는 검수실 {@code -raw.mp4} 클린 마스터)을 입력받습니다.</li>
+ *   <li>뒷단: 실제 발화 시점에 맞춰 보정된 {@link SubtitleCueDto} 목록을 {@link FfmpegVideoComposerService}로 넘겨
+ *       자막이 대사보다 먼저 뜨거나 늦게 사라지는 싱크 밀림을 해결하고, S08 진단에 활성 엔진 모드를 보고합니다.</li>
+ * </ul>
+ *
+ * <p><b>3단계 계층 폴백 아키텍처 (외부 유료 STT 비용 $0):</b></p>
+ * <ol>
+ *   <li><b>Tier 1 (로컬 GPU/CPU {@code whisper.cpp}):</b> FFmpeg 9.1 내장 {@code whisper} 필터 + 로컬 ggml 모델
+ *       ({@code APP_FFMPEG_WHISPER_MODEL})로 한국어 발화 구간과 인식 텍스트를 추출한 뒤, 2음절(bigram) 의미 유사도로
+ *       공식 대본 큐에 정밀 매칭합니다. 동시에 "충남도립" 교명 발음 정상 여부 QA 요약을 생성합니다.</li>
+ *   <li><b>Tier 2 (무설치 FFmpeg {@code silencedetect} 발화 섬 감지):</b> Whisper 모델이 없거나 실행에 실패하면
+ *       BGM 믹싱 전 원본 음성 트랙에 대역 통과(220~3400Hz) + 노이즈 저감({@code afftdn}) + 침묵 감지 필터를 적용해
+ *       실제 발화 섬(speech island) 구간으로 자막을 스냅합니다.</li>
+ *   <li><b>Tier 3 ({@code xfade-scaled} / {@code planned-fixed}):</b> 무음 영상·스텁(&le;256B)·FFmpeg 미설치 환경에서는
+ *       실측 영상 길이에 비례 스케일링하거나 원본 타임코드를 안전하게 유지합니다.</li>
+ * </ol>
+ *
+ * <p><b>불변 보장 원칙:</b> 어떤 정렬 경로를 타더라도 공식 대본 문구({@code text} — 학교명/장학금 등 고유명사 오타 차단)와
+ * 2인 대화 화자 라벨({@code speaker})은 100% 보존되며, 최종 출력은 {@code 0.0 <= start < end <= next.start <= actualDuration}
+ * 단조·비겹침 조건을 항상 만족합니다.</p>
  */
 @Service
 public class SubtitleTimingAlignerService {
 
+    // ==========================================================================
+    // 1. 정렬 파라미터 상수·의존성 및 결과 레코드
+    // ==========================================================================
+
     private static final Logger log = LoggerFactory.getLogger(SubtitleTimingAlignerService.class);
+    /** {@link FfmpegVideoComposerService}와 동일한 컷 간 xfade/acrossfade 중첩 길이(초) */
     private static final double XFADE_SEC = 0.3;
+    /** 노이즈·숨소리를 제외하고 유효 발화 섬(speech island)으로 인정할 최소 지속 시간(초) */
     private static final double MIN_SPEECH_ISLAND_SEC = 0.22;
+    /** 한 문장 내부의 짧은 호흡·어절 간 쉼을 하나의 발화 덩어리로 병합할 최대 무음 간격(초) */
     private static final double MERGE_PAUSE_GAP_SEC = 0.32;
+    /** 방송 자막 가독성을 위한 자막 큐 1개당 최소 권장 노출 시간(초) */
     private static final double MIN_CUE_DURATION_SEC = 1.0;
+    /** 서브프로세스 stderr 캡처 최대 허용 바이트 (512KB) — OOM 방어 */
     private static final int MAX_STDERR_BYTES = 512 * 1024;
+    /** FFmpeg silencedetect 로그에서 침묵 시작 시각을 추출하는 정규식 (지수 표기 포함) */
     private static final Pattern SILENCE_START_RE = Pattern.compile("silence_start:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)");
+    /** FFmpeg silencedetect 로그에서 침묵 종료 시각을 추출하는 정규식 */
     private static final Pattern SILENCE_END_RE = Pattern.compile("silence_end:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)");
 
     private final AiPipelineProperties aiProperties;
@@ -56,8 +83,18 @@ public class SubtitleTimingAlignerService {
         this.objectMapper = objectMapper;
     }
 
+    /** Whisper 또는 silencedetect가 오디오에서 검출한 단일 발화 구간 (Tier 2에서는 {@code text}가 빈 문자열). */
     public record SpeechSegment(double startSec, double endSec, String text) {}
 
+    /**
+     * 자막 싱크 자동 정렬 실행 결과.
+     *
+     * @param cues              보정 완료된 자막 큐 목록 (원본 {@code text}·{@code speaker} 보존)
+     * @param method            실제 적용된 엔진 식별자 ({@code whisper-gpu}, {@code whisper-cpu}, {@code ffmpeg-silencedetect}, {@code xfade-scaled}, {@code planned-fixed})
+     * @param actualDurationSec 실측·상한 보정된 전체 타임라인 길이(초)
+     * @param detectedSegments  오디오에서 검출된 발화 세그먼트(또는 발화 섬) 개수
+     * @param speechQaNote      Whisper 사용 시 자동 생성되는 발화 확인률 및 교명 발음 점검 요약
+     */
     public record AlignmentResult(
             List<SubtitleCueDto> cues,
             String method,
@@ -70,6 +107,11 @@ public class SubtitleTimingAlignerService {
         }
     }
 
+    // ==========================================================================
+    // 2. 로컬 Whisper 모델 준비 확인 및 활성 정렬 모드 진단
+    // ==========================================================================
+
+    /** 설정된 {@code APP_FFMPEG_WHISPER_MODEL} 경로에 1KB 초과의 실제 ggml 모델 파일이 존재하는지 확인합니다. */
     public boolean isWhisperModelReady() {
         String p = aiProperties.getFfmpeg() == null ? null : aiProperties.getFfmpeg().getWhisperModelPath();
         if (p == null || p.isBlank()) {
@@ -83,6 +125,7 @@ public class SubtitleTimingAlignerService {
         }
     }
 
+    /** S08 시스템 진단 화면용: 현재 서버 설정과 모델 유무에 따라 작동할 최우선 정렬 모드를 문자열로 반환합니다. */
     public String describeActiveMode() {
         if (!aiProperties.getFfmpeg().isAutoAlignSubtitles()) {
             return "fixed-cut";
@@ -96,9 +139,15 @@ public class SubtitleTimingAlignerService {
         return "ffmpeg-silencedetect";
     }
 
+    // ==========================================================================
+    // 3. 자막 정렬 공개 엔트리포인트 및 Tier 1 → Tier 2 → Tier 3 계층 분기
+    // ==========================================================================
+
     /**
-     * BGM 믹싱 전의 실제 영상 클립(들)에서 음성 구간을 분석해 plannedCues의 startSec/endSec을 정렬합니다.
-     * - 원본 대본 text(충남도립대학교·전액장학금 등 고유명사)는 훼손하지 않고 타임코드만 정밀 보정합니다.
+     * BGM 믹싱 전의 실제 영상 클립(들)에서 순수 음성 구간을 분석해 {@code plannedCues}의 타임코드를 정렬합니다.
+     *
+     * <p>멀티클립인 경우 {@link #extractMergedVoiceWav}로 0.3초 {@code acrossfade}가 반영된 임시 16kHz 모노 WAV를 먼저 추출해
+     * 최종 합성본과 정확히 같은 타임라인에서 발화를 분석합니다. 원본 대본 {@code text}와 {@code speaker}는 변경하지 않습니다.</p>
      */
     public AlignmentResult alignCuesToClips(
             List<FfmpegVideoComposerService.ClipInput> clips,
@@ -199,6 +248,10 @@ public class SubtitleTimingAlignerService {
         return alignAgainstAudioSource(mediaPath, plannedCues, totalActualSec);
     }
 
+    /**
+     * 단일 오디오/비디오 파일에 대해 Tier 1(Whisper) → Tier 2(silencedetect) → Tier 3(비례 스케일링) 순서로
+     * 자막 타임코드 정렬을 시도하고, 가장 먼저 성공한 계층의 결과를 반환합니다.
+     */
     private AlignmentResult alignAgainstAudioSource(
             Path audioSource,
             List<SubtitleCueDto> plannedCues,
@@ -229,6 +282,16 @@ public class SubtitleTimingAlignerService {
         return new AlignmentResult(scaled, "xfade-scaled", totalActualSec, 0);
     }
 
+    // ==========================================================================
+    // 4. Tier 1(whisper.cpp) · Tier 2(silencedetect) FFmpeg 실행 및 음성 병합
+    // ==========================================================================
+
+    /**
+     * Tier 1: FFmpeg 9.1 내장 {@code whisper} 오디오 필터(whisper.cpp 백엔드)를 실행해 한국어 발화 세그먼트 JSON을 추출합니다.
+     *
+     * <p>{@code queue=10}(10초 버퍼링) 옵션을 지정해 기본 3초 청크에서 잦은 무음 구간 환각("[구독/좋아요]")을 억제하고
+     * GPU/CPU 추론 효율을 높였습니다. 실패하거나 출력이 비면 빈 리스트를 반환해 자연스럽게 Tier 2로 폴백합니다.</p>
+     */
     private List<SpeechSegment> runFfmpegWhisperFilter(Path audioSource) {
         Path tempJson = null;
         try {
@@ -267,6 +330,12 @@ public class SubtitleTimingAlignerService {
         }
     }
 
+    /**
+     * Tier 2: 별도 AI 모델 없이 FFmpeg 내장 오디오 필터만으로 실제 사람 목소리 발화 구간(발화 섬)을 탐지합니다.
+     *
+     * <p>사람 음성 대역({@code highpass=220Hz, lowpass=3400Hz})만 통과시켜 저음 웅웅거림·고음 배경음을 제거하고,
+     * FFT 노이즈 저감({@code afftdn=nf=-25}) 후 -25dB 미만 0.22초 이상 침묵을 검출해 반전합니다.</p>
+     */
     private List<SpeechSegment> detectVoiceSpeechIslands(Path audioSource, double totalActualSec) {
         List<String> cmd = List.of(
                 ffmpegBinary(), "-nostdin", "-hide_banner",
@@ -281,6 +350,13 @@ public class SubtitleTimingAlignerService {
         return parseSilenceOutputToSpeechIslands(run.stderr(), totalActualSec);
     }
 
+    /**
+     * 멀티클립(2컷 이상)의 대사 오디오만 16kHz 모노 PCM WAV로 병합 추출합니다.
+     *
+     * <p>Whisper 권장 샘플레이트(16kHz mono)에 맞추면서도, {@link FfmpegVideoComposerService}와 똑같이
+     * {@code apad/atrim/asetpts} 길이 보정과 0.3초 {@code acrossfade}를 적용해 분석용 WAV와 최종 합성 영상 사이의
+     * 타임코드 드리프트를 0에 가깝게 맞춥니다. 비발화 씬({@code !talkingScene})은 무음({@code aevalsrc})으로 채웁니다.</p>
+     */
     private Path extractMergedVoiceWav(List<FfmpegVideoComposerService.ClipInput> clips, double[] clipDurations) {
         Path wavPath = null;
         try {
@@ -346,7 +422,14 @@ public class SubtitleTimingAlignerService {
         }
     }
 
-    /** FFmpeg silencedetect stderr 출력에서 침묵 구간을 반전시켜 실제 발화 구간 목록으로 변환합니다. */
+    // ==========================================================================
+    // 5. 침묵 구간 반전(발화 섬 추출) 및 Whisper JSON/NDJSON 파싱·환각 필터링
+    // ==========================================================================
+
+    /**
+     * FFmpeg {@code silencedetect} stderr 로그에서 침묵 구간을 파싱한 뒤 여집합(반전)으로 실제 발화 섬 목록을 구합니다.
+     * <p>0.22초 미만 극단적 잡음 피크는 버리고, 인접한 발화 섬 간 간격이 0.32초 이하이면 문장 내 숨 고르기로 보고 병합합니다.</p>
+     */
     static List<SpeechSegment> parseSilenceOutputToSpeechIslands(String stderr, double totalDurationSec) {
         if (stderr == null || stderr.isBlank() || totalDurationSec <= 0.1) {
             return List.of();
@@ -472,6 +555,7 @@ public class SubtitleTimingAlignerService {
         }
     }
 
+    /** JSON 파싱 직후 단위(ms vs sec) 판별 전 원시 세그먼트 컨테이너 ({@code alreadySec=true}는 offsets.from/to에서 이미 초 변환됨). */
     private record RawWhisperSeg(double start, double end, String text, boolean alreadySec) {}
 
     private static void collectRawArray(JsonNode arr, List<RawWhisperSeg> out) {
@@ -483,6 +567,7 @@ public class SubtitleTimingAlignerService {
         }
     }
 
+    /** 단일 JSON 객체에서 FFmpeg whisper 포맷({@code start/end}) 또는 whisper.cpp CLI 포맷({@code offsets.from/to})을 추출합니다. */
     private static void collectRawSingle(JsonNode n, List<RawWhisperSeg> out) {
         if (n == null || !n.isObject()) {
             return;
@@ -503,6 +588,10 @@ public class SubtitleTimingAlignerService {
         }
     }
 
+    /**
+     * Whisper가 무음·BGM 구간에서 자주 만들어 내는 대표적인 한국어 유튜브 학습 데이터 환각(hallucination) 문구를 필터링합니다.
+     * <p>괄호 표기({@code [음악]}, {@code (웃음)}) 및 "구독 좋아요", "MBC 뉴스", 단독 "감사합니다" 등을 제외합니다.</p>
+     */
     private static boolean isWhisperHallucination(String text) {
         if (text == null || text.isBlank()) {
             return true;
@@ -521,11 +610,24 @@ public class SubtitleTimingAlignerService {
                 || compact.equals("시청해주셔서감사합니다");
     }
 
+    // ==========================================================================
+    // 6. Whisper 한국어 텍스트 의미 매칭(Bigram) 및 자동 발음 QA 요약
+    // ==========================================================================
+
     private record WhisperAlignOutcome(List<SubtitleCueDto> cues, String qaNote) {}
 
     /**
-     * Whisper 한국어 인식 텍스트와 공식 대본(plannedCues)의 2음절(bigram) 유사도를 기반으로
-     * 발화 시점이 3~6초 밀린 경우까지 정확히 스냅하면서, 원본 공식 대본 텍스트는 100% 보존합니다 (v2.19).
+     * Whisper 한국어 인식 텍스트와 공식 대본({@code plannedCues})의 2음절(bigram) 의미 유사도를 기반으로
+     * 발화 시점이 3~6초 밀린 경우까지 정확히 스냅하면서, 원본 공식 대본 문구와 화자({@code speaker})를 100% 보존합니다 (v2.19).
+     *
+     * <p><b>매칭 알고리즘:</b></p>
+     * <ul>
+     *   <li>현재 세그먼트 커서({@code segCursor})부터 전방 최대 5개 세그먼트를 탐색하며, 2.2초 이내로 인접한 최대 2개 세그먼트를
+     *       합친 텍스트까지 후보로 평가해 Whisper가 한 문장을 두 조각으로 쪼갠 경우도 자연스럽게 복원합니다.</li>
+     *   <li>유사도 점수가 {@code 0.28} 이상이면 해당 Whisper 발화 구간({@code start - 0.08s ~ end + 0.18s})으로 스냅하고,
+     *       미달 시 시간창 기반 {@link #snapCuesToSpeechSegments} 폴백 결과를 채택합니다.</li>
+     *   <li>대본에 "충남도립"이 포함된 경우 전체 인식 전사본에서 교명 발화 여부를 확인해 검수 참고 QA 노트를 함께 반환합니다.</li>
+     * </ul>
      */
     static WhisperAlignOutcome alignCuesWithWhisperText(
             List<SubtitleCueDto> plannedCues,
@@ -567,6 +669,7 @@ public class SubtitleTimingAlignerService {
                 }
             }
 
+            // 남은 후속 컷들이 최소 슬롯(minSlot)을 잃고 압착되지 않도록 현재 컷의 종료 상한(maxEndForCue)을 선제 예약
             double minSlot = adaptiveMinSlot(plannedCues.size(), totalActualSec);
             double reserveAfter = (plannedCues.size() - 1 - i) * minSlot;
             double maxEndForCue = (i == plannedCues.size() - 1)
@@ -576,6 +679,7 @@ public class SubtitleTimingAlignerService {
 
             if (bestStartIdx >= 0 && bestScore >= 0.28) {
                 matchedCuts++;
+                // 대사보다 0.08초 먼저 띄우고 0.18초 여운을 남겨 시각적 인지 지연을 보상하며, 원본 text·speaker는 그대로 유지
                 double s = Math.max(prevEnd, whisperSegments.get(bestStartIdx).startSec() - 0.08);
                 double e = Math.min(maxEndForCue, whisperSegments.get(bestEndIdx).endSec() + 0.18);
                 if (e < s + 0.5) {
@@ -590,6 +694,7 @@ public class SubtitleTimingAlignerService {
                 segCursor = bestEndIdx + 1;
                 out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text(), cue.speaker()));
             } else {
+                // 유사도 미달 컷(배경음 강함·발화 누락 등)은 시간창 스냅 폴백 타임코드를 적용하되 원본 speaker/text 보존
                 double s = round1(Math.max(prevEnd, Math.min(fallback.startSec(), maxStartForCue)));
                 double e = round1(Math.min(maxEndForCue, Math.max(s + minSlot, fallback.endSec())));
                 if (e <= s) {
@@ -619,6 +724,7 @@ public class SubtitleTimingAlignerService {
         return new WhisperAlignOutcome(safeOut, qa.toString());
     }
 
+    /** 띄어쓰기·구두점 차이에 흔들리지 않도록 한글·영문·숫자만 소문자로 정규화합니다. */
     private static String normalizeHangulForMatch(String s) {
         if (s == null) {
             return "";
@@ -626,6 +732,10 @@ public class SubtitleTimingAlignerService {
         return s.toLowerCase(Locale.ROOT).replaceAll("[^가-힣a-z0-9]", "");
     }
 
+    /**
+     * 공식 대본({@code target})의 연속 2음절(bigram) 중 Whisper 인식 문구({@code candidate})에 포함된 비율(0.0~1.0)을 계산합니다.
+     * <p>한국어 STT 특성상 조사 1음절 오인식이 잦아도 핵심 어휘의 2음절 조각은 높은 확률로 일치하므로 강건한 매칭 지표가 됩니다.</p>
+     */
     private static double bigramOverlapScore(String target, String candidate) {
         if (target.length() < 2 || candidate.length() < 2) {
             return 0.0;
@@ -641,7 +751,14 @@ public class SubtitleTimingAlignerService {
         return (double) hits / total;
     }
 
-    /** PARTIAL_REGEN(v2) 등에서 실제 합성된 영상 길이(예: 28.54s)를 넘지 않도록 자막 타임코드를 안전 보정합니다 (v2.19). */
+    // ==========================================================================
+    // 7. 재생 길이 클램핑·발화 구간 스냅 및 단조·비겹침 최종 보정
+    // ==========================================================================
+
+    /**
+     * 부분 재생성({@code PARTIAL_REGEN}, v2) 등에서 클립 실측 합산 길이(xfade 반영, 예: 28.54s)보다
+     * 자막 타임코드가 뒤로 넘어가 영상 끝에서 잘리지 않도록 전체 큐를 비례 클램핑합니다 (v2.19).
+     */
     public List<SubtitleCueDto> clampCuesToClipsDuration(
             List<FfmpegVideoComposerService.ClipInput> clips,
             List<SubtitleCueDto> cues,
@@ -670,7 +787,9 @@ public class SubtitleTimingAlignerService {
     }
 
     /**
-     * 대본 기반 plannedCues의 시간 창을 실제 검출된 발화 구간(SpeechSegment)에 비겹침·단조 증가 방식으로 스냅합니다.
+     * 대본 기반 {@code plannedCues}의 시간 창을 실제 검출된 발화 구간({@link SpeechSegment})에 비겹침·단조 증가 방식으로 스냅합니다.
+     * <p>각 컷의 예정 창 앞뒤(-0.55s ~ +0.45s) 안에서 겹치는 실제 발화 범위를 찾아 0.1초 선행 표시 + 0.2초 잔류 리듬을 부여하며,
+     * 2인 대화 화자 라벨({@code cue.speaker()})은 모든 큐에서 그대로 유지합니다.</p>
      */
     static List<SubtitleCueDto> snapCuesToSpeechSegments(
             List<SubtitleCueDto> plannedCues,
@@ -758,6 +877,7 @@ public class SubtitleTimingAlignerService {
         return enforceMonotonicNonOverlapping(aligned, totalActualSec);
     }
 
+    /** 다중 클립 간 0.3초 {@code xfade} 중첩을 차감해 최종 합성 영상의 예상 실제 재생 길이(초)를 계산합니다. */
     static double computeTimelineDuration(double[] clipDurations) {
         if (clipDurations == null || clipDurations.length == 0) {
             return 0.0;
@@ -772,6 +892,10 @@ public class SubtitleTimingAlignerService {
         return total;
     }
 
+    /**
+     * 음성 분석을 사용할 수 없거나 총 길이가 달라진 경우, 모든 자막 큐를 {@code actualDurationSec}에 맞춰 비율 스케일링합니다.
+     * <p>원본 텍스트와 {@code speaker}를 보존한 채 마지막에 {@link #enforceMonotonicNonOverlapping}으로 정합성을 보장합니다.</p>
+     */
     public static List<SubtitleCueDto> scaleCuesToDuration(List<SubtitleCueDto> cues, double actualDurationSec) {
         if (cues == null || cues.isEmpty() || actualDurationSec <= 0.5) {
             return cues == null ? List.of() : cues;
@@ -800,6 +924,7 @@ public class SubtitleTimingAlignerService {
         return enforceMonotonicNonOverlapping(out, actualDurationSec);
     }
 
+    /** 큐 개수 대비 전체 길이가 짧을 때도 모든 큐가 최소 0.1~0.4초 슬롯을 나눠 갖도록 적응형 최소 슬롯을 산출합니다. */
     private static double adaptiveMinSlot(int cueCount, double totalActualSec) {
         if (cueCount <= 0 || totalActualSec <= 0.1) {
             return 0.1;
@@ -809,7 +934,11 @@ public class SubtitleTimingAlignerService {
     }
 
     /**
-     * 모든 자막 큐가 0.0 <= startSec < endSec <= next.startSec <= totalActualSec 를 만족하도록 최종 보정합니다 (v2.23).
+     * 모든 자막 큐가 {@code 0.0 <= startSec < endSec <= next.startSec <= totalActualSec} 불변식을 만족하도록 최종 보정합니다 (v2.23).
+     *
+     * <p>1차 정방향 클램핑 → 2차 역방향 압축(끝 구간 역전/중첩 해소)을 수행하고,
+     * 극도로 밀집된 입력에서 여전히 {@code start == end} 충돌이 남으면 전체 구간 균등 분배 폴백으로 안전한 타임코드를 보장합니다.
+     * 모든 경로에서 {@code c.speaker()}를 그대로 복사합니다.</p>
      */
     static List<SubtitleCueDto> enforceMonotonicNonOverlapping(List<SubtitleCueDto> cues, double totalActualSec) {
         if (cues == null || cues.isEmpty()) {
@@ -885,10 +1014,16 @@ public class SubtitleTimingAlignerService {
         return result;
     }
 
+    /** 타임코드를 소수 첫째 자리(0.1초 단위)로 반올림해 검수실 UI 표시와 SRT 변환을 깔끔하게 유지합니다. */
     private static double round1(double value) {
         return Math.round(value * 10.0) / 10.0;
     }
 
+    // ==========================================================================
+    // 8. 미디어 파일 검증·필터 이스케이프 및 서브프로세스 안전 실행
+    // ==========================================================================
+
+    /** 24바이트 Stub 플레이스홀더를 걸러내고 256바이트 초과의 실제 미디어 파일인지 확인합니다. */
     private static boolean isRealMediaFile(Path path) {
         if (path == null) {
             return false;
@@ -905,12 +1040,19 @@ public class SubtitleTimingAlignerService {
         return (b == null || b.isBlank()) ? "ffmpeg" : b.trim();
     }
 
+    /** FFmpeg {@code whisper} 필터 옵션 인자용 경로 이스케이프를 {@link FfmpegVideoComposerService} 규칙에 위임합니다. */
     static String escapeFilterValue(Path path) {
         return FfmpegVideoComposerService.escapeFilterPath(path);
     }
 
     private record ProcessRunResult(int exitCode, String stderr) {}
 
+    /**
+     * FFmpeg 분석 명령(Whisper/silencedetect/음성 병합)을 타임아웃·가상 스레드 드레인으로 안전하게 실행합니다.
+     *
+     * <p>stdout/stderr를 병합해 가상 스레드로 끝까지 소비함으로써 파이프 버퍼 포화 데드락을 방지하되,
+     * 메모리 적재량은 {@value #MAX_STDERR_BYTES}(512KB)까지만 캡처해 대용량 로그에 의한 OOM을 차단합니다.</p>
+     */
     private ProcessRunResult runProcessCapture(List<String> cmd, int timeoutSec) {
         Process proc = null;
         try {

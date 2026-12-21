@@ -37,7 +37,17 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * v2.17 Kling 4.0 연속 멀티샷 생성(5초 끊김 해소) · V7 원본 추적 · $0 구간별 부분 재생성 · 스토리 시나리오 통합 테스트.
+ * v2.17 Kling 4.0 연속 멀티샷 생성(5초 단위 끊김 해소), V7 원본 추적 컬럼 영속화,
+ * $0 미변경 구간 재사용 기반 부분 재생성, 스토리 시나리오(드라마형) 파이프라인을 검증하는 통합 테스트.
+ *
+ * <p><b>검증 대상 계약</b>:
+ * <ul>
+ *   <li>{@link PipelineJobWorker#partitionScenesIntoContinuousSegments}의 모델별 최대 연속 길이(30초/20초) 세그먼트 분할</li>
+ *   <li>{@link LiveVideoGeneratorAdapter#generateContinuous}의 Kling 4.0 Omni-Video 단일 30초 요청·레퍼런스 이미지 바인딩·재시도 이어받기</li>
+ *   <li>요청 생성 → 기획안 선택 → {@link PipelineJobWorker} 연속 생성 → V7 DB 컬럼 기록 → 특정 컷 부분 재생성($0 재사용) 종단 간 흐름</li>
+ * </ul>
+ * <p><b>유료 API 격리 ($0)</b>: 라이브 어댑터 테스트는 로컬 {@link HttpServer}(127.0.0.1)로 Kling Omni-Video API와
+ * MP4 다운로드를 완전 모킹하고, 통합 워크플로우 테스트는 테스트 프로필의 {@code stub} 어댑터를 사용해 실제 유료 Kling 호출이 0건입니다.
  */
 class ContinuousMultiShotVideoTests extends ApiTestSupport {
 
@@ -47,6 +57,13 @@ class ContinuousMultiShotVideoTests extends ApiTestSupport {
     @Autowired
     private ObjectMapper objectMapper;
 
+    /**
+     * 모델별 최대 연속 생성 길이(kling-4.0: 30초, kling-4.0-flash: 20초)에 따라
+     * 컷 리스트가 최적의 연속 세그먼트로 분할되는지 검증한다.
+     *
+     * <p>불변 조건: flagship(30초)은 15/20/30초 모두 1회 단일 패스,
+     * flash(20초)는 30초(6컷) 요청을 불균형(4+2) 대신 균등 2막(3컷+3컷)으로 나눈다.
+     */
     @Test
     void partitionScenesSplitsBalancedForFlashAndSinglePassForFlagship() {
         List<ProposalSceneDto> threeCuts = buildMockScenes(3);
@@ -73,12 +90,21 @@ class ContinuousMultiShotVideoTests extends ApiTestSupport {
         assertThat(flash30.get(1)).hasSize(3);
     }
 
+    /**
+     * 라이브 어댑터가 6컷(30초)을 1회의 Kling 4.0 Omni-Video 요청으로 묶어 3개의 캠퍼스 레퍼런스 이미지와 함께 전송하고,
+     * 정확한 비용($4.7100)을 정산하며, 동일 {@code resumableTaskId}로 재시도할 때 중복 POST 제출(이중 과금) 없이
+     * 기존 작업 결과만 안전하게 이어받는지 검증한다.
+     *
+     * <p>프롬프트 불변 조건: {@code [Asset Roles]} 레퍼런스 태그, 구간별 타임코드(0-5s~25-30s),
+     * BGM 금지 지시, 정식 교명, 2400자 길이 제한을 모두 충족해야 한다.
+     */
     @Test
     void liveContinuousMultiShotSendsSingle30sOmniRequestWithRefsAndResumesWithoutDoubleBilling() throws Exception {
         AtomicInteger postCount = new AtomicInteger();
         AtomicReference<String> lastBody = new AtomicReference<>();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         int port = server.getAddress().getPort();
+        // MP4 매직 헤더(ftyp isom)를 포함한 최소 더미 바이트: 다운로드 검증을 통과시키기 위한 가짜 클립
         byte[] mp4Bytes = new byte[] {
                 0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p',
                 'i', 's', 'o', 'm', 0x00, 0x00, 0x02, 0x00,
@@ -187,6 +213,17 @@ class ContinuousMultiShotVideoTests extends ApiTestSupport {
         }
     }
 
+    /**
+     * 스토리 시나리오 기획안(B안)을 선택해 v1 연속 멀티샷(30초)을 완성한 뒤 3번 컷만 부분 재생성(v2)할 때,
+     * 전체 DB 상태와 과금 불변 조건이 정확히 유지되는지 종단 간 검증한다.
+     *
+     * <p>불변 조건:
+     * <ul>
+     *   <li>v1 완료 시 {@code pipeline_jobs}의 V7 원본 추적 컬럼({@code source_task_id}, {@code source_video_key}, {@code source_duration_sec}) 기록</li>
+     *   <li>v1 6컷 총 비용이 정확히 $4.7100(30초 × $0.157)으로 일치</li>
+     *   <li>v2에서 3번 컷만 부분 재생성 시 나머지 5개 컷은 $0 재사용, 3번 컷만 새 작업 ID와 5초 단가($0.7850)로 과금</li>
+     * </ul>
+     */
     @Test
     void continuousFullJobPersistsV7SourceColumnsAndSupportsZeroCostPartialRegen() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -297,6 +334,7 @@ class ContinuousMultiShotVideoTests extends ApiTestSupport {
         assertThat((BigDecimal) v2Cut3.get("cost_usd")).isEqualByComparingTo(new BigDecimal("0.7850"));
     }
 
+    /** 테스트용 5초 단위 연속 씬 DTO 목록을 순번(1..count)대로 생성하는 헬퍼 */
     private static List<ProposalSceneDto> buildMockScenes(int count) {
         List<ProposalSceneDto> list = new ArrayList<>();
         for (int i = 1; i <= count; i++) {

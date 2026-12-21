@@ -22,18 +22,40 @@ import tools.jackson.databind.ObjectMapper;
 
 /**
  * 경량 메모리 바운드 API 속도 제한(Rate Limiter) 필터 (v2.13).
- * - 로그인 무차별 대입, 비밀번호 초기화 남용, 로컬 GPU LLM(/clarify, /proposals) 과부하, 공개 뷰어 크롤링을 방어합니다.
- * - server.forward-headers-strategy=native(Tomcat RemoteIpValve)가 신뢰 프록시 기준으로 정제한 request.getRemoteAddr()만 사용합니다.
- *   (클라이언트가 직접 넣은 X-Forwarded-For 맨 왼쪽 값으로는 IP를 바꿀 수 없습니다.)
+ *
+ * <p>시스템 내 역할 및 연결 구조:
+ * <ul>
+ *   <li>{@link SecurityConfig}에서 {@code BearerTokenAuthenticationFilter} 앞에 등록되어 JWT 파싱·DB 조회 이전에 과도한 요청을 차단합니다.</li>
+ *   <li>외부 Redis 없이 단일 JVM 메모리 내 1분 고정 윈도우(Fixed Window)로 동작하며, 스코프별 상한(4,000 버킷)으로 메모리 누수를 방지합니다.</li>
+ *   <li>한도 초과 시 HTTP {@code 429 TOO_MANY_REQUESTS}와 {@code Retry-After} 헤더, {@link ErrorResponseDto} JSON을 반환합니다.</li>
+ * </ul>
+ *
+ * <p>핵심 보안 설계:
+ * <ul>
+ *   <li>로그인 무차별 대입, 비밀번호 초기화 남용, 로컬 GPU LLM(/clarify, /proposals, /regenerate) 과부하, 공개 뷰어 크롤링을 방어합니다.</li>
+ *   <li>{@code server.forward-headers-strategy=native}(Tomcat {@code RemoteIpValve})가 신뢰 프록시 기준으로 정제한
+ *       {@code request.getRemoteAddr()}만 사용합니다. (클라이언트가 임의로 넣은 {@code X-Forwarded-For} 스푸핑 차단)</li>
+ *   <li>IPv6 주소 로테이션 공격을 막기 위해 비-루프백 IPv6는 {@code /64} 프리픽스 단위로 묶어 카운트합니다.</li>
+ *   <li>경로 매칭 전 {@link RequestPathNormalizer}로 퍼센트 인코딩·세미콜론 파라미터를 정규화해 필터 우회를 차단합니다.</li>
+ * </ul>
  */
 public class ApiRateLimitFilter extends OncePerRequestFilter {
 
+    // ==========================================================================
+    // 1. 상수 및 설정 필드
+    // ==========================================================================
+
+    /** 속도 제한 집계 윈도우 길이 (1분 = 60,000ms) */
     private static final long WINDOW_MS = 60_000L;
+    /** 스코프당 메모리에 보관할 최대 클라이언트 IP 버킷 수 (메모리 고갈 DoS 방어) */
     private static final int MAX_BUCKETS_PER_SCOPE = 4_000;
+    /** 만료 버킷 정리 후에도 상한을 넘을 때 한 번에 축출할 가장 오래된 버킷 수 */
     private static final int EVICT_BATCH = 400;
     /** 3안 생성은 로컬 GPU LLM을 한 번에 수십 초씩 점유하므로 코칭(분당 20회)보다 낮게 제한 */
     static final int DEFAULT_PROPOSALS_PER_MINUTE = 10;
+    /** 파일 업로드/문서 첨부/복제 요청의 분당 기본 한도 */
     static final int DEFAULT_UPLOADS_PER_MINUTE = 20;
+    /** 영상/썸네일/미디어 스트리밍(Range 요청 포함) 분당 기본 최소 한도 */
     static final int DEFAULT_FILES_PER_MINUTE = 300;
 
     private final boolean enabled;
@@ -47,6 +69,11 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
     /** 스코프별 독립 버킷 맵: 공개·파일 엔드포인트 폭주가 로그인/LLM 제한 버킷을 축출하지 못하도록 격리 (v2.24) */
     private final ConcurrentHashMap<String, ScopeBuckets> scopedBuckets = new ConcurrentHashMap<>();
 
+    // ==========================================================================
+    // 2. 생성자 (테스트·설정 오버로드)
+    // ==========================================================================
+
+    /** proposals/uploads 기본 한도를 사용하는 6인자 생성자 (구버전/단위 테스트 호환용) */
     public ApiRateLimitFilter(
             boolean enabled,
             int loginPerMinute,
@@ -59,6 +86,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
                 DEFAULT_UPLOADS_PER_MINUTE, publicPerMinute, objectMapper);
     }
 
+    /** uploads 기본 한도를 사용하는 7인자 생성자 (단위 테스트 호환용) */
     public ApiRateLimitFilter(
             boolean enabled,
             int loginPerMinute,
@@ -72,6 +100,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
                 DEFAULT_UPLOADS_PER_MINUTE, publicPerMinute, objectMapper);
     }
 
+    /** {@link SecurityConfig}에서 application.yaml 프로퍼티 값을 모두 주입받는 주 생성자 (각 한도는 최소 1 이상 보정) */
     public ApiRateLimitFilter(
             boolean enabled,
             int loginPerMinute,
@@ -92,6 +121,14 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         this.objectMapper = objectMapper;
     }
 
+    // ==========================================================================
+    // 3. 필터 실행 및 엔드포인트별 속도 제한 규칙 매칭
+    // ==========================================================================
+
+    /**
+     * 요청 메서드와 정규화된 경로가 속도 제한 규칙에 해당하면 IP별 1분 윈도우 카운트를 원자적으로 증가시키고,
+     * 허용 한도를 초과하면 {@code 429 TOO_MANY_REQUESTS}와 {@code Retry-After} 헤더를 즉시 응답합니다.
+     */
     @Override
     protected void doFilterInternal(
             HttpServletRequest request,
@@ -106,6 +143,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         String method = request.getMethod();
         String path = RequestPathNormalizer.resolveDecodedPath(request);
         LimitRule rule = matchRule(method, path);
+        // 속도 제한 대상이 아닌 일반 API는 카운트 없이 바로 통과
         if (rule == null) {
             filterChain.doFilter(request, response);
             return;
@@ -116,6 +154,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         long now = System.currentTimeMillis();
         evictIfNeeded(scopeStore, now);
 
+        // ConcurrentHashMap.compute 안에서 윈도우 만료 리셋과 카운트 증가를 원자적으로 수행해 동시 요청 경합 방지
         int[] observedCount = new int[1];
         long[] observedWindowStart = new long[1];
         scopeStore.entries().compute(clientKey, (k, existing) -> {
@@ -130,6 +169,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         });
 
         if (observedCount[0] > rule.limit()) {
+            // 남은 윈도우 시간을 초 단위로 올림 계산해 Retry-After 헤더에 제공 (최소 1초)
             long retryAfterSec = Math.max(1L, (WINDOW_MS - (now - observedWindowStart[0]) + 999L) / 1000L);
             response.setStatus(429);
             response.setHeader("Retry-After", String.valueOf(retryAfterSec));
@@ -145,6 +185,16 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 
+    /**
+     * HTTP 메서드와 정규화된 경로를 분석해 적용할 속도 제한 스코프와 분당 한도를 결정합니다.
+     *
+     * <p>분류 기준:
+     * <ul>
+     *   <li>인증 보호: login, logout, password-reset-request, change-password</li>
+     *   <li>AI/GPU·FFmpeg 고비용 작업 보호: clarify, proposals, regenerate, subtitles, duplicate</li>
+     *   <li>스토리지/미디어 보호: uploads(presign·문서 업로드), public(공개 쇼츠 목록/단건), files(미디어 스트리밍)</li>
+     * </ul>
+     */
     private LimitRule matchRule(String method, String path) {
         if ("POST".equalsIgnoreCase(method) && "/api/v1/auth/login".equals(path)) {
             return new LimitRule("login", loginPerMinute);
@@ -156,6 +206,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             return new LimitRule("reset", resetPerMinute);
         }
         if ("POST".equalsIgnoreCase(method) && "/api/v1/auth/change-password".equals(path)) {
+            // 비밀번호 변경은 로그인 한도와 연동하되 너무 느슨하거나 빡빡하지 않도록 5~10회/분으로 클램핑
             return new LimitRule("change-password", Math.max(5, Math.min(10, loginPerMinute)));
         }
         if ("POST".equalsIgnoreCase(method)
@@ -172,6 +223,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         }
         if ("PATCH".equalsIgnoreCase(method)
                 && path.startsWith("/api/v1/requests/") && path.endsWith("/subtitles")) {
+            // 자막 수정은 FFmpeg 재인코딩(자막 재합성)을 유발하므로 생성 계열과 동일한 한도 적용
             return new LimitRule("subtitles", proposalsPerMinute);
         }
         if ("POST".equalsIgnoreCase(method)
@@ -189,23 +241,33 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         }
         if (("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method))
                 && path.startsWith("/api/v1/files/")) {
+            // 브라우저 <video> 태그는 Range 분할 요청을 수십 회 보내므로 공개 API의 3배 또는 최소 300회/분 허용
             return new LimitRule("files", Math.max(DEFAULT_FILES_PER_MINUTE, publicPerMinute * 3));
         }
         return null;
     }
 
+    // ==========================================================================
+    // 4. 클라이언트 IP 정규화 및 순수 바이트 리터럴 파서 (DNS 조회 원천 차단)
+    // ==========================================================================
+
     /**
      * IPv6 /128 주소 로테이션 우회 및 IPv4-mapped IPv6(::ffff:x.x.x.x) 이중 버킷을 차단하기 위해
      * 비-루프백 IPv6는 /64 프리픽스로 정규화합니다 (v2.24).
+     *
+     * <p>{@code InetAddress.getByName()}은 호스트명이 들어올 때 블로킹 OS DNS 조회를 유발할 수 있으므로,
+     * 직접 구현한 바이트 파서({@link #parseIpLiteralBytes})로 순수 IP 리터럴만 변환합니다.
      */
     public static String normalizeClientIp(String rawAddr) {
         if (rawAddr == null || rawAddr.isBlank()) {
             return "unknown";
         }
         String trimmed = rawAddr.trim();
+        // RFC 3986 대괄호 표기([::1]) 제거
         if (trimmed.startsWith("[") && trimmed.endsWith("]") && trimmed.length() > 2) {
             trimmed = trimmed.substring(1, trimmed.length() - 1);
         }
+        // IPv6 링크로컬 zone identifier(%eth0 등) 제거
         int zoneIdx = trimmed.indexOf('%');
         if (zoneIdx > 0) {
             trimmed = trimmed.substring(0, zoneIdx);
@@ -216,6 +278,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             return trimmed;
         }
         try {
+            // InetAddress.getByAddress(16바이트)는 ::ffff:a.b.c.d를 자동으로 Inet4Address로 정규화함
             InetAddress addr = InetAddress.getByAddress(rawBytes);
             if (addr instanceof Inet4Address) {
                 return addr.getHostAddress();
@@ -247,6 +310,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         return parseIpv6Bytes(s);
     }
 
+    /** 점으로 구분된 4옥텟 IPv4 문자열을 4바이트 배열로 변환합니다 (유효하지 않으면 null). */
     private static byte[] parseIpv4Bytes(String s) {
         String[] parts = s.split("\\.", -1);
         if (parts.length != 4) {
@@ -274,6 +338,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         return out;
     }
 
+    /** RFC 4291 형식의 IPv6 문자열(0 압축 {@code ::} 및 끝단 IPv4 임베딩 포함)을 16바이트 배열로 파싱합니다. */
     private static byte[] parseIpv6Bytes(String s) {
         int doubleColon = s.indexOf("::");
         if (doubleColon >= 0 && s.indexOf("::", doubleColon + 2) >= 0) {
@@ -311,6 +376,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         return out;
     }
 
+    /** IPv6의 {@code ::} 좌/우 세그먼트 목록을 16비트 워드 배열로 파싱합니다 (끝단 IPv4 임베딩은 2워드로 변환). */
     private static int[] parseIpv6SegmentList(String part, boolean allowIpv4Tail) {
         if (part.isEmpty()) {
             return new int[0];
@@ -354,10 +420,21 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         return trimmed;
     }
 
+    // ==========================================================================
+    // 5. 버킷 키 추출, 메모리 상한 정리 및 내부 자료구조
+    // ==========================================================================
+
+    /** Tomcat RemoteIpValve가 신뢰 프록시를 거쳐 확정한 원격 IP를 정규화해 버킷 키로 반환합니다. */
     private static String resolveClientKey(HttpServletRequest request) {
         return normalizeClientIp(request.getRemoteAddr());
     }
 
+    /**
+     * 스코프별 버킷 수가 상한({@link #MAX_BUCKETS_PER_SCOPE})에 도달하면 만료된 항목을 먼저 정리하고,
+     * 여전히 가득 차 있으면 가장 오래된 {@link #EVICT_BATCH}개만 선별 축출합니다.
+     *
+     * <p>CAS 플래그({@code evicting})로 동시 다발적인 정리 스레드 경합을 막아 지연 급증을 예방합니다.
+     */
     private static void evictIfNeeded(ScopeBuckets scopeStore, long now) {
         ConcurrentHashMap<String, WindowCounter> entries = scopeStore.entries();
         if (entries.size() < MAX_BUCKETS_PER_SCOPE) {
@@ -382,10 +459,13 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         }
     }
 
+    /** 매칭된 속도 제한 스코프명과 분당 최대 허용 요청 수 */
     private record LimitRule(String scope, int limit) {}
 
+    /** 특정 클라이언트 키의 현재 1분 윈도우 시작 시각과 누적 요청 횟수 */
     private record WindowCounter(long windowStartMs, AtomicInteger count) {}
 
+    /** 스코프별 독립 버킷 맵과 중복 축출 방지 CAS 플래그 묶음 */
     private static final class ScopeBuckets {
         private final ConcurrentHashMap<String, WindowCounter> entries = new ConcurrentHashMap<>();
         private final AtomicBoolean evicting = new AtomicBoolean(false);

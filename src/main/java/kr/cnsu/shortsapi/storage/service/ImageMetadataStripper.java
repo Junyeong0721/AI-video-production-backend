@@ -6,16 +6,41 @@ import java.util.Arrays;
 import java.util.Set;
 
 /**
- * 업로드 이미지(JPEG · PNG · WebP) 무손실 바이너리 메타데이터(EXIF GPS · 촬영기기 · XMP · 주석) 제거기 (v2.13).
- * - 픽셀 디코딩(ImageIO.read) 없이 컨테이너 세그먼트/청크 레벨에서만 동작하므로
- *   화질 저하 0%이며, Decompression Bomb(초고해상도 이미지 OOM) 공격에 원천적으로 안전합니다.
+ * 업로드 이미지(JPEG · PNG · WebP) 무손실 바이너리 메타데이터 제거 유틸리티 (v2.13).
+ *
+ * <p><b>역할 및 호출 위치:</b>
+ * {@link LocalFileStorageService#receiveDirectUpload}가 사진을 디스크에 확정 저장하기 직전에 호출하여
+ * 개인정보가 담길 수 있는 EXIF GPS 위치 정보, 촬영 기기 모델, XMP 편집 이력, 파일 주석 등을 제거합니다.
+ *
+ * <p><b>왜 {@code ImageIO.read()} 재인코딩 대신 바이너리 컨테이너 파싱을 사용하는가?</b>
+ * <ul>
+ *   <li><b>화질 손실 0%:</b> 압축된 픽셀 스트림(JPEG 엔트로피, PNG IDAT, WebP VP8/VP8L)을
+ *       전혀 풀지 않고 그대로 복사하므로 재압축에 의한 화질 열화가 없습니다.</li>
+ *   <li><b>Decompression Bomb 원천 차단:</b> 10MB 이하의 악성 파일이 디코딩 시 수 기가바이트
+ *       비트맵으로 팽창해 JVM OOM을 유발하는 공격 경로 자체가 존재하지 않습니다.</li>
+ *   <li><b>Fail-Closed 구조 검증:</b> 필수 구조(SOS/EOI, IHDR/IDAT/IEND, VP8/VP8L/ANMF)가 없거나
+ *       길이가 위조된 손상 파일은 {@link IllegalArgumentException}을 던져 업로드를 거부합니다.</li>
+ * </ul>
  */
 public final class ImageMetadataStripper {
 
+    // ==========================================================================
+    // 1. 상수 및 진입점 (포맷 분기)
+    // ==========================================================================
+
+    /** PNG에서 제거할 보조 메타데이터 청크 타입 목록 (EXIF, 비압축/압축/국제 텍스트, 최종 수정 시각) */
     private static final Set<String> PNG_STRIPPED_CHUNKS = Set.of("eXIf", "tEXt", "zTXt", "iTXt", "tIME");
 
     private ImageMetadataStripper() {}
 
+    /**
+     * MIME 타입에 따라 JPEG · PNG · WebP 바이너리에서 메타데이터를 무손실 제거합니다.
+     *
+     * @param data     업로드된 원본 이미지 바이트 배열 (최소 12바이트 이상)
+     * @param mimeType 사전 서명 시 검증된 이미지 MIME 타입 ({@code image/jpeg}, {@code image/png}, {@code image/webp})
+     * @return 메타데이터가 제거된 이미지 바이트 배열 (제거 대상이 없으면 원본 배열 반환 가능)
+     * @throws IllegalArgumentException 시그니처 불일치 또는 필수 이미지 청크 누락 등 손상된 파일일 때
+     */
     public static byte[] strip(byte[] data, String mimeType) {
         if (data == null || data.length < 12 || mimeType == null) {
             throw new IllegalArgumentException("손상되었거나 크기가 너무 작은 이미지 파일입니다.");
@@ -33,8 +58,25 @@ public final class ImageMetadataStripper {
         return data;
     }
 
-    /** JPEG: 프로그레시브 다중 스캔 포함 APP1~APP15/COM 및 EOI 이후 꼬리 데이터 완전 제거 (v2.24) */
+    // ==========================================================================
+    // 2. JPEG 세그먼트 파서 (APP1~APP15 / COM / EOI 이후 꼬리 데이터 제거)
+    // ==========================================================================
+
+    /**
+     * JPEG 컨테이너에서 메타데이터 세그먼트({@code APP1~APP15}, {@code COM})와 {@code EOI} 이후 꼬리 데이터를 제거합니다 (v2.24).
+     *
+     * <p><b>동작 원리:</b>
+     * <ul>
+     *   <li>{@code SOI(FF D8)}로 시작해 세그먼트 마커를 순차 파싱합니다.</li>
+     *   <li>{@code APP0(FF E0, JFIF)}와 양자화/허프만/프레임 테이블은 보존하고,
+     *       EXIF/XMP/ICC 등이 들어가는 {@code APP1~APP15(FF E1~EF)} 및 주석 {@code COM(FF FE)}만 건너뜁니다.</li>
+     *   <li>프로그레시브 JPEG는 {@code SOS(FF DA)}가 여러 번 나타나므로 첫 SOS 이후 바로 파일 끝까지 복사하지 않고,
+     *       엔트로피 스캔 내부의 바이트 스터핑({@code FF 00})과 리스타트 마커({@code FF D0~D7})를 안전하게 통과하며
+     *       다음 마커를 찾아 {@code EOI(FF D9)}에서 정확히 종료합니다. 이로써 EOI 뒤에 숨긴 악성/폴리글롯 꼬리 데이터도 제거됩니다.</li>
+     * </ul>
+     */
     static byte[] stripJpeg(byte[] data) {
+        // JPEG 매직 바이트(SOI: FF D8) 확인
         if (data.length < 4 || (data[0] & 0xFF) != 0xFF || (data[1] & 0xFF) != 0xD8) {
             throw new IllegalArgumentException("유효한 JPEG 시그니처가 아닙니다.");
         }
@@ -48,6 +90,7 @@ public final class ImageMetadataStripper {
             if ((data[pos] & 0xFF) != 0xFF) {
                 throw new IllegalArgumentException("비정상적인 JPEG 세그먼트 마커 구조입니다.");
             }
+            // JPEG 표준상 마커 앞에는 패딩용 0xFF 바이트가 연속될 수 있으므로 모두 건너뜀
             while (pos < data.length && (data[pos] & 0xFF) == 0xFF) {
                 pos++;
             }
@@ -56,6 +99,7 @@ public final class ImageMetadataStripper {
             }
             int marker = data[pos++] & 0xFF;
 
+            // EOI(End Of Image: FF D9): 이미지 본문(SOS)을 최소 1회 통과한 경우에만 정상 종료 (이후 꼬리 바이트는 자동 폐기)
             if (marker == 0xD9) {
                 if (!sawSos) {
                     throw new IllegalArgumentException("이미지 본문(SOS)이 없는 손상된 JPEG 파일입니다.");
@@ -64,6 +108,7 @@ public final class ImageMetadataStripper {
                 out.write(0xD9);
                 return out.toByteArray();
             }
+            // 길이 필드가 없는 단독 마커(RST0~RST7: D0~D7, TEM: 01)는 2바이트 그대로 복사
             if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) {
                 out.write(0xFF);
                 out.write(marker);
@@ -72,13 +117,14 @@ public final class ImageMetadataStripper {
             if (pos + 2 > data.length) {
                 throw new IllegalArgumentException("손상되거나 잘린 JPEG 세그먼트 길이입니다.");
             }
+            // 세그먼트 길이는 Big-Endian 2바이트이며 길이 필드 자신(2바이트)을 포함함
             int segLen = ((data[pos] & 0xFF) << 8) | (data[pos + 1] & 0xFF);
             if (segLen < 2 || pos + segLen > data.length) {
                 throw new IllegalArgumentException("손상되거나 범위를 초과한 JPEG 세그먼트입니다.");
             }
 
             if (marker == 0xDA) {
-                // SOS 헤더 복사 후 엔트로피 코딩 데이터 스캔(FF 00 바이트 스터핑·FF D0..D7 리스타트 마커 통과)
+                // SOS(Start Of Scan) 헤더 복사 후 엔트로피 코딩 데이터 스캔(FF 00 바이트 스터핑·FF D0..D7 리스타트 마커 통과)
                 sawSos = true;
                 out.write(0xFF);
                 out.write(0xDA);
@@ -96,6 +142,7 @@ public final class ImageMetadataStripper {
                             break;
                         }
                         int nextByte = data[pos] & 0xFF;
+                        // FF 00은 압축 데이터 내부의 리터럴 0xFF 표현이고, FF D0~D7은 스캔 내 동기화 마커이므로 스캔 계속 진행
                         if (nextByte == 0x00 || (nextByte >= 0xD0 && nextByte <= 0xD7)) {
                             pos++;
                             continue;
@@ -114,6 +161,7 @@ public final class ImageMetadataStripper {
                 continue;
             }
 
+            // APP1~APP15(EXIF/XMP/IPTC 등)와 COM(주석) 세그먼트만 선택적으로 제외
             boolean shouldStrip = (marker >= 0xE1 && marker <= 0xEF) || marker == 0xFE;
             if (!shouldStrip) {
                 out.write(0xFF);
@@ -127,8 +175,18 @@ public final class ImageMetadataStripper {
                 : "이미지 본문(SOS)이 없는 손상된 JPEG 파일입니다.");
     }
 
-    /** PNG: eXIf, tEXt, zTXt, iTXt, tIME 보조 메타 청크만 제거 (IHDR/PLTE/IDAT/IEND/색상 청크 보존) */
+    // ==========================================================================
+    // 3. PNG 청크 필터 (eXIf / tEXt / zTXt / iTXt / tIME 제거)
+    // ==========================================================================
+
+    /**
+     * PNG 파일에서 보조 메타데이터 청크({@code eXIf}, {@code tEXt}, {@code zTXt}, {@code iTXt}, {@code tIME})만 제거합니다.
+     *
+     * <p>이미지 본체와 색감에 필수인 {@code IHDR}, {@code PLTE}, {@code IDAT}, {@code IEND} 및 색상 프로파일 청크는
+     * CRC를 포함해 원형 그대로 보존하며, 필수 청크 3종({@code IHDR}/{@code IDAT}/{@code IEND}) 중 하나라도 빠지면 거절합니다.
+     */
     static byte[] stripPng(byte[] data) {
+        // 8바이트 표준 PNG 시그니처(89 50 4E 47 0D 0A 1A 0A) 검증
         if (data.length < 8
                 || (data[0] & 0xFF) != 0x89 || data[1] != 'P' || data[2] != 'N' || data[3] != 'G'
                 || data[4] != 0x0D || data[5] != 0x0A || data[6] != 0x1A || data[7] != 0x0A) {
@@ -144,11 +202,13 @@ public final class ImageMetadataStripper {
         boolean sawIhdr = false;
         boolean sawIdat = false;
         boolean sawIend = false;
+        // 각 PNG 청크 구조: [길이 4B (Big-Endian)] + [타입 4B (ASCII)] + [데이터 N B] + [CRC 4B] = 총 12 + N 바이트
         while (pos + 12 <= data.length) {
             int chunkLen = ((data[pos] & 0xFF) << 24)
                     | ((data[pos + 1] & 0xFF) << 16)
                     | ((data[pos + 2] & 0xFF) << 8)
                     | (data[pos + 3] & 0xFF);
+            // 64비트 long 덧셈으로 chunkLen이 큰 음수/오버플로 값일 때도 안전하게 범위 초과 차단
             if (chunkLen < 0 || (long) pos + 12L + chunkLen > data.length) {
                 throw new IllegalArgumentException("손상되거나 범위를 초과한 PNG 청크입니다.");
             }
@@ -165,6 +225,7 @@ public final class ImageMetadataStripper {
             pos += totalChunkBytes;
             if ("IEND".equals(type)) {
                 sawIend = true;
+                // IEND 이후 붙은 불필요한 꼬리 데이터는 복사하지 않고 즉시 종료
                 break;
             }
         }
@@ -174,8 +235,24 @@ public final class ImageMetadataStripper {
         return out.toByteArray();
     }
 
-    /** WebP (RIFF): EXIF 및 XMP 청크 제거 후 RIFF 크기·VP8X 플래그 재계산 (이미지 청크 필수 검증 — v2.24) */
+    // ==========================================================================
+    // 4. WebP (RIFF) 청크 필터 (EXIF / XMP 제거 + VP8X 플래그 및 RIFF 크기 재계산)
+    // ==========================================================================
+
+    /**
+     * WebP(RIFF 컨테이너)에서 {@code EXIF} 및 {@code XMP } 청크를 제거하고 헤더 일관성을 복원합니다 (v2.24).
+     *
+     * <p><b>주의사항 및 보정 로직:</b>
+     * <ul>
+     *   <li>RIFF 규격상 홀수 크기 청크 뒤에는 1바이트 패딩이 붙으므로 짝수 정렬({@code chunkSize + (chunkSize & 1L)})을 적용하되,
+     *       64비트 연산으로 {@code 0x7FFFFFFF + 1} 정수 오버플로 공격을 차단합니다.</li>
+     *   <li>{@code VP8X} 확장 헤더가 존재하는 경우, EXIF/XMP 청크를 지운 뒤에도 비트 플래그가 켜져 있으면
+     *       일부 디코더가 파일을 손상된 것으로 간주하므로 EXIF({@code 0x08})·XMP({@code 0x04}) 비트를 함께 해제합니다.</li>
+     *   <li>실제 이미지 청크({@code VP8 }, {@code VP8L}, {@code ANMF})가 없거나 컨테이너 끝이 정확히 맞지 않으면 거부합니다.</li>
+     * </ul>
+     */
     static byte[] stripWebp(byte[] data) {
+        // 최소 크기(20B) 및 RIFF....WEBP 시그니처 확인
         if (data.length < 20
                 || data[0] != 'R' || data[1] != 'I' || data[2] != 'F' || data[3] != 'F'
                 || data[8] != 'W' || data[9] != 'E' || data[10] != 'B' || data[11] != 'P') {
@@ -185,6 +262,7 @@ public final class ImageMetadataStripper {
         int pos = 12;
         boolean strippedAny = false;
         boolean sawImageChunk = false;
+        // 각 RIFF 서브청크 구조: [FourCC 4B] + [크기 4B (Little-Endian)] + [페이로드 + 홀수 시 1B 패딩]
         while (pos + 8 <= data.length) {
             String fourCc = new String(data, pos, 4, StandardCharsets.US_ASCII);
             int chunkSize = (data[pos + 4] & 0xFF)
@@ -207,7 +285,7 @@ public final class ImageMetadataStripper {
                     sawImageChunk = true;
                 }
                 byte[] copy = Arrays.copyOfRange(data, pos, pos + 8 + paddedInt);
-                // VP8X 확장 헤더가 있는 경우 EXIF(0x08) · XMP(0x04) 플래그 비트 해제
+                // VP8X 확장 헤더가 있는 경우 EXIF(0x08) · XMP(0x04) 플래그 비트 해제 (0x08 | 0x04 = 0x0C)
                 if ("VP8X".equals(fourCc) && copy.length >= 12) {
                     copy[8] = (byte) (copy[8] & ~0x0C);
                 }
@@ -215,12 +293,15 @@ public final class ImageMetadataStripper {
             }
             pos += 8 + paddedInt;
         }
+        // 남은 잔여 바이트가 있거나 실제 영상 프레임 청크가 하나도 없으면 위변조/손상 파일로 차단
         if (pos != data.length || !sawImageChunk) {
             throw new IllegalArgumentException("이미지 데이터가 없거나 손상된 WebP 파일입니다.");
         }
+        // 제거된 메타 청크가 없으면 불필요한 재조립을 생략하고 원본 그대로 반환
         if (!strippedAny) {
             return data;
         }
+        // RIFF 헤더의 전체 파일 크기 필드(파일 전체 크기 - 8 = "WEBP"(4B) + 재조립된 본문 길이)를 Little-Endian으로 재기록
         byte[] body = chunks.toByteArray();
         int riffSize = 4 + body.length;
         ByteArrayOutputStream out = new ByteArrayOutputStream(12 + body.length);

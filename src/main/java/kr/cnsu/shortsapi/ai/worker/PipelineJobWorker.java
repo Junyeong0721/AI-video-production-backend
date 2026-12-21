@@ -53,19 +53,66 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 비동기 5단계 파이프라인 큐 워커 (WBS A3 — PostgreSQL FOR UPDATE SKIP LOCKED).
- * - QA Round 7 보강:
- *   1. TransactionTemplate으로 잡 선점/단계 갱신/완료/실패를 짧은 개별 트랜잭션으로 분리 (AOP 자기호출 우회 및 25P02 무한루프 원천 차단)
- *   2. AtomicReference<PipelineStep>으로 실제 실패 단계를 정확히 추적
- *   3. loadActiveScenes()에 request_id 소유권 조인 강제 (타인 시안 IDOR 차단)
- *   4. loadPreviousVersionCuts()에서 version < targetVersion 최신 DONE 컷을 조회해 v3 연속 부분 재생성·TTS 재사용 지원
- *   5. v2+ 부분 재생성(SCRIPT 제외) 시 직전 버전의 $0 수정 자막(cues_json) 보존
- *   6. 서버 비정상 종료로 15분 이상 RUNNING에 멈춘 좀비 잡 자동 FAILED 복구
+ * 비동기 5단계 AI 숏폼 영상 제작 파이프라인 큐 워커 (WBS A3 — PostgreSQL {@code FOR UPDATE SKIP LOCKED}).
+ *
+ * <h3>1. 시스템 내 역할 및 연결 구조</h3>
+ * <ul>
+ *   <li><b>앞단(큐 등록)</b>: 요청/검수/운영 서비스가 {@code pipeline_jobs(status='QUEUED')}에 적재한
+ *       전체 생성({@code FULL}), 구간 부분 재생성({@code PARTIAL_REGEN}), $0 자막 경량 재합성({@code SUBTITLE_ONLY}) 잡을 소비합니다.</li>
+ *   <li><b>실행 모델</b>: Spring 4스레드 스케줄러 풀({@code spring.task.scheduling.pool.size=4}, {@code shorts-sched-*})이
+ *       {@code app.scheduler.pipeline-poll-ms}(기본 3초) 간격으로 {@link #pollQueue()}를 호출해 잡을 선점합니다.
+ *       5초 개별 컷 병렬 생성 시에는 잡별 임시 스레드 풀({@code kling-cut-*}, 최대 {@code max-parallel-cuts})을 추가로 사용합니다.</li>
+ *   <li><b>연동 모듈</b>: {@link TtsSynthesizerAdapter}(Kling 네이티브 한국어 음성 설정), {@link VideoGeneratorAdapter}(Kling 4.0 영상 생성),
+ *       {@link SubtitleSrtService}/{@link SubtitleTimingAlignerService}(자막 생성·음성 싱크 정렬),
+ *       {@link FfmpegVideoComposerService}(클립·BGM·자막·워터마크·엔딩카드 합성), {@link MediaStorageService}(스토리지 관리),
+ *       {@link NotificationService}/{@link AuditLogService}(검수 알림·감사 로그).</li>
+ *   <li><b>주요 테이블</b>: {@code content_requests}, {@code pipeline_jobs}, {@code job_steps}, {@code job_cut_tasks},
+ *       {@code video_versions}, {@code ai_cost_ledger}, {@code request_proposals}, {@code proposal_scenes}, {@code request_assets}.</li>
+ * </ul>
+ *
+ * <h3>2. 5단계 파이프라인 흐름</h3>
+ * <pre>
+ *   SCRIPT(대본·프롬프트 확정) → TTS(한국어 음성 규칙/트랙 준비) → CLIPS(AI 영상 생성 또는 기존 컷 재사용)
+ *     → SUBTITLE(자막 타임코드 생성·음성 싱크 정렬) → COMPOSE(FFmpeg 최종 합성·버전 등록·검수 알림)
+ * </pre>
+ *
+ * <h3>3. 핵심 아키텍처 및 안전 규칙</h3>
+ * <ol>
+ *   <li><b>짧은 개별 트랜잭션({@link TransactionTemplate}) &amp; DB 하트비트 리스 복구</b>:
+ *       외부 AI 폴링과 FFmpeg 인코딩은 수 분이 걸리므로 DB 커넥션을 점유하지 않도록 트랜잭션 밖에서 수행합니다.
+ *       잡 선점·단계 전이·폴링 하트비트({@code pipeline_jobs.updated_at})·완료/실패 기록만 짧은 트랜잭션으로 분리해
+ *       AOP 자기호출 문제와 PostgreSQL {@code 25P02} 연쇄 실패를 차단합니다.
+ *       서버 비정상 종료 등으로 15분 이상 하트비트가 갱신되지 않은 {@code RUNNING} 좀비 잡은 {@link #recoverStaleRunningJobs()}가 자동 {@code FAILED} 복구합니다.</li>
+ *   <li><b>락 순서 통일 &amp; 대체 잡(Superseded) 방어</b>:
+ *       취소/타임아웃 복구/완료/실패 모두 {@code content_requests → pipeline_jobs} 순서로 행 잠금을 획득해 AB-BA 데드락을 방지합니다.
+ *       장기 작업 중간마다 {@code RUNNING} 상태를 재검증({@link JobSupersededException})해 이미 중단·재시도된 구 워커가 신규 결과를 덮어쓰지 못하게 합니다.</li>
+ *   <li><b>Kling 4.0 연속 멀티샷(V7 {@code source_video_key}) vs 5초 슬라이스 부분 재생성 호환</b>:
+ *       신규 전체 생성 시 15~30초 연속 멀티샷으로 5초 끊김을 없애고 단일 마스터를 V7 컬럼({@code source_task_id}, {@code source_video_key}, {@code source_duration_sec})에 기록합니다.
+ *       동시에 FFmpeg로 5초 단위 슬라이스를 잘라 {@code job_cut_tasks}에 보관하므로 이후 S06 검수실에서 특정 컷만 고치는 {@code PARTIAL_REGEN} 시 정상 컷을 $0로 재사용할 수 있습니다.
+ *       {@code SUBTITLE_ONLY}($0 경량 재합성) 및 {@code SUBTITLE}/{@code COMPOSE} 재시도 시에는 V7 연속 마스터를 우선 재사용합니다.</li>
+ *   <li><b>이중 과금 방지(Task-ID Resume) &amp; 주인공 외형 일관성({@code @ref_2})</b>:
+ *       외부 Kling 제출 직후 {@code interaction_id}를 {@code job_cut_tasks(RUNNING)}에 즉시 저장해, 24시간 내 동일 조건 재시도 시 재제출 없이 기존 작업을 이어받습니다.
+ *       명시적 인물 사진({@code CHARACTER})이 없을 때는 선행 말하기 컷 또는 직전 버전에서 주인공 프레임을 {@code tmp/autoref_*.jpg}로 자동 추출해 후속 컷에 {@code @ref_2}로 전달합니다.</li>
+ *   <li><b>V8 {@code plan_snapshot_json} 기획 스냅샷 보존</b>:
+ *       버전 완료 시점의 기획·시안·장면 대본을 {@code video_versions.plan_snapshot_json}에 저장하되,
+ *       {@code SUBTITLE_ONLY} 재합성 시에는 기존 기획 스냅샷을 덮어쓰지 않고 보존합니다.</li>
+ *   <li><b>비용 원장({@code ai_cost_ledger}) 정산 &amp; 스토리지 누수 차단</b>:
+ *       TTS 및 컷/세그먼트 생성 완료 시 {@code content_requests.total_cost_usd} 누적과 {@code ai_cost_ledger} 기록을 단일 트랜잭션으로 처리합니다.
+ *       교체·실패·대체로 버려지는 파일은 DB 참조 여부 확인({@link #deleteStorageKeyIfUnreferenced(String)}) 후 고아 파일 없이 정리합니다.</li>
+ *   <li><b>QA 보강 이력 요약</b>:
+ *       {@code AtomicReference<PipelineStep>}으로 실제 실패 단계를 정확히 추적하고, {@code loadActiveScenes()}에 {@code request_id} 소유권 조인을 강제(IDOR 차단)하며,
+ *       v2+ 부분 재생성({@code SCRIPT} 제외) 시 직전 버전의 $0 수정 자막({@code cues_json})을 보존합니다.</li>
+ * </ol>
  */
 @Service
 public class PipelineJobWorker {
 
+    // ==========================================================================
+    // 1. 상수, 의존성 필드 및 생성자
+    // ==========================================================================
+
     private static final Logger log = LoggerFactory.getLogger(PipelineJobWorker.class);
+    /** 파이프라인 표준 실행 순서 — 단계 인덱스 비교(startIdx)와 첫 미완료 단계 판별의 기준입니다. */
     private static final List<PipelineStep> ORDERED_STEPS = List.of(
             PipelineStep.SCRIPT, PipelineStep.TTS, PipelineStep.CLIPS,
             PipelineStep.SUBTITLE, PipelineStep.COMPOSE);
@@ -83,8 +130,12 @@ public class PipelineJobWorker {
     private final NotificationService notificationService;
     private final AuditLogService auditLogService;
     private final ObjectMapper objectMapper;
+    /** 장시간 AI 호출과 DB 상태 전이를 분리해 짧은 개별 트랜잭션으로 커밋하기 위한 프로그래밍 방식 트랜잭션 템플릿 */
     private final TransactionTemplate txTemplate;
 
+    /**
+     * 파이프라인 실행에 필요한 AI 어댑터·합성 서비스·스토리지·트랜잭션 관리자를 주입받아 워커를 초기화합니다.
+     */
     public PipelineJobWorker(
             JdbcTemplate jdbcTemplate,
             AdminPolicyService policyService,
@@ -117,6 +168,15 @@ public class PipelineJobWorker {
         this.txTemplate = new TransactionTemplate(transactionManager);
     }
 
+    // ==========================================================================
+    // 2. 스케줄러 폴링, 좀비 잡 하트비트 복구 및 잡 선점/실패 처리
+    // ==========================================================================
+
+    /**
+     * 고정 지연 스케줄러 진입점(기본 3초 간격, 4스레드 스케줄러 풀 중 1스레드 사용).
+     * 매 주기마다 (1) 15분 이상 하트비트가 끊긴 좀비 잡을 먼저 복구한 뒤 (2) 대기열에서 다음 잡 1건을 선점·실행합니다.
+     * 예외를 내부에서 삼켜 로깅함으로써 스케줄러 루프가 예기치 않게 중단되지 않도록 보호합니다.
+     */
     @Scheduled(fixedDelayString = "${app.scheduler.pipeline-poll-ms:3000}")
     public void pollQueue() {
         try {
@@ -127,10 +187,19 @@ public class PipelineJobWorker {
         }
     }
 
-    /** 비정상 종료로 15분 이상 RUNNING 상태에 머문 좀비 잡을 FAILED로 복구해 관리자가 재시도할 수 있게 합니다. */
+    /**
+     * 서버 비정상 종료·네트워크 단절 등으로 15분 이상 하트비트({@code updated_at})가 갱신되지 않은
+     * {@code RUNNING} 좀비 잡을 {@code FAILED}로 자동 복구해 관리자/요청자가 재시도할 수 있게 합니다.
+     *
+     * <p>단순 {@code started_at} 대신 {@code COALESCE(updated_at, started_at)}을 기준으로 삼아,
+     * 정상적으로 Kling 폴링 하트비트를 보내고 있는 장기 작업이 오탐으로 강제 중단되는 사고를 막습니다.</p>
+     *
+     * @return 이번 복구 사이클에서 {@code FAILED}로 전환한 좀비 잡 건수
+     */
     public int recoverStaleRunningJobs() {
         Integer recovered = txTemplate.execute(status -> {
             // 정상 폴링 중인 장기 Live Kling 잡 강제 종료 방지를 위해 updated_at 하트비트 기준으로 15분 고착만 판별 (QA10 P1-6)
+            // 취소/완료 트랜잭션과 동일한 락 순서(content_requests -> pipeline_jobs) + SKIP LOCKED로 동시 경합 차단
             List<Map<String, Object>> stale = jdbcTemplate.queryForList(
                     "SELECT j.id, j.request_id FROM content_requests r "
                             + "JOIN pipeline_jobs j ON j.request_id = r.id "
@@ -170,6 +239,7 @@ public class PipelineJobWorker {
             }
             return count;
         });
+        // 복구 주기에 맞춰 1시간 이상 잔류한 내부 임시 주인공 참조 프레임도 함께 청소
         cleanupStaleAutoRefFrames();
         return recovered == null ? 0 : recovered;
     }
@@ -200,7 +270,15 @@ public class PipelineJobWorker {
     }
 
     /**
-     * 대기열(pipeline_jobs.status = 'QUEUED')에서 1건을 SKIP LOCKED로 선점해 실행합니다.
+     * 대기열({@code pipeline_jobs.status = 'QUEUED'})에서 1건을 {@code SKIP LOCKED}로 선점해 실행합니다.
+     *
+     * <p>실행 중 예외 처리 정책:
+     * <ul>
+     *   <li>{@link JobSupersededException}: 사용자가 취소했거나 타임아웃 후 재시도 잡이 이미 대체한 정상 조기 종료 → DB를 건드리지 않고 종료.</li>
+     *   <li>그 외 {@link Exception}: {@link #sanitizeWorkerErrorMessage(Throwable)}로 민감 경로·SQL을 가린 뒤
+     *       {@code content_requests → pipeline_jobs} 락 순서로 {@code FAILED} 상태와 정확한 실패 단계({@code activeStep})를 원자적으로 기록.</li>
+     * </ul>
+     * </p>
      *
      * @return 처리한 잡이 있으면 true, 큐가 비어 있으면 false
      */
@@ -211,6 +289,7 @@ public class PipelineJobWorker {
         }
 
         PipelineStep startStep = resolveStartStep(job);
+        // executeJob 내부 어느 지점에서 예외가 터지더라도 실제 실패 단계를 정확히 job_steps에 기록하기 위해 AtomicReference로 추적
         AtomicReference<PipelineStep> activeStep = new AtomicReference<>(startStep);
         try {
             executeJob(job, startStep, activeStep);
@@ -234,6 +313,7 @@ public class PipelineJobWorker {
                                     + "WHERE id = ? AND status IN ('QUEUED', 'RUNNING')",
                             safeMsg, job.id());
                     if (updatedJob == 0) {
+                        // 이미 취소·타임아웃 복구·재시도로 대체된 잡이므로 content_requests/job_steps를 덮어쓰지 않고 스킵
                         log.info("Skipping stale FAILED mark for superseded pipeline job #{} (request #{})",
                                 job.id(), job.requestId());
                         return;
@@ -255,7 +335,11 @@ public class PipelineJobWorker {
     }
 
     /**
-     * 비관리자 사용자에게 SQL 문·서버 절대 경로·NUL(\u0000) 바이트가 노출되거나 FAILED 상태 저장이 실패하지 않도록 오류 메시지를 정제합니다 (v2.23).
+     * 비관리자 사용자에게 SQL 문·서버 절대 경로·내부 URL·NUL(\u0000) 바이트가 노출되거나
+     * PostgreSQL 텍스트 컬럼에 NUL 바이트가 들어가 FAILED 상태 저장 자체가 실패하는 문제를 막기 위해 오류 메시지를 정제합니다 (v2.23).
+     *
+     * @param e 파이프라인 실행 중 발생한 원본 예외
+     * @return UI와 DB {@code error_message} 컬럼에 안전하게 저장·표시할 수 있는 최대 300자 메시지
      */
     public static String sanitizeWorkerErrorMessage(Throwable e) {
         if (e == null) {
@@ -268,6 +352,7 @@ public class PipelineJobWorker {
         if (raw == null || raw.isBlank()) {
             return "파이프라인 처리 중 오류가 발생했습니다.";
         }
+        // PostgreSQL UTF-8은 \u0000(NUL) 삽입 시 즉시 예외가 나므로 제어문자·OS 절대경로·외부 URL을 일괄 마스킹
         String cleaned = raw.replace('\u0000', ' ')
                 .replaceAll("[\\p{Cntrl}]+", " ")
                 .replaceAll("[A-Za-z]:\\\\[^\\s,;\"'()]+", "[경로 숨김]")
@@ -279,6 +364,7 @@ public class PipelineJobWorker {
             return "파이프라인 처리 중 오류가 발생했습니다.";
         }
         String lower = cleaned.toLowerCase(java.util.Locale.ROOT);
+        // 래핑된 예외 메시지 안에 SQL 문이나 제약조건명이 섞여 들어온 경우 일반 메시지로 치환
         if ((lower.contains("select ") && lower.contains(" from "))
                 || (lower.contains("update ") && lower.contains(" set "))
                 || lower.contains("insert into ")
@@ -294,6 +380,13 @@ public class PipelineJobWorker {
         return cleaned;
     }
 
+    /**
+     * 대기열에서 가장 오래된 {@code QUEUED} 잡 1건을 PostgreSQL {@code FOR UPDATE OF r, j SKIP LOCKED}로 선점합니다.
+     * 요청 상태를 {@code QUEUED → GENERATING}, 잡 상태를 {@code QUEUED → RUNNING}으로 원자적으로 전환해
+     * 다중 워커 스레드가 같은 잡을 중복 실행하지 못하도록 보장합니다.
+     *
+     * @return 선점한 잡 정보, 처리할 대기 잡이 없으면 {@code null}
+     */
     private QueuedJob claimNextQueuedJob() {
         // cancel()과 동일한 락 순서(content_requests -> pipeline_jobs)로 AB-BA 데드락 원천 차단
         List<QueuedJob> jobs = jdbcTemplate.query(
@@ -328,6 +421,22 @@ public class PipelineJobWorker {
         return job;
     }
 
+    // ==========================================================================
+    // 3. 5단계 파이프라인 메인 오케스트레이터 (SCRIPT → TTS → CLIPS → SUBTITLE → COMPOSE)
+    // ==========================================================================
+
+    /**
+     * 선점된 잡 1건에 대해 {@code startStep}부터 {@code COMPOSE}까지 5단계 파이프라인을 순차 오케스트레이션합니다.
+     *
+     * <p>재시도({@code target_step} 지정), 부분 재생성({@code PARTIAL_REGEN}), $0 자막 재합성({@code SUBTITLE_ONLY})은
+     * {@code startIdx}를 앞당겨 불필요한 선행 유료 단계를 건너뛰고 직전 버전의 클립·연속 마스터·수정 자막을 재사용합니다.
+     * 마지막 완료 트랜잭션에서 {@code video_versions}(V8 {@code plan_snapshot_json} 포함)와 {@code REVIEW_PENDING} 전이,
+     * 검수자/요청자 알림, 감사 로그를 한 번에 커밋하며, 선점 해제·실패 시 생성된 고아 파일을 즉시 회수합니다.</p>
+     *
+     * @param job        선점한 파이프라인 잡 메타데이터
+     * @param startStep  이번 잡이 실행을 시작할 첫 단계
+     * @param activeStep 예외 발생 시 실제 실패 단계를 외부 catch 블록으로 전달하기 위한 추적기
+     */
     private void executeJob(
             QueuedJob job,
             PipelineStep startStep,
@@ -341,7 +450,7 @@ public class PipelineJobWorker {
         List<ProposalSceneDto> scenes = txTemplate.execute(s -> loadActiveScenes(ctx));
         int startIdx = ORDERED_STEPS.indexOf(startStep);
 
-        // STEP 1: SCRIPT
+        // STEP 1: SCRIPT — 선택 시안의 5초×N컷 대본·영문 프롬프트 구성을 완료 단계로 기록
         if (startIdx <= 0) {
             activeStep.set(PipelineStep.SCRIPT);
             txTemplate.executeWithoutResult(s -> markStepRunning(
@@ -353,6 +462,7 @@ public class PipelineJobWorker {
         }
 
         // STEP 2: TTS (v2.13 — Kling 네이티브 한국어 음성 구성 · 별도 외부 유료 TTS 미사용)
+        // startIdx > 1(CLIPS/SUBTITLE/COMPOSE 재시도 또는 부분 재생성)이면 기존 job_steps에 기록된 오디오 키만 읽어 재사용
         String ttsAudioKey = null;
         if (startIdx <= 1) {
             activeStep.set(PipelineStep.TTS);
@@ -380,6 +490,7 @@ public class PipelineJobWorker {
                     markStepDone(job.requestId(), job.id(), PipelineStep.TTS, ttsCost, 1,
                             "자연어 통합 한국어 음성 설정 완료", tts.summaryLog(), tts.audioPublicUrl());
                     if (ttsCost.compareTo(BigDecimal.ZERO) > 0) {
+                        // 유료 TTS가 활성화된 어댑터일 때만 요청 누적 비용과 비용 원장(ai_cost_ledger)을 원자적 반영
                         jdbcTemplate.update(
                                 "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
                                 ttsCost, job.requestId());
@@ -394,6 +505,7 @@ public class PipelineJobWorker {
                 storageService.deleteQuietly(tts.audioStorageKey());
                 throw e;
             }
+            // DB 커밋 성공 후에만 이전 TTS 파일 삭제(트랜잭션 롤백 시 기존 파일 유실 방지)
             if (replacedTtsKey != null) {
                 storageService.deleteQuietly(replacedTtsKey);
             }
@@ -411,14 +523,17 @@ public class PipelineJobWorker {
         }
 
         // STEP 3: CLIPS (Kling 4.0 연속 멀티샷 생성 또는 5초 컷별 병렬 생성 · 부분 재생성/재시도 시 정상 컷 $0 재사용)
+        // startIdx > 2(SUBTITLE/COMPOSE 재시도 또는 SUBTITLE_ONLY)이면 현재 버전의 이미 완료된 컷까지 포함해 조회
         boolean includeTargetVersionCuts = startIdx > 2;
         Map<Integer, PreviousCut> prevCuts = txTemplate.execute(
                 s -> loadLatestPreviousCuts(job.requestId(), job.targetVersion(), includeTargetVersionCuts));
+        // 같은 targetVersion에서 직전 시도가 일부 컷만 성공 후 실패한 경우, 완료 컷은 재시도 시 $0 재사용하기 위해 별도 로드
         Map<Integer, PreviousCut> targetVersionDoneCuts = startIdx <= 2
                 ? txTemplate.execute(s -> loadDoneCutsForVersion(
                         job.requestId(), job.targetVersion(), job.resolution(), ctx.aspectRatio(), scenes))
                 : Map.of();
         List<FfmpegVideoComposerService.ClipInput> clipInputs = new ArrayList<>();
+        // 2막 분할(예: Flash 30초 = 15초×2막) 시 DB에 참조되지 않는 연속 세그먼트 임시 파일 키 목록 — COMPOSE 완료 후 finally에서 반드시 정리
         List<String> ephemeralSegmentKeys = new ArrayList<>();
         List<SubtitleCueDto> cues;
         FfmpegVideoComposerService.ComposeResult composed;
@@ -437,6 +552,7 @@ public class PipelineJobWorker {
 
             int maxSingleClipSec = aiProperties.getKling().resolveMaxSingleClipSec(job.resolution());
             List<List<ProposalSceneDto>> continuousSegments = partitionScenesIntoContinuousSegments(scenes, maxSingleClipSec);
+            // 연속 멀티샷 모드 진입 조건: 설정 활성 + 1회 10초 이상 지원 + PARTIAL_REGEN 아님 + 2컷 이상 + 직전 부분 실패 컷과 세그먼트 경계가 엇갈리지 않음
             boolean canUseContinuousMode = aiProperties.getKling().isContinuousMode()
                     && maxSingleClipSec >= 10
                     && !"PARTIAL_REGEN".equals(job.jobType())
@@ -457,6 +573,7 @@ public class PipelineJobWorker {
                         job.requestId(), job.id(), PipelineStep.CLIPS, outcome.totalCost(), 12,
                         "AI 연속 멀티샷 영상 만들기 완료", outcome.previewText(), null));
             } else {
+                // 5초 컷별 개별/병렬 생성 경로 (부분 재생성, continuous-mode 비활성, 또는 직전 컷 단위 부분 실패 복구)
                 txTemplate.executeWithoutResult(s -> markStepRunning(
                         job.requestId(), job.id(), PipelineStep.CLIPS,
                         "AI 장면 영상(" + scenes.size() + "컷)을 생성 중입니다."));
@@ -491,6 +608,7 @@ public class PipelineJobWorker {
                             PreviousCut prev = prevCuts.get(sc.sceneNo());
                             txTemplate.executeWithoutResult(s -> {
                                 ensureJobStillRunning(job.id());
+                                // 직전 버전의 정상 컷을 $0 비용으로 현재 버전 job_cut_tasks에 복제 등록해 향후 v3+에서도 연속 재사용 가능하게 유지
                                 upsertCutTask(
                                         job, ctx, sc, cutDur, prev.interactionId(), prev.clipS3Key(),
                                         prev.clipPublicUrl(), BigDecimal.ZERO);
@@ -515,6 +633,7 @@ public class PipelineJobWorker {
                         regeneratedCount++;
                     }
                 } finally {
+                    // 자동 추출한 내부 tmp/autoref_*.jpg 파일은 CLIPS 종료 즉시 삭제해 디스크 누수 차단
                     String extractedKey = autoProtagonistFrameRef.get();
                     if (extractedKey != null) {
                         storageService.deleteQuietly(extractedKey);
@@ -533,7 +652,9 @@ public class PipelineJobWorker {
                         "AI 장면 영상 만들기 완료", clipsPreview, null));
             }
         } else {
-            // SUBTITLE/COMPOSE 재시도 및 SUBTITLE_ONLY/COMPOSE 재생성 시 직전 버전 컷 보존 + V7 연속 마스터 우선 재사용 (v2.29)
+            // SUBTITLE/COMPOSE 재시도 및 SUBTITLE_ONLY/COMPOSE 재생성($0 경량 재인코딩):
+            // 1) 직전 버전 컷 행을 현재 targetVersion으로 이월 보존하고
+            // 2) V7 연속 마스터(source_video_key)가 유효하면 5초 슬라이스 대신 통짜 마스터를 투입해 5초 끊김 없이 재합성 (v2.29)
             for (ProposalSceneDto sc : scenes) {
                 int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
                 PreviousCut prev = prevCuts == null ? null : prevCuts.get(sc.sceneNo());
@@ -550,6 +671,7 @@ public class PipelineJobWorker {
             Path reusableSourcePath = reusableSource == null ? null : safePathOrNull(reusableSource.videoKey());
             if (reusableSource != null && reusableSourcePath != null) {
                 if ("FULL".equals(job.jobType())) {
+                    // FULL 재시도 잡이 직전 실패 잡의 V7 연속 마스터를 물려받았을 때, 새 DONE 잡 행에도 V7 컬럼을 이어받아 후속 SUBTITLE_ONLY에서 재인식 가능하게 유지
                     txTemplate.executeWithoutResult(s -> {
                         ensureJobStillRunning(job.id());
                         persistJobSourceCompleted(
@@ -572,7 +694,8 @@ public class PipelineJobWorker {
             }
         }
 
-        // STEP 4: SUBTITLE — 부분 재생성(현재 버전에서 SCRIPT가 실행되지 않은 경우)에만 직전 버전 $0 자막 보존
+        // STEP 4: SUBTITLE — 부분 재생성(현재 버전에서 SCRIPT가 실행되지 않은 경우)에만 직전 버전 $0 수정 자막 보존
+        // SCRIPT가 새로 실행된 전면 재생성은 변경된 대본으로 자막을 새로 빌드해야 하므로 이전 cues_json을 승계하지 않습니다.
         activeStep.set(PipelineStep.SUBTITLE);
         boolean shouldCarryPrevCues = job.targetVersion() > 1
                 && startIdx > 0
@@ -581,6 +704,7 @@ public class PipelineJobWorker {
         List<SubtitleCueDto> carriedCues = shouldCarryPrevCues
                 ? txTemplate.execute(s -> loadLatestPreviousCues(job.requestId(), job.targetVersion()))
                 : List.of();
+        // 승계 자막이라도 개수가 비정상적이거나 전체 영상 길이를 크게 벗어나면 대본 기반 재생성으로 안전 폴백
         boolean validCarriedCues = carriedCues != null && !carriedCues.isEmpty()
                 && carriedCues.size() <= Math.max(12, scenes.size() * 2)
                 && carriedCues.stream().allMatch(c ->
@@ -591,6 +715,7 @@ public class PipelineJobWorker {
         String alignSuffix = "";
         if (!validCarriedCues && !clipInputs.isEmpty()) {
             if (startIdx <= 3) {
+                // 새로 생성한 자막은 실제 클립의 음성 발화 구간(Whisper 또는 FFmpeg 음성 감지)에 맞춰 타임코드를 자동 정렬
                 SubtitleTimingAlignerService.AlignmentResult aligned =
                         subtitleTimingAlignerService.alignCuesToClips(clipInputs, cues, ctx.durationSec());
                 cues = aligned.cues();
@@ -615,12 +740,14 @@ public class PipelineJobWorker {
                     "한글 자막 시간 맞추기 완료", subPreview, null));
         }
 
-        // STEP 5: COMPOSE
+        // STEP 5: COMPOSE — 최종 클립·BGM·자막·AI 표기 워터마크·엔딩카드를 FFmpeg로 1편 MP4로 합성
         activeStep.set(PipelineStep.COMPOSE);
         txTemplate.executeWithoutResult(s -> markStepRunning(
                 job.requestId(), job.id(), PipelineStep.COMPOSE, "클립·BGM·자막·AI 표기를 합성 중입니다."));
+        // 관리자 시스템 정책(enforceAiWatermark)이 켜져 있으면 개별 요청 설정과 무관하게 AI 워터마크 강제 표시
         boolean showWatermark = policy.enforceAiWatermark() || ctx.showAiWatermark();
         Path bgmPath = bgmAssetResolver.resolve(ctx.bgmPreset());
+        // Kling 네이티브 립싱크 말하는 영상은 클립 자체 오디오 트랙에 대사가 이미 들어 있으므로 별도 TTS 트랙을 겹치지 않음
         boolean attachTtsTrack = (!ctx.talkingVideo()
                 || !"kling-native".equalsIgnoreCase(aiProperties.getLipsyncMode()))
                 && ttsAudioKey != null
@@ -644,6 +771,7 @@ public class PipelineJobWorker {
         }
 
         final String cuesJson = objectMapper.writeValueAsString(cues);
+        // V8 기획 스냅샷: 이 버전이 어떤 제목·학과·시안·장면 대본으로 만들어졌는지 불변 기록으로 남김
         final String planSnapshotJson = buildPlanSnapshotJson(ctx, scenes);
         String versionNote = switch (job.jobType()) {
             case "SUBTITLE_ONLY" -> "자막 경량 재합성 ($0)";
@@ -666,6 +794,7 @@ public class PipelineJobWorker {
                                 + "WHERE id = ? AND status = 'RUNNING'",
                         job.id());
                 if (updatedJob == 0) {
+                    // 합성 도중 취소되거나 재시도 잡에 의해 대체된 경우 늦게 도착한 산출물을 폐기
                     log.warn("Pipeline job #{} (request #{}) was superseded before completion; discarding late output",
                             job.id(), job.requestId());
                     return false;
@@ -681,6 +810,7 @@ public class PipelineJobWorker {
                 markStepDoneUnchecked(job.requestId(), job.id(), PipelineStep.COMPOSE, BigDecimal.ZERO, 3,
                         "배경음악·자막 하나로 합치기 완료", composed.summaryLog(), null);
 
+                // V8 plan_snapshot_json 보존 규칙: SUBTITLE_ONLY 자막 재합성 시에는 기존 기획 스냅샷이 이미 채워져 있으면 그대로 유지
                 jdbcTemplate.update(
                         "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note, plan_snapshot_json) "
                                 + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb) "
@@ -700,6 +830,7 @@ public class PipelineJobWorker {
                                 + "WHERE id = ? AND status = 'GENERATING'",
                         job.targetVersion(), composed.thumbnailPublicUrl(), job.requestId());
 
+                // 완료 커밋과 동일 트랜잭션에서 검수자/관리자·요청자 알림과 감사 로그를 기록해 알림 유실 방지
                 notificationService.notifyRoles(
                         List.of(UserRole.REVIEWER, UserRole.ADMIN),
                         "검수 요청: ‘" + ctx.title() + "’ v" + job.targetVersion() + " 영상이 완성되었습니다.",
@@ -713,22 +844,36 @@ public class PipelineJobWorker {
                 return true;
             }));
         } catch (RuntimeException e) {
+            // DB 커밋 예외 시 방금 합성한 최종 MP4·썸네일·무자막 원본 마스터를 즉시 삭제
             storageService.deleteQuietly(composed.videoStorageKey());
             storageService.deleteQuietly(composed.thumbnailStorageKey());
             storageService.deleteQuietly(composed.rawMasterStorageKey());
             throw e;
         }
         if (!committed) {
+            // 대체된 잡의 늦은 산출물 즉시 회수
             storageService.deleteQuietly(composed.videoStorageKey());
             storageService.deleteQuietly(composed.thumbnailStorageKey());
             storageService.deleteQuietly(composed.rawMasterStorageKey());
         } else if (replacedVideoKeyHolder[0] != null) {
+            // 같은 버전을 덮어쓴 경우(예: SUBTITLE_ONLY 재합성) 이전 MP4와 파생 썸네일·무자막 마스터를 커밋 이후 안전하게 정리
             storageService.deleteQuietly(replacedVideoKeyHolder[0]);
             storageService.deleteQuietly(FfmpegVideoComposerService.extractThumbnailKey(replacedVideoKeyHolder[0]));
             storageService.deleteQuietly(FfmpegVideoComposerService.extractRawMasterKey(replacedVideoKeyHolder[0]));
         }
     }
 
+    // ==========================================================================
+    // 4. 컷 작업 영속화 및 Kling 4.0 연속 멀티샷(V7 마스터 · 5초 슬라이스) 실행
+    // ==========================================================================
+
+    /**
+     * 완료된 컷 결과를 {@code job_cut_tasks}에 UPSERT({@code (request_id, version, scene_no)} 유일 키 기준)합니다.
+     * 기존에 다른 클립 키가 저장되어 있었다면 호출자가 DB 커밋 이후 고아 파일 정리({@link #deleteStorageKeyIfUnreferenced})할 수 있도록
+     * 이전 {@code clip_s3_key}를 반환합니다.
+     *
+     * @return 교체된 이전 클립 스토리지 키(신규 등록이거나 동일 키면 {@code null})
+     */
     private String upsertCutTask(
             QueuedJob job,
             RequestContext ctx,
@@ -762,10 +907,13 @@ public class PipelineJobWorker {
         return oldKey;
     }
 
+    /** 병렬 생성 큐에 투입할 5초 컷 작업 단위 (원래 배치 슬롯 인덱스를 보존해 순서대로 합칩니다). */
     private record PendingCut(int slot, ProposalSceneDto scene, int cutDur, boolean talking) {}
 
+    /** 개별 5초 컷 생성·저장 완료 결과 (원래 슬롯·저장 키·길이·발화 여부·과금액). */
     private record GeneratedCut(int slot, String clipStorageKey, int cutDur, boolean talking, BigDecimal cost) {}
 
+    /** 연속 멀티샷 배치 실행 결과 (COMPOSE 투입 클립 목록, 총 과금액, 단계 요약 문구, COMPOSE 후 삭제할 임시 세그먼트 키 목록). */
     private record ContinuousBatchOutcome(
             List<FfmpegVideoComposerService.ClipInput> clipInputs,
             BigDecimal totalCost,
@@ -778,6 +926,10 @@ public class PipelineJobWorker {
      * 균등한 연속 막(Segment)으로 분할합니다 (v2.17).
      * - kling-4.0: 15초→[15초], 20초→[20초], 30초→[30초] (1편 연속, 5초 끊김 0회)
      * - kling-4.0-flash: 15초→[15초], 20초→[20초], 30초→[15초, 15초] (균등 2막, 전환 단 1회)
+     *
+     * @param scenes           순서대로 정렬된 장면(5초 비트) 목록
+     * @param maxSingleClipSec 현재 모델·해상도의 1회 연속 생성 상한 초수
+     * @return 각 원소가 1회 Kling 연속 호출 단위가 되는 세그먼트 목록
      */
     public static List<List<ProposalSceneDto>> partitionScenesIntoContinuousSegments(
             List<ProposalSceneDto> scenes,
@@ -794,6 +946,7 @@ public class PipelineJobWorker {
         if (totalSec <= safeMax) {
             return List.of(List.copyOf(scenes));
         }
+        // 전체 길이가 모델 1회 상한을 넘으면 올림 나눗셈으로 최소 막 수를 구해 각 막의 길이가 최대한 균등해지도록 배분
         int segmentCount = Math.max(2, (totalSec + safeMax - 1) / safeMax);
         List<List<ProposalSceneDto>> result = new ArrayList<>(segmentCount);
         int n = scenes.size();
@@ -821,6 +974,7 @@ public class PipelineJobWorker {
                 result.add(chunk);
             }
         }
+        // 가변 길이 컷 때문에 앞 루프에서 safeMax 제한으로 남은 꼬리 컷이 있으면 추가 세그먼트로 수거
         while (cursor < n) {
             List<ProposalSceneDto> tail = new ArrayList<>();
             int tailSec = 0;
@@ -839,7 +993,12 @@ public class PipelineJobWorker {
         return result;
     }
 
-    /** 이전 개별 5초 컷 실행 도중 일부 컷만 DONE된 상태라면 연속 모드로 덮어쓰지 않고 기존 컷 재개 경로를 보존합니다. */
+    /**
+     * 이전 개별 5초 컷 실행 도중 세그먼트 내부의 일부 컷만 DONE된 상태라면,
+     * 연속 멀티샷 모드로 전환해 이미 과금된 컷을 덮어쓰지 않고 기존 5초 컷 재개 경로를 유지하도록 경계 무결성을 검사합니다.
+     *
+     * @return 모든 세그먼트가 '전부 미완료' 또는 '전부 완료' 상태이면 {@code true}
+     */
     private static boolean hasCleanSegmentResumeBoundary(
             List<List<ProposalSceneDto>> segments,
             Map<Integer, PreviousCut> targetVersionDoneCuts
@@ -857,8 +1016,20 @@ public class PipelineJobWorker {
     }
 
     /**
-     * Kling 4.0 연속 멀티샷 세그먼트 실행 + V7 원본 추적(source_task_id/source_video_key/source_duration_sec)
+     * Kling 4.0 연속 멀티샷 세그먼트 실행 + V7 원본 추적({@code source_task_id}/{@code source_video_key}/{@code source_duration_sec})
      * + FFmpeg 5초 분할 슬라이스 저장(S06 구간별 $0 부분 재생성 호환).
+     *
+     * <p>세그먼트별 처리 순서:
+     * <ol>
+     *   <li>이미 완료된 세그먼트(재시도 시)는 5초 슬라이스를 재사용해 중복 과금 차단.</li>
+     *   <li>첨부 사진과 주인공 기준 프레임을 중복 없이 {@code @ref_1 .. @ref_10}으로 매핑.</li>
+     *   <li>직전 시도에서 제출만 된 {@code RUNNING} 앵커 작업 ID가 있으면 재제출 대신 이어받기(이중 과금 방지).</li>
+     *   <li>생성 완료 후 실측 길이 비율에 맞춰 5초 슬라이스를 잘라 {@code job_cut_tasks}에 적재하고,
+     *       비용을 컷 수로 정확히 분배(마지막 컷 반올림 잔차 보정)해 {@code ai_cost_ledger}와 원자적 기록.</li>
+     *   <li>최종 COMPOSE에는 자르지 않은 연속 마스터 세그먼트 클립 그대로 투입해 5초 끊김을 없애며,
+     *       2막 분할 시 1막 후반부 주인공 프레임을 자동 추출해 2막 {@code @ref}로 체이닝.</li>
+     * </ol>
+     * </p>
      */
     private ContinuousBatchOutcome executeContinuousSegments(
             QueuedJob job,
@@ -898,6 +1069,7 @@ public class PipelineJobWorker {
                 boolean allScenesAlreadyDone = targetVersionDoneCuts != null
                         && segScenes.stream().allMatch(sc -> targetVersionDoneCuts.containsKey(sc.sceneNo()));
                 if (allScenesAlreadyDone) {
+                    // 재시도 시 이미 완료된 막(예: 2막 중 1막)은 기존 저장 컷을 그대로 투입해 이중 과금 방지
                     reusedSegments++;
                     for (ProposalSceneDto sc : segScenes) {
                         PreviousCut done = targetVersionDoneCuts.get(sc.sceneNo());
@@ -918,6 +1090,7 @@ public class PipelineJobWorker {
                 });
 
                 // 1) 세그먼트 내 첨부 사진들을 @ref_1 .. @ref_10으로 중복 없이 정리
+                //    장소 사진은 최대 9개(@ref_1..@ref_9)까지만 채워 마지막 1슬롯(@ref_10)을 주인공 캐릭터용으로 확보
                 List<VideoGeneratorAdapter.MultiShotRefImage> refImages = new ArrayList<>();
                 Map<String, String> keyToRefId = new LinkedHashMap<>();
                 Map<Integer, String> sceneRefIdMap = new LinkedHashMap<>();
@@ -953,6 +1126,7 @@ public class PipelineJobWorker {
                 }
 
                 // 2) 이전 시도에서 제출만 완료된 연속 세그먼트 작업 ID 재개(이중 과금 방지)
+                //    세그먼트의 첫 컷(anchorScene) 행을 세그먼트 전체의 interaction_id 보관 지점으로 사용
                 ProposalSceneDto anchorScene = segScenes.get(0);
                 final int finalSegDur = segDurationSec;
                 final int finalSegIdx = segIdx;
@@ -968,6 +1142,7 @@ public class PipelineJobWorker {
                     @Override
                     public void onTaskSubmitted(String taskId) {
                         txTemplate.executeWithoutResult(s -> {
+                            // 행 잠금으로 RUNNING 재확인 후 즉시 interaction_id와 V7 source_task_id를 기록해 크래시 후 재개 보장
                             ensureJobStillRunningForUpdate(job.id());
                             markCutTaskSubmitted(job, ctx, anchorScene, finalSegDur, taskId);
                             if (finalSegIdx == 1) {
@@ -979,6 +1154,7 @@ public class PipelineJobWorker {
 
                     @Override
                     public void onPollHeartbeat() {
+                        // Kling 장기 생성(최대 ~10분) 중 15분 좀비 판정에 걸리지 않도록 폴링마다 updated_at 하트비트 갱신
                         txTemplate.executeWithoutResult(s -> touchJobHeartbeat(job.id()));
                     }
                 };
@@ -1007,6 +1183,7 @@ public class PipelineJobWorker {
                 Path segmentClipPath = safePathOrNull(generated.clipStorageKey());
 
                 // 3) FFmpeg로 실측 길이에 비례한 5초 단위 슬라이스를 추출해 job_cut_tasks에 보관 (EOF 초과 시 30초 마스터 오염 방지 — v2.23)
+                //    Kling 반환 영상이 요청 초수보다 미세하게 짧을 수 있으므로 durationScale로 각 컷 길이를 비례 축소
                 List<String> slicedKeysForCleanup = new ArrayList<>();
                 Map<Integer, String> sceneClipKeys = new LinkedHashMap<>();
                 boolean realSegmentClip = segmentClipPath != null
@@ -1034,8 +1211,10 @@ public class PipelineJobWorker {
                         slicedKeysForCleanup.add(actualSliceKey);
                         sceneClipKeys.put(sc.sceneNo(), actualSliceKey);
                     } else if (!realSegmentClip || segScenes.size() == 1) {
+                        // stub 더미 파일이거나 1컷짜리 세그먼트인 경우에만 원본 키를 그대로 매핑
                         sceneClipKeys.put(sc.sceneNo(), generated.clipStorageKey());
                     } else {
+                        // 실 영상 슬라이스 실패 시 30초 통짜 마스터를 5초 컷에 넣어버리면 부분 재생성 때 30초가 반복되므로 의도적으로 누락
                         log.warn("Continuous clip slice failed at cut #{} (offset={}s, actualDur={}s); omitting full master from job_cut_tasks to prevent partial-regen duplication",
                                 sc.sceneNo(), offsetSec, actualSegDur);
                     }
@@ -1058,6 +1237,7 @@ public class PipelineJobWorker {
                         ensureJobStillRunning(job.id());
                         touchJobHeartbeat(job.id());
                         int count = segScenes.size();
+                        // 소수점 4자리 절사 후 마지막 컷에 잔차를 몰아줘 컷별 비용 합계 == 세그먼트 실제 과금액(segCost) 불변식 유지
                         BigDecimal perSceneBase = count > 0
                                 ? segCost.divide(BigDecimal.valueOf(count), 4, RoundingMode.DOWN)
                                 : BigDecimal.ZERO;
@@ -1091,18 +1271,21 @@ public class PipelineJobWorker {
                         }
                     });
                 } catch (RuntimeException e) {
+                    // DB 기록 실패·선점 해제 시 방금 생성한 마스터·슬라이스 고아 파일 전부 즉시 회수
                     storageService.deleteQuietly(generated.clipStorageKey());
                     for (String k : slicedKeysForCleanup) {
                         storageService.deleteQuietly(k);
                     }
                     throw e;
                 }
+                // 커밋 완료 후 교체된 구 클립은 다른 버전/잡에서 참조하지 않을 때만 안전 삭제
                 for (String oldKey : replacedOldClips) {
                     deleteStorageKeyIfUnreferenced(oldKey);
                 }
 
                 // 최종 합성(STEP 5)에는 5초로 자르지 않은 연속 마스터 세그먼트 클립 그대로 투입 → 5초 끊김 0회!
                 clipInputs.add(new FfmpegVideoComposerService.ClipInput(segmentClipPath, segDurationSec, anyTalking));
+                // 2막 분할 등으로 DB(source_video_key, job_cut_tasks) 어디에도 영구 참조되지 않는 마스터는 COMPOSE 직후 삭제 목록에 등록
                 if (generated.clipStorageKey() != null
                         && !generated.clipStorageKey().equals(primarySourceVideoKey)
                         && !sceneClipKeys.containsValue(generated.clipStorageKey())) {
@@ -1127,6 +1310,7 @@ public class PipelineJobWorker {
             if (extractedKey != null) {
                 storageService.deleteQuietly(extractedKey);
             }
+            // 중간 막에서 실패해 COMPOSE까지 못 갈 경우 앞선 막의 미참조 임시 마스터를 여기서 바로 정리
             if (!completedAllSegments) {
                 for (String ephemeralKey : ephemeralSegmentKeys) {
                     storageService.deleteQuietly(ephemeralKey);
@@ -1148,6 +1332,10 @@ public class PipelineJobWorker {
         return new ContinuousBatchOutcome(clipInputs, totalCost, previewText, List.copyOf(ephemeralSegmentKeys));
     }
 
+    /**
+     * 연속 멀티샷 세그먼트의 앵커 컷({@code anchorScene})에 대해 직전 시도가 외부 Kling에 이미 제출해 둔
+     * {@code RUNNING} 작업 ID가 24시간 이내·동일 파라미터로 존재하는지 조회합니다(이중 과금 방지).
+     */
     private String findResumableContinuousTask(QueuedJob job, RequestContext ctx, ProposalSceneDto anchorScene, int segDurationSec) {
         List<String> ids = jdbcTemplate.queryForList(
                 "SELECT interaction_id FROM job_cut_tasks "
@@ -1164,6 +1352,10 @@ public class PipelineJobWorker {
         return ids.isEmpty() ? null : ids.get(0);
     }
 
+    /**
+     * 연속 멀티샷 1막이 외부 Kling에 제출된 직후 V7 추적 컬럼({@code source_task_id}, {@code source_duration_sec})을
+     * {@code pipeline_jobs}에 기록합니다({@code FULL}·{@code RUNNING} 상태 한정).
+     */
     private void persistJobSourceTaskSubmitted(Long jobId, String taskId, int totalDurationSec) {
         if (taskId == null || taskId.isBlank()) {
             return;
@@ -1176,6 +1368,10 @@ public class PipelineJobWorker {
                 safeTask, clampedDur, jobId);
     }
 
+    /**
+     * 연속 멀티샷 생성 완료 시 V7 컬럼({@code source_task_id}, {@code source_video_key}, {@code source_duration_sec})을 확정 저장합니다.
+     * 이후 {@code SUBTITLE_ONLY} 재합성이나 {@code SUBTITLE}/{@code COMPOSE} 재시도 시 이 마스터 영상을 0원 재사용합니다.
+     */
     private void persistJobSourceCompleted(Long jobId, String sourceTaskId, String sourceVideoKey, int totalDurationSec) {
         if (sourceTaskId == null || sourceTaskId.isBlank()) {
             return;
@@ -1191,12 +1387,14 @@ public class PipelineJobWorker {
                 safeTask, safeKey, clampedDur, jobId);
     }
 
+    /** V7 연속 마스터 재사용 조회 결과 (외부 작업 ID, 원본 MP4 스토리지 키, 전체 초수). */
     private record ReusableContinuousSource(String taskId, String videoKey, int durationSec) {}
 
     /**
      * SUBTITLE/COMPOSE 재시도 또는 SUBTITLE_ONLY/COMPOSE 재생성 시 재사용 가능한 V7 연속 마스터 영상을 조회합니다 (v2.29).
      * - FULL 재시도: 동일 버전의 직전 FAILED 잡에 저장된 연속 마스터
-     * - PARTIAL_REGEN(SUBTITLE/COMPOSE): 직전 최신 완성 버전 자체가 연속 마스터(DONE)인 경우에만 재사용 (중간 컷 수정본 덮어쓰기 방지)
+     * - PARTIAL_REGEN(SUBTITLE/COMPOSE) / SUBTITLE_ONLY: 직전 최신 완성 버전 자체가 연속 마스터(DONE)인 경우에만 재사용
+     *   (중간에 개별 컷 부분 재생성을 거친 버전이나 해상도·길이·화면비가 바뀐 경우 덮어쓰기를 막기 위해 {@code null} 반환)
      */
     private ReusableContinuousSource loadReusableContinuousSource(QueuedJob job, RequestContext ctx) {
         List<Map<String, Object>> rows;
@@ -1215,6 +1413,7 @@ public class PipelineJobWorker {
             if (!job.targetSceneNos().isEmpty()) {
                 return null;
             }
+            // 현재 버전에서 이미 SCRIPT/TTS/CLIPS 단계 잡이 돌았다면 이전 버전 마스터를 덮어쓰면 안 되므로 재사용 제외
             Integer clipStageJobs = jdbcTemplate.queryForObject(
                     "SELECT COUNT(*) FROM pipeline_jobs "
                             + "WHERE request_id = ? AND target_version = ? AND status <> 'CANCELED' "
@@ -1248,9 +1447,11 @@ public class PipelineJobWorker {
         String taskId = (String) r.get("source_task_id");
         int srcDur = ((Number) r.get("source_duration_sec")).intValue();
         int srcVer = ((Number) r.get("target_version")).intValue();
+        // 실제 물리 파일이 존재하고 더미(<=256B)가 아닌지 확인
         if (videoKey == null || videoKey.isBlank() || storageService.sizeBytes(videoKey) <= 256L) {
             return null;
         }
+        // 화면비(9:16 vs 16:9)가 변경된 경우 기존 마스터를 그대로 쓰면 화면비가 틀어지므로 컷 목록 폴백
         List<String> storedAspects = jdbcTemplate.queryForList(
                 "SELECT DISTINCT aspect_ratio FROM job_cut_tasks WHERE request_id = ? AND version = ? AND aspect_ratio IS NOT NULL",
                 String.class, job.requestId(), srcVer);
@@ -1261,7 +1462,11 @@ public class PipelineJobWorker {
         return new ReusableContinuousSource(taskId, videoKey, srcDur);
     }
 
-    /** 다른 컷 행·연속 마스터·완성 버전에서 참조 중이지 않을 때만 교체된 물리 파일을 삭제합니다 (v2.29). */
+    /**
+     * 교체된 물리 미디어 파일을 삭제하기 전 {@code job_cut_tasks}, {@code pipeline_jobs}, {@code video_versions}
+     * 어느 테이블에서도 해당 키를 참조하고 있지 않은지 검증한 뒤 삭제합니다 (v2.29).
+     * 이전 버전과 클립을 공유(재사용)하는 상태에서 파일이 조기 삭제되어 과거 버전 재생이 깨지는 사고를 방지합니다.
+     */
     private void deleteStorageKeyIfUnreferenced(String storageKey) {
         if (storageKey == null || storageKey.isBlank()) {
             return;
@@ -1289,11 +1494,15 @@ public class PipelineJobWorker {
         }
     }
 
+    // ==========================================================================
+    // 5. 주인공 외형 일관성(@ref_2) 자동 앵커링 및 5초 컷 병렬 생성(Wave 실행)
+    // ==========================================================================
+
     /**
-     * 직전 버전(v1 등) 완성 영상에서 주인공 기준 프레임을 선제 추출해 @ref_char/@ref_2로 고정합니다 (v2.18).
-     * - 1순위: 이번 수정 대상에서 제외된 기존 말하기 컷(sceneNo >= 2)
-     * - 2순위: 직전 버전의 아무 말하기 컷(sceneNo >= 2)
-     * - 3순위: 직전 버전의 V7 연속 마스터 영상(pipeline_jobs.source_video_key) 7초 지점(2컷 중앙)
+     * 직전 버전(v1 등) 완성 영상에서 주인공 기준 프레임을 선제 추출해 {@code @ref_char}/{@code @ref_2}로 고정합니다 (v2.18).
+     * - 1순위: 이번 수정 대상에서 제외된 기존 말하기 컷({@code sceneNo >= 2}) — 실제 최종 영상에 남는 얼굴과 100% 일치
+     * - 2순위: 직전 버전의 아무 말하기 컷({@code sceneNo >= 2})
+     * - 3순위: 직전 버전의 V7 연속 마스터 영상({@code pipeline_jobs.source_video_key}) 7초 지점(2컷 중앙)
      */
     private void seedProtagonistAnchorFromPreviousVersion(
             QueuedJob job,
@@ -1359,6 +1568,11 @@ public class PipelineJobWorker {
         }
     }
 
+    /**
+     * 말하기 컷(2컷 이후)의 2초 지점 정지 프레임을 내부 임시 경로({@code tmp/autoref_*.jpg})로 추출해
+     * {@code autoProtagonistFrameRef}에 CAS(compareAndSet)로 최초 1회만 등록합니다.
+     * 병렬 스레드가 동시에 추출하더라도 후발 스레드의 중복 파일은 즉시 삭제합니다.
+     */
     private void tryCaptureProtagonistFrame(
             QueuedJob job,
             String explicitCharRefKey,
@@ -1380,10 +1594,10 @@ public class PipelineJobWorker {
     }
 
     /**
-     * 생성이 필요한 컷들을 app.ai.kling.max-parallel-cuts(기본 3) 범위에서 함께 생성합니다.
+     * 생성이 필요한 컷들을 {@code app.ai.kling.max-parallel-cuts}(기본 3) 범위에서 함께 생성합니다.
      * - 1이면(또는 컷이 1개면) 예전처럼 순서대로 생성하고 첫 실패에서 멈춥니다.
-     * - live 모드에서 명시적 인물 사진(CHARACTER)이 없고 말하는 인물 컷이 2개 이상이면,
-     *   첫 말하는 인물 컷이 포함된 앞 배치(Wave 0)를 먼저 완료해 @ref_2 주인공 프레임을 확보한 뒤 나머지 컷을 병렬 실행합니다 (QA13 P2-8).
+     * - live 모드에서 명시적 인물 사진({@code CHARACTER})이 없고 말하는 인물 컷이 2개 이상이면,
+     *   첫 말하는 인물 컷이 포함된 앞 배치(Wave 0)를 먼저 완료해 {@code @ref_2} 주인공 프레임을 확보한 뒤 나머지 컷(Wave 1)을 병렬 실행합니다 (QA13 P2-8).
      * - 하나가 실패하면 아직 시작하지 않은 컷은 건너뛰고 이미 진행 중인 컷은 끝까지 받아 저장한 뒤 첫 실패를 다시 던집니다.
      */
     private List<GeneratedCut> generatePendingCuts(
@@ -1422,6 +1636,7 @@ public class PipelineJobWorker {
                 }
             }
             if (firstTalkingIdx >= 0 && talkingCount >= 2 && firstTalkingIdx < pendingCuts.size() - 1) {
+                // Wave 0(첫 등장 말하기 컷까지) 먼저 완주 → 주인공 프레임 자동 추출 완료 → Wave 1(나머지 컷)에 @ref_2 일괄 전달
                 List<PendingCut> anchorWave = pendingCuts.subList(0, firstTalkingIdx + 1);
                 List<PendingCut> followWave = pendingCuts.subList(firstTalkingIdx + 1, pendingCuts.size());
                 List<GeneratedCut> combined = new ArrayList<>(pendingCuts.size());
@@ -1433,6 +1648,13 @@ public class PipelineJobWorker {
         return runParallelWave(job, ctx, photoRefs, explicitCharRefKey, autoProtagonistFrameRef, pendingCuts, parallel);
     }
 
+    /**
+     * 한 웨이브(배치)에 속한 컷들을 잡 전용 데몬 스레드 풀({@code kling-cut-{jobId}-{seq}})에서 병렬 생성합니다.
+     *
+     * <p>오류 시 이중 과금 방지 전략: 한 컷에서 예외가 나면 {@code abort} 플래그를 세워 아직 시작하지 않은 대기 컷만 건너뛰고,
+     * 이미 Kling에 제출되어 실행 중인 형제 스레드는 {@code future.get()}으로 끝까지 수확해 DB에 {@code DONE} 저장합니다.
+     * 덕분에 사용자가 재시도할 때 이미 완료된 컷을 다시 결제하지 않고 $0 재사용할 수 있습니다.</p>
+     */
     private List<GeneratedCut> runParallelWave(
             QueuedJob job,
             RequestContext ctx,
@@ -1466,6 +1688,7 @@ public class PipelineJobWorker {
             for (PendingCut pending : batch) {
                 futures.add(pool.submit(() -> {
                     if (abort.get()) {
+                        // 형제 컷이 이미 실패했으므로 미시작 컷은 불필요한 Kling 과금을 막기 위해 즉시 스킵
                         return null;
                     }
                     try {
@@ -1477,6 +1700,7 @@ public class PipelineJobWorker {
                 }));
             }
             RuntimeException firstFailure = null;
+            // 모든 Future를 끝까지 대기해 이미 결제·제출된 인플라이트 컷의 결과는 DB에 보존한 뒤 첫 실패를 전파
             for (Future<GeneratedCut> future : futures) {
                 try {
                     GeneratedCut generated = future.get();
@@ -1506,7 +1730,11 @@ public class PipelineJobWorker {
         }
     }
 
-    /** 컷 1개를 생성(또는 이전 작업 이어받기)하고 결과를 저장합니다. 여러 스레드에서 동시에 호출될 수 있습니다. */
+    /**
+     * 5초 컷 1개를 생성(또는 24시간 내 동일 {@code RUNNING} 작업 이어받기)하고,
+     * 결과 클립·비용 원장({@code ai_cost_ledger})·요청 누적 비용을 단일 트랜잭션으로 영속화합니다.
+     * {@link #runParallelWave}를 통해 여러 스레드에서 동시에 호출될 수 있으므로 모든 DB 조작은 짧은 개별 트랜잭션으로 격리합니다.
+     */
     private GeneratedCut generateAndStoreCut(
             QueuedJob job,
             RequestContext ctx,
@@ -1598,8 +1826,8 @@ public class PipelineJobWorker {
     }
 
     /**
-     * 같은 요청·버전·컷에 대해 이미 외부 작업을 제출해 두었고(RUNNING), 프롬프트·참조 사진·해상도·비율·길이가 그대로이면
-     * 그 작업 ID를 돌려줍니다. 하루가 지난 작업은 외부 보관 기간을 고려해 이어받지 않습니다.
+     * 같은 요청·버전·컷에 대해 이미 외부 작업을 제출해 두었고({@code RUNNING}), 프롬프트·참조 사진·해상도·비율·길이가 그대로이면
+     * 그 작업 ID({@code interaction_id})를 돌려줍니다. 하루(24시간)가 지난 작업은 외부 보관 기간을 고려해 이어받지 않습니다.
      */
     private String findResumableCutTask(QueuedJob job, RequestContext ctx, ProposalSceneDto sc, int cutDur) {
         List<String> ids = jdbcTemplate.queryForList(
@@ -1616,7 +1844,10 @@ public class PipelineJobWorker {
         return ids.isEmpty() ? null : ids.get(0);
     }
 
-    /** 외부 작업 제출 직후 작업 ID를 RUNNING으로 기록합니다. 이미 완료(DONE)된 컷 행은 건드리지 않습니다. */
+    /**
+     * 외부 작업 제출 직후 작업 ID({@code interaction_id})를 {@code RUNNING}으로 즉시 기록합니다.
+     * {@code WHERE job_cut_tasks.status <> 'DONE'} 가드로 이미 완료된 컷 행이 뒤늦은 재제출로 덮어씌워지는 일을 막습니다.
+     */
     private void markCutTaskSubmitted(QueuedJob job, RequestContext ctx, ProposalSceneDto sc, int cutDur, String taskId) {
         jdbcTemplate.update(
                 "INSERT INTO job_cut_tasks ("
@@ -1634,12 +1865,24 @@ public class PipelineJobWorker {
                 sc.photoId(), cutDur + "s", job.resolution().getCode(), ctx.aspectRatio().getCode());
     }
 
+    // ==========================================================================
+    // 6. 하트비트·선점 유효성 검증 및 단계(job_steps) 상태 전이 헬퍼
+    // ==========================================================================
+
+    /**
+     * 현재 실행 중인 잡의 {@code updated_at} 타임스탬프를 갱신해 하트비트 리스(15분)를 연장합니다.
+     * {@link #recoverStaleRunningJobs()}가 정상 폴링 중인 장기 잡을 좀비로 오판하지 않도록 막는 핵심 장치입니다.
+     */
     private void touchJobHeartbeat(Long jobId) {
         jdbcTemplate.update(
                 "UPDATE pipeline_jobs SET updated_at = NOW() WHERE id = ? AND status = 'RUNNING'",
                 jobId);
     }
 
+    /**
+     * 이 워커가 선점한 잡이 여전히 {@code RUNNING} 상태인지 검증합니다.
+     * 사용자 취소·타임아웃 복구·재시도로 이미 종료되었으면 {@link JobSupersededException}을 던져 작업을 즉시 중단합니다.
+     */
     private void ensureJobStillRunning(Long jobId) {
         List<String> statuses = jdbcTemplate.queryForList(
                 "SELECT status FROM pipeline_jobs WHERE id = ?",
@@ -1662,6 +1905,10 @@ public class PipelineJobWorker {
         }
     }
 
+    /**
+     * {@code job_steps}의 지정 단계를 {@code RUNNING}으로 전이하고 시도 횟수({@code attempts})를 1 증가시킵니다.
+     * 전이 직전에 {@link #ensureJobStillRunning(Long)}으로 선점 유효성을 먼저 확인합니다.
+     */
     private void markStepRunning(Long requestId, Long jobId, PipelineStep step, String logMsg) {
         ensureJobStillRunning(jobId);
         jdbcTemplate.update(
@@ -1673,6 +1920,9 @@ public class PipelineJobWorker {
                 requestId, jobId, step.name(), logMsg);
     }
 
+    /**
+     * 선점 유효성 검증 후 {@code job_steps}의 지정 단계를 {@code DONE}으로 기록합니다.
+     */
     private void markStepDone(
             Long requestId, Long jobId, PipelineStep step, BigDecimal costUsd,
             int durationSec, String logMsg, String previewText, String audioPreviewUrl
@@ -1681,6 +1931,10 @@ public class PipelineJobWorker {
         markStepDoneUnchecked(requestId, jobId, step, costUsd, durationSec, logMsg, previewText, audioPreviewUrl);
     }
 
+    /**
+     * 이미 상위 완료 트랜잭션에서 {@code content_requests → pipeline_jobs} 행 잠금과 {@code RUNNING → DONE} 전이를
+     * 완료한 직후 호출하는 검증 생략형 단계 완료 기록 헬퍼입니다.
+     */
     private void markStepDoneUnchecked(
             Long requestId, Long jobId, PipelineStep step, BigDecimal costUsd,
             int durationSec, String logMsg, String previewText, String audioPreviewUrl
@@ -1697,6 +1951,18 @@ public class PipelineJobWorker {
                 durationSec, logMsg, previewText, audioPreviewUrl);
     }
 
+    // ==========================================================================
+    // 7. V8 기획 스냅샷 빌더 및 요청 컨텍스트·시안·과거 컷/자막/사진 조회
+    // ==========================================================================
+
+    /**
+     * 버전 완성 시점의 기획 정보(제목·학과·목적·초수·대본·선택 시안 메타·장면별 대본/프롬프트)를
+     * V8 {@code video_versions.plan_snapshot_json} JSON 문자열로 직렬화합니다.
+     *
+     * <p>후속 버전(v2+)에서 사용자가 대본이나 시안을 수정하더라도 과거 버전(v1)을 열었을 때
+     * 당시 기획 원안을 그대로 복원·비교할 수 있게 해주며, 직렬화 실패 시 {@code "{}"}를 반환해
+     * V8 DB 트리거 폴백으로 파이프라인 완료가 막히지 않도록 방어합니다.</p>
+     */
     private String buildPlanSnapshotJson(RequestContext ctx, List<ProposalSceneDto> scenes) {
         try {
             record ProposalMeta(String id, String code, String name, String tone) {}
@@ -1747,6 +2013,10 @@ public class PipelineJobWorker {
         }
     }
 
+    /**
+     * {@code content_requests}에서 파이프라인 실행에 필요한 요청 설정 전체와
+     * {@code clarify_answers_json} 내부 파생 플래그(말하는 영상·2인 대화·스토리 모드·주인공 유지·엔딩카드)를 로드합니다.
+     */
     private RequestContext loadRequestContext(Long requestId) {
         List<RequestContext> list = jdbcTemplate.query(
                 "SELECT id, title, dept, purpose, script_mode, script_text, requester_id, duration_sec, aspect_ratio, bgm_preset, tts_voice, "
@@ -1795,6 +2065,7 @@ public class PipelineJobWorker {
         return list.isEmpty() ? null : list.get(0);
     }
 
+    /** 코칭 답변 JSON(또는 제목·목적 텍스트)에서 2인 대화형(티키타카/인터뷰) 영상인지 판별합니다. */
     private boolean isTwoPersonFromClarifyJson(String qaRaw, String title, String purpose) {
         if (qaRaw != null && !qaRaw.isBlank()) {
             try {
@@ -1812,6 +2083,7 @@ public class PipelineJobWorker {
         return kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTwoPersonDialogue(title, purpose);
     }
 
+    /** JSON 문자열 배열을 안전하게 파싱하며, null·손상 입력 시 빈 리스트를 반환합니다. */
     private List<String> parseStringListQuietly(String json) {
         if (json == null || json.isBlank()) {
             return List.of();
@@ -1824,6 +2096,7 @@ public class PipelineJobWorker {
         }
     }
 
+    /** 제목·목적·코칭 답변에 시나리오/스토리/드라마/브이로그 등 서사형 키워드가 포함되어 있는지 검사합니다. */
     static boolean isStoryScenarioText(String... texts) {
         if (texts == null) {
             return false;
@@ -1840,6 +2113,7 @@ public class PipelineJobWorker {
         return false;
     }
 
+    /** {@code clarify_answers_json} 문자열을 파싱해 주인공이 직접 말하는 영상(음성/립싱크 활성)인지 판별합니다. */
     public boolean isTalkingVideoFromClarifyJson(String qaRaw) {
         if (qaRaw == null || qaRaw.isBlank()) {
             return false;
@@ -1853,6 +2127,7 @@ public class PipelineJobWorker {
         }
     }
 
+    /** 파싱된 코칭 답변 맵에서 인물·음성 항목을 확인해 말하는 영상 여부를 반환합니다. */
     public static boolean isTalkingVideoFromClarifyMap(Map<String, List<String>> qa) {
         if (qa == null || qa.isEmpty()) {
             return false;
@@ -1870,6 +2145,7 @@ public class PipelineJobWorker {
         return talkingVideo || hasExplicitSpeechDirective(visualPromptEn);
     }
 
+    /** 영문 비주얼 프롬프트 안에 한국어 발화/내레이션 지시어가 명시적으로 포함되어 있는지 검사합니다. */
     public static boolean hasExplicitSpeechDirective(String visualPromptEn) {
         if (visualPromptEn == null || visualPromptEn.isBlank()) {
             return false;
@@ -1881,6 +2157,7 @@ public class PipelineJobWorker {
                 || lower.contains("narration:");
     }
 
+    /** 코칭 답변 맵에서 우선순위 키 목록 중 가장 먼저 발견되는 비공백 답변 문자열을 반환합니다. */
     private static String firstNonBlankAnswer(Map<String, List<String>> qa, String... keys) {
         for (String key : keys) {
             List<String> values = qa.get(key);
@@ -1895,6 +2172,17 @@ public class PipelineJobWorker {
         return null;
     }
 
+    /**
+     * 선택된 기획 시안의 5초 단위 장면({@code proposal_scenes}) 목록을 조회합니다.
+     *
+     * <p>보안 및 안전장치:
+     * <ul>
+     *   <li>{@code request_proposals.request_id = ?} 조인을 강제해 타인의 {@code proposal_id}를 참조하는 IDOR을 원천 차단합니다.</li>
+     *   <li>요청 길이({@code durationSec / 5}, 최소 2~최대 6컷) 상한으로 {@code LIMIT} 클램핑해 과잉 과금을 막습니다.</li>
+     *   <li>시안이 비어 있는 예외 상황에서는 기본 캠퍼스 안내 컷을 폴백 생성해 파이프라인 중단을 방지합니다.</li>
+     * </ul>
+     * </p>
+     */
     private List<ProposalSceneDto> loadActiveScenes(RequestContext ctx) {
         String proposalId = ctx.selectedProposalId();
         if (proposalId == null || proposalId.isBlank()) {
@@ -1943,9 +2231,9 @@ public class PipelineJobWorker {
     }
 
     /**
-     * 각 컷(scene_no)의 가장 최근 DONE 결과를 조회합니다.
-     * - includeTargetVersion=true(SUBTITLE/COMPOSE 재시도 등): version <= targetVersion까지 포함해 v1/v2 완성 클립 보존
-     * - includeTargetVersion=false(CLIPS 부분 재생성): version < targetVersion만 조회
+     * 각 컷({@code scene_no})의 가장 최근 {@code DONE} 결과를 조회합니다.
+     * - {@code includeTargetVersion=true}(SUBTITLE/COMPOSE 재시도, SUBTITLE_ONLY 등): {@code version <= targetVersion}까지 포함해 현재/직전 완성 클립 보존
+     * - {@code includeTargetVersion=false}(CLIPS 부분 재생성): {@code version < targetVersion}만 조회해 v2/v3 연속 부분 재생성·$0 재사용 지원
      */
     private Map<Integer, PreviousCut> loadLatestPreviousCuts(
             Long requestId, int targetVersion, boolean includeTargetVersion
@@ -1971,6 +2259,10 @@ public class PipelineJobWorker {
         return map;
     }
 
+    /**
+     * 동일 {@code version}에서 이미 {@code DONE} 처리된 컷 중 현재 요청의 해상도·화면비·컷 길이와 일치하는 컷만 조회합니다.
+     * 직전 잡이 일부 컷 성공 후 실패해 재시도할 때, 이미 과금·저장된 컷을 중복 호출 없이 $0 재사용하기 위해 사용합니다.
+     */
     private Map<Integer, PreviousCut> loadDoneCutsForVersion(
             Long requestId,
             int version,
@@ -2050,6 +2342,10 @@ public class PipelineJobWorker {
         return defaultValue;
     }
 
+    /**
+     * 해당 {@code targetVersion}에 대해 취소되지 않은 {@code FULL} 또는 {@code SCRIPT} 시작 잡이 실행된 이력이 있는지 확인합니다.
+     * {@code false}인 부분 재생성/자막 재합성일 때만 직전 버전의 $0 수정 자막({@code cues_json})을 승계할 수 있습니다.
+     */
     private boolean wasScriptExecutedForVersion(Long requestId, int targetVersion) {
         Integer count = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM pipeline_jobs "
@@ -2059,6 +2355,7 @@ public class PipelineJobWorker {
         return count != null && count > 0;
     }
 
+    /** 직전 최신 완성 버전({@code version < targetVersion})에 저장된 수정 자막({@code cues_json})을 역직렬화해 반환합니다. */
     private List<SubtitleCueDto> loadLatestPreviousCues(Long requestId, int targetVersion) {
         List<String> rows = jdbcTemplate.queryForList(
                 "SELECT cues_json::text FROM video_versions WHERE request_id = ? AND version < ? "
@@ -2074,6 +2371,10 @@ public class PipelineJobWorker {
         }
     }
 
+    /**
+     * 요청에 첨부된 사진 자산({@code request_assets})을 정렬 순서대로 로드합니다.
+     * 업로드된 {@code storage_key}가 우선이며, 없을 때는 화이트리스트 경로({@code /samples/campus/})의 내장 캠퍼스 샘플만 허용합니다.
+     */
     private Map<String, RequestPhotoRef> loadRequestPhotos(Long requestId) {
         Map<String, RequestPhotoRef> map = new LinkedHashMap<>();
         jdbcTemplate.query(
@@ -2099,6 +2400,7 @@ public class PipelineJobWorker {
         return map;
     }
 
+    /** 첨부 사진 목록 중 사용자가 명시적으로 {@code CHARACTER} 태그를 지정한 주인공 참조 사진 키를 찾아 반환합니다. */
     private static String findExplicitCharacterRefKey(Map<String, RequestPhotoRef> photoRefs) {
         if (photoRefs == null || photoRefs.isEmpty()) {
             return null;
@@ -2111,6 +2413,7 @@ public class PipelineJobWorker {
         return null;
     }
 
+    /** 첨부 사진 1건의 참조 메타데이터(자산 ID, 스토리지 키 또는 캠퍼스 샘플 URL, 장면 태그, 설명). */
     private record RequestPhotoRef(
             String id,
             String refKeyOrSampleUrl,
@@ -2118,6 +2421,7 @@ public class PipelineJobWorker {
             String description
     ) {}
 
+    /** 스토리지 키를 관리 루트 하위 절대 {@link Path}로 안전하게 변환하며, 비정상·누락 키면 {@code null}을 반환합니다. */
     private Path safePathOrNull(String storageKey) {
         if (storageKey == null || storageKey.isBlank()) {
             return null;
@@ -2129,6 +2433,11 @@ public class PipelineJobWorker {
         }
     }
 
+    /**
+     * 잡 유형({@code jobType})과 지정 단계({@code targetStep})로부터 이번 실행의 시작 단계를 결정합니다.
+     * {@code SUBTITLE_ONLY}($0 자막 경량 재합성)는 유료 AI 단계(SCRIPT/TTS/CLIPS)로 잘못 진입하지 않도록
+     * {@code SUBTITLE} 또는 {@code COMPOSE}로만 시작을 강제 제한합니다.
+     */
     private static PipelineStep resolveStartStep(QueuedJob job) {
         if ("SUBTITLE_ONLY".equals(job.jobType())) {
             if (job.targetStep() != null && !job.targetStep().isBlank()) {
@@ -2153,6 +2462,7 @@ public class PipelineJobWorker {
         return PipelineStep.SCRIPT;
     }
 
+    /** {@code target_scene_nos_json} JSON 정수 배열을 안전하게 파싱합니다(부분 재생성 대상 컷 번호 목록). */
     private List<Integer> parseIntList(String json) {
         if (json == null || json.isBlank()) {
             return List.of();
@@ -2164,6 +2474,11 @@ public class PipelineJobWorker {
         }
     }
 
+    // ==========================================================================
+    // 8. 내부 DTO 레코드 및 제어 흐름 예외
+    // ==========================================================================
+
+    /** {@code pipeline_jobs}에서 선점한 대기 잡 스냅샷(버전·잡 유형·시작 단계·부분 재생성 컷 번호·해상도). */
     private record QueuedJob(
             Long id,
             Long requestId,
@@ -2174,6 +2489,7 @@ public class PipelineJobWorker {
             VideoResolution resolution
     ) {}
 
+    /** {@code content_requests}와 코칭 답변에서 조합한 파이프라인 실행 컨텍스트(불변 값 객체). */
     private record RequestContext(
             Long id,
             String title,
@@ -2198,8 +2514,13 @@ public class PipelineJobWorker {
             String desiredPublishDate
     ) {}
 
+    /** 과거 또는 동일 버전에서 이미 {@code DONE} 완료되어 재사용 가능한 컷 클립 요약. */
     private record PreviousCut(int version, String interactionId, String clipS3Key, String clipPublicUrl) {}
 
+    /**
+     * 워커가 실행 중인 잡이 사용자 취소·타임아웃 복구·재시도 등으로 이미 {@code RUNNING} 상태를 잃었을 때
+     * 에러({@code FAILED})로 오기록하지 않고 조용히 조기 중단하기 위한 내부 제어 예외입니다.
+     */
     private static final class JobSupersededException extends RuntimeException {
         JobSupersededException(String message) {
             super(message);

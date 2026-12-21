@@ -55,25 +55,53 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 /**
- * 로컬 파일 저장소 및 Presigned 호환 업로드 어댑터.
- * - S3/Cloudflare R2로 전환할 때 이 서비스 구현만 교체하면 컨트롤러·프론트는 무변경으로 동작합니다.
- * - 경로 역참조(../), 0바이트·허용 외 확장자·이미지/문서 매직바이트 위조·ZipBomb·docs 비인증 노출을 차단합니다.
+ * 로컬 파일 저장소 및 Presigned 호환 업로드 어댑터 ({@link MediaStorageService} 기본 구현체).
+ *
+ * <p><b>전체 시스템에서의 역할:</b>
+ * <ul>
+ *   <li><b>사진 Presigned 업로드:</b> {@link kr.cnsu.shortsapi.storage.controller.UploadController}와 협력하여
+ *       1회용 업로드 토큰 발급 → 스트림 수신 → 계정 회수 여부 재검증 → 매직바이트 검증 →
+ *       {@link ImageMetadataStripper} 무손실 EXIF/GPS 제거 → {@code uploaded_media} 소유자 등록까지 수행합니다.</li>
+ *   <li><b>입시 안내 문서 첨부 및 텍스트 추출:</b> PDF · DOCX · HWP · HWPX · TXT · MD 파일의 매직바이트,
+ *       ZIP-Bomb, PDF 글리프 폭탄, XML ReDoS, MS949/UTF-16LE 인코딩을 방어·복원하여 본문과 핵심 팩트를 추출합니다.</li>
+ *   <li><b>안전한 파일 서빙 및 고아 파일 회수:</b> 심볼릭 링크/경로 탈출({@code ../})을 차단해
+ *       {@code photos/}·{@code videos/}만 공개 서빙하고, 24시간 이상 어떤 요청에도 연결되지 않은 고아 사진을
+ *       {@code FOR UPDATE SKIP LOCKED} 기반으로 주기 회수합니다.</li>
+ *   <li><b>클라우드 전환성:</b> 추후 S3/Cloudflare R2로 전환할 때 이 구현체만 교체하면
+ *       컨트롤러·파이프라인·프론트엔드는 코드 수정 없이 그대로 동작합니다.</li>
+ * </ul>
  */
 @Service
 public class LocalFileStorageService implements MediaStorageService {
 
+    // ==========================================================================
+    // 1. 용량·보안 한도 상수 및 Apache POI ZipBomb 방어 초기화
+    // ==========================================================================
+
     private static final Logger log = LoggerFactory.getLogger(LocalFileStorageService.class);
+    /** 사진 최대 업로드 용량 (10MB) */
     private static final long MAX_PHOTO_BYTES = 10L * 1024 * 1024;
+    /** 첨부 문서 최대 업로드 용량 (15MB) */
     private static final long MAX_DOC_BYTES = 15L * 1024 * 1024;
+    /** 1회용 Presigned 업로드 토큰 유효 기간 (10분) */
     private static final long PRESIGN_TTL_SECONDS = 600L;
+    /** 서버 전체 동시 대기 가능한 Presigned 업로드 토큰 상한 (메모리 고갈 DoS 방지) */
     private static final int MAX_PENDING_UPLOADS = 500;
+    /** 단일 사용자의 동시 대기 가능한 Presigned 업로드 토큰 상한 */
     private static final int MAX_PENDING_PER_USER = 30;
+    /** 업로드 디렉터리 사용량 스캔 캐시 TTL (30초) */
     private static final long USAGE_CACHE_TTL_MS = 30_000L;
+    /** 업로드 허용 최소 디스크 여유 공간 (200MB 미만이면 507 반환) */
     private static final long MIN_FREE_DISK_BYTES = 200L * 1024 * 1024;
+    /** DOCX/HWPX 압축 해제 총 바이트 상한 (32MB) */
     private static final long MAX_DOCX_UNCOMPRESSED_BYTES = 32L * 1024 * 1024;
+    /** DOCX/HWPX 단일 엔트리(이미지 등) 압축 해제 상한 (16MB) */
     private static final long MAX_DOCX_ENTRY_BYTES = 16L * 1024 * 1024;
+    /** DOCX/HWPX 단일 XML/.rels 엔트리 상한 (4MB — DOM 파서 힙 팽창 방어) */
     private static final long MAX_DOCX_XML_ENTRY_BYTES = 4L * 1024 * 1024;
+    /** DOCX/HWPX 전체 XML/.rels 합산 상한 (6MB) */
     private static final long MAX_DOCX_TOTAL_XML_BYTES = 6L * 1024 * 1024;
+    /** DOCX/HWPX 압축 내부 최대 엔트리 개수 (200개) */
     private static final int MAX_DOCX_ENTRIES = 200;
 
     static {
@@ -84,12 +112,14 @@ public class LocalFileStorageService implements MediaStorageService {
         ZipSecureFile.setMaxFileCount(MAX_DOCX_ENTRIES);
     }
 
+    /** 허용되는 사진 MIME 타입과 저장 확장자 매핑 */
     private static final Map<String, String> PHOTO_MIME_TO_EXT = Map.of(
             "image/jpeg", ".jpg",
             "image/jpg", ".jpg",
             "image/png", ".png",
             "image/webp", ".webp"
     );
+    /** 입시 안내 자료로 첨부 가능한 문서 확장자 화이트리스트 */
     private static final Set<String> ALLOWED_DOC_EXTS = Set.of(
             ".pdf", ".docx", ".hwp", ".hwpx", ".txt", ".md"
     );
@@ -99,15 +129,21 @@ public class LocalFileStorageService implements MediaStorageService {
     /** videos/ 하위 공개 허용 확장자: UUID 기반 최종 MP4/WebM · 자동 추출 썸네일(.jpg) · TTS 미리듣기(.mp3). .srt/.wm.txt/docs는 차단 유지 */
     private static final Set<String> ALLOWED_PUBLIC_VIDEO_EXTS = Set.of(".mp4", ".webm", ".jpg", ".mp3");
     private static final Pattern SAFE_FILENAME_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,120}$");
+    /** 문서 팩트 라인 추출 시 앞쪽 불릿/마크다운 기호(#, *, -, >, • 등)를 정리하는 정규식 */
     private static final Pattern LINE_BULLET_PREFIX = Pattern.compile("^[#*\\->•▪▫\\s]+");
 
     private final Path rootDir;
     private final JdbcTemplate jdbcTemplate;
     private final PlatformTransactionManager transactionManager;
     private final TokenRevocationService tokenRevocationService;
+    /** 발급 후 아직 PUT 업로드가 완료되지 않은 1회용 Presigned 토큰 대기열 */
     private final Map<String, PendingUpload> pendingUploads = new ConcurrentHashMap<>();
     private final java.util.concurrent.atomic.AtomicLong cachedUploadsBytes = new java.util.concurrent.atomic.AtomicLong(0L);
     private final java.util.concurrent.atomic.AtomicLong cachedUploadsAtMs = new java.util.concurrent.atomic.AtomicLong(0L);
+
+    // ==========================================================================
+    // 2. 생성자 및 기본 메타 조회
+    // ==========================================================================
 
     /** 단위 테스트 호환 1-인자 생성자 */
     public LocalFileStorageService(String localDir) {
@@ -151,11 +187,22 @@ public class LocalFileStorageService implements MediaStorageService {
         return rootDir;
     }
 
+    // ==========================================================================
+    // 3. 사진 Presigned 토큰 발급 및 1회용 직접 업로드 수신
+    // ==========================================================================
+
     @Override
     public PresignUploadResponseDto createPhotoPresign(PresignUploadRequestDto req, String baseOrigin) {
         return createPhotoPresign(null, req, baseOrigin);
     }
 
+    /**
+     * 사진 업로드를 위한 1회용 Presigned 토큰을 발급하고 대기열에 등록합니다.
+     *
+     * <p>전체/사용자별 동시 대기 한도, 허용 이미지 MIME, 10MB 용량, 디스크 여유 공간을 사전 검사하며,
+     * 추후 업로드 시점에 계정 정지·비밀번호 변경·강제 로그아웃 여부를 비교할 수 있도록
+     * 단조 증가 시각({@code issuedAtMs})을 토큰 메타데이터에 함께 기록합니다.
+     */
     @Override
     public PresignUploadResponseDto createPhotoPresign(Long actorId, PresignUploadRequestDto req, String baseOrigin) {
         purgeExpiredTokens();
@@ -188,6 +235,7 @@ public class LocalFileStorageService implements MediaStorageService {
         String storedName = UUID.randomUUID().toString().replace("-", "") + ext;
         String fileKey = "photos/" + storedName;
 
+        // 동일 밀리초 내 토큰 발급과 비밀번호 변경/강제 로그아웃이 겹쳐도 순서가 명확하도록 단조 클록 사용
         long issuedAtMs = tokenRevocationService != null
                 ? tokenRevocationService.nextMonotonicEpochMs()
                 : System.currentTimeMillis();
@@ -212,6 +260,22 @@ public class LocalFileStorageService implements MediaStorageService {
         );
     }
 
+    /**
+     * 1회용 토큰을 소비({@code remove})하고 업로드된 사진 바이너리를 검증·정화·원자 저장합니다.
+     *
+     * <p><b>다중 방어 계층:</b>
+     * <ol>
+     *   <li><b>1회용 소비 및 만료 검증:</b> {@code ConcurrentHashMap.remove}로 즉시 토큰을 회수해 재전송(Replay)을 차단합니다.</li>
+     *   <li><b>발급 이후 계정 회수 재검증:</b> Presign 발급 후 10분 사이에 계정이 비활성화·잠금·비밀번호 변경·강제 로그아웃
+     *       되었다면 업로드를 즉시 차단합니다(비밀번호 변경 시 JWT 1건 예외인 {@code token_exempt_digest}는 presign에 미적용).</li>
+     *   <li><b>스트리밍 크기 제한 및 매직바이트 검증:</b> 임시 파일에 스트리밍하면서 10MB 초과 시 즉시 중단하고,
+     *       선두 12바이트 매직넘버가 사전 서명된 이미지 형식과 일치하는지 확인합니다.</li>
+     *   <li><b>무손실 메타데이터 제거:</b> {@link ImageMetadataStripper#strip}으로 EXIF GPS/기기/XMP를 제거하고
+     *       구조가 깨진 파일은 실패(Fail-Closed) 처리합니다.</li>
+     *   <li><b>원자적 이동 및 소유자 기록:</b> 임시 파일을 최종 경로로 이동한 뒤 {@code uploaded_media}에 소유자를 기록하며,
+     *       DB 기록 실패 시 방금 쓴 물리 파일을 즉시 삭제해 고아 파일을 남기지 않습니다.</li>
+     * </ol>
+     */
     public void receiveDirectUpload(String token, InputStream body, String contentType) {
         if (token == null || token.isBlank() || token.length() > 64) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_UPLOAD_TOKEN",
@@ -324,6 +388,23 @@ public class LocalFileStorageService implements MediaStorageService {
         }
     }
 
+    // ==========================================================================
+    // 4. 입시 안내 문서 검증·저장 및 본문/팩트 추출
+    // ==========================================================================
+
+    /**
+     * 입시 안내 문서(PDF · DOCX · HWP · HWPX · TXT · MD)를 안전하게 저장하고 AI용 본문/핵심 팩트를 추출합니다.
+     *
+     * <p><b>처리 흐름 및 보안 가드:</b>
+     * <ol>
+     *   <li>빈 파일(0B)·15MB 초과·비허용 확장자 차단 및 표시 파일명 제어문자/Bidi 방향 문자 정화</li>
+     *   <li>확장자별 매직바이트 일치 여부 확인 ({@link #matchesDocumentMagic})</li>
+     *   <li>DOCX/HWPX는 디스크에 쓰기 전 {@link #isDocxArchiveWithinLimits}로 실제 압축 해제 용량을 실측해 ZIP-Bomb 사전 차단</li>
+     *   <li>비공개 {@code docs/} 디렉터리에 UUID 파일명으로 저장 (외부 {@code /api/v1/files/docs/...} 접근은 원천 차단됨)</li>
+     *   <li>추출 텍스트에서 PostgreSQL {@code TEXT/JSONB}가 거부하는 NUL({@code \u0000}) 제거 후 8,000자로 절단하고,
+     *       최대 5개의 핵심 팩트 문장을 추려 반환합니다. 파싱 중 예외 발생 시 저장한 파일을 즉시 삭제합니다.</li>
+     * </ol>
+     */
     public StoredDocument storeDocument(MultipartFile file) {
         if (file == null || file.isEmpty()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "EMPTY_FILE",
@@ -421,6 +502,16 @@ public class LocalFileStorageService implements MediaStorageService {
         }
     }
 
+    // ==========================================================================
+    // 5. 공개 미디어 로드 · 내부 파이프라인 바이트 저장 · 사용량 조회
+    // ==========================================================================
+
+    /**
+     * 공개 허용된 미디어({@code photos/}, {@code videos/}) 파일을 심볼릭 링크·경로 탈출 방어 후 로드합니다.
+     *
+     * <p>{@code UploadController}가 1차 차단한 뒤에도 서비스 계층에서 카테고리·확장자·내부 클린 마스터
+     * ({@code *-raw.mp4})·심볼릭 링크·{@code toRealPath()} 루트 경계를 한 번 더 확인하는 심층 방어(Defense-in-Depth)를 적용합니다.
+     */
     public LoadedFile loadFile(String category, String fileName) {
         if (category == null || !ALLOWED_PUBLIC_CATEGORIES.contains(category)) {
             throw new ApiException(HttpStatus.NOT_FOUND, "FILE_NOT_FOUND", "파일을 찾을 수 없습니다.");
@@ -466,6 +557,10 @@ public class LocalFileStorageService implements MediaStorageService {
         return new LoadedFile(new FileSystemResource(target), target, mediaType, fileName, true);
     }
 
+    /**
+     * 내부 AI 파이프라인(영상 클립·TTS·썸네일 등)이 생성한 바이너리를 임시 파일 경유로 원자적 저장합니다.
+     * 쓰기 도중 장애가 나더라도 반쪽짜리 파일이 노출되지 않도록 {@code createTempFile → move(REPLACE_EXISTING)} 패턴을 사용합니다.
+     */
     @Override
     public Path storeBytes(String storageKey, byte[] data) {
         if (data == null || data.length == 0) {
@@ -520,6 +615,10 @@ public class LocalFileStorageService implements MediaStorageService {
         }
     }
 
+    /**
+     * 스토리지 파티션 용량과 업로드 디렉터리 누적 사용량을 반환합니다.
+     * 관리자 화면 폴링 등으로 {@code Files.walk}가 과도하게 반복되지 않도록 30초 TTL 캐시를 적용합니다.
+     */
     @Override
     public StorageUsageSnapshot inspectUsage() {
         long total = 0L;
@@ -662,6 +761,24 @@ public class LocalFileStorageService implements MediaStorageService {
         }
     }
 
+    // ==========================================================================
+    // 6. 문서 텍스트 추출기 (PDF · DOCX · HWPX · TXT/MD) 및 DoS/ReDoS/인코딩 가드
+    // ==========================================================================
+
+    /**
+     * 문서 확장자별 본문 텍스트를 추출합니다.
+     *
+     * <p><b>포맷별 보안/호환 가드:</b>
+     * <ul>
+     *   <li><b>TXT/MD:</b> {@link #decodeTextDocument}로 UTF-16LE/BE BOM, UTF-8, 한국어 레거시 MS949/CP949를 자동 복원합니다.</li>
+     *   <li><b>PDF:</b> PDFBox 임시파일 스트림 캐시({@code createTempFileOnlyStreamCache})로 대용량 스트림 힙 점유를 막고,
+     *       최대 20페이지·글리프 단위 16,384자에서 센티넬 예외로 즉시 중단해 단일 페이지 Flate/글리프 폭탄 OOM을 차단합니다.</li>
+     *   <li><b>DOCX:</b> {@code static} 블록에서 설정한 {@link ZipSecureFile} 한도와 사전 {@link #isDocxArchiveWithinLimits}
+     *       검증 이후 Apache POI {@link XWPFWordExtractor}로 본문을 추출합니다.</li>
+     *   <li><b>HWPX:</b> {@code ZipFile} 중앙 디렉터리 기반 안전 추출({@link #extractHwpxText})을 사용합니다.
+     *       (구형 바이너리 {@code .hwp}는 OLE2 시그니처만 검증하고 텍스트 추출 대신 문서명 기반 기본 팩트로 폴백합니다.)</li>
+     * </ul>
+     */
     private String extractDocumentText(byte[] bytes, String ext) {
         try {
             if (".txt".equals(ext) || ".md".equals(ext)) {
@@ -736,6 +853,9 @@ public class LocalFileStorageService implements MediaStorageService {
         return null;
     }
 
+    /**
+     * UTF-8을 우선 시도하고, 한글 윈도우 환경에서 생성된 ZIP(CP949/MS949 파일명)의 경우 MS949로 폴백해 엽니다.
+     */
     private static java.util.zip.ZipFile openZipWithFallback(java.io.File file) throws IOException {
         try {
             return new java.util.zip.ZipFile(file, StandardCharsets.UTF_8);
@@ -745,6 +865,7 @@ public class LocalFileStorageService implements MediaStorageService {
         }
     }
 
+    /** 이미 디스크에 저장된 HWPX 파일에서 안전하게 텍스트를 추출하며, 실패 시 null 폴백(문서 업로드는 유지)합니다. */
     private static String extractHwpxTextSafe(Path savedHwpx) {
         try {
             return extractHwpxTextFromFile(savedHwpx);
@@ -755,8 +876,12 @@ public class LocalFileStorageService implements MediaStorageService {
     }
 
     /**
-     * HWPX(OWPML ZIP) 내 Contents/section*.xml 본문 텍스트를 ZipFile 중앙 디렉터리 기반 안전 추출 (QA11 P2-2).
-     * - ZipInputStream.closeEntry()의 스킵 엔트리 무제한 압축 해제(Zip-Bomb CPU DoS)를 원천 차단합니다.
+     * HWPX(OWPML ZIP) 내 {@code Contents/section*.xml} 본문 텍스트를 {@code ZipFile} 중앙 디렉터리 기반으로 안전 추출합니다 (QA11 P2-2).
+     *
+     * <p><b>왜 {@code ZipInputStream} 대신 {@code ZipFile}을 사용하는가?</b>
+     * {@code ZipInputStream}은 건너뛰는 엔트리(이미지·임베드 파일 등)도 {@code closeEntry()} 시점에 전부 압축 해제하며 스킵하므로
+     * Zip-Bomb이 포함된 HWPX에서 심각한 CPU DoS가 발생합니다. {@code ZipFile}은 중앙 디렉터리에서
+     * {@code contents/section*.xml}만 골라 랜덤 액세스하므로 비본문 엔트리의 압축을 아예 풀지 않습니다.
      */
     private static String extractHwpxText(byte[] bytes) throws IOException {
         Path tmpZip = Files.createTempFile("cnsu-hwpx-", ".zip");
@@ -768,6 +893,9 @@ public class LocalFileStorageService implements MediaStorageService {
         }
     }
 
+    /**
+     * HWPX ZIP 파일에서 최대 200개 엔트리·30개 섹션·누적 2MB·16,000자 한도 내에서 본문 XML을 추출합니다.
+     */
     private static String extractHwpxTextFromFile(Path zipPath) throws IOException {
         final int maxEntries = 200;
         final int maxSectionEntries = 30;
@@ -872,14 +1000,23 @@ public class LocalFileStorageService implements MediaStorageService {
                 .replace("&amp;", "&");
     }
 
+    // ==========================================================================
+    // 7. 고아 업로드 파일 주기 회수 (MVCC 경합 방지)
+    // ==========================================================================
+
     /**
-     * 24시간 이상 어떤 요청에도 연결되지 않은 고아 업로드 사진을 주기적으로 회수합니다 (QA13 P2-7).
+     * 24시간 이상 어떤 요청에도 연결되지 않은 고아 업로드 사진을 매시간 주기적으로 회수합니다 (QA13 P2-7).
+     * 사용자가 S03 작성 화면에서 사진을 먼저 업로드한 뒤 요청을 저장하지 않고 이탈한 경우를 정리합니다.
      */
     @Scheduled(fixedDelay = 3_600_000L, initialDelay = 120_000L)
     public void scheduledCleanupOrphanUploads() {
         cleanupOrphanUploads(java.time.Duration.ofHours(24));
     }
 
+    /**
+     * {@code minAge} 이전에 업로드되었고 3개 참조 테이블({@code request_assets}, {@code content_requests},
+     * {@code proposal_scenes}) 어디에서도 쓰이지 않는 최대 200건의 고아 미디어를 건별 트랜잭션으로 정리합니다.
+     */
     public int cleanupOrphanUploads(java.time.Duration minAge) {
         if (jdbcTemplate == null || minAge == null) {
             return 0;
@@ -955,6 +1092,11 @@ public class LocalFileStorageService implements MediaStorageService {
         return true;
     }
 
+    // ==========================================================================
+    // 8. 디스크 용량 · ZIP-Bomb · 매직바이트 · 인코딩 검증 헬퍼
+    // ==========================================================================
+
+    /** 쓰기 전 디스크 가용 공간이 {@link #MIN_FREE_DISK_BYTES}(200MB) 미만이면 507 Insufficient Storage로 차단합니다. */
     private void ensureSufficientDiskSpace() {
         try {
             Files.createDirectories(rootDir);
@@ -970,6 +1112,13 @@ public class LocalFileStorageService implements MediaStorageService {
         }
     }
 
+    /**
+     * DOCX/HWPX ZIP 아카이브의 실제 스트림을 해제해 보며 엔트리 수·단일 크기·총 크기·XML 합산 크기를 실측 검증합니다.
+     *
+     * <p><b>왜 헤더의 {@code entry.getSize()}만 믿지 않고 실제 스트림을 읽어 확인하는가?</b>
+     * 악성 ZIP은 중앙 디렉터리의 선언 크기({@code declared})를 작게 위조해 놓고 실제 deflate 스트림을 수 기가바이트로
+     * 팽창시킬 수 있습니다. 따라서 선언 크기 1차 검사 후 스트림을 8KB씩 직접 읽으며 임계치 초과 시 즉시 중단합니다.
+     */
     private static boolean isDocxArchiveWithinLimits(byte[] bytes) throws IOException {
         Path tmpZip = Files.createTempFile("cnsu-docx-chk-", ".zip");
         try {
@@ -1019,6 +1168,7 @@ public class LocalFileStorageService implements MediaStorageService {
         }
     }
 
+    /** 상대 스토리지 키를 루트 디렉터리 기준으로 정규화하고, 루트 탈출({@code ../}) 시 400 예외를 던집니다. */
     private Path resolveSafePath(String key) {
         Path resolved = rootDir.resolve(key).normalize();
         if (!resolved.startsWith(rootDir)) {
@@ -1028,11 +1178,13 @@ public class LocalFileStorageService implements MediaStorageService {
         return resolved;
     }
 
+    /** 만료 시각이 지난 Presigned 대기 토큰을 메모리 맵에서 정리합니다. */
     private void purgeExpiredTokens() {
         Instant now = Instant.now();
         pendingUploads.entrySet().removeIf(e -> now.isAfter(e.getValue().expiresAt()));
     }
 
+    /** 업로드된 이미지 앞부분 바이트가 선언된 MIME 타입의 실제 파일 시그니처(JPEG/PNG/WebP)와 일치하는지 검사합니다. */
     private static boolean matchesImageMagic(byte[] bytes, String mime) {
         if ("image/jpeg".equals(mime) || "image/jpg".equals(mime)) {
             return bytes.length >= 3
@@ -1054,6 +1206,7 @@ public class LocalFileStorageService implements MediaStorageService {
         return false;
     }
 
+    /** 파일명에서 마지막 점({@code .}) 이후의 소문자 확장자를 추출합니다 (확장자 없거나 선두 점이면 빈 문자열). */
     private static String extractExt(String fileName) {
         int idx = fileName.lastIndexOf('.');
         if (idx <= 0 || idx == fileName.length() - 1) {
@@ -1062,6 +1215,15 @@ public class LocalFileStorageService implements MediaStorageService {
         return fileName.substring(idx).toLowerCase(Locale.ROOT);
     }
 
+    /**
+     * 첨부 문서 확장자와 실제 파일 선두 시그니처(매직바이트)가 일치하는지 검사합니다.
+     * <ul>
+     *   <li>{@code .pdf}: {@code %PDF-}</li>
+     *   <li>{@code .docx}/{@code .hwpx}: ZIP 로컬 헤더({@code PK 03 04}) 또는 빈 아카이브({@code PK 05 06})</li>
+     *   <li>{@code .hwp}: OLE2 복합 문서 헤더({@code D0 CF 11 E0})</li>
+     *   <li>{@code .txt}/{@code .md}: {@link #isValidTextDocument}로 바이너리 위장(NUL 포함) 차단</li>
+     * </ul>
+     */
     private static boolean matchesDocumentMagic(byte[] bytes, String ext) {
         if (bytes == null || bytes.length == 0) {
             return false;
@@ -1080,14 +1242,22 @@ public class LocalFileStorageService implements MediaStorageService {
         };
     }
 
+    /** UTF-16 Little-Endian BOM({@code FF FE}) 존재 여부 확인 (Windows 메모장 유니코드 저장 파일 지원) */
     private static boolean hasUtf16LeBom(byte[] bytes) {
         return bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE;
     }
 
+    /** UTF-16 Big-Endian BOM({@code FE FF}) 존재 여부 확인 */
     private static boolean hasUtf16BeBom(byte[] bytes) {
         return bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF;
     }
 
+    /**
+     * 텍스트 문서({@code .txt}, {@code .md})가 실행 파일·이미지 등 바이너리를 위장한 파일이 아닌지 검사합니다.
+     *
+     * <p>UTF-16 BOM이 있으면 짝수 바이트 길이를 강제하고 디코딩 결과에 NUL 문자({@code \u0000})가 없는지 확인하며,
+     * 일반 UTF-8/MS949 파일은 4KB 이후에 숨긴 바이너리 페이로드까지 잡기 위해 전체 버퍼에서 {@code 0x00} 바이트를 검사합니다.
+     */
     private static boolean isValidTextDocument(byte[] bytes) {
         if (bytes == null || bytes.length == 0) {
             return false;
@@ -1109,6 +1279,13 @@ public class LocalFileStorageService implements MediaStorageService {
         return true;
     }
 
+    /**
+     * 텍스트 문서를 UTF-16LE/BE BOM → 엄격한 UTF-8 → 한국어 MS949(CP949) 순서로 자동 판별해 디코딩합니다.
+     *
+     * <p>UTF-8 디코더에 {@link CodingErrorAction#REPORT}를 지정하여 한글 Windows에서 작성된
+     * MS949 문서를 깨진 대체문자({@code })로 삼키지 않고 예외로 잡아 MS949로 정확히 복원합니다.
+     * 선두 UTF-8 BOM({@code \uFEFF})도 제거해 첫 줄 팩트 비교 시 오동작을 막습니다.
+     */
     static String decodeTextDocument(byte[] bytes) {
         if (bytes == null || bytes.length == 0) {
             return "";
@@ -1136,6 +1313,10 @@ public class LocalFileStorageService implements MediaStorageService {
         return text;
     }
 
+    /**
+     * UI 표시용 원본 파일명에서 제어문자·유니코드 양방향 스푸핑 문자(RTLO 등)·OS 금지 경로 문자를 제거하고
+     * 확장자를 보존한 채 최대 255자로 정리합니다.
+     */
     private static String sanitizeDisplayName(String raw, String fallback) {
         if (raw == null) {
             return fallback;
@@ -1155,6 +1336,7 @@ public class LocalFileStorageService implements MediaStorageService {
         return cleaned.substring(0, maxBase) + ext;
     }
 
+    /** 바이트 크기를 UI 표시용 문자열({@code "512 B"}, {@code "42.3 KB"}, {@code "2.1 MB"})로 포맷합니다. */
     public static String formatSizeLabel(long bytes) {
         if (bytes < 1024) {
             return bytes + " B";
@@ -1166,6 +1348,7 @@ public class LocalFileStorageService implements MediaStorageService {
         return String.format(Locale.US, "%.1f MB", kb / 1024.0);
     }
 
+    /** Presigned 발급 후 실제 PUT 수신 전까지 메모리에 보관하는 1회용 업로드 메타데이터 */
     private record PendingUpload(
             Long actorId,
             String fileKey,

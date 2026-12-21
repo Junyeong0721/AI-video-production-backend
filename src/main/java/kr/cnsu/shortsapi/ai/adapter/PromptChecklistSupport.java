@@ -13,21 +13,50 @@ import kr.cnsu.shortsapi.request.dto.PromptSlotStatusDto;
 
 /**
  * 10개 세부 항목(4개 영역) 기반 다중 턴 프롬프트 완성도 평가 · 보완 질문 생성 · Kling 통합 프롬프트 조립 엔진 (v2.13).
- * - 로컬 결정적 모드(stub)와 로컬 GPU Ollama 모드(live) 모두 이 규격을 공유해 일관된 품질과 안전 가드를 보장합니다.
+ *
+ * <p>영상 제작 파이프라인의 앞단(1~2단계 프롬프트 코칭 및 3가지 시안 기획)에서 공통 기준으로 동작합니다.
+ * <ul>
+ *   <li>연결 구성요소: {@code StubScriptPlannerAdapter}(결정적 로컬 모드)와
+ *       {@code LiveScriptPlannerAdapter}(로컬 GPU Ollama 모드)가 이 클래스를 공유해
+ *       모드와 무관하게 동일한 10슬롯 규격·음성 판별·사진 매핑 품질을 보장합니다.</li>
+ *   <li>프론트엔드 연계: {@link ClarifyResponseDto}를 생성해 코칭 화면의 완성도(%) 게이지,
+ *       선택형/직접입력 질문 카드, 실시간 Kling 프롬프트 초안 미리보기를 구동합니다.</li>
+ *   <li>Kling 영상 생성 연계: {@link #isTalkingVoicePreference}, {@link #isTwoPersonDialogue},
+ *       {@link #resolveBestPhotoIdForCut}을 단일 진실 원천(SSOT)으로 제공해 대본 기획과
+ *       {@link LiveVideoGeneratorAdapter}의 발화·{@code @ref} 참조 이미지 바인딩이 어긋나지 않게 합니다.</li>
+ * </ul>
  */
 public final class PromptChecklistSupport {
 
+    // ==========================================================================
+    // 1. 체크리스트 10개 슬롯 상수 및 스펙 정의 (PLAN / CAST_AUDIO / VISUAL / SPEC_SAFETY)
+    // ==========================================================================
+
+    /** [PLAN] 영상 타깃 시청자 (예: 고3 수험생, 학부모, 성인학습자). */
     public static final String SLOT_TARGET_AUDIENCE = "targetAudience";
+    /** [PLAN] 학과·학교 핵심 강점 및 문서 추출 팩트 (최대 3개 다중 선택). */
     public static final String SLOT_KEY_STRENGTHS = "keyStrengths";
+    /** [PLAN] 엔딩 5초 행동 유도(CTA: 수시 원서접수, 입학설명회 등). */
     public static final String SLOT_CALL_TO_ACTION = "callToAction";
+    /** [CAST_AUDIO] 주인공 구성 및 의상 (고교 교복 자동 금지, 대학생 사복/과잠/실습복). */
     public static final String SLOT_CHARACTERS_OUTFIT = "charactersAndOutfit";
+    /** [CAST_AUDIO] Kling 네이티브 한국어 발화 방식(1인 독백 / 2인 대화 / 자막 중심)과 톤. */
     public static final String SLOT_VOICE_DIALOGUE = "voiceAndDialogueStyle";
+    /** [VISUAL] 오프닝→본론→엔딩 공간 전개 및 첨부 사진 활용 순서. */
     public static final String SLOT_SCENE_LOCATIONS = "sceneFlowAndLocations";
+    /** [VISUAL] 전체 컷에 통일할 시간대·조명·색감 분위기 (선택 슬롯). */
     public static final String SLOT_LIGHTING_MOOD = "lightingAndMood";
+    /** [VISUAL] 드론·트래킹·클로즈업 등 카메라 구도 및 무빙 스타일 (선택 슬롯). */
     public static final String SLOT_CAMERA_WORK = "cameraWork";
+    /** [SPEC_SAFETY] 1단계 제작 설정(화면비·길이·해상도·BGM 프리셋)에서 자동 충족되는 규격 슬롯. */
     public static final String SLOT_FORMAT_BGM = "formatAndBgm";
+    /** [SPEC_SAFETY] 교복·문자·로고 금지 및 2026 AI 기본법 제31조 표기 자동 충족 슬롯. */
     public static final String SLOT_SAFETY_COMPLIANCE = "safetyAndCompliance";
 
+    /**
+     * 코칭 UI 체크리스트와 질문 생성의 기준이 되는 10개 슬롯 메타데이터 정의.
+     * 필수 8개(자동 충족 2개 포함) + 선택 2개(조명·카메라)로 구성되며, 정의 순서가 질문 우선순위가 됩니다.
+     */
     private static final List<SlotSpec> SPECS = List.of(
             new SlotSpec(SLOT_TARGET_AUDIENCE, "PLAN", "타깃 시청자", true,
                     "예: 고3 수험생, 학부모, 특성화고·성인학습자",
@@ -77,10 +106,21 @@ public final class PromptChecklistSupport {
 
     private PromptChecklistSupport() {}
 
+    // ==========================================================================
+    // 2. 음성·화자·시나리오 스타일 단일 판별 규칙 (말하기 / 2인 대화 / 반전 스토리)
+    // ==========================================================================
+
     /**
      * 10슬롯 코칭(voiceAndDialogueStyle / charactersAndOutfit) 및 레거시 q4/q5 답변에서
      * Kling 네이티브 한국어 대사(말하는 영상) 활성화 여부를 단일 규칙으로 판별합니다 (QA11 P1-4).
-     * - "1컷 전경 무음 + 본론 주인공 직접 말하기"처럼 1컷 무음 문구와 직접 말하기가 공존하는 기본 프리셋을 정확히 true로 판별합니다.
+     *
+     * <p>판별 우선순위 이유:
+     * <ol>
+     *   <li>인물 슬롯이 "인물 없/장비 중심"이면 말하는 화자가 없으므로 최우선으로 {@code false}</li>
+     *   <li>명시적 무음·자막 중심 프리셋("대사 최소화", "BGM만" 등)이면 {@code false}</li>
+     *   <li>"1컷 전경 무음 + 본론 주인공 직접 말하기"처럼 <b>무음과 직접 말하기가 한 문장에 공존</b>하는
+     *       기본 프리셋을 오판하지 않도록, 단순 {@code "무음"} 검사보다 {@code "직접 말/주인공/대화"} 검사를 먼저 수행</li>
+     * </ol>
      */
     public static boolean isTalkingVoicePreference(String voiceAns, String charAns, boolean defaultWhenMissing) {
         if (charAns != null && (charAns.contains("인물 없") || charAns.contains("장비 중심"))) {
@@ -98,6 +138,7 @@ public final class PromptChecklistSupport {
                 || v.contains("자막 중심")) {
             return false;
         }
+        // 기본 프리셋("1컷 전경 무음 + 본론 직접 말하기")에서 "무음" 단어에 낚이지 않도록 긍정 발화 키워드를 우선 판별
         if (v.contains("직접 말")
                 || v.contains("직접 설명")
                 || v.contains("주인공")
@@ -115,7 +156,12 @@ public final class PromptChecklistSupport {
         return true;
     }
 
-    /** 2인 대화형(수험생↔선배, 교수+대학생 멘토링 등) 여부 판별 (v2.21 — 1인 선배 브이로그 오판 방지) */
+    /**
+     * 2인 대화형(수험생↔선배, 교수+대학생 멘토링 등) 여부 판별 (v2.21 — 1인 선배 브이로그 오판 방지).
+     *
+     * <p>"친근한 선배 브이로그"나 "1인 독백"에 "선배"·"대화 톤" 같은 단어가 섞여 있어도
+     * 2인 화자(Speaker A/B) 프롬프트로 잘못 분기하지 않도록 1인/브이로그 제외 가드를 먼저 적용합니다.
+     */
     public static boolean isTwoPersonDialogue(String voiceAns, String charAns) {
         String combined = ((voiceAns == null ? "" : voiceAns) + " " + (charAns == null ? "" : charAns))
                 .toLowerCase(Locale.ROOT);
@@ -154,6 +200,18 @@ public final class PromptChecklistSupport {
         return false;
     }
 
+    // ==========================================================================
+    // 3. 대화·초안 기반 슬롯 자동 추론 및 미충족 기본값 채우기
+    // ==========================================================================
+
+    /**
+     * 사용자가 입력한 제목·목적·초안·누적 대화(`user` 발화)·첨부 문서 팩트에서
+     * 10개 체크리스트 슬롯의 기본값을 규칙 기반으로 추론합니다.
+     *
+     * <p>이미 이전 턴에서 확정된 {@code currentSlots} 값은 덮어쓰지 않으며({@code !hasValue}),
+     * 9번(포맷·BGM)·10번(금지 규칙·AI 기본법 표기) 슬롯은 1단계 설정에서 항상 자동 충족됩니다.
+     * {@code autoFillRemaining=true}("바로 완성")인 경우 남은 빈 슬롯까지 기본값으로 채워 반환합니다.
+     */
     public static Map<String, String> inferBaseSlots(ScriptPlannerAdapter.ClarifyCommand cmd) {
         Map<String, String> slots = new LinkedHashMap<>();
         if (cmd.currentSlots() != null) {
@@ -164,6 +222,7 @@ public final class PromptChecklistSupport {
             }
         }
 
+        // 어시스턴트 질문 문구의 키워드가 사용자 의도로 오인되지 않도록 user 발화만 코퍼스로 결합
         StringBuilder corpus = new StringBuilder();
         appendText(corpus, cmd.title());
         appendText(corpus, cmd.purpose());
@@ -304,6 +363,10 @@ public final class PromptChecklistSupport {
         return slots;
     }
 
+    /**
+     * 사용자가 "나머지 자동 채우기"를 선택했거나 최종 확정 단계에 진입했을 때,
+     * 아직 비어 있는 슬롯에만 학과 특화 복장·입시 기본 프리셋을 채웁니다 ({@code putIfAbsent}).
+     */
     public static void fillDefaultsForRemaining(Map<String, String> slots, ScriptPlannerAdapter.ClarifyCommand cmd) {
         String dept = nonBlankOr(cmd.dept(), "충남도립대학교");
         slots.putIfAbsent(SLOT_TARGET_AUDIENCE, "고3 수험생 (수시·정시)");
@@ -319,6 +382,21 @@ public final class PromptChecklistSupport {
         slots.putIfAbsent(SLOT_CAMERA_WORK, "드론 오프닝 + 부드러운 짐벌 트래킹 + 줌아웃 엔딩");
     }
 
+    // ==========================================================================
+    // 4. 코칭 응답(ClarifyResponseDto) 및 Kling 통합 프롬프트 초안 조립
+    // ==========================================================================
+
+    /**
+     * 추론·병합된 슬롯 맵을 바탕으로 프론트엔드 코칭 UI용 {@link ClarifyResponseDto}를 조립합니다.
+     *
+     * <p>핵심 규칙:
+     * <ul>
+     *   <li>완성도 점수: 충족 슬롯 수 / 10 × 100 (반올림)</li>
+     *   <li>제작 준비 완료({@code ready}): 필수 슬롯이 모두 채워졌거나, 자동 채우기 요청이거나, 최대 턴(2~8턴)에 도달한 경우</li>
+     *   <li>후속 질문 생성: LLM이 생성한 {@code customQuestions}가 있으면 우선 사용하고,
+     *       없으면 미충족 필수 슬롯 → 선택 슬롯 순으로 최대 2개씩만 질문해 사용자 피로도를 줄입니다.</li>
+     * </ul>
+     */
     public static ClarifyResponseDto buildResponse(
             ScriptPlannerAdapter.ClarifyCommand cmd,
             Map<String, String> resolvedSlots,
@@ -411,6 +489,11 @@ public final class PromptChecklistSupport {
         );
     }
 
+    /**
+     * 현재까지 확정된 체크리스트 슬롯과 첨부 참조 사진 목록을
+     * 사용자가 2단계 화면에서 바로 검토할 수 있는 읽기 쉬운 한국어 통합 프롬프트 초안으로 포맷팅합니다.
+     * 컷당 공백 제외 21자 이하 발화 규격과 Kling {@code @ref} 사진 연동 목록을 함께 표시합니다.
+     */
     public static String buildRefinedPromptPreview(
             ScriptPlannerAdapter.ClarifyCommand cmd,
             Map<String, String> slots
@@ -467,6 +550,11 @@ public final class PromptChecklistSupport {
         return sb.toString();
     }
 
+    // ==========================================================================
+    // 5. 참조 사진 컨텍스트 직렬화 및 컷별 최적 사진 자동 매핑·교정
+    // ==========================================================================
+
+    /** 내부 영문 {@code sceneTag} 코드를 코칭 화면·LLM 프롬프트에 표시할 한국어 역할 라벨로 변환합니다. */
     public static String sceneTagLabelKo(String sceneTag) {
         if (sceneTag == null || sceneTag.isBlank()) {
             return "일반 참조";
@@ -592,6 +680,7 @@ public final class PromptChecklistSupport {
 
     /**
      * 15·20·30초(3/4/6컷) 시안 생성 시 컷 위치와 장면 문맥에 가장 잘 맞는 첨부 사진 ID를 자동 매핑합니다 (v2.18).
+     * 직전 컷 사진 ID가 없는 단일 컷 호출용 오버로드입니다.
      */
     public static String inferAutoPhotoIdForCut(
             int sceneNo,
@@ -604,6 +693,14 @@ public final class PromptChecklistSupport {
         return inferAutoPhotoIdForCut(sceneNo, cutCount, label, narrationKo, visualPromptEn, null, photos);
     }
 
+    /**
+     * 컷 위치(오프닝·본론·엔딩)와 한국어 대본 문맥, 직전 컷 사진({@code prevPhotoId})을 종합해
+     * 가장 자연스러운 참조 사진 ID를 결정적으로 선택합니다.
+     *
+     * <p>왜 영문 {@code visualPromptEn}보다 한국어 {@code label + narrationKo}를 우선 판단하는가:
+     * 모든 컷의 영문 시각 프롬프트에는 공통 배경어로 {@code "Korean university campus"}가 자주 포함되므로,
+     * 영문 전체 문자열에서 {@code "campus"}를 매칭하면 실내 실습 컷까지 항공 전경 사진으로 쏠리는 함정이 생깁니다.
+     */
     public static String inferAutoPhotoIdForCut(
             int sceneNo,
             int cutCount,
@@ -705,6 +802,11 @@ public final class PromptChecklistSupport {
         return !aerials.isEmpty() ? pickBestScoredPhoto(aerials, label, narrationKo, visualPromptEn, prevPhotoId).id() : validPhotos.get(0).id();
     }
 
+    // ==========================================================================
+    // 6. 내부 점수 계산 · 태그 추론 · 안내 문구 · 문자열 헬퍼 및 레코드
+    // ==========================================================================
+
+    /** 오프닝(1컷) 항공 전경 후보 중 대표 여름/본관 전경을 우선 선택하고, 없으면 첫 번째 항공 사진을 반환합니다. */
     private static ScriptPlannerAdapter.PhotoContext pickPreferredOpeningAerial(List<ScriptPlannerAdapter.PhotoContext> aerials) {
         for (ScriptPlannerAdapter.PhotoContext p : aerials) {
             String text = photoSearchText(p);
@@ -715,6 +817,7 @@ public final class PromptChecklistSupport {
         return aerials.get(0);
     }
 
+    /** 엔딩(마지막 컷) 항공 전경 후보 중 오프닝과 다른 봄/벚꽃/전체 전경을 우선 선택해 시각적 수미상관을 만듭니다. */
     private static ScriptPlannerAdapter.PhotoContext pickPreferredEndingAerial(
             List<ScriptPlannerAdapter.PhotoContext> aerials, String prevPhotoId) {
         for (ScriptPlannerAdapter.PhotoContext p : aerials) {
@@ -734,6 +837,10 @@ public final class PromptChecklistSupport {
         return aerials.get(0);
     }
 
+    /**
+     * 동일 역할 태그 후보 사진들 중 키워드 매칭 점수가 가장 높은 사진을 선택합니다.
+     * 후보가 2장 이상이면 직전 컷과 동일한 사진에 -2점 페널티를 부여해 같은 배경이 연속 반복되는 것을 막습니다.
+     */
     private static ScriptPlannerAdapter.PhotoContext pickBestScoredPhoto(
             List<ScriptPlannerAdapter.PhotoContext> candidates,
             String label,
@@ -757,6 +864,7 @@ public final class PromptChecklistSupport {
         return best;
     }
 
+    /** 사진 메타데이터(이름·설명·파일명)와 컷 문맥이 동일 도메인 키워드 그룹(게임/3D/IoT/조리/소방/경찰/계절 등)을 공유할 때마다 +4점을 가산합니다. */
     private static int scorePhotoMatch(
             ScriptPlannerAdapter.PhotoContext photo,
             String label,
@@ -792,6 +900,7 @@ public final class PromptChecklistSupport {
         return score;
     }
 
+    /** 이미지 URL에서 쿼리스트링·프래그먼트를 제거한 마지막 파일명만 추출합니다 (키워드 매칭 보조용). */
     private static String urlBasename(String imageUrl) {
         if (imageUrl == null || imageUrl.isBlank()) {
             return "";
@@ -809,12 +918,17 @@ public final class PromptChecklistSupport {
         return slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
     }
 
+    /** 사진의 이름·설명·URL 파일명을 소문자 단일 검색 문자열로 합칩니다. */
     private static String photoSearchText(ScriptPlannerAdapter.PhotoContext p) {
         return ((p.name() == null ? "" : p.name()) + " "
                 + (p.description() == null ? "" : p.description()) + " "
                 + urlBasename(p.imageUrl())).toLowerCase(Locale.ROOT);
     }
 
+    /**
+     * 사진에 명시적 {@code sceneTag}가 있으면 그대로 대문자 정규화해 쓰고,
+     * 비어 있으면 이름·설명·파일명 키워드로부터 유효 역할 태그를 추론합니다.
+     */
     private static String inferEffectiveTag(ScriptPlannerAdapter.PhotoContext p) {
         if (p.sceneTag() != null && !p.sceneTag().isBlank()) {
             return p.sceneTag().trim().toUpperCase(Locale.ROOT);
@@ -840,6 +954,7 @@ public final class PromptChecklistSupport {
         return "";
     }
 
+    /** LLM 커스텀 메시지가 없을 때 현재 완성도·첨부 사진·미충족 슬롯을 요약한 기본 코칭 안내 문구를 만듭니다. */
     private static String buildDefaultAssistantMessage(
             ScriptPlannerAdapter.ClarifyCommand cmd,
             int filledCount,
@@ -875,6 +990,7 @@ public final class PromptChecklistSupport {
                 + " Kling 영상 퀄리티를 높이기 위해 [" + reqNames + "] 부분을 먼저 구체화해 볼까요?";
     }
 
+    /** 학과명 키워드에 맞춰 기본 등장인물 복장(조리복·실습복·가운·사복/과잠)을 추천하며 고교 교복 금지를 병기합니다. */
     private static String inferDefaultOutfitForDept(String dept) {
         if (dept.contains("호텔") || dept.contains("조리")) {
             return "대학생(여) · 깔끔한 조리복·실습복 (고교 교복 금지)";
@@ -915,6 +1031,19 @@ public final class PromptChecklistSupport {
         return (s == null || s.isBlank()) ? fallback : s.trim();
     }
 
+    /**
+     * 10개 프롬프트 체크리스트 개별 슬롯의 메타데이터 명세.
+     *
+     * @param key            슬롯 식별 키 ({@code SLOT_*} 상수)
+     * @param category       상위 4대 영역 코드 ({@code PLAN}, {@code CAST_AUDIO}, {@code VISUAL}, {@code SPEC_SAFETY})
+     * @param label          UI에 표시할 항목 한글명
+     * @param required       제작 진행({@code ready=true})을 위한 필수 충족 여부
+     * @param hint           입력 예시 힌트 문구
+     * @param questionPrompt 미충족 시 사용자에게 표시할 보완 질문 본문
+     * @param mode           선택 방식 ({@link ClarifyMode#SINGLE} / {@link ClarifyMode#MULTI})
+     * @param maxSelect      다중 선택 시 최대 선택 개수
+     * @param options        선택 버튼으로 제시할 추천 프리셋 목록
+     */
     public record SlotSpec(
             String key,
             String category,

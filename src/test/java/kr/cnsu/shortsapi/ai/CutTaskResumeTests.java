@@ -25,8 +25,15 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MvcResult;
 
 /**
- * 컷 생성 중 외부 작업을 제출한 뒤 결과를 받기 전에 실패하면, 재시도 때 같은 작업을 이어받아
- * 같은 컷이 두 번 과금되지 않는지 검증합니다.
+ * 컷별 영상 생성 도중 외부 Kling 작업 ID는 이미 발급(과금 개시)되었으나 폴링 대기 시간 초과 등으로 실패했을 때,
+ * 관리자 재시도(Retry) 시 새 작업을 중복 제출하지 않고 저장된 작업 ID를 이어받아(Resume)
+ * 이중 과금을 원천 차단하는지 검증하는 회귀 통합 테스트.
+ *
+ * <p><b>검증 대상 계약</b>: {@link PipelineJobWorker}의 컷 단위 상태 복구({@code job_cut_tasks.interaction_id} 기반 이어받기) 및
+ * 이미 {@code DONE} 처리된 앞선 컷의 재사용 동작.
+ * <p><b>유료 API 격리 ($0)</b>: 테스트 프로필의 stub {@link VideoGeneratorAdapter}를 {@link MockitoSpyBean}으로 감싸
+ * 2번 컷 최초 실행에서만 타임아웃 예외를 모의 발생시키므로 실제 Kling API는 단 한 번도 호출되지 않습니다.
+ * (단일 컷별 동작을 독립 검증하기 위해 {@code continuous-mode=false}로 실행합니다.)
  */
 @TestPropertySource(properties = "app.ai.kling.continuous-mode=false")
 class CutTaskResumeTests extends ApiTestSupport {
@@ -37,6 +44,18 @@ class CutTaskResumeTests extends ApiTestSupport {
     @MockitoSpyBean
     private VideoGeneratorAdapter videoGeneratorAdapter;
 
+    /**
+     * 15초(3컷) 파이프라인에서 2번 컷이 작업 ID("kling-task-cut2") 제출 직후 타임아웃 실패했을 때,
+     * 재시도 흐름이 다음 불변 조건을 만족하는지 검증한다.
+     *
+     * <p>불변 조건:
+     * <ol>
+     *   <li>1차 실패 직후 2번 컷은 {@code RUNNING} 상태와 {@code interaction_id=kling-task-cut2}를 DB에 보존</li>
+     *   <li>관리자 {@code /retry} 후 재실행 시 1번 컷은 재호출 없이 재사용, 2번 컷은 {@code resumableTaskId="kling-task-cut2"}로 이어받기,
+     *       아직 미실행된 3번 컷은 신규 제출({@code resumableTaskId=null})로 진행</li>
+     *   <li>최종적으로 2번 컷이 {@code DONE}이 되고 요청 상태가 {@code FAILED}에서 정상 복구</li>
+     * </ol>
+     */
     @Test
     void retryResumesSubmittedCutTaskInsteadOfSubmittingAgain() throws Exception {
         User requester = createUser(UserRole.REQUESTER);

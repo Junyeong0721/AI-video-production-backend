@@ -21,16 +21,34 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * v2.16 통합 회귀 테스트:
- * - Flyway V5 request_assets(scene_tag, description) 저장·조회·복제 영속화
- * - Step 2 AI 프롬프트 코치에 사진 역할·설명 실시간 동기화 및 refinedPromptPreview 반영
- * - 30초(6컷) 3안 시안 생성 시 첨부된 충남도립대 공식 실사 4장 자동 photoId 매핑 검증
+ * v2.16 캠퍼스 공식 실사 사진 메타데이터 및 30초(6컷) 자동 매핑 통합 회귀 테스트.
+ *
+ * <p>대상 엔드포인트:
+ * {@code POST/GET /api/v1/requests}, {@code POST /api/v1/requests/{id}/duplicate},
+ * {@code POST /api/v1/requests/{id}/clarify}, {@code POST /api/v1/requests/{id}/proposals}
+ *
+ * <p>검증 항목:
+ * <ul>
+ *   <li>Flyway V5 {@code request_assets(scene_tag, description)} 저장·조회·복제 영속화</li>
+ *   <li>Step 2 AI 프롬프트 코치({@code /clarify}) 호출 시 사진 역할·설명 실시간 동기화 및 {@code refinedPromptPreview} 반영</li>
+ *   <li>30초(6컷) 3안 시안 생성 시 첨부된 충남도립대 공식 실사 4장의 정규 DB {@code photoId} 자동 매핑 정합성</li>
+ *   <li>실제 운영과 동일한 비-트랜잭션 경계({@code Propagation.NOT_SUPPORTED})에서 코치 사진 동기화 시 {@code readOnly} 오류 미발생 회귀 검증</li>
+ * </ul>
  */
 class V216CampusPhotosAnd30sApiTests extends ApiTestSupport {
 
     @Autowired
     private ObjectMapper objectMapper;
 
+    // ==========================================================================
+    // 1. 공식 실사 사진 메타데이터 영속화 · 코치 동기화 · 30초(6컷) 자동 매핑 검증
+    // ==========================================================================
+
+    /**
+     * 캠퍼스 공식 실사 4장을 첨부한 30초 요청에서 {@code sceneTag}/{@code description}의 저장·복제 보존,
+     * Step 2 프롬프트 코치 미리보기 반영, 그리고 Step 3 6컷 시안의 정규 DB {@code photoId} 자동 배치
+     * (1컷·6컷 항공샷 배치 포함)가 모두 일관되게 동작하는지 검증한다.
+     */
     @Test
     void persistsPhotoSceneMetaSyncsInCoachAndAutoMapsAllSixCutsFor30sVideo() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -188,6 +206,16 @@ class V216CampusPhotosAnd30sApiTests extends ApiTestSupport {
         assertThat(scenes.get(5).path("photoId").asText()).isEqualTo(dbPhotoIds.get(1));
     }
 
+    // ==========================================================================
+    // 2. 비-트랜잭션 환경(운영 동일) 코치 사진 동기화 readOnly 회귀 검증
+    // ==========================================================================
+
+    /**
+     * 테스트 클래스의 기본 롤백 트랜잭션을 끈({@code Propagation.NOT_SUPPORTED}) 상태에서
+     * {@code POST /clarify}가 새 사진 INSERT 및 설명 UPDATE를 수행할 때 읽기 전용 트랜잭션 충돌 없이 성공하는지 검증한다.
+     *
+     * <p>트랜잭션 자동 롤백이 꺼져 있으므로 테스트 종료 시 {@code finally} 블록에서 생성 레코드를 직접 정리한다.
+     */
     @Test
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     void clarifySyncsUpdatedPhotosOutsideOuterTransactionWithoutReadOnlyError() throws Exception {

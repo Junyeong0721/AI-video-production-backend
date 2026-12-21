@@ -37,11 +37,23 @@ import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * v2.18 심층 연구·구현 회귀 테스트:
- * 1) 역할 검증 사진 매핑 + 연속 중복 방지 + 강의실 줌인 + 1인 독백 / 2인 대화 / 반전 스토리 분기
- * 2) 자막 없음(SubtitleStyleCode.NONE) 무마이그레이션(V1~V7 유지) 영속화 및 FFmpeg 필터 생략
- * 3) 소수 초(double) SRT 밀리초 포맷 + FFmpeg silencedetect / whisper JSON 자막 싱크 자동 정렬
- * 4) 1차→2차 텍스트 수정 지시(revisionPrompt) FULL 연속 잡 등록 및 주인공 외형 유지 메타 보존
+ * v2.18 ~ v2.33 마일스톤 전반에 걸쳐 누적된 심층 AI 파이프라인 기능과 보안·데이터 무결성 회귀를 검증하는 메가 통합 테스트 스위트.
+ *
+ * <p><b>검증 대상 영역 (마일스톤별 목차)</b>:
+ * <ol>
+ *   <li><b>v2.18</b>: 역할 기반 스마트 사진 매핑, 반전 스토리/2인 대화/강의실 줌인, 무마이그레이션 자막 없음({@code none}),
+ *       소수 초 SRT·{@code silencedetect}/Whisper 자막 싱크 정렬, 텍스트 수정 지시({@code revisionPrompt}) 2차 연속 재생성</li>
+ *   <li><b>v2.19~v2.20</b>: 6컷(30초) 연속 프롬프트 2400자 무잘림, 로컬 7B 임의 인명/조사/화면텍스트 가드,
+ *       공식 엔딩카드 토글, Kling 4.0-Flash → 1080p 자동 승격 및 {@code @ref_2} 복장 변경 허용</li>
+ *   <li><b>v2.21~v2.24</b>: 교명·화자 오판 방지, 다변형 SSRF(IPv6 NAT64/6to4/진수 우회)·메타데이터 차단,
+ *       JPEG/PNG/WebP 스트리퍼, HWPX 선형 ReDoS 차단, IPv6 /64 레이트 리밋, 알림 URL·워커 예외 정제</li>
+ *   <li><b>v2.25~v2.27</b>: {@link kr.cnsu.shortsapi.ai.adapter.BoundedHttpReader} 바디 데드라인, 전역 NUL 400 차단,
+ *       연속잡 cancel CHECK 준수, 고아 업로드 안전 정리, {@link kr.cnsu.shortsapi.storage.service.MediaUrlSigner} fail-closed 및 정책 병합</li>
+ *   <li><b>v2.28~v2.33</b>: 로그아웃/비번변경 시 JWT·직접 업로드 토큰 즉시 철회, CP949/UTF-16 문서 추출,
+ *       연속 마스터·공유 클립 삭제 보호, FFprobe 파서, 10초(2컷) 핵심 포인트 보존, {@code highlight_yellow} 박스 스타일 통일</li>
+ * </ol>
+ * <p><b>유료 API 격리 ($0)</b>: {@link ApiTestSupport}의 테스트 프로필({@code app.ai.mode=stub}, {@code app.ai.llm.mode=stub},
+ * 빈 Kling 키) 위에서 실행되며, 리플렉션 단위 검증과 로컬 소켓/MockMvc만 사용하므로 실제 유료 Kling/LLM 호출이 0건입니다.
  */
 class V218DeepFeaturesTests extends ApiTestSupport {
 
@@ -63,6 +75,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
     @Autowired
     private kr.cnsu.shortsapi.storage.service.LocalFileStorageService localFileStorageService;
 
+    // ==========================================================================
+    // 1. v2.18 심층 기능 — 사진 매핑 · 반전 스토리/2인 대화 · 자막 없음 · 자막 싱크 · 2차 반복 수정
+    // ==========================================================================
+
+    /** 충남도립대 공식 내장 실사 4종(여름·봄 항공, 3D 게임 실습실, 예지관 IoT 실습실) 테스트 픽스처 */
     private static List<ScriptPlannerAdapter.PhotoContext> officialFourPhotos() {
         return List.of(
                 new ScriptPlannerAdapter.PhotoContext("ph-summer", "충남도립대 본관·학생회관 (여름 항공).jpg",
@@ -76,6 +93,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         );
     }
 
+    /**
+     * LLM이 컷에 어울리지 않는 사진을 배정하거나 실습실 사진을 연속 중복 배정했을 때,
+     * {@link PromptChecklistSupport#resolveBestPhotoIdForCut}가 1컷 여름 항공 · 3컷 게임실습실 ·
+     * 4컷 IoT실습실(중복 회피) · 6컷 봄 항공 엔딩으로 정확히 교정하는지 검증한다.
+     */
     @Test
     void smartPhotoMappingFixesCut3AndCut6ErrorsAndPreventsConsecutiveLabDuplicates() {
         var photos = officialFourPhotos();
@@ -108,6 +130,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(cut6).isEqualTo("ph-spring");
     }
 
+    /**
+     * 2인 대화·반전 스토리 설정 시 {@link StubScriptPlannerAdapter}의 B안이
+     * 1컷 여름/6컷 봄 항공 매핑, 상대 화자 무음 규칙({@code remains silent}),
+     * 그리고 실습실 컷 줌인({@code push-in zoom}) 연출 지시를 모두 생성하는지 검증한다.
+     */
     @Test
     void stubPlannerSupportsTwistScenarioTwoPersonDialogueAndClassroomZoomIn() {
         var planner = new StubScriptPlannerAdapter();
@@ -144,6 +171,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .contains("push-in zoom");
     }
 
+    /**
+     * {@link SubtitleStyleCode#NONE} 선택 시 FFmpeg 명령에서 {@code subtitles=} 필터는 생략하되
+     * AI 워터마크 ON이면 {@code drawtext=}만 유지하고 워터마크마저 OFF이면 무재인코딩 스트림 복사({@code -c:v copy})로
+     * 최적화되며, 소수 초({@code double}) 자막 큐가 SRT 밀리초 포맷으로 정확히 렌더링되는지 검증한다.
+     */
     @Test
     void subtitleNoneOmitsSrtFilterButKeepsAiWatermarkAndFloatSrtFormatsMilliseconds() {
         List<String> noSubCmd = composerService.buildSubtitleOnlyRecomposeCommand(
@@ -164,6 +196,10 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(srt).contains("00:00:05,700 --> 00:00:08,300");
     }
 
+    /**
+     * 실제 Kling 4.0 30초 음성의 {@code silencedetect} 로그와 FFmpeg 9.1 Whisper JSON을 파싱해
+     * 0.0초 고정 자막을 실제 발화 시작점(~2.0s)으로 스냅하면서 비겹침·단조 증가·원본 한글 대본 100% 보존을 유지하는지 검증한다.
+     */
     @Test
     void timingAlignerParsesSilenceAndWhisperJsonAndSnapsCuesWithoutOverlap() {
         // 실제 Request #820 Kling 4.0 30초 음성에서 측정된 silencedetect 로그 샘플
@@ -216,6 +252,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(whisperParsed.get(0).startSec()).isCloseTo(2.1, org.assertj.core.data.Offset.offset(0.01));
     }
 
+    /**
+     * DB 스키마 마이그레이션 없이 {@code subtitleStyle="none"} 저장·조회(내부 메타키 비노출),
+     * 검수실 소수 초 자막 수정 및 스타일 무료 전환($0), 텍스트 수정 지시({@code revisionPrompt} + {@code keepProtagonist}) 기반
+     * v2 {@code FULL} 연속 잡 등록, 그리고 시스템 상태 API의 {@code appVersion}·{@code subtitleAlignMode} 노출을 종단 간 검증한다.
+     */
     @Test
     void apiSupportsSubtitleNoneZeroMigrationToggleAndIterativeV2ContinuousRevision() throws Exception {
         var admin = createUser(UserRole.ADMIN);
@@ -330,6 +371,15 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
+    // ==========================================================================
+    // 2. v2.19~v2.20 프롬프트 2400자 무잘림 · 로컬 7B 가드 · 엔딩카드 · 1080p 승격
+    // ==========================================================================
+
+    /**
+     * 6컷(30초) + 5장 레퍼런스({@code @ref_1..@ref_4}, {@code @ref_char}) + 2인 대화의 장문 연속 프롬프트가
+     * Kling API 2400자 상한 내에서 압축되더라도 5·6컷 타임스탬프({@code 25-30s:}), 봄 캠퍼스({@code @ref_2}),
+     * 6컷 최종 대사, {@code [Voice]} 헤더와 정식 교명을 한 글자도 잘라먹지 않는지 검증한다.
+     */
     @Test
     void v219Continuous6CutPromptNeverTruncatesCut5OrCut6Within2400Chars() throws Exception {
         // 실제 #971/#972와 동일한 긴 6컷 30초 + 5장(@ref_1..@ref_4 + @ref_char) 2인 대화 시나리오 검증
@@ -392,6 +442,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .contains("\"충남도립대학교\"");
     }
 
+    /**
+     * 로컬 7B LLM의 대표적인 결함(임의 인명 "민수, ..." 삽입, 조사로 끝나는 미완성 문장, 화면 텍스트 출력 지시,
+     * 잘못된 화자 음색, Whisper {@code [구독 / 좋아요]} 환각)을 정화하고, 부분 재생성으로 영상 길이가 줄었을 때
+     * 자막 종료 시각이 영상 길이 안쪽으로 자동 스케일링되는지 검증한다.
+     */
     @Test
     void v219Local7bScriptGuardsAndWhisperMsAlignmentWorkAccurately() throws Exception {
         // 1) 임의 인명("민수, ...") 제거 (사용자 입력에 없는 경우만)
@@ -444,6 +499,10 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(scaled.get(scaled.size() - 1).endSec()).isLessThanOrEqualTo(28.6);
     }
 
+    /**
+     * 공식 엔딩카드 옵션({@code includeEndingCard})이 별도 DB 마이그레이션 없이 요청 생성 시 영속화되고
+     * 내부 메타키({@code _endingCard})를 API에 노출하지 않으며, 검수실에서 $0로 ON/OFF 토글되는지 검증한다.
+     */
     @Test
     void v219OfficialEndingCardPersistsWithoutDbMigrationAndTogglesInReview() throws Exception {
         var admin = createUser(UserRole.ADMIN);
@@ -518,6 +577,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.includeEndingCard").value(false));
     }
 
+    /**
+     * {@code kling-4.0-flash} 설정에서도 1080p 요청 시 자동으로 {@code kling-4.0}($0.235/초)으로 승격되는지,
+     * 그리고 {@code @ref_2} 주인공 참조 프롬프트가 평소엔 복장까지 일관 유지하되 복장 변경이 명시된 컷에서는
+     * 얼굴·헤어만 유지하고 새 복장 지시를 따르도록 분기되는지 검증한다.
+     */
     @Test
     void kling1080pAutoPromotesFromFlashAndRef2AllowsExplicitOutfitChange() throws Exception {
         var props = new kr.cnsu.shortsapi.ai.config.AiPipelineProperties.KlingProperties();
@@ -544,6 +608,15 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(changeOutfit).contains("facial features and hairstyle from @ref_2 while following the scene's specified outfit");
     }
 
+    // ==========================================================================
+    // 3. v2.21~v2.24 심층 QA 보안 · SSRF · 이미지 스트리퍼 · HWPX · 레이트 리밋
+    // ==========================================================================
+
+    /**
+     * v2.21 심층 QA 보안·파이프라인 강화를 검증한다:
+     * 1인 브이로그 2인 대화 오판 차단, "충남대표" 훼손 없는 교명 가드, 클라우드 메타데이터 SSRF 사진 URL 및
+     * 극단 연도 400 차단, 그리고 {@link kr.cnsu.shortsapi.storage.service.MediaUrlSigner} 긴급 키 세대 회전(기존 서명 즉시 무효화).
+     */
     @Test
     void v221DeepQaSecurityAndPipelineHardening() throws Exception {
         // 1) 1인 선배 브이로그 프리셋("따뜻한 대화 톤")이 2인 대화로 오판되지 않고, 명시적 2인 대화는 정확히 true
@@ -625,6 +698,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(newExp), newSig)).isTrue();
     }
 
+    /**
+     * v2.22 심층 보안 회귀를 검증한다:
+     * 10진수/8진수/16진수/단일라벨/userinfo 우회 SSRF URL 400 차단, 입시 일정 극단 연도 차단,
+     * SOS 마커(0xDA)가 없는 헤더 전용 손상 JPEG 차단, 그리고 관리자 역할 변경 시 대상 사용자의 기존 JWT 즉시 무효화.
+     */
     @Test
     void v222ContinuousDeepQaHardening() throws Exception {
         var admin = createUser(UserRole.ADMIN);
@@ -700,6 +778,12 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .andExpect(status().isUnauthorized());
     }
 
+    /**
+     * v2.23 파이프라인·보안 일괄 강화를 검증한다:
+     * {@code silencedetect} 음수·과학적 표기법 파싱, 밀집 자막(8큐/2초) 비역전 단조 증가, UTF-8 BOM/Pretty Whisper JSON,
+     * 9:16 세로 엔딩카드 줄바꿈·폰트 축소, EXAONE/Qwen 프롬프트 인젝션 구분자 중화, IPv6 내장 사설 IP(NAT64/6to4) SSRF 차단,
+     * 그리고 워커 예외 메시지의 NUL·로컬 경로·SQL 누출 정제.
+     */
     @Test
     void v223DeepPipelineSecurityAndBatchTests() throws Exception {
         // 1) silencedetect 음수·과학적 표기법(2.26757e-05) 정상 파싱
@@ -763,6 +847,12 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(sanitizedSql).doesNotContain("SELECT").doesNotContain("PSQLException");
     }
 
+    /**
+     * v2.24 심층 보안 및 워크플로우 강화를 검증한다:
+     * HWPX 선형 XML 태그 제거(ReDoS 방지 및 {@code &amp;} 최종 복원 순서), IPv4-mapped IPv6 언래핑 및 IPv6 /64 프리픽스
+     * 정규화(DNS 조회 0회), 프로그레시브 JPEG 스캔 간 메타/EOI 뒤 폴리글롯 꼬리 제거 및 불완전 JPEG/WebP 차단,
+     * 알림 프로토콜 상대 URL 차단, 대문자/확장자 위변조 로컬 사진 URL 차단, 비활성 REVIEWER 401 차단.
+     */
     @Test
     void v224DeepSecurityAndWorkflowTests() throws Exception {
         // 1) HWPX 선형 XML 태그 제거(ReDoS 차단 + &amp; 최종 복원 순서)
@@ -876,6 +966,17 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .andExpect(status().isUnauthorized());
     }
 
+    // ==========================================================================
+    // 4. v2.25~v2.27 내구성 · 전역 NUL 차단 · 고아 정리 · Fail-Closed 서명자 · 정책 병합
+    // ==========================================================================
+
+    /**
+     * v2.25 내구성·유효성 검증을 종합 점검한다:
+     * {@code _subtitleMode} 스푸핑 차단, 비압축 IPv4-mapped IPv6 정규화, 0.4초 미만 인접 SRT 큐 비중첩,
+     * 헤더 후 바디가 멈춘 서버에 대한 {@code BoundedHttpReader} 데드라인 타임아웃, DTO 길이/개수 경계,
+     * 타인 요청 복제(duplicate) 403 차단, 제어문자 자막 차단, cancel() 시 v2 고아 컷 삭제,
+     * 해상도 불일치 부분 재생성 400 차단, 승인(APPROVED) 시 잘못 전달된 {@code reasonCode} 무시(NULL 저장).
+     */
     @Test
     @org.junit.jupiter.api.DisplayName("v2.25 심층 내구성·보안: cancel v2 컷 정리, BoundedHttpReader 바디 데드라인, duplicate RBAC, JSON 구조 파싱, NUL 자막·SRT 비중첩·IPv6 매핑·승인 reasonCode 정리")
     void v225DeepResilienceAndValidationTests() throws Exception {
@@ -1082,6 +1183,12 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(storedReason).isNull();
     }
 
+    /**
+     * v2.26 데이터 무결성 및 경계 조건을 검증한다:
+     * 요청 JSON 본문·프리사인·검색 쿼리 전역 UTF-8 NUL 바이트 400({@code INVALID_CHARACTER}) 차단,
+     * 실패한 v2 연속 잡 취소 시 V7 CHECK 제약 위반 없이 원본 컬럼 3종 정리, 존재하지 않는 날짜(2월 30일) STRICT 파싱 거부,
+     * 그리고 {@code cleanupOrphanUploads}의 잠금 후 재검증 및 트랜잭션 커밋 후 물리 삭제({@code afterCommit}) 보장.
+     */
     @Test
     @org.junit.jupiter.api.DisplayName("v2.26: 연속잡 cancel CHECK 준수 · 전역 NUL 400 차단 · 엄격 예약일 파싱")
     void v226DeepDataIntegrityAndBoundaryTests() throws Exception {
@@ -1249,6 +1356,13 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         }
     }
 
+    /**
+     * v2.27 어댑터·정책·서명자 강화를 검증한다:
+     * DB 장애 시 {@code MediaUrlSigner}의 {@code videos/} fail-closed, 단일/연속 Kling 프롬프트 2400자 상한 및 따옴표 짝수 균형,
+     * 다운로드 URI userinfo/HTTP/멀티캐스트 차단, 무음 컷 발화 제거 및 화자 컷 최신 대사 동기화,
+     * 1컷 CHARACTER 사진 회피 및 null 원소 방어, 부분 {@code rolePermissions} 갱신 시 기존 플래그 병합 보존,
+     * 만료된 LOCKED 사용자 DTO 투영, 잘못된 BGM 디렉토리 경로 내결함성.
+     */
     @Test
     void v227DeepAdaptersPolicyAndSignerTests() throws Exception {
         // 1) BE H-1: MediaUrlSigner fails closed for videos/ when cold-start DB hydration fails
@@ -1417,6 +1531,17 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(badDirResolver.countReadyPresets()).isGreaterThanOrEqualTo(0);
     }
 
+    // ==========================================================================
+    // 5. v2.28~v2.33 토큰 철회 · 문서 인코딩 · 마스터 보호 · FFprobe · 10초/노란 자막
+    // ==========================================================================
+
+    /**
+     * v2.28 보안·스토리지·생명주기 강화를 검증한다:
+     * 비밀번호 변경 직후 로그아웃한 JWT가 캐시 초기화(재기동) 뒤에도 부활하지 않음, 비활성 계정의 기발급 직접 업로드 차단,
+     * 계정 상태 전이 409 충돌 규칙, IDAT/IEND 없는 불완전 PNG 차단, 알림 제어문자 정화, 로그아웃 레이트 리밋,
+     * 소문자 'z'/콜론 없는 '+0900' 예약일 파싱, JDK 21 CP949 HWPX ZIP 폴백, 공식 사진 분리 시 {@code imageUrl} 초기화,
+     * 그리고 영상 길이 15초→30초 확장 시 구 3컷 시안의 1단계/2단계 우회 제출 차단.
+     */
     @Test
     void v228DeepSecurityStorageAndLifecycleTests() throws Exception {
         var admin = createUser(UserRole.ADMIN);
@@ -1615,6 +1740,13 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("PROPOSAL_NOT_FOUND"));
     }
 
+    /**
+     * v2.29 파이프라인·자막 정렬·사진 태그 분류 강화를 검증한다:
+     * {@code /samples/campus/} 경로 접두사 때문에 실내 실습실/기숙사 샘플 사진이 {@code CAMPUS_AERIAL}로 오분류되지 않음,
+     * 공칭 길이 +0.5초 초과 자막 클램핑, 컷 수 부족 시안의 즉시 QUEUED 및 {@code selectProposal} 차단,
+     * 연속 모드 슬라이스 upsert 시 {@code duration_str='5s'} 갱신 및 참조 중인 공유 클립 물리 삭제 보호,
+     * 그리고 v2 CLIPS 수정 후 SUBTITLE 재시도가 유료 v2 편집본을 v1 연속 마스터로 되돌리지 않는 회귀 방지.
+     */
     @Test
     void v229DeepPipelineAlignerAndTagTests() throws Exception {
         var admin = createUser(UserRole.ADMIN);
@@ -1769,6 +1901,13 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         }
     }
 
+    /**
+     * v2.30 문서 인코딩·FFmpeg/FFprobe·자동 트리거·업로드 토큰 철회를 검증한다:
+     * {@code ffprobe} 바이너리 경로 파생과 경고 로그 혼재 출력 파싱, 단일 클립 {@code apad/atrim} 정규화,
+     * 자동 트리거 JPA 수정·토글 시 네이티브 스케줄러가 기록한 {@code last_triggered_at} 보존,
+     * 비밀번호 초기화·자체 변경 시 기존 직접 업로드 토큰의 영구 철회(재로그인 후 부활 불가)와 신규 토큰 즉시 허용(단조 시계),
+     * 그리고 MS949·UTF-16LE BOM 한글 텍스트 문서의 깨짐 없는 업로드 추출.
+     */
     @Test
     void v230DeepDocumentFfmpegAndTriggerTests() throws Exception {
         // 1) BE #2 & #3: ffprobe path derivation, strict line parsers, and single-clip apad/atrim normalization
@@ -1972,6 +2111,10 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .contains("충남도립대학교 신축 기숙사 안내");
     }
 
+    /**
+     * v2.33 10초(2컷) 초단편 핵심 내용 분산 유지와 {@code highlight_yellow} 자막 스타일의
+     * 노란 배경 박스({@code BorderStyle=4}, {@code #FACC15}) + 진한 굵은 글씨({@code #111827}) 통일 규칙을 검증한다.
+     */
     @Test
     void v233TenSecPurposeAndYellowBarTests() {
         // 1) 10초(2컷) 요청에서도 핵심 전달 포인트가 누락되지 않고 1컷·2컷에 분산 유지된다.
@@ -1990,6 +2133,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .contains("Bold=1");
     }
 
+    // ==========================================================================
+    // 6. 리플렉션 기반 비공개 정렬 헬퍼 호출 유틸리티
+    // ==========================================================================
+
+    /** {@link SubtitleTimingAlignerService}의 비공개 {@code silencedetect} 로그 파서를 단위 테스트에서 직접 호출하는 래퍼 */
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {
         try {
             var m = SubtitleTimingAlignerService.class.getDeclaredMethod(
@@ -2003,6 +2151,7 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         }
     }
 
+    /** {@link SubtitleTimingAlignerService}의 비공개 자막 스냅 정렬 메서드를 단위 테스트에서 직접 호출하는 래퍼 */
     private static List<SubtitleCueDto> invokeSnap(
             List<SubtitleCueDto> planned,
             List<SubtitleTimingAlignerService.SpeechSegment> segs,

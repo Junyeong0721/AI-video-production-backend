@@ -23,13 +23,25 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * Kling 4.0은 기본으로 배경음악을 넣을 수 있고, 끄는 방법은 프롬프트의 "no background music"뿐입니다.
- * 컷마다 서로 다른 음악이 깔리지 않도록, LLM이 그 문구를 빠뜨려도 Kling 요청 프롬프트에 항상 들어가는지 검증합니다.
+ * Kling 4.0의 자동 배경음악 생성으로 인해 컷마다 제각각의 BGM이 깔리는 사고를 막기 위해,
+ * {@link LiveVideoGeneratorAdapter}가 모든 영상 생성 경로(Text-to-Video / Omni-Video)에서
+ * 프롬프트에 {@code "no background music"} 지시를 강제 삽입하는지 검증하는 회귀 단위 테스트.
+ *
+ * <p><b>검증 대상 계약</b>: LLM이 생성한 비주얼 프롬프트에 배경음악 금지 문구가 누락되어 있더라도
+ * Kling API 제출 직전 요청 본문에 반드시 포함되어야 한다.
+ * <p><b>유료 API 격리 ($0)</b>: 로컬 임시 {@link HttpServer}(127.0.0.1)가 Kling 제출·폴링·MP4 다운로드를 모두 흉내 내며,
+ * 실제 Kling 클라우드 API는 전혀 호출되지 않습니다.
  */
 class KlingNoBackgroundMusicPromptTests {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
+    /**
+     * 배경음악 금지 문구가 없는 비주얼 프롬프트로
+     * (1) 참조 사진 없는 T2V 컷({@code /text-to-video/kling-4.0-flash})과
+     * (2) 참조 사진 포함 Omni-Video 컷({@code /omni-video/kling-4.0-flash})을 각각 제출했을 때,
+     * 두 요청 본문의 최종 Kling 프롬프트 모두에 {@code "no background music"}이 자동 보강되는지 검증한다.
+     */
     @Test
     void everyKlingPromptForbidsBackgroundMusicEvenWhenVisualPromptOmitsIt(@TempDir Path tempDir) throws Exception {
         LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
@@ -94,6 +106,7 @@ class KlingNoBackgroundMusicPromptTests {
         }
     }
 
+    /** T2V({@code prompt} 필드)와 Omni-Video({@code contents[type=prompt].text}) 두 스키마에서 최종 프롬프트 문자열을 추출 */
     private String klingPromptOf(String submitBody) {
         JsonNode root = objectMapper.readTree(submitBody);
         if (root.has("prompt")) {
@@ -107,6 +120,7 @@ class KlingNoBackgroundMusicPromptTests {
         return "";
     }
 
+    /** 로컬 모의 Kling 서버의 JSON HTTP 응답 전송 헬퍼 */
     private static void sendJson(HttpExchange ex, int status, String json) throws IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().add("Content-Type", "application/json; charset=UTF-8");

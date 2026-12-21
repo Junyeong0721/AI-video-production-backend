@@ -30,26 +30,55 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 /**
- * STEP 5: FFmpeg 최종 영상 합성 및 $0 자막 재합성 서비스 (WBS B6 · QA10 v2.12 하드닝).
- * - 컷 클립 0.3초 xfade 연결 + 전 오디오 브랜치 44.1kHz/stereo/fltp 정규화 + amix normalize=0
- * - 실 FFmpeg 합성 시 자막/워터마크 전 클린 마스터({token}-raw.mp4)를 보존해 $0 자막 교정 시 이중 소각(double burn-in) 원천 차단
- * - inspectRuntime/clipHasAudioStream 비동기 바운드 stdout 드레인으로 서브프로세스 파이프 데드락 차단
+ * 후반 제작 파이프라인 STEP 5: FFmpeg 최종 영상 합성 및 검수실(S06) $0 자막·엔딩카드 재합성 서비스 (WBS B6 · QA10 v2.12 하드닝).
+ *
+ * <p><b>전체 시스템 내 역할 및 연결:</b></p>
+ * <ul>
+ *   <li>앞단: {@code AiGenerationOrchestrator}가 Kling/Veo 클립, {@link BgmAssetResolver}의 BGM,
+ *       {@link SubtitleTimingAlignerService}로 정렬된 자막 큐를 모아 {@link #compose(ComposeRequest)}를 호출합니다.</li>
+ *   <li>검수실(S06): 자막 오타 수정·스타일 변경·AI 워터마크/공식 엔딩카드 토글 시 AI 클립을 재생성하지 않고
+ *       {@link #recomposeSubtitlesOnly}로 $0 경량 재합성합니다.</li>
+ *   <li>운영 진단(S08) &amp; 스토리지: {@link #inspectRuntime()}으로 FFmpeg/한글 폰트 상태를 점검하고,
+ *       최종 산출물은 {@link MediaStorageService}의 예측 불가능한 물리 토큰 경로에 저장합니다.</li>
+ * </ul>
+ *
+ * <p><b>핵심 아키텍처 — 클린 마스터({@code -raw.mp4}) vs 최종 burn-in MP4 2단계 분리:</b></p>
+ * <ol>
+ *   <li><b>1단계(클린 마스터):</b> 모든 컷을 목표 해상도로 패딩·0.3초 {@code xfade} 연결하고,
+ *       오디오를 44.1kHz/stereo/fltp로 정규화한 뒤 {@code apad/atrim} + {@code acrossfade} + BGM/TTS 덕킹({@code amix normalize=0})으로
+ *       자막·워터마크·엔딩카드가 없는 깨끗한 {@code {token}-raw.mp4}를 보존합니다.</li>
+ *   <li><b>2단계(최종 출력):</b> 클린 마스터 위에 ASS/SRT 자막과 AI 기본법 워터마크({@code textfile + expansion=none})를 소각(burn-in)하고,
+ *       옵션 활성화 시 2.5초 충남도립대학교 공식 그래픽 엔딩카드를 이어 붙입니다.</li>
+ *   <li>이후 S06에서 자막이나 엔딩카드를 여러 번 수정해도 항상 {@code -raw.mp4}를 원본으로 삼으므로
+ *       자막·워터마크·엔딩카드가 겹쳐 찍히는 이중 소각(double burn-in)을 원천 차단합니다.</li>
+ * </ol>
+ *
+ * <p><b>프로세스 안전성:</b> 모든 FFmpeg/ffprobe 서브프로세스는 고정 크기 링 버퍼 비동기 드레인과
+ * 타임아웃 시 자식 프로세스 트리 강제 정리({@link #destroyProcessTreeQuietly})로 파이프 데드락 및 좀비 프로세스를 방지합니다.</p>
  */
 @Service
 @RequiredArgsConstructor
 public class FfmpegVideoComposerService {
 
+    // ==========================================================================
+    // 1. 상수·의존성 및 예측 불가능한 물리 파일명 토큰 생성
+    // ==========================================================================
+
     private static final Logger log = LoggerFactory.getLogger(FfmpegVideoComposerService.class);
+    /** 단일 FFmpeg 합성/인코딩 최대 허용 실행 시간(초) — 초과 시 프로세스 트리 강제 종료 */
     private static final long FFMPEG_TIMEOUT_SECONDS = 180L;
+    /** 모든 오디오 브랜치(클립·TTS·BGM·무음 소스)를 동일 규격으로 통일해 acrossfade/amix 불일치 오류를 막는 필터 체인 */
     private static final String AUDIO_NORM_FILTER = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo";
     private static final String DEFAULT_LINUX_CJK_FONT =
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
     private static final DateTimeFormatter PHYSICAL_TS_FMT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneId.of("Asia/Seoul"));
+    /** ffprobe 해상도 출력("1280x720") 검증용 정규식 */
     private static final Pattern DIMENSIONS_LINE_PATTERN = Pattern.compile("^(\\d+)x(\\d+)$");
+    /** ffprobe 길이 출력("28.540000") 검증용 정규식 */
     private static final Pattern DURATION_LINE_PATTERN = Pattern.compile("^[0-9]+(?:\\.[0-9]+)?$");
 
-    /** Stub/CI 환경에서 실제 MP4 바이트가 없을 때 서빙 검증용 최소 유효 ISO-BMFF(ftypisom) 헤더 */
+    /** Stub/CI 환경에서 실제 MP4 바이트가 없을 때 서빙 검증용 최소 유효 ISO-BMFF(ftypisom) 헤더 (24바이트) */
     private static final byte[] MINIMAL_MP4_PLACEHOLDER = new byte[] {
             0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p',
             'i', 's', 'o', 'm', 0x00, 0x00, 0x02, 0x00,
@@ -60,13 +89,33 @@ public class FfmpegVideoComposerService {
     private final SubtitleSrtService subtitleSrtService;
     private final MediaStorageService storageService;
 
-    /** 서버 물리 파일명 토큰: KST 타임스탬프 + 16자리 난수 UUID (충돌·한글 깨짐·순차 열거 동시 차단 — v2.14) */
+    /**
+     * 서버 물리 파일명 토큰을 생성합니다 ({@code yyyyMMddHHmmss_{16자리HEX}}).
+     * <p>KST 타임스탬프로 정렬·추적성을 확보하면서 64비트 난수 UUID를 붙여
+     * 파일명 충돌, 한글 경로 인코딩 깨짐, 미공개 영상 URL 순차 열거(IDOR)를 동시에 차단합니다 (v2.14).</p>
+     */
     public static String newPhysicalMediaToken() {
         String ts = PHYSICAL_TS_FMT.format(Instant.now());
         String rand = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         return ts + "_" + rand;
     }
 
+    // ==========================================================================
+    // 2. 최종 영상 2단계 합성 엔트리포인트 (클린 마스터 → 자막/워터마크/엔딩카드 burn-in)
+    // ==========================================================================
+
+    /**
+     * 클립·오디오·자막·AI 워터마크·공식 엔딩카드를 조합해 최종 배포 MP4와 클린 마스터({@code -raw.mp4})를 생성합니다.
+     *
+     * <p><b>실행 흐름:</b></p>
+     * <ol>
+     *   <li>실제 클립 파일과 FFmpeg가 준비되어 있으면 1단계 클린 마스터({@code -raw.mp4})를 먼저 합성합니다.</li>
+     *   <li>2단계로 클린 마스터에 자막·워터마크를 burn-in하고, 엔딩카드 옵션이 켜져 있으면 2.5초 공식 엔딩카드를 이어 붙입니다.
+     *       (엔딩카드 합성만 실패한 경우에는 제작 전체를 실패시키지 않고 본 영상으로 자동 폴백합니다.)</li>
+     *   <li>{@code live} 모드가 아닌 Stub/로컬 개발 환경에서 FFmpeg/실클립이 없으면 24바이트 최소 MP4 플레이스홀더로 계약을 완결합니다.</li>
+     *   <li>{@code finally}에서 임시 SRT/워터마크 파일을 정리하고, 합성 실패 시 잔여 산출물까지 모두 회수해 디스크 누수를 막습니다.</li>
+     * </ol>
+     */
     public ComposeResult compose(ComposeRequest req) throws IOException {
         String token = newPhysicalMediaToken();
         String srtKey = "videos/req-" + req.requestId() + "-v" + req.version() + ".srt";
@@ -85,6 +134,7 @@ public class FfmpegVideoComposerService {
         try {
             subtitleSrtService.writeSrtFile(srtPath, req.cues());
             Files.createDirectories(outPath.getParent());
+            // 워터마크 문자열은 개행·제어문자를 공백으로 정제한 뒤 별도 UTF-8 파일(.wm.txt)로 기록해 drawtext textfile로 안전 전달
             if (req.showAiWatermark() && req.aiWatermarkText() != null && !req.aiWatermarkText().isBlank()) {
                 String safeWatermark = req.aiWatermarkText().replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
                 Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
@@ -129,6 +179,7 @@ public class FfmpegVideoComposerService {
                                 req.showAiWatermark(), wmPath,
                                 fallbackDims[0], fallbackDims[1], fallbackDur);
                         if (!ok) {
+                            // 엔딩카드 렌더링 실패 시에도 이미 완성된 자막·워터마크 본 영상을 최종 결과로 보존하는 안전 폴백
                             log.warn("Official ending card append failed for req #{} v{}, falling back to main burned video",
                                     req.requestId(), req.version());
                             Files.move(burnTargetPath, outPath, StandardCopyOption.REPLACE_EXISTING);
@@ -185,24 +236,40 @@ public class FfmpegVideoComposerService {
         }
     }
 
-    /** 하위 호환 오버로드: 워터마크 텍스트 파일 경로를 출력 파일 옆 .wm.txt로 자동 지정합니다. */
+    // ==========================================================================
+    // 3. FFmpeg 메인 합성 파이프라인 커맨드 조립 (xfade + 오디오 정규화/덕킹 + 오버레이)
+    // ==========================================================================
+
+    /** 하위 호환 오버로드: 워터마크 텍스트 파일 경로를 출력 파일 옆 {@code .wm.txt}로 자동 지정합니다. */
     public List<String> buildComposeCommand(ComposeRequest req, Path srtPath, Path outputPath) {
         Path wmPath = outputPath.resolveSibling(outputPath.getFileName().toString() + ".wm.txt");
         return buildComposeCommand(req, srtPath, wmPath, outputPath);
     }
 
-    /** 자막·워터마크 burn-in 전 클린 마스터 MP4(클립 xfade + 정규화 오디오 믹싱) 생성 명령 (QA10 P1-3) */
+    /** 자막·워터마크 burn-in 전 클린 마스터 MP4(클립 xfade + 정규화 오디오 믹싱) 생성 명령을 조립합니다 (QA10 P1-3). */
     public List<String> buildCleanMasterCommand(ComposeRequest req, Path outputPath) {
         return buildPipelineCommand(req, null, null, outputPath, false);
     }
 
     /**
-     * 클립 concat(0.3s xfade) + 대사/무음 씬 오디오 분리 + 정규화 BGM/TTS 덕킹 + 자막 3종 + AI 워터마크 FFmpeg CLI 명령 생성.
+     * 클립 concat(0.3초 xfade) + 대사/무음 씬 오디오 분리 + 정규화 BGM/TTS 덕킹 + 자막 3종 + AI 워터마크를
+     * 단일 패스로 합성하는 FFmpeg CLI 명령을 조립합니다.
      */
     public List<String> buildComposeCommand(ComposeRequest req, Path srtPath, Path watermarkFilePath, Path outputPath) {
         return buildPipelineCommand(req, srtPath, watermarkFilePath, outputPath, true);
     }
 
+    /**
+     * FFmpeg {@code -filter_complex} 그래프를 구성하는 핵심 파이프라인 빌더.
+     *
+     * <p><b>비디오 파이프라인:</b> 각 클립을 목표 비율·해상도에 맞춰 비율 유지 축소 + 중앙 레터박스 패딩({@code scale+pad+setsar=1})한 뒤,
+     * 다중 클립일 때는 {@code ffprobe} 실측 길이 기반 오프셋으로 0.3초 {@code xfade} 전환을 체이닝합니다.</p>
+     * <p><b>오디오 파이프라인:</b> 모든 입력을 44.1kHz/stereo/fltp로 맞춘 뒤 {@code apad/atrim/asetpts}로 비디오 실측 길이와 정확히 일치시켜
+     * 0.3초 {@code acrossfade} 시 A/V 싱크 드리프트를 방지합니다. 대사가 없는 컷은 볼륨 0.0(또는 오디오 스트림 부재 시 {@code aevalsrc} 무음)으로 처리하고,
+     * BGM은 {@code volume=0.22} 덕킹 및 {@code amix ... normalize=0}으로 믹싱해 TTS/음성이 1/N로 작아지는 현상을 차단합니다.</p>
+     *
+     * @param includeOverlays {@code false}이면 자막·워터마크를 제외한 클린 마스터({@code -raw.mp4}) 전용 명령을 생성
+     */
     private List<String> buildPipelineCommand(
             ComposeRequest req,
             Path srtPath,
@@ -245,6 +312,7 @@ public class FfmpegVideoComposerService {
                 : (req.resolution() == VideoResolution.P1080 ? 1080 : 720);
 
         if (!clips.isEmpty()) {
+            // xfade 오프셋과 오디오 apad/atrim 길이를 일치시키기 위해 각 클립의 실제 재생 길이(초)를 먼저 ffprobe로 실측
             double[] clipDurations = new double[clips.size()];
             for (int i = 0; i < clips.size(); i++) {
                 clipDurations[i] = probeClipDurationSec(clips.get(i).clipPath(), clips.get(i).durationSec());
@@ -254,12 +322,14 @@ public class FfmpegVideoComposerService {
                         .append(":force_original_aspect_ratio=decrease,pad=")
                         .append(width).append(":").append(height).append(":(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[vbase];");
             } else {
+                // 다중 클립 xfade는 입력 스트림들의 해상도·SAR·FPS·픽셀포맷이 모두 동일해야 하므로 fps=30, yuv420p로 통일
                 for (int i = 0; i < clips.size(); i++) {
                     filter.append("[").append(i).append(":v]scale=").append(width).append(":").append(height)
                             .append(":force_original_aspect_ratio=decrease,pad=")
                             .append(width).append(":").append(height).append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v")
                             .append(i).append("];");
                 }
+                // 이전 컷 끝에서 0.3초 겹치도록 오프셋을 누적하며 페이드 전환(최소 0.5초 간격 보장)
                 double offset = Math.max(0.5, clipDurations[0] - 0.3);
                 String prev = "[v0]";
                 for (int i = 1; i < clips.size(); i++) {
@@ -293,6 +363,8 @@ public class FfmpegVideoComposerService {
             }
 
             // 모든 오디오 입력을 44.1kHz / stereo / fltp로 정규화한 뒤 acrossfade 및 normalize=0 amix 적용 (QA10 P1-5, v2.23 길이 패딩/트림 보정)
+            // - AI 생성 클립은 오디오 트랙이 비디오보다 짧거나 길 수 있으므로 apad=whole_dur + atrim + asetpts로 정확히 클립 길이에 맞춥니다.
+            // - 오디오 트랙 자체가 없는 클립은 aevalsrc 무음 스트림으로 대체해 acrossfade 파이프라인 단절을 막습니다.
             for (int i = 0; i < clips.size(); i++) {
                 ClipInput clip = clips.get(i);
                 String durStr = clipDurations[i] == Math.rint(clipDurations[i])
@@ -326,6 +398,7 @@ public class FfmpegVideoComposerService {
                     prevAudio = outAudio;
                 }
             }
+            // TTS/BGM 믹싱: duration=first로 본 영상 길이에 맞춰 종료하고, normalize=0으로 입력 수(2~3)에 따른 자동 음량 감쇄를 방지
             if (ttsInputIndex >= 0 && bgmInputIndex >= 0) {
                 filter.append(";[").append(ttsInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=1.0[atts];")
                         .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=0.22[abgm];")
@@ -349,6 +422,7 @@ public class FfmpegVideoComposerService {
             cmd.add("-map");
             cmd.add("[aout]");
         }
+        // 모든 브라우저·모바일 호환성을 위해 H.264(yuv420p) + AAC 128k + 웹 스트리밍 즉시 재생용 moov 전치(+faststart) 적용
         cmd.add("-c:v");
         cmd.add("libx264");
         cmd.add("-pix_fmt");
@@ -363,7 +437,11 @@ public class FfmpegVideoComposerService {
         return cmd;
     }
 
-    /** 검수실 $0 자막 오타 교정 시 영상 클립 재생성 없이 자막·워터마크만 재합성하는 경량 FFmpeg 명령 */
+    // ==========================================================================
+    // 4. 검수실(S06) $0 자막·워터마크·엔딩카드 경량 재합성
+    // ==========================================================================
+
+    /** 검수실 $0 자막 오타 교정 시 영상 클립 재생성 없이 자막·워터마크만 재합성하는 경량 FFmpeg 명령 (하위 호환 오버로드). */
     public List<String> buildSubtitleOnlyRecomposeCommand(
             Path sourceVideo,
             Path srtPath,
@@ -376,6 +454,12 @@ public class FfmpegVideoComposerService {
         return buildSubtitleOnlyRecomposeCommand(sourceVideo, srtPath, style, showWatermark, watermarkText, wmPath, outputPath);
     }
 
+    /**
+     * 기존 영상(권장: 클린 마스터 {@code -raw.mp4}) 위에 자막과 AI 워터마크만 선택적으로 burn-in하는 FFmpeg 명령을 조립합니다.
+     *
+     * <p>자막({@code NONE})과 워터마크가 모두 꺼진 경우에는 비디오/오디오를 재인코딩하지 않고
+     * {@code -c:v copy -c:a copy}로 무손실 고속 복사합니다. 소각이 필요한 경우에도 오디오는 {@code -c:a copy}로 원본 음질을 유지합니다.</p>
+     */
     public List<String> buildSubtitleOnlyRecomposeCommand(
             Path sourceVideo,
             Path srtPath,
@@ -417,6 +501,7 @@ public class FfmpegVideoComposerService {
         );
     }
 
+    /** 엔딩카드 없이 자막·워터마크만 재합성하는 하위 호환 오버로드. */
     public Optional<SubtitleRecomposeResult> recomposeSubtitlesOnly(
             Long requestId,
             int version,
@@ -429,10 +514,7 @@ public class FfmpegVideoComposerService {
         return recomposeSubtitlesOnly(requestId, version, existingVideoKey, style, showWatermark, watermarkText, cues, null);
     }
 
-    /**
-     * 검수실 $0 자막 교정·공식 엔딩카드 토글 시 UUID 격리 SRT 및 클린 마스터({token}-raw.mp4) 우선 사용으로
-     * 동시 덮어쓰기와 자막·워터마크·엔딩카드 이중 소각을 원천 차단하는 실재합성 (QA10 P1-3, P1-4, v2.19).
-     */
+    /** 기본 16:9 720p 폴백 해상도로 자막·워터마크·엔딩카드를 재합성하는 오버로드. */
     public Optional<SubtitleRecomposeResult> recomposeSubtitlesOnly(
             Long requestId,
             int version,
@@ -448,6 +530,17 @@ public class FfmpegVideoComposerService {
                 endingCard, AspectRatioCode.LANDSCAPE_16_9, VideoResolution.P720, 30);
     }
 
+    /**
+     * 검수실(S06) $0 자막 교정·스타일 변경·AI 워터마크/공식 엔딩카드 토글 시 실행되는 실재합성 엔트리포인트 (QA10 P1-3, P1-4, v2.19).
+     *
+     * <p><b>핵심 안전장치:</b></p>
+     * <ul>
+     *   <li>{@code {token}-raw.mp4} 클린 마스터가 존재하면 최우선 원본으로 사용하여 자막·워터마크·엔딩카드 이중 소각을 원천 차단합니다.</li>
+     *   <li>새 물리 토큰으로 임시 SRT·출력 MP4를 격리 생성해 동시 편집 요청 간 파일 덮어쓰기를 방지합니다.</li>
+     *   <li>재합성 성공 시 새 출력 토큰에 대응하는 {@code {newToken}-raw.mp4}도 복제 보존하여 다음 번 재편집에서도 클린 마스터 계보가 유지되게 합니다.</li>
+     *   <li>24바이트 Stub 플레이스홀더이거나 FFmpeg 미설치 환경이면 {@link Optional#empty()}를 반환해 호출자가 기존 키를 유지하게 합니다.</li>
+     * </ul>
+     */
     public Optional<SubtitleRecomposeResult> recomposeSubtitlesOnly(
             Long requestId,
             int version,
@@ -518,6 +611,7 @@ public class FfmpegVideoComposerService {
                 }
             }
             if (ok && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
+                // 새 출력 토큰과 쌍을 이루는 클린 마스터(-raw.mp4)를 복제 유지해야 이후 추가 자막/엔딩카드 토글도 이중 소각 없이 동작
                 if (newRawKey != null) {
                     Path newRawPath = storageService.resolveManagedPath(newRawKey);
                     Files.copy(sourcePath, newRawPath, StandardCopyOption.REPLACE_EXISTING);
@@ -556,10 +650,12 @@ public class FfmpegVideoComposerService {
         }
     }
 
+    // ==========================================================================
+    // 5. 2.5초 충남도립대학교 공식 그래픽 엔딩카드 무료($0) 합성
+    // ==========================================================================
+
     /**
-     * AI 영상 뒤에 2.5초 충남도립대학교 공식 그래픽 엔딩카드를 무료($0) FFmpeg로 부드럽게 합성합니다 (v2.19).
-     * - 모든 텍스트는 textfile + expansion=none으로 전달해 필터 인젝션을 원천 차단합니다.
-     * - 본 영상의 해상도(720p/1080p, 16:9/9:16)를 자동 감지해 비율 왜곡 없이 네이비·골드 브랜드 카드를 생성합니다.
+     * 본 영상 뒤에 2.5초 충남도립대학교 공식 그래픽 엔딩카드를 무료($0) FFmpeg로 합성합니다 (1280x720 30초 폴백 오버로드).
      */
     public boolean appendOfficialEndingCard(
             Path mainVideoPath,
@@ -571,6 +667,16 @@ public class FfmpegVideoComposerService {
         return appendOfficialEndingCard(mainVideoPath, outputPath, spec, showWatermark, watermarkFilePath, 1280, 720, 30);
     }
 
+    /**
+     * AI 생성 영상 뒤에 2.5초 네이비·골드 브랜드 공식 엔딩카드를 0.35초 {@code xfade/acrossfade}로 부드럽게 이어 붙입니다 (v2.19).
+     *
+     * <p><b>설계 포인트:</b></p>
+     * <ul>
+     *   <li>본 영상의 실제 해상도와 길이를 {@code ffprobe}로 감지해 9:16 세로 쇼츠와 16:9 가로 영상 모두 왜곡 없는 반응형 여백·폰트 크기를 계산합니다.</li>
+     *   <li>배지/헤드라인/서브문구/CTA 4개 문구는 모두 임시 UTF-8 텍스트 파일({@code textfile}) + {@code expansion=none}으로 전달해 FFmpeg 필터 인젝션을 원천 차단합니다.</li>
+     *   <li>본 영상 오디오는 마지막 0.8초간 부드럽게 페이드아웃하고, 엔딩카드 구간의 2.5초 무음과 {@code acrossfade}로 자연스럽게 이어 줍니다.</li>
+     * </ul>
+     */
     public boolean appendOfficialEndingCard(
             Path mainVideoPath,
             Path outputPath,
@@ -612,6 +718,7 @@ public class FfmpegVideoComposerService {
             String headline = sanitizeCardLine(spec.headline(), "2027학년도 신입생 수시모집");
             String subline = sanitizeCardLine(spec.subline(), "전액장학금(등록금 0원)  ·  신축 기숙사  ·  실무 중심 교육");
             String cta = sanitizeCardLine(spec.ctaLine(), "입학 안내  ipsi.cnsu.ac.kr");
+            // 9:16 세로 화면에서는 가로 폭이 좁으므로 긴 텍스트가 프레임 밖으로 넘치지 않게 최대 2줄로 선제 줄바꿈
             if (portrait) {
                 headline = wrapCardLineForWidth(headline, 12);
                 subline = wrapCardLineForWidth(subline, 18);
@@ -622,12 +729,14 @@ public class FfmpegVideoComposerService {
             Files.writeString(subFile, subline, StandardCharsets.UTF_8);
             Files.writeString(ctaFile, cta, StandardCharsets.UTF_8);
 
+            // 각 줄의 추정 em 폭을 프레임 내부 가용 폭(innerW)과 비교해 폰트 크기를 자동 축소
             int badgeSize = fitCardFontSize(badge, innerW, 13, Math.max(16, (int) Math.round(height * (portrait ? 0.021 : 0.030))));
             int headSize = fitCardFontSize(headline, innerW, 20, Math.max(26, (int) Math.round(height * (portrait ? 0.042 : 0.062))));
             int subSize = fitCardFontSize(subline, innerW, 14, Math.max(16, (int) Math.round(height * (portrait ? 0.022 : 0.033))));
             int ctaSize = fitCardFontSize(cta, innerW - 24, 14, Math.max(15, (int) Math.round(height * (portrait ? 0.020 : 0.027))));
             String fontArg = resolveFontArg();
 
+            // 엔딩카드 그래픽 생성: 브랜드 네이비(#0F2744) 캔버스 → 골드 테두리·포인트 바 → 4단 중앙 정렬 텍스트 → AI 워터마크 → 0.35초 끝 페이드아웃
             StringBuilder cardVf = new StringBuilder();
             cardVf.append("color=c=#0F2744:s=").append(width).append("x").append(height)
                     .append(":r=30:d=").append(String.format(java.util.Locale.US, "%.2f", cardDur))
@@ -708,6 +817,11 @@ public class FfmpegVideoComposerService {
         }
     }
 
+    // ==========================================================================
+    // 6. 해상도·ffprobe 메타데이터 파싱 및 엔딩카드 텍스트 레이아웃 유틸
+    // ==========================================================================
+
+    /** 화면 비율(9:16 / 16:9)과 해상도 등급(720p / 1080p)을 픽셀 {@code [width, height]} 배열로 변환합니다. */
     private static int[] dimensionsFor(AspectRatioCode aspectRatio, VideoResolution resolution) {
         boolean portrait = aspectRatio == AspectRatioCode.PORTRAIT_9_16;
         boolean fhd = resolution == VideoResolution.P1080;
@@ -716,6 +830,7 @@ public class FfmpegVideoComposerService {
         return new int[] { w, h };
     }
 
+    /** ffprobe로 실제 영상의 첫 번째 비디오 스트림 해상도({@code width x height})를 조회하고, 실패 시 안전한 폴백 해상도를 반환합니다. */
     private int[] probeVideoDimensions(Path videoPath, int fallbackWidth, int fallbackHeight) {
         ProcessResult res = runProbeCapture(List.of(
                 ffprobeBinary(), "-v", "quiet", "-select_streams", "v:0",
@@ -732,6 +847,7 @@ public class FfmpegVideoComposerService {
         };
     }
 
+    /** ffprobe 해상도 출력에서 유효한 {@code WxH}(각 320px 이상) 행을 파싱합니다. */
     static int[] parseDimensionsOutput(String rawOutput) {
         if (rawOutput == null || rawOutput.isBlank()) {
             return null;
@@ -752,6 +868,7 @@ public class FfmpegVideoComposerService {
         return null;
     }
 
+    /** ffprobe 스트림 코덱 타입 출력에 {@code audio} 행이 포함되어 있는지 판별합니다. */
     static boolean parseHasAudioOutput(String rawOutput) {
         if (rawOutput == null || rawOutput.isBlank()) {
             return false;
@@ -759,6 +876,10 @@ public class FfmpegVideoComposerService {
         return rawOutput.lines().map(String::trim).anyMatch("audio"::equalsIgnoreCase);
     }
 
+    /**
+     * ffprobe {@code format=duration} 출력에서 유효한 재생 시간(1.0~60.0초 범위)을 파싱합니다.
+     * <p>손상된 헤더가 반환하는 0초·NaN·비정상 초대형 값으로 인해 {@code xfade/apad} 필터가 깨지는 것을 막기 위해 범위를 제한합니다.</p>
+     */
     static Double parseDurationOutput(String rawOutput) {
         if (rawOutput == null || rawOutput.isBlank()) {
             return null;
@@ -778,6 +899,7 @@ public class FfmpegVideoComposerService {
         return null;
     }
 
+    /** 엔딩카드 문구에서 개행·제어문자를 제거하고 최대 64자로 절단해 레이아웃 붕괴를 방지합니다. */
     private static String sanitizeCardLine(String raw, String fallback) {
         if (raw == null || raw.isBlank()) {
             return fallback;
@@ -833,6 +955,7 @@ public class FfmpegVideoComposerService {
         return Math.max(minPx, Math.min(desiredPx, fitted));
     }
 
+    /** 한글(1.0em)·영문/숫자(0.58em)·공백(0.35em) 가중치로 텍스트의 대략적 가로 em 폭을 추정합니다. */
     private static double estimateEmWidth(String s) {
         if (s == null || s.isEmpty()) {
             return 0.0;
@@ -851,9 +974,14 @@ public class FfmpegVideoComposerService {
         return em;
     }
 
+    // ==========================================================================
+    // 7. 참조 프레임 추출·연속 영상 컷 슬라이싱·썸네일 및 스토리지 키 파생
+    // ==========================================================================
+
     /**
-     * 30초 6컷 다중 참조(@ref_2 인물 일관성)용 주인공 참조 프레임 추출 (v2.16).
-     * - 실영상 클립(>256B)과 FFmpeg가 준비된 환경에서만 동작하며, 스텁 클립에서는 안전하게 null을 반환합니다.
+     * 30초 6컷 다중 참조({@code @ref_2} 인물 일관성)용 주인공 대표 정지 프레임을 JPG로 추출합니다 (v2.16).
+     * <p>지정 시점 추출 실패 또는 2KB 미만(검은 프레임 등)이면 1초 지점으로 한 번 더 폴백하며,
+     * 스텁 클립(&le;256B)이나 FFmpeg 미설치 환경에서는 안전하게 {@code null}을 반환합니다.</p>
      */
     public String extractReferenceFrameKey(Path clipPath, String outPhotoKey, String seekTimestamp) {
         if (clipPath == null || outPhotoKey == null || outPhotoKey.isBlank() || !Files.isRegularFile(clipPath)) {
@@ -954,6 +1082,7 @@ public class FfmpegVideoComposerService {
         );
     }
 
+    /** 영상 스토리지 키({@code .mp4/.webm})로부터 동일 토큰의 썸네일 JPG 스토리지 키를 도출합니다. */
     public static String extractThumbnailKey(String videoStorageKey) {
         if (videoStorageKey == null || videoStorageKey.isBlank()) {
             return null;
@@ -962,7 +1091,7 @@ public class FfmpegVideoComposerService {
         return replaced.equals(videoStorageKey) ? null : replaced;
     }
 
-    /** 자막·워터마크 burn-in 전 클린 마스터 경로({token}-raw.mp4) 도출 */
+    /** 영상 스토리지 키로부터 자막·워터마크 burn-in 전 클린 마스터 경로({@code {token}-raw.mp4})를 도출합니다. */
     public static String extractRawMasterKey(String videoStorageKey) {
         if (videoStorageKey == null || videoStorageKey.isBlank()) {
             return null;
@@ -974,6 +1103,7 @@ public class FfmpegVideoComposerService {
         return replaced.equals(videoStorageKey) ? null : replaced;
     }
 
+    /** 실영상에서 1초(실패 시 0초) 대표 썸네일 JPG를 추출하고 공개 URL을 반환합니다. 실패 시 조용히 {@code null} 반환. */
     private String extractThumbnailIfPossible(Path videoPath, String thumbKey) {
         if (thumbKey == null || videoPath == null || !Files.isRegularFile(videoPath)) {
             return null;
@@ -999,7 +1129,11 @@ public class FfmpegVideoComposerService {
         return null;
     }
 
-    /** S08 시스템 런타임 진단용: 비동기 바운드 stdout 드레인으로 데드락 없는 FFmpeg 점검 (QA10 P1-7) */
+    // ==========================================================================
+    // 8. FFmpeg/ffprobe 런타임 진단·메타데이터 프로브 및 프로세스 트리 안전 관리
+    // ==========================================================================
+
+    /** S08 시스템 런타임 진단용: 비동기 바운드 stdout 드레인으로 데드락 없이 FFmpeg 버전과 한글 폰트 존재 여부를 점검합니다 (QA10 P1-7). */
     public FfmpegDiagnostics inspectRuntime() {
         String bin = ffmpegBinary();
         boolean available = false;
@@ -1028,11 +1162,17 @@ public class FfmpegVideoComposerService {
         return deriveFfprobeBinary(ffmpegBinary());
     }
 
+    /** 설정된 {@code ffmpeg(.exe)} 경로에서 같은 디렉터리의 {@code ffprobe(.exe)} 바이너리 경로를 파생합니다. */
     static String deriveFfprobeBinary(String ffmpegBin) {
         String safe = (ffmpegBin == null || ffmpegBin.isBlank()) ? "ffmpeg" : ffmpegBin.trim();
         return safe.replaceAll("(?i)ffmpeg([^/\\\\]*)$", "ffprobe$1");
     }
 
+    /**
+     * 클립에 실제 오디오 스트림이 포함되어 있는지 {@code ffprobe}로 검사합니다.
+     * <p>단위 테스트/Stub 플레이스홀더(&le;256B)에서는 기본 파이프라인 명령 검증을 위해 {@code true}를 반환하고,
+     * 실파일(&gt;256B)에서 {@code ffprobe} 실패·타임아웃이 나면 합성 중단을 막기 위해 {@code false}(무음 소스 대체)로 fail-safe 처리합니다.</p>
+     */
     boolean clipHasAudioStream(Path clipPath) {
         if (clipPath == null || !Files.isRegularFile(clipPath)) {
             return true;
@@ -1082,14 +1222,24 @@ public class FfmpegVideoComposerService {
         return probed != null ? probed : fallback;
     }
 
+    /** ffprobe 전용 실행 헬퍼: stderr를 폐기(DISCARD)해 경고 문구가 CSV/수치 파싱 출력에 섞이지 않도록 격리합니다. */
     private ProcessResult runProbeCapture(List<String> command, long timeoutSeconds, int maxOutputBytes) {
         return runProcessInternal(command, timeoutSeconds, maxOutputBytes, false);
     }
 
+    /** FFmpeg 실행/진단용 헬퍼: stderr를 stdout으로 병합해 오류 원인(마지막 64KB)을 함께 수집합니다. */
     private ProcessResult runProcessCapture(List<String> command, long timeoutSeconds, int maxOutputBytes) {
         return runProcessInternal(command, timeoutSeconds, maxOutputBytes, true);
     }
 
+    /**
+     * 외부 FFmpeg/ffprobe 프로세스를 타임아웃과 고정 크기 링 버퍼(Ring Buffer)로 안전하게 실행합니다.
+     *
+     * <p><b>왜 링 버퍼 비동기 드레인이 필요한가?</b><br>
+     * FFmpeg는 인코딩 진행률 로그를 대량 출력하므로, 별도 스레드로 즉시 소비하지 않으면 OS 파이프 버퍼가 가득 차
+     * 프로세스가 영구 정지(데드락)합니다. 동시에 전체 출력을 무제한 누적하면 OOM 위험이 있으므로,
+     * 마지막 {@code maxOutputBytes} 바이트만 원형 버퍼에 보존하여 오류 진단 시 가장 중요한 꼬리(tail) 로그를 확보합니다.</p>
+     */
     private ProcessResult runProcessInternal(
             List<String> command,
             long timeoutSeconds,
@@ -1106,6 +1256,7 @@ public class FfmpegVideoComposerService {
                 pb.redirectError(ProcessBuilder.Redirect.DISCARD);
             }
             p = pb.start();
+            // stdin을 즉시 닫아 FFmpeg가 대화형 덮어쓰기 프롬프트 입력을 기다리며 멈추는 현상을 원천 차단
             try {
                 p.getOutputStream().close();
             } catch (IOException ignored) {
@@ -1148,6 +1299,7 @@ public class FfmpegVideoComposerService {
                 return new ProcessResult(false, -1, "");
             }
             drainer.join(1000);
+            // 링 버퍼가 한 바퀴 이상 회전했으면 ringPos부터 끝까지 + 0부터 ringPos 직전까지를 이어 시간순 꼬리 바이트 복원
             int filled = (int) Math.min(totalWritten[0], cap);
             byte[] tailBytes = new byte[filled];
             if (totalWritten[0] <= cap) {
@@ -1169,6 +1321,10 @@ public class FfmpegVideoComposerService {
         }
     }
 
+    /**
+     * 타임아웃·인터럽트·예외 발생 시 FFmpeg 본체뿐만 아니라 모든 하위 자식 프로세스({@code descendants})까지
+     * 강제 종료하고, stdout 드레인 스레드 회수까지 마쳐 고아/좀비 프로세스와 파일 잠금 잔류를 차단합니다.
+     */
     private static void destroyProcessTreeQuietly(Process p, Thread drainer) {
         if (p != null) {
             try {
@@ -1192,11 +1348,13 @@ public class FfmpegVideoComposerService {
         }
     }
 
+    /** 현재 서버 환경에서 설정된 FFmpeg 바이너리가 정상 실행 가능한지 확인합니다. */
     public boolean isFfmpegAvailable() {
         ProcessResult res = runProcessCapture(List.of(ffmpegBinary(), "-version"), 5L, 4096);
         return res.completed() && res.exitCode() == 0;
     }
 
+    /** FFmpeg 합성 명령을 최대 180초 제한으로 실행하고, 비정상 종료 시 로그 끝 1,200자를 경고 출력합니다. */
     private boolean executeFfmpeg(List<String> command) {
         // 비동기 바운드 드레인(64KB)으로 파이프 데드락을 방지하면서도 실패 시 FFmpeg 오류 원인을 로그로 보존
         ProcessResult res = runProcessCapture(command, FFMPEG_TIMEOUT_SECONDS, 65_536);
@@ -1213,12 +1371,29 @@ public class FfmpegVideoComposerService {
         return true;
     }
 
+    // ==========================================================================
+    // 9. ASS/SRT 자막 색상 스타일·한글 폰트 탐색 및 FFmpeg 필터 경로 이스케이프
+    // ==========================================================================
+
+    /** 기본 폰트(Noto Sans CJK KR) 기준으로 libass {@code force_style} 문자열을 반환하는 오버로드. */
     public static String forceStyleFor(SubtitleStyleCode style) {
         return forceStyleFor(style, null);
     }
 
+    /**
+     * {@link SubtitleStyleCode}를 FFmpeg {@code subtitles} 필터(libass)의 {@code force_style} 문자열로 변환합니다.
+     *
+     * <p><b>ASS 색상 표기 주의 ({@code &HAABBGGRR}):</b> 일반 웹 RGB가 아니라 <b>알파-파랑-초록-빨강(ABGR)</b> 역순입니다
+     * (알파 {@code 00}=불투명, {@code FF}=완전 투명). {@code Alignment=2}는 하단 중앙, {@code MarginV=36}은 하단 안전 여백입니다.</p>
+     * <ul>
+     *   <li>{@code HIGHLIGHT_YELLOW}: 불투명 노란 하이라이트 바({@code BackColour=&H0015CCFA} = RGB {@code #FACC15}, {@code BorderStyle=4}) + 굵은 진한 네이비 글씨({@code #111827}).</li>
+     *   <li>{@code NAVY_BAR}: 반투명 브랜드 네이비 바({@code BackColour=&HBF753D0F}, {@code BorderStyle=4}) + 흰색 글씨.</li>
+     *   <li>{@code CLEAN_WHITE}: 배경 박스 없이 흰색 글씨 + 2px 검정 외곽선({@code BorderStyle=1, Outline=2}).</li>
+     * </ul>
+     */
     public static String forceStyleFor(SubtitleStyleCode style, String fontPath) {
         SubtitleStyleCode safe = style == null ? SubtitleStyleCode.CLEAN_WHITE : style;
+        // Windows 환경에서 맑은 고딕(malgun*.ttf)이 선택된 경우 libass FontName을 일치시켜 한글 두부(□) 깨짐 방지
         String fontName = (fontPath != null && fontPath.toLowerCase(java.util.Locale.ROOT).contains("malgun"))
                 ? "Malgun Gothic"
                 : "Noto Sans CJK KR";
@@ -1232,6 +1407,7 @@ public class FfmpegVideoComposerService {
         };
     }
 
+    /** OS별 기본 한글 폰트 자동 탐색 후보 목록 (Windows 맑은 고딕 → Linux Noto/나눔 → macOS AppleSDGothicNeo) */
     private static final List<String> FALLBACK_CJK_FONT_CANDIDATES = List.of(
             "C:\\Windows\\Fonts\\malgun.ttf",
             "C:\\Windows\\Fonts\\malgunbd.ttf",
@@ -1240,6 +1416,7 @@ public class FfmpegVideoComposerService {
             "/System/Library/Fonts/AppleSDGothicNeo.ttc"
     );
 
+    /** 설정된 폰트 경로를 우선 확인하고, 파일이 없으면 OS 기본 한글 폰트 후보 중 실제 존재하는 첫 파일을 반환합니다. */
     private Path resolveEffectiveFontPath() {
         String configured = aiProperties.getFfmpeg().getFontPath();
         if (configured != null && !configured.isBlank()) {
@@ -1273,6 +1450,7 @@ public class FfmpegVideoComposerService {
         return (configured != null && !configured.isBlank()) ? configured.trim() : null;
     }
 
+    /** {@code drawtext} 필터에 주입할 {@code fontfile='...':} 접두 인자를 생성합니다. */
     private String resolveFontArg() {
         Path resolved = resolveEffectiveFontPath();
         if (resolved != null) {
@@ -1289,6 +1467,10 @@ public class FfmpegVideoComposerService {
         return "";
     }
 
+    /**
+     * Windows 드라이브 콜론({@code C:\...})과 FFmpeg 필터 구분자({@code : , ; '})를 안전하게 이스케이프합니다.
+     * <p>FFmpeg {@code subtitles/drawtext} 필터는 콜론·쉼표·세미콜론을 옵션 구분자로 해석하므로 이 변환이 필수입니다.</p>
+     */
     static String escapeFilterPath(Path path) {
         return path.toAbsolutePath().toString()
                 .replace("\\", "/")
@@ -1298,11 +1480,22 @@ public class FfmpegVideoComposerService {
                 .replace(";", "\\;");
     }
 
+    // ==========================================================================
+    // 10. 합성 요청·결과·진단 레코드 모델
+    // ==========================================================================
+
     private record ProcessResult(boolean completed, int exitCode, String output) {}
 
+    /**
+     * FFmpeg에 투입할 개별 영상 클립 입력 메타데이터.
+     *
+     * @param clipPath     로컬 클립 파일 경로
+     * @param durationSec  기획안 기준 예정 길이(초) — {@code ffprobe} 실측 불가 시 폴백값
+     * @param talkingScene {@code true}이면 클립 원음(볼륨 1.0)을 살리고, {@code false}이면 무음 처리(0.0)해 BGM/TTS와 충돌 방지
+     */
     public record ClipInput(Path clipPath, int durationSec, boolean talkingScene) {}
 
-    /** 2.5초 충남도립대학교 공식 그래픽 엔딩카드 설정 (v2.19 · $0 FFmpeg 합성) */
+    /** 2.5초 충남도립대학교 공식 그래픽 엔딩카드 설정 (v2.19 · $0 FFmpeg 합성). */
     public record EndingCardSpec(
             boolean enabled,
             String badgeLine,
@@ -1310,6 +1503,7 @@ public class FfmpegVideoComposerService {
             String subline,
             String ctaLine
     ) {
+        /** 학과명·핵심 강점(최대 3개)·게시일 정보를 바탕으로 기본 충남도립대학교 엔딩카드 문구를 자동 조합합니다. */
         public static EndingCardSpec forDepartment(String dept, List<String> keyStrengths, String publishDate) {
             String safeDept = (dept == null || dept.isBlank()) ? "2027학년도 신입생 모집" : dept.trim() + "  ·  2027 수시모집";
             String sub = (keyStrengths != null && !keyStrengths.isEmpty())
@@ -1322,6 +1516,7 @@ public class FfmpegVideoComposerService {
         }
     }
 
+    /** 최종 영상 합성 파이프라인({@link #compose(ComposeRequest)}) 전체 입력 파라미터 묶음. */
     public record ComposeRequest(
             Long requestId,
             int version,
@@ -1373,6 +1568,7 @@ public class FfmpegVideoComposerService {
         }
     }
 
+    /** 최종 영상 합성 결과: 배포 MP4·SRT·썸네일·클린 마스터({@code rawMasterStorageKey}) 키와 플레이스홀더 여부. */
     public record ComposeResult(
             String videoStorageKey,
             String videoPublicUrl,
@@ -1384,6 +1580,7 @@ public class FfmpegVideoComposerService {
             String summaryLog
     ) {}
 
+    /** 검수실(S06) $0 자막·엔딩카드 재합성 결과: 새 배포 MP4 키와 갱신된 썸네일·클린 마스터 키. */
     public record SubtitleRecomposeResult(
             String videoStorageKey,
             String videoPublicUrl,
@@ -1391,6 +1588,7 @@ public class FfmpegVideoComposerService {
             String rawMasterStorageKey
     ) {}
 
+    /** S08 시스템 진단 화면에 노출되는 FFmpeg 실행 가능 여부·버전·유효 한글 폰트 상태 스냅샷. */
     public record FfmpegDiagnostics(
             boolean available,
             String binary,

@@ -44,42 +44,86 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 실외부 Kling 영상 생성·네이티브 음성 비동기 어댑터 (app.ai.mode=live, v2.15).
- * - Kling 4.0 / Kling 4.0 Flash 공식 경로 기반 API(`https://api-singapore.klingai.com`, Bearer `KLING_API_KEY`):
- *   - 텍스트 전용: `POST /text-to-video/{model}` (`prompt` + `settings` + `options`)
- *   - 캠퍼스/인물 참조 사진 포함: `POST /omni-video/{model}` (`contents` `refer_image` Base64 + `settings.aspect_ratio` + `settings.audio="native"`)
- *   - 상태·과금 조회: `GET /tasks?task_ids={id}` (`data[0].status`, `outputs[0].url`, `billing[]`)
- * - 레거시 모델(`kling-v2-*` 등) 지정 시 기존 `/v1/videos/*` + HS256 JWT(AK/SK) 프로토콜도 하위 호환 유지합니다.
- * - 외부 MP4 다운로드 시 Redirect.NEVER + 수동 홉(최대 3회) 사설 IP/루프백/메타데이터 SSRF 검증 + 100MB 스트리밍 상한을 강제합니다.
+ * 실외부 Kling 영상 생성·네이티브 음성 비동기 어댑터 ({@code app.ai.mode=live}, v2.15~v2.27).
+ *
+ * <p>영상 제작 파이프라인 <b>STEP 3(영상 생성)</b>의 운영 구현체로, {@link VideoGeneratorAdapter}를 구현해
+ * <b>개별 컷 생성({@link #generateCut})</b>과 <b>10~30초 연속 멀티샷 생성({@link #generateContinuous})</b>을 모두 담당합니다.
+ *
+ * <h3>지원 프로토콜</h3>
+ * <ul>
+ *   <li><b>Kling 4.0 / Kling 4.0 Flash (경로 기반 공식 API, Bearer {@code KLING_API_KEY})</b>:
+ *       <ul>
+ *         <li>텍스트 전용: {@code POST /text-to-video/{model}} ({@code prompt} + {@code settings} + {@code options})</li>
+ *         <li>참조 사진 포함: {@code POST /omni-video/{model}} ({@code contents}의 {@code refer_image} raw Base64 + {@code settings.audio="native"})</li>
+ *         <li>상태·실과금 조회: {@code GET /tasks?task_ids={id}} ({@code data[0].status}, {@code outputs[0].url}, {@code billing[]})</li>
+ *       </ul>
+ *   </li>
+ *   <li><b>레거시 모델({@code kling-v2-*} 등)</b>: 기존 {@code /v1/videos/text2video}·{@code image2video} +
+ *       HS256 JWT(AK/SK, 30분 만료) 프로토콜 하위 호환 유지</li>
+ * </ul>
+ *
+ * <h3>핵심 안전·운영 가드</h3>
+ * <ul>
+ *   <li><b>이중 과금 방지(Task Resume)</b>: 제출 직후 {@link CutTaskTracker#onTaskSubmitted(String)}로 외부 작업 ID를
+ *       DB에 선기록하고, 재시도 시 {@link CutTaskTracker#resumableTaskId()}를 이어받아 폴링합니다.
+ *       명시적 재사용 불가 상태(404/410, 코드 1200~1203, 작업 실패 등)가 아닌 일시 오류에서는 절대 재제출하지 않습니다.</li>
+ *   <li><b>2,400자 프롬프트 예산 보호</b>: Kling 4.0 2,500자 상한 초과를 막기 위해 2패스 동적 분배와
+ *       미닫힘 따옴표 보정으로 30초 6컷 엔딩 대사까지 안전하게 보존합니다.</li>
+ *   <li><b>BGM 억제 &amp; 강의실 얕은 심도 가드</b>: Kling 자체 배경음악 생성을 프롬프트로 차단({@code no background music},
+ *       단일 BGM은 후단 FFmpeg에서 합성)하고, 강의실({@code CLASSROOM_LAB})은 얕은 심도로 배경 글자·행인 왜곡을 방지합니다.</li>
+ *   <li><b>SSRF·OOM·무결성 방어</b>: {@code Redirect.NEVER} + 최대 3홉 수동 리다이렉트마다 HTTPS·DNS 사설/루프백/메타데이터 IP 차단,
+ *       {@link BoundedHttpReader} 기반 100MB 임시파일 스트리밍, MP4/WebM 매직 바이트 검증 후 원자적 저장을 강제합니다.</li>
+ * </ul>
  */
 @Component("liveVideoGeneratorAdapter")
 @ConditionalOnProperty(prefix = "app.ai", name = "mode", havingValue = "live")
 public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
+    // ==========================================================================
+    // 1. 상수 · 정규식 · 의존성 및 HttpClient 초기화
+    // ==========================================================================
+
     private static final Logger log = LoggerFactory.getLogger(LiveVideoGeneratorAdapter.class);
+    /** 외부 생성 MP4 다운로드 허용 상한 (100MB) — OOM 및 악성 대용량 응답 차단. */
     private static final long MAX_DOWNLOAD_BYTES = 100L * 1024 * 1024;
+    /** Kling API JSON 응답 수신 허용 상한 (10MB). */
     private static final long MAX_JSON_BYTES = 10L * 1024 * 1024;
+    /** Kling 4.0 공식 참조 이미지 단일 파일 상한 (30MB). */
     private static final long MAX_REF_IMAGE_BYTES = 30L * 1024 * 1024;
+    /** 연속 멀티샷 다중 참조 Base64 합산 예산 (24MB) — HTTP 요청 페이로드 과대(413) 방지. */
     private static final long MAX_TOTAL_REF_BASE64_BYTES = 24L * 1024 * 1024;
+    /** Kling 4.0 API 2,500자 제한 대비 안전 여유(100자)를 둔 프롬프트 최대 글자 수. */
     private static final int MAX_KLING4_PROMPT_CHARS = 2400;
+    /** 연속 멀티샷 내 단일 컷 한국어 대사 절단 상한(80자) — 과도한 대사가 타 컷 예산을 잠식하지 않도록 방어. */
     private static final int MAX_CONTINUOUS_CUT_NARRATION_CHARS = 80;
+    /** Kling 4.0 참조 이미지 최소 가로·세로 해상도(px); 미달 시 API 거절을 피하기 위해 T2V로 폴백. */
     private static final int MIN_REF_IMAGE_PX = 300;
+    /** 수동 리다이렉트 추적 허용 최대 홉 수 (매 홉 SSRF 재검증). */
     private static final int MAX_REDIRECTS = 3;
+    /** 폴링 중 연속 일시 오류(429/5xx/IO/JSON) 허용 횟수; 초과 시 즉시 실패해 무한 루프 방지. */
     private static final int MAX_CONSECUTIVE_POLL_ERRORS = 3;
+    /** 작업 제출 시 동시 생성 한도(5건, 429/1302/1303) 초과 백오프 재시도 횟수. */
     private static final int MAX_SUBMIT_CONCURRENCY_RETRIES = 3;
+    /** Kling Flagship Trial 패키지의 유닛당 USD 환산 단가 (`billing[].charge_type=unit` 정산용). */
     private static final BigDecimal FLAGSHIP_TRIAL_UNIT_USD = new BigDecimal("0.157");
+    /** 로컬 스토리지 물리 MP4 파일명 접두 타임스탬프 포맷 (KST 기준). */
     private static final DateTimeFormatter PHYSICAL_TS_FMT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneId.of("Asia/Seoul"));
+    /** 레거시 `/v1/` API 전용 negative_prompt (Kling 4.0은 별도 필드가 없어 본문 꼬리 가드로 주입). */
     private static final String NEGATIVE_PROMPT =
             "high school uniform, school uniform, text on screen, subtitle, watermark, logo, distorted hands, extra fingers";
     /** LLM·이전 단계가 붙인 대사 지시(… speaks/says … "대사") 한 덩어리. 앞 구분자(쉼표 등)는 group(1)로 보존합니다. */
     private static final Pattern SPEECH_CLAUSE_PATTERN = Pattern.compile(
             "(?i)(^|[,.;]\\s*)[^,.;]*?\\b(speaks?|says?|narrat\\w*|voice-?over)\\b[^\"\u201C]*[\"\u201C][^\"\u201D]*[\"\u201D]");
+    /** 영문 프롬프트 괄호 안에 선언된 화자 목소리 프로필(예: {@code (warm Korean female voice)}) 추출 패턴. */
     private static final Pattern VOICE_PROFILE_PATTERN =
             Pattern.compile("\\(([^()]*\\bvoice\\b[^()]*)\\)", Pattern.CASE_INSENSITIVE);
+    /** 프롬프트에 명시적 목소리 프로필이 없을 때 적용할 기본 한국어 표준 발화 톤. */
     private static final String DEFAULT_SPEECH_VOICE = "young Korean voice, clear standard Seoul accent";
+    /** 1컷(캠퍼스 드론 오프닝)에서 제거할 인물·주인공 묘사 영어 키워드 패턴. */
     private static final Pattern PERSON_WORD_PATTERN = Pattern.compile(
             "(?i)\\b(students?|person|people|man|men|woman|women|boy|girl|backpack|character|protagonist)\\b");
+    /** 1컷(오프닝) 전면에 사람·뒷모습이 나타나지 않도록 강제하는 캠퍼스 전용 가드 문구. */
     private static final String OPENING_CAMPUS_ONLY_GUARD =
             "empty campus scenery only with no people in the foreground, no person seen from behind, nobody standing in front of the camera";
 
@@ -88,6 +132,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
 
+    /**
+     * 설정·스토리지·JSON 직렬화기를 주입받고 SSRF 방어가 적용된 공용 {@link HttpClient}를 초기화합니다.
+     * 자동 리다이렉트를 끄고({@link HttpClient.Redirect#NEVER}), 다운로드 시 매 홉마다 수동으로 호스트/IP를 재검증합니다.
+     */
     public LiveVideoGeneratorAdapter(
             AiPipelineProperties aiProperties,
             MediaStorageService storageService,
@@ -104,11 +152,27 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 .build();
     }
 
+    // ==========================================================================
+    // 2. 단일 컷 생성 진입점 (generateCut — 재개 / 제출 / 폴링 / 저장 / 과금 정산)
+    // ==========================================================================
+
     @Override
     public CutGenerationResult generateCut(CutGenerationCommand command) {
         return generateCut(command, CutTaskTracker.NONE);
     }
 
+    /**
+     * 단일 영상 컷(5~10초) 또는 S06 부분 재생성 컷을 Kling 비동기 API로 생성하고 로컬 스토리지에 저장합니다.
+     *
+     * <p>전체 실행 흐름:
+     * <ol>
+     *   <li>해상도에 따른 유효 모델 승격(예: 1080p 요청 시 Flash → Kling 4.0) 및 프로토콜(경로 기반 vs 레거시 v1) 판별</li>
+     *   <li>1차 장소 사진({@code @ref_1})·2차 인물 사진({@code @ref_2}) 전처리 및 중복 제거/단독 인물 {@code @ref_1} 승격</li>
+     *   <li>이전 시도에서 기록된 {@code resumableTaskId}가 있으면 재제출 없이 이어받아 폴링(이중 과금 방지)</li>
+     *   <li>새 작업 제출 직후 {@code tracker.onTaskSubmitted(taskId)} 선기록 후 완료까지 폴링</li>
+     *   <li>완성 MP4를 SSRF/100MB 상한/매직 바이트 검증을 거쳐 스토리지에 저장하고 실과금(`billing[]`) 또는 추정 비용 정산</li>
+     * </ol>
+     */
     @Override
     public CutGenerationResult generateCut(CutGenerationCommand command, CutTaskTracker tracker) {
         CutTaskTracker safeTracker = tracker == null ? CutTaskTracker.NONE : tracker;
@@ -131,13 +195,14 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String authHeader = resolveAuthHeader(pathBased);
         String primaryRefBase64 = prepareReferenceImageBase64(command.refPhotoStorageKey(), pathBased);
         String secondaryKey = command.secondaryRefPhotoStorageKey();
+        // 장소 사진과 인물 사진이 동일한 키를 가리키면 중복 @ref 전송을 막기 위해 2차 참조를 비웁니다.
         if (secondaryKey != null && secondaryKey.equals(command.refPhotoStorageKey())) {
             secondaryKey = null;
         }
         String secondaryRefBase64 = pathBased
                 ? prepareReferenceImageBase64(secondaryKey, true)
                 : null;
-        // 1차 장소 사진 없이 인물 참조(@ref_2)만 있을 경우 @ref_1로 승격
+        // 1차 장소 사진 없이 인물 참조(@ref_2)만 있을 경우 @ref_1로 승격 (omni-video는 ref_1부터 연속 배치가 안정적)
         boolean promotedCharToRef1 = false;
         if (primaryRefBase64 == null && secondaryRefBase64 != null) {
             primaryRefBase64 = secondaryRefBase64;
@@ -228,10 +293,16 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         );
     }
 
+    // ==========================================================================
+    // 3. 연속 멀티샷 생성 진입점 (generateContinuous — 10~30초 단일 패스)
+    // ==========================================================================
+
     /**
      * Kling 4.0 / 4.0 Flash 연속 멀티샷(10~30초 단일 패스) 생성 (v2.17 — 5초 끊김 해소).
      * - 최대 10장의 캠퍼스·강의실·인물 참조 이미지(@ref_1..@ref_10)와 시간대별(0-5s, 5-10s, ...)
      *   인라인 타임라인을 하나의 /omni-video 또는 /text-to-video 호출로 전달합니다.
+     * - 총 Base64 크기가 {@link #MAX_TOTAL_REF_BASE64_BYTES}(24MB)를 넘지 않도록 방어하며,
+     *   레거시 비-경로 기반 모델로 설정된 경우 인터페이스의 단일 컷 폴백({@code super.generateContinuous})으로 위임합니다.
      * - 작업 제출 직후 tracker.onTaskSubmitted()로 외부 task_id를 영속화하고, 재시도 시 resumableTaskId()로 이어받습니다.
      */
     @Override
@@ -264,11 +335,13 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 }
                 String b64 = prepareReferenceImageBase64(ref.storageKey(), true);
                 if (b64 != null) {
+                    // 첫 참조 이미지는 반드시 포함하되, 2번째 이후부터는 총 Base64 페이로드 24MB 상한을 넘지 않게 차단
                     if (!preparedRefs.isEmpty() && totalRefB64Bytes + b64.length() > MAX_TOTAL_REF_BASE64_BYTES) {
                         log.warn("Continuous Kling ref Base64 budget exceeded ({} + {} > {}), skipping extra ref {}",
                                 totalRefB64Bytes, b64.length(), MAX_TOTAL_REF_BASE64_BYTES, ref.storageKey());
                         continue;
                     }
+                    // 명시적 refId가 없으면 실제 인코딩에 성공한 순서대로 ref_1..ref_N을 빈틈없이 부여
                     String refId = (ref.refId() == null || ref.refId().isBlank())
                             ? "ref_" + (preparedRefs.size() + 1)
                             : ref.refId().trim();
@@ -352,8 +425,19 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         );
     }
 
+    // ==========================================================================
+    // 4. Kling 4.0 연속 멀티샷 페이로드 및 2,400자 예산 보호 프롬프트 조립
+    // ==========================================================================
+
+    /** 전처리·검증을 통과한 참조 이미지 내부 모델 (프롬프트 {@code @refId} 바인딩 및 {@code contents[]} 직렬화용). */
     private record PreparedRefImage(String refId, String base64, String sceneTag, String description) {}
 
+    /**
+     * Kling 4.0 연속 멀티샷 요청 JSON 본문을 구성합니다.
+     * 참조 이미지가 1장 이상이면 {@code /omni-video} 규격({@code contents[]} + {@code settings.audio="native"})을,
+     * 없으면 {@code /text-to-video} 규격({@code prompt})을 사용합니다.
+     * Flash 모델은 720p 고정이며, Kling 4.0 표준 모델에는 HDR 톤 왜곡 방지를 위해 {@code dynamic_range="sdr"}을 명시합니다.
+     */
     private Map<String, Object> buildKling4ContinuousPayload(
             ContinuousGenerationCommand command,
             String effectiveModel,
@@ -475,6 +559,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     : "[Voice] " + primaryVoice + ". ";
         }
 
+        // Kling 4.0은 별도 negative_prompt/BGM 토글이 없으므로 교복·텍스트·로고·배경음악 금지와 교명 표기를 꼬리에 1회 집약
         String tailGuard = "No high school uniforms, no text/logos/watermark, no background music; any campus sign must read \"충남도립대학교\".";
         int maxBodyChars = maxPromptChars - tailGuard.length() - 2;
         String header = (roles.toString() + intro + voiceHeader).trim();
@@ -483,6 +568,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 ? command.characterRefId() : null;
 
         // 1패스: 각 컷의 고정 필수 요소(타임스탬프·@ref·한국어 대사)와 정리된 시각 묘사를 분리 계산
+        // — 시각 묘사에 남은 예산만 배분해야 마지막 6컷 대사/따옴표가 잘리지 않습니다.
         record CutParts(String prefix, String visual, String speechSuffix) {}
         List<CutParts> cutPartsList = new ArrayList<>(scenes.size());
         int elapsed = 0;
@@ -502,6 +588,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (sc.sceneNo() <= 1) {
                 rawVisual = enforceOpeningCampusOnly(rawVisual, sc.sceneNo());
             }
+            // 컷별로 중복 반복되는 대사 구문·금지 규칙·화면비 문구를 제거(헤더/tailGuard에 1회만 선언해 글자 예산 확보)
             String cleanVisual = SPEECH_CLAUSE_PATTERN.matcher(rawVisual).replaceAll("$1")
                     .replaceAll("(?i),?\\s*college students in casual clothes or college varsity jackets", "")
                     .replaceAll("(?i),?\\s*two korean university students in natural conversation where[^,.;]*", "")
@@ -530,6 +617,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (mappedRef != null && !cleanVisual.contains("@" + mappedRef)) {
                 prefix.append("@").append(mappedRef).append(" ");
             }
+            // 1컷은 전경 오프닝이므로 장소 @ref만 붙이고, 2컷부터는 인물 @ref도 함께 붙여 주인공 외형 일관성 유지
             if (sc.sceneNo() > 1 && charRefId != null && !charRefId.equals(mappedRef)
                     && !cleanVisual.contains("@" + charRefId)) {
                 prefix.append("@").append(charRefId).append(" ");
@@ -544,6 +632,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             }
             if (command.anyTalkingScene() && !narration.isBlank()
                     && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
+                // 1컷은 오프닝 전경 위 화면 밖 내레이션([VO:...]), 2컷 이상은 1인([Says:...]) 또는 2인([Speaker A/B:...]) 발화 태그로 구분
                 if (sc.sceneNo() <= 1) {
                     speech.append(" [VO:\"").append(narration).append("\"]");
                 } else {
@@ -565,6 +654,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
 
         // 2패스: 남은 글자 예산을 모든 컷에 균등 분배해 마지막 6컷 대사·따옴표까지 100% 보존 (v2.27)
+        // 대사와 타임스탬프가 매우 길어 헤더+고정요소만으로 예산을 넘기면 [Asset Roles] 선언을 먼저 덜어내 타임라인을 보호
         if (header.length() + 1 + fixedTimelineChars > maxBodyChars && !roles.isEmpty()) {
             header = (intro + voiceHeader).trim();
         }
@@ -603,7 +693,15 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return (body + " " + tailGuard).trim();
     }
 
-    /** Kling 4.0 / Kling 4.0 Flash 공식 요청 JSON 구성 (다중 참조 @ref_1 장소 + @ref_2 인물 지원, v2.16). */
+    // ==========================================================================
+    // 5. Kling 4.0 단일 컷 및 레거시 v1 페이로드 조립
+    // ==========================================================================
+
+    /**
+     * Kling 4.0 / Kling 4.0 Flash 단일 컷 공식 요청 JSON 구성 (다중 참조 {@code @ref_1} 장소 + {@code @ref_2} 인물 지원, v2.16).
+     * 1차 장소 사진 없이 인물 사진이 {@code @ref_1}로 승격된 경우 {@code effectiveTag}를 {@code "CHARACTER"}로 교정해
+     * 인물 얼굴·헤어 보존 접두사가 정확히 붙도록 합니다.
+     */
     private Map<String, Object> buildKling4Payload(
             CutGenerationCommand command,
             String effectiveModel,
@@ -693,6 +791,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return payload;
     }
 
+    // ==========================================================================
+    // 6. 발화 지시 재작성 · 1컷 캠퍼스 전경 가드 · 단일 컷 프롬프트 조립
+    // ==========================================================================
+
     /**
      * 말하는 컷의 대사 지시를 Kling 요청 직전에 다시 씁니다.
      * - 기존 대사 지시(끝에 붙어 있어 Kling이 B-roll을 먼저 보여 주고 중간부터 말하게 되던 문장)를 지우고,
@@ -747,7 +849,11 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return base.isEmpty() ? OPENING_CAMPUS_ONLY_GUARD : base + ", " + OPENING_CAMPUS_ONLY_GUARD;
     }
 
-    /** 쉼표·마침표·세미콜론(+공백) 기준으로 나누되, 따옴표·괄호 안은 나누지 않습니다. */
+    /**
+     * 쉼표·마침표·세미콜론(+공백) 기준으로 프롬프트를 절(clause) 단위로 나누되,
+     * 따옴표("…", “…”) 및 괄호(…) 내부 구두점은 분리하지 않는 상태 머신 파서.
+     * 1컷 인물 묘사 제거 시 대사 문자열이나 목소리 프로필 괄호가 반쪽만 잘리는 사고를 막습니다.
+     */
     private static List<String> splitPromptClauses(String prompt) {
         List<String> out = new ArrayList<>();
         StringBuilder cur = new StringBuilder();
@@ -779,6 +885,21 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return out;
     }
 
+    /**
+     * 단일 컷(및 S06 부분 재생성)용 Kling 4.0 최종 프롬프트를 조립합니다.
+     *
+     * <p>주요 보강 규칙:
+     * <ul>
+     *   <li><b>교명 정규화</b>: "충남대학교" 오표기를 정식 명칭 "충남도립대학교"로 강제 교정</li>
+     *   <li><b>{@code @ref_1} 역할별 접두사</b>: 특히 {@code CLASSROOM_LAB}은 실제 강의실 사진 배경의
+     *       현수막·모니터 글자와 행인 얼굴이 왜곡되지 않도록 <b>얕은 피사계 심도(shallow depth of field) + 느린 줌인</b>을 명시</li>
+     *   <li><b>{@code @ref_2} 인물 일관성 분기</b>: 씬 프롬프트에 명시적 의상 변경(과잠/후드 등)이 있으면
+     *       얼굴·헤어만 유지하고, 없으면 복장까지 함께 고정해 충돌을 방지</li>
+     *   <li><b>금지 규칙 및 BGM 억제</b>: Kling 4.0에는 별도 negative_prompt/BGM 토글이 없으므로
+     *       교복·텍스트·로고·배경음악 금지({@code no background music})를 꼬리에 자동 주입</li>
+     *   <li><b>2,400자 예산 보호</b>: prefix/suffix를 우선 보존하고 가운데 본문만 단어 경계로 절단하며 미닫힘 따옴표를 닫아 줍니다.</li>
+     * </ul>
+     */
     static String buildKling4Prompt(
             String rawVisualPrompt,
             boolean hasRef1,
@@ -811,6 +932,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                         "Using @ref_1 as visual reference for the authentic campus environment/subject, ");
             }
         }
+        // @ref_2 인물 참조 시 씬 프롬프트에 의상 변경 키워드가 있으면 복장 고정 지시와 충돌하므로 얼굴·헤어만 고정
         StringBuilder suffix = new StringBuilder();
         if (hasRef2 && !lower.contains("@ref_2")) {
             boolean explicitOutfitChange = lower.contains("varsity jacket")
@@ -859,6 +981,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
         return (prefix.toString() + middle + suffix.toString()).trim();
     }
+
+    // ==========================================================================
+    // 7. 참조 이미지(@ref) 전처리 · 헤더 전용 해상도 검사 · 길이 클램핑
+    // ==========================================================================
 
     /**
      * Kling 참조 이미지 전처리 (raw Base64 반환, data:image/... 접두사 금지).
@@ -959,10 +1085,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
+    /** JPEG 파일 매직 바이트({@code FF D8 FF}) 여부 검사. */
     private static boolean isJpeg(byte[] b) {
         return b.length >= 3 && (b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8 && (b[2] & 0xFF) == 0xFF;
     }
 
+    /** PNG 파일 8바이트 시그니처({@code 89 50 4E 47 0D 0A 1A 0A}) 여부 검사. */
     private static boolean isPng(byte[] b) {
         return b.length >= 8
                 && (b[0] & 0xFF) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G'
@@ -970,6 +1098,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 && (b[6] & 0xFF) == 0x1A && (b[7] & 0xFF) == 0x0A;
     }
 
+    /**
+     * 모델별 API 허용 길이 범위로 요청 초(durationSec)를 보정합니다.
+     * 레거시 v1은 최소 5초, Kling 4.0 Flash는 3~20초, Kling 4.0 표준은 3~30초를 지원합니다.
+     */
     private static int clampDurationSec(int requestedSec, boolean pathBased, boolean isFlash) {
         if (!pathBased) {
             return Math.max(5, requestedSec);
@@ -978,6 +1110,14 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return Math.max(3, Math.min(maxSec, requestedSec));
     }
 
+    // ==========================================================================
+    // 8. Kling 비동기 작업 제출 · 상태 폴링 · 재개(Resume) · 실과금(billing) 파싱
+    // ==========================================================================
+
+    /**
+     * Kling 영상 생성 작업을 비동기 제출하고 외부 작업 ID({@code task_id} / {@code id})를 반환합니다.
+     * 동시 생성 한도(5건, HTTP 429 또는 Kling 코드 1302·1303)에 걸리면 최대 3회까지 선형 백오프 재시도합니다.
+     */
     private String submitTask(URI submitUri, String authHeader, Map<String, Object> payload, boolean pathBased) {
         long baseBackoffMs = Math.max(10L, Math.min(3000L, aiProperties.getKling().getPollIntervalMs()));
         try {
@@ -1040,6 +1180,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
+    /** Kling 4.0({@code GET /tasks?task_ids={id}})과 레거시 v1({@code GET {submitPath}/{id}}) 상태 조회 URL을 조합합니다. */
     private static String buildPollUrl(String baseUrl, String submitPath, String taskId, boolean pathBased) {
         String encodedTaskId = URLEncoder.encode(taskId, StandardCharsets.UTF_8);
         return pathBased
@@ -1048,10 +1189,19 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     }
 
     /**
+     * 제출된 Kling 비동기 작업이 완료·실패할 때까지 주기적으로 상태를 폴링합니다.
+     *
+     * <p>핵심 운영 설계:
+     * <ul>
+     *   <li><b>하트비트 갱신</b>: 장기 렌더링 중 워커 좀비 잡 오판을 막기 위해 60초마다 {@code tracker.onPollHeartbeat()} 호출</li>
+     *   <li><b>매 폴링 인증 재발급</b>: 레거시 HS256 JWT(유효 30분) 만료를 막기 위해 회차마다 최신 인증 헤더 생성</li>
+     *   <li><b>일시 오류 내성</b>: HTTP 429/5xx, 코드 1302/1303, 네트워크 IO/JSON 오류는 연속 3회까지 재시도하고 정상 응답 시 카운터 리셋</li>
+     *   <li><b>이중 과금 차단</b>: {@code resuming=true}일 때도 작업 부재/만료(400·404·410, 코드 1200~1203, 응답 배열 누락)나
+     *       명시적 실패({@code failed/error/canceled})일 때만 {@link KlingTaskNotReusableException}을 던져 재제출을 허용합니다.
+     *       네트워크 장애·타임아웃·미확인 오류 코드는 일반 예외로 남겨 중복 제출을 원천 차단합니다.</li>
+     * </ul>
+     *
      * @param resuming 이전 시도에서 저장해 둔 작업을 이어받는 중이면 true.
-     *                 이때 작업이 없거나(404·빈 목록) Kling에서 실패로 끝난 경우에만
-     *                 {@link KlingTaskNotReusableException}을 던져 새 작업 제출로 넘어가게 합니다.
-     *                 네트워크 오류·대기 시간 초과처럼 결과를 알 수 없는 경우는 새로 제출하지 않도록 일반 예외로 남깁니다.
      */
     private PollResult pollUntilDone(
             String statusUrl, String taskId, boolean pathBased, boolean resuming, CutTaskTracker tracker) {
@@ -1194,6 +1344,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         throw new IllegalStateException("Kling 영상 생성 대기 시간을 초과했습니다. (taskId=" + taskId + ")");
     }
 
+    /** Kling 4.0 `GET /tasks` 배열 응답에 요청한 {@code taskId}가 실제로 포함되어 있는지 확인합니다. */
     private static boolean containsTask(JsonNode dataArray, String taskId) {
         if (taskId == null) {
             return false;
@@ -1206,6 +1357,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return false;
     }
 
+    /** {@code data[]} 배열에서 현재 폴링 중인 {@code taskId}와 일치하는 항목을 찾아 반환합니다 (미일치 시 첫 항목 폴백). */
     private static JsonNode findMatchingTaskNode(JsonNode dataArray, String taskId) {
         if (!dataArray.isArray() || dataArray.isEmpty()) {
             return dataArray;
@@ -1218,6 +1370,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return dataArray.path(0);
     }
 
+    /** Kling 4.0({@code outputs[type=video].url}) 및 레거시 v1 응답의 여러 경로에서 생성 영상 다운로드 URL을 추출합니다. */
     private static String extractVideoOutputUrl(JsonNode taskNode, JsonNode root) {
         // 1) Kling 4.0 공식 응답: data[0].outputs[] 중 type == "video" 의 url
         JsonNode outputs = taskNode.path("outputs");
@@ -1288,6 +1441,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return new BillingInfo(totalUsd.setScale(4, RoundingMode.HALF_UP), summary);
     }
 
+    /** Kling 오류 코드(인증·유닛 소진·미지원 모델·안전 정책 차단·동시 한도·IP Allowlist)를 운영자 친화적 한국어 메시지로 변환합니다. */
     private static String formatKlingError(String prefix, int httpStatus, int klingCode, String klingMsg) {
         String detail = switch (klingCode) {
             case 1000, 1001, 1002, 1003, 1004 ->
@@ -1314,6 +1468,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return prefix + " (HTTP " + httpStatus + (klingCode != 0 ? ", code=" + klingCode : "") + ")";
     }
 
+    /** 외부 API 오류 메시지의 제어문자·널바이트를 제거하고 200자 이내로 정제해 로그 인젝션 및 DB 컬럼 초과를 방지합니다. */
     private static String sanitizeExternalMsg(String raw) {
         if (raw == null || raw.isBlank()) {
             return "원인 미상";
@@ -1328,6 +1483,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return cleaned.isEmpty() ? "원인 미상" : cleaned;
     }
 
+    /** 비정상/HTML 오류 응답도 예외 없이 다루기 위해 실패 시 null을 반환하는 관대한 JSON 파서. */
     private JsonNode parseJsonQuietly(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
@@ -1339,8 +1495,17 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
+    // ==========================================================================
+    // 9. 외부 생성 영상 다운로드 · SSRF/DNS 사설 IP 차단 · 컨테이너 매직 바이트 검증
+    // ==========================================================================
+
     /**
      * 외부 MP4를 힙에 전체 적재하지 않고 임시 파일로 직접 스트리밍 저장합니다 (QA13 P2-13 OOM 방어 + SSRF 방어).
+     *
+     * <p>검증 순서: 매 리다이렉트 홉마다 {@link #validateDownloadUri(URI)}로 HTTPS·DNS 사설 IP 차단 →
+     * {@link BoundedHttpReader#sendToFile}로 100MB 상한 스트리밍 → 최소 크기(12B) 및 비정상 Content-Type 차단 →
+     * MP4/WebM 컨테이너 매직 바이트 확인 → 최종 대상 경로로 원자적 이동({@code REPLACE_EXISTING}).
+     * 도중 실패 시 {@code finally}에서 임시 파일을 반드시 삭제합니다.
      */
     void downloadVideoToStorage(String videoUrl, String clipKey) {
         URI currentUri = parseUriSafe(videoUrl, "영상 다운로드 URL");
@@ -1452,6 +1617,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
+    /**
+     * 영상 다운로드 URL에 대한 SSRF 사전 검증을 수행합니다.
+     * 허용 스킴(운영 기본 HTTPS 전용), URL 자격증명({@code user:pass@}) 차단,
+     * 호스트 DNS 해석 결과의 모든 IP가 사설·루프백·클라우드 메타데이터 대역이 아닌지 전수 검사합니다.
+     * 로컬 모의 서버 테스트에서만 {@code allowPrivateDownloadUrls=true}로 우회할 수 있습니다.
+     */
     void validateDownloadUri(URI uri) {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         if (!"http".equals(scheme) && !"https".equals(scheme)) {
@@ -1487,6 +1658,11 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
+    /**
+     * 주어진 {@link InetAddress}가 SSRF 공격에 악용될 수 있는 내부망·특수 대역인지 판별합니다.
+     * IPv4 사설/루프백/CGNAT/링크로컬(클라우드 메타데이터)뿐 아니라 IPv6 ULA, Teredo, 6to4, NAT64,
+     * IPv4-mapped({@code ::ffff:0:0/96}) 등 우회 인코딩까지 빠짐없이 차단합니다.
+     */
     public static boolean isBlockedPrivateAddress(InetAddress addr) {
         if (addr == null
                 || addr.isAnyLocalAddress()
@@ -1550,6 +1726,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return false;
     }
 
+    /** 다운로드된 파일 선두 12바이트를 읽어 실제 MP4/MOV({@code ftyp}) 또는 WebM/Matroska(EBML) 영상인지 검증합니다. */
     private static boolean hasValidVideoContainerMagic(Path file) {
         try (var in = Files.newInputStream(file)) {
             byte[] head = in.readNBytes(12);
@@ -1571,6 +1748,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
+    /** 원시 IPv4 4바이트가 사설·루프백·CGNAT·링크로컬/클라우드 메타데이터·예약 대역에 속하는지 검사합니다. */
     private static boolean isBlockedIpv4Bytes(byte[] b) {
         int b0 = b[0] & 0xFF;
         int b1 = b[1] & 0xFF;
@@ -1601,6 +1779,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return false;
     }
 
+    /** 빈 문자열이나 잘못된 문법의 URL을 명확한 한국어 예외 메시지로 감싸 파싱합니다. */
     private static URI parseUriSafe(String raw, String label) {
         if (raw == null || raw.isBlank()) {
             throw new IllegalStateException(label + "이(가) 비어 있습니다.");
@@ -1612,11 +1791,25 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
+    // ==========================================================================
+    // 10. 인증 헤더 발급 (Kling 4.0 Bearer / 레거시 v1 HS256 JWT) 및 보조 유틸리티
+    // ==========================================================================
+
+    /** 현재 설정된 기본 모델 기준으로 Authorization 헤더를 생성합니다 (단위 테스트·기본 호출용). */
     String resolveAuthHeader() {
         return resolveAuthHeader(AiPipelineProperties.KlingProperties.isPathBasedModel(
                 aiProperties.getKling().getModel()));
     }
 
+    /**
+     * 대상 API 프로토콜에 맞는 {@code Authorization} 헤더 값을 발급합니다.
+     * <ul>
+     *   <li><b>Kling 4.0 / 4.0 Flash ({@code pathBased=true})</b>: 신규 {@code KLING_API_KEY}를 {@code Bearer} 토큰으로 직접 사용
+     *       (구 AK/SK는 신규 경로에서 거부되므로 누락 시 즉시 명시적 안내 예외 발생)</li>
+     *   <li><b>레거시 {@code /v1/} ({@code pathBased=false})</b>: {@code KLING_ACCESS_KEY}/{@code KLING_SECRET_KEY}가 있으면
+     *       HS256 JWT를 실시간 서명하고, 없을 때만 API Key Bearer로 폴백</li>
+     * </ul>
+     */
     String resolveAuthHeader(boolean pathBased) {
         String apiKey = aiProperties.getKling().getApiKey();
         if (pathBased) {
@@ -1663,6 +1856,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
+    /** Kling 다운로드 URL 경로에서 원본 파일명을 안전 문자만 남겨 추출합니다 (운영 추적 로그 기록용). */
     private static String extractOriginalFileName(String videoDownloadUrl) {
         if (videoDownloadUrl == null || videoDownloadUrl.isBlank()) {
             return null;
@@ -1681,6 +1875,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
     }
 
+    /** 후보 문자열 중 첫 번째 non-blank 값을 트림해 반환하고 모두 비어 있으면 null을 반환합니다. */
     private static String firstNonBlank(String... candidates) {
         for (String c : candidates) {
             if (c != null && !c.isBlank()) {
@@ -1690,14 +1885,19 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         return null;
     }
 
+    /** 폴링 완료 결과 내부 전달 레코드 (생성 영상 URL, 실제 USD 과금액, 과금 요약 문자열). */
     private record PollResult(String videoUrl, BigDecimal actualCostUsd, String billingSummary) {}
 
-    /** 이어받으려던 작업이 없거나 실패로 끝나 새로 제출해야 할 때만 쓰는 예외 */
+    /**
+     * 이어받으려던 작업이 없거나 만료·실패로 끝나 새로 제출해야 할 때만 쓰는 전용 예외.
+     * 네트워크 오류 등 원인이 불확실한 일반 {@link IllegalStateException}과 분리해 이중 과금을 방지합니다.
+     */
     static final class KlingTaskNotReusableException extends IllegalStateException {
         KlingTaskNotReusableException(String message) {
             super(message);
         }
     }
 
+    /** {@code billing[]} 파싱 결과 내부 레코드 (USD 환산 총액, 운영 요약 라벨). */
     private record BillingInfo(BigDecimal costUsd, String summary) {}
 }

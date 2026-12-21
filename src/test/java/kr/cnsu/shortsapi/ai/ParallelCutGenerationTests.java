@@ -37,8 +37,13 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.WebApplicationContext;
 
 /**
- * 운영과 같이 커밋된 데이터로 컷 병렬 생성을 검증합니다 (롤백 테스트 트랜잭션은 다른 스레드에서 보이지 않아 사용하지 않음).
- * 테스트가 만든 요청·사용자는 끝날 때 직접 지웁니다.
+ * 멀티스레드 컷 병렬 생성({@code max-parallel-cuts=3}) 환경에서 동시성 상한 준수,
+ * 특정 컷 실패 시 미시작 컷 즉시 중단(불필요한 과금 차단), 그리고 재시도 시 기완료 컷 재사용을 검증하는 통합 테스트.
+ *
+ * <p><b>트랜잭션 설계 주의</b>: 일반적인 {@code @Transactional} 롤백 테스트는 미커밋 데이터가 워커 자식 스레드에서
+ * 보이지 않으므로 의도적으로 커밋된 실제 DB 행을 사용하며, {@link #cleanUp()}에서 생성한 요청·사용자·감사로그를 직접 정리합니다.
+ * <p><b>유료 API 격리 ($0)</b>: {@code app.ai.mode=stub}, {@code app.ai.llm.mode=stub} 및 빈 Kling 키로 컨텍스트를 띄우고
+ * stub {@link VideoGeneratorAdapter}에 {@link MockitoSpyBean}으로 인위적 지연·실패만 주입하므로 외부 유료 호출은 0건입니다.
  */
 @SpringBootTest(properties = {
         "app.scheduler.enabled=false",
@@ -77,11 +82,13 @@ class ParallelCutGenerationTests {
     private final List<Long> createdUserIds = new ArrayList<>();
     private final List<Long> createdRequestIds = new ArrayList<>();
 
+    /** Spring Security 필터 체인이 적용된 MockMvc 초기화 */
     @BeforeEach
     void setUp() {
         mockMvc = MockMvcBuilders.webAppContextSetup(webApplicationContext).apply(springSecurity()).build();
     }
 
+    /** 커밋된 테스트 전용 요청·비용 원장·감사로그·사용자 레코드를 역순으로 직접 삭제해 DB 오염 방지 */
     @AfterEach
     void cleanUp() {
         for (Long id : createdRequestIds) {
@@ -96,6 +103,11 @@ class ParallelCutGenerationTests {
         createdUserIds.clear();
     }
 
+    /**
+     * 30초(6컷) 요청을 워커가 처리할 때, 실제 동시 실행 중인 컷 수({@code maxInFlight})가
+     * 2 이상으로 병렬화되면서도 설정 상한({@code max-parallel-cuts=3})을 초과하지 않고
+     * 6컷 모두 정상 {@code DONE} 처리되는지 검증한다.
+     */
     @Test
     void cutsAreGeneratedConcurrentlyWithinLimit() throws Exception {
         AtomicInteger inFlight = new AtomicInteger();
@@ -124,6 +136,15 @@ class ParallelCutGenerationTests {
                 "SELECT status FROM content_requests WHERE id = ?", String.class, reqId)).isNotEqualTo("FAILED");
     }
 
+    /**
+     * 병렬 실행 중인 첫 배치(1·2·3번 컷) 가운데 2번 컷이 실패했을 때의 장애 격리와 재시도 비용 절감을 검증한다.
+     *
+     * <p>불변 조건:
+     * <ol>
+     *   <li>이미 진행 중이던 1·3번 컷은 완료 결과를 안전하게 DB에 저장해 과금 낭비를 막고, 아직 시작하지 않은 4~6번 컷은 제출 중단</li>
+     *   <li>관리자 {@code /retry} 후 재실행 시 이미 {@code DONE}인 1·3번 컷은 건너뛰고 2·4·5·6번 컷만 생성해 6컷 완성</li>
+     * </ol>
+     */
     @Test
     void failedCutStopsUnstartedCutsAndRetryReusesFinishedOnes() throws Exception {
         AtomicBoolean failCut2 = new AtomicBoolean(true);
@@ -165,6 +186,7 @@ class ParallelCutGenerationTests {
                 Integer.class, reqId)).isEqualTo(6);
     }
 
+    /** 실제 커밋되는 테스트 사용자 생성 및 종료 시 정리 목록 등록 헬퍼 */
     private User user(UserRole role) {
         User u = userRepository.saveAndFlush(User.create(
                 "병렬테스트", "입학홍보처", "parallel-" + UUID.randomUUID() + "@cnsu.ac.kr",
@@ -173,10 +195,12 @@ class ParallelCutGenerationTests {
         return u;
     }
 
+    /** 테스트 사용자용 Bearer JWT Authorization 헤더 문자열 생성 헬퍼 */
     private String bearer(User user) {
         return "Bearer " + jwtTokenService.issue(user, false);
     }
 
+    /** 30초(6컷) 요청 생성 → 3안 기획 → 1안 선택까지 진행해 QUEUED 상태로 만들어 요청 ID를 반환하는 헬퍼 */
     private Long queue30SecondRequest(User requester) throws Exception {
         String payload = """
                 {

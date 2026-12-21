@@ -36,8 +36,19 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MvcResult;
 
 /**
- * 전체 AI 파이프라인(clarify → proposals → select → pipeline_jobs 워커 → 부분 재생성 → 예약 배포 스케줄러 → D-n 자동 트리거)
- * 및 PDF/DOCX 실추출 통합 테스트 (실제 PostgreSQL + MockMvc).
+ * 전체 AI 영상 제작 라이프사이클(문서 실추출 → 10슬롯 코칭 → 3안 기획 → 시안 선택 → {@link PipelineJobWorker} 실행 →
+ * 자막/컷 부분 재생성 → 취소/반려/재시도 상태머신 → 예약 배포 스케줄러 → 입시 D-n 자동 트리거)을
+ * 실제 PostgreSQL과 MockMvc로 검증하는 핵심 종단 간(E2E) 통합 테스트 스위트.
+ *
+ * <p><b>검증 대상 계약</b>:
+ * <ul>
+ *   <li>Apache POI(DOCX)·PDFBox(PDF) 실파일 텍스트/팩트 추출 및 {@code /clarify} 자동 완성</li>
+ *   <li>버전별 컷 재사용($0), 자막 교정 보존, 서명 URL(403/200) 접근 제어, 비용 상한 도달 시 $0 COMPOSE 무료 재시도</li>
+ *   <li>반려({@code REJECTED})·부분 재생성·취소({@code /cancel})·재시도({@code /retry}) 복합 전이에서의 잡 유형·버전·상태 불변성</li>
+ *   <li>{@link PublicationScheduler} 예약 배포 실행 및 {@link AutoTriggerScheduler} 일일 멱등성·권한 알림 격리</li>
+ * </ul>
+ * <p><b>유료 API 격리 ($0)</b>: {@link ApiTestSupport}의 테스트 프로필({@code app.ai.mode=stub}, {@code app.ai.llm.mode=stub},
+ * 빈 Kling API 키) 위에서 실행되므로 모든 LLM·Kling·TTS 호출이 로컬 stub 어댑터로 처리되어 유료 API 과금은 0원입니다.
  */
 class PipelineAndSchedulerApiTests extends ApiTestSupport {
 
@@ -50,6 +61,15 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
     @Autowired
     private PublicationScheduler publicationScheduler;
 
+    // ==========================================================================
+    // 1. 풀 E2E 제작·문서 추출·부분 재생성·예약 배포 흐름
+    // ==========================================================================
+
+    /**
+     * DRAFT 생성부터 DOCX/PDF 실파일 업로드·팩트 추출, 10슬롯 코칭, 3안 생성·확정, v1 워커 실행,
+     * 서명 URL 검증, 2번 컷 부분 재생성(v2, 1·3번 컷 $0 재사용), 검수 승인, 예약 배포 자동 게시 및
+     * 요청자 알림 URL({@code /review}) 안내까지 전체 운영 시나리오를 한 번에 검증한다.
+     */
     @Test
     void fullEndToEndWithDocxPdfExtractionClarifyProposalsWorkerPartialRegenAndScheduledPublish() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -269,6 +289,15 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
         assertThat(requesterNotifUrl).isEqualTo("/requests/" + reqId + "/review");
     }
 
+    // ==========================================================================
+    // 2. 입시 일정 D-n 자동 초안 트리거 스케줄러
+    // ==========================================================================
+
+    /**
+     * 기준일 D-7 조건이 도래한 입시 일정에 대해 {@link AutoTriggerScheduler}가 자동 초안을 정확히 1건 생성하고,
+     * 같은 날 재실행 시 중복 생성하지 않는 멱등성과 관리자 소유 초안 알림이 일반 {@code REQUESTER}에게
+     * 잘못 발송되지 않는 권한 격리를 검증한다.
+     */
     @Test
     void autoTriggerSchedulerCreatesDraftOncePerDayWhenDue() {
         createUser(UserRole.ADMIN);
@@ -303,6 +332,17 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
         assertThat(secondRun).isZero();
     }
 
+    // ==========================================================================
+    // 3. 연속 버전 상태머신 · 자막 보존 · 취소/반려/재시도 회귀
+    // ==========================================================================
+
+    /**
+     * v1 → v2(SUBTITLE_ONLY) → v3 취소/재실행 → 반려 후 v4 재제출/취소 → COMPOSE 실패 재시도까지
+     * 복잡한 다중 버전 전이에서의 회귀 불변 조건을 검증한다.
+     *
+     * <p>불변 조건: 자막 수정 내용 보존, 경량 자막 재합성 이후에도 v1 컷 $0 재사용, 취소 시 누적 비용 보존 및
+     * 직전 상태(REVIEW_PENDING 또는 REJECTED) 정확한 복귀, 비용 상한 도달 상태에서도 COMPOSE 실패는 $0 무료 재시도 허용.
+     */
     @Test
     void subtitlePreservationV3CutReuseCancelRestoreAndRejectedVNextFlow() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -497,6 +537,16 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
         assertThat(v3Cut1AfterRetry).isEqualTo(v1Cut1Id);
     }
 
+    /**
+     * QA9 정밀 상태머신 회귀 시나리오 3가지를 검증한다.
+     *
+     * <p>불변 조건:
+     * <ol>
+     *   <li>{@code REJECTED} 이후 부분 재생성을 취소하면 중간 {@code PARTIAL_REGEN} 이력에 가리지 않고 {@code REJECTED}(v1)로 복귀</li>
+     *   <li>{@code FULL} 재제출이 TTS 단계에서 실패 후 재시도해도 {@code job_type=FULL}이 유지되어 전 컷을 새로 생성</li>
+     *   <li>2·3번 컷 부분 재생성이 2번 완료·3번 실패 후 재시도할 때 기완료된 2번 컷을 재사용하고 3번 컷 1개분($0.7850)만 추가 과금</li>
+     * </ol>
+     */
     @Test
     void retryPreservesOriginalJobSemanticsSkipsDoneCutsAndCancelRestoresRejectedAfterPartialRegen() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -676,6 +726,11 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
         assertThat(costAfterRetry.subtract(costBeforeRetry)).isEqualByComparingTo(new BigDecimal("0.7850"));
     }
 
+    // ==========================================================================
+    // 4. 테스트용 바이너리 문서(DOCX / PDF) 픽스처 빌더
+    // ==========================================================================
+
+    /** Apache POI로 메모리 상에서 유효한 Word(.docx) 바이트 배열을 동적 생성하는 픽스처 헬퍼 */
     private static byte[] buildSampleDocx(String... lines) throws Exception {
         try (XWPFDocument doc = new XWPFDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             for (String line : lines) {
@@ -687,6 +742,7 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
         }
     }
 
+    /** Apache PDFBox로 메모리 상에서 텍스트 레이어가 포함된 유효한 PDF 바이트 배열을 동적 생성하는 픽스처 헬퍼 */
     private static byte[] buildSamplePdf(String line) throws Exception {
         try (PDDocument pdf = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             PDPage page = new PDPage();

@@ -13,10 +13,31 @@ import kr.cnsu.shortsapi.request.dto.RequestUpsertRequestDto;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
+/**
+ * 프론트엔드(Next.js)와 백엔드(Spring Boot) 간 JSON 직렬화/역직렬화 계약 및
+ * JPA {@code AttributeConverter}와 PostgreSQL {@code CHECK} 제약 코드의 정합성을 검증하는 단위 테스트.
+ *
+ * <p>연결 구성요소:
+ * <ul>
+ *   <li>공통 Enum 및 JPA 변환기({@code common.enums.*}, {@code common.enums.converter.*})</li>
+ *   <li>알림·부분 재생성·시안 컷·제작 요청 Upsert DTO</li>
+ * </ul>
+ *
+ * <p>핵심 보호 목적: Enum 상수명 변경, {@code @JsonValue} 누락, record 필드명 변경,
+ * 또는 DB 코드 불일치로 인해 API 통신이나 영속화 시 런타임 오류가 발생하는 회귀를 사전에 차단한다.
+ */
 class DtoSerializationTests {
 
     private final JsonMapper jsonMapper = JsonMapper.builder().build();
 
+    // ==========================================================================
+    // 1. 커스텀 Enum JSON 코드 직렬화/역직렬화 검증
+    // ==========================================================================
+
+    /**
+     * 해상도·화면비·BGM·자막 스타일·구체화 모드 Enum이 Java 상수명이 아닌
+     * 프론트엔드와 합의된 소문자/비율 코드 문자열로 정확히 양방향 변환되는지 검증한다.
+     */
     @Test
     void customEnumsSerializeAndDeserializeExactFrontendCodes() {
         assertThat(jsonMapper.writeValueAsString(VideoResolution.P720)).isEqualTo("\"720p\"");
@@ -37,6 +58,14 @@ class DtoSerializationTests {
         assertThat(jsonMapper.readValue("\"multi\"", ClarifyMode.class)).isEqualTo(ClarifyMode.MULTI);
     }
 
+    // ==========================================================================
+    // 2. 핵심 DTO JSON 필드명·타입 계약 검증
+    // ==========================================================================
+
+    /**
+     * 주요 응답/요청 DTO의 JSON 키 이름과 중첩 Enum 역직렬화가 프론트엔드 TypeScript 스키마와 일치하는지 검증한다.
+     * 특히 boolean 필드({@code read}) 직렬화 이름 변형이나 한글/영문 프롬프트 키 오타로 인한 화면 깨짐을 방지한다.
+     */
     @Test
     void keyDtosMatchFrontendJsonFieldNames() {
         NotificationResponseDto notif = new NotificationResponseDto(
@@ -91,6 +120,14 @@ class DtoSerializationTests {
         assertThat(BigDecimal.valueOf(1.40)).isPositive();
     }
 
+    // ==========================================================================
+    // 3. JPA AttributeConverter ↔ DB CHECK 제약 코드 일치 검증
+    // ==========================================================================
+
+    /**
+     * JPA {@code AttributeConverter} 5종이 PostgreSQL 테이블의 {@code CHECK} 제약 코드 문자열과
+     * 정확히 1:1 매핑되며, {@code null} 입력 시 예외 없이 {@code null}을 안전하게 반환하는지 검증한다.
+     */
     @Test
     void jpaAttributeConvertersMatchDatabaseCheckConstraintCodes() {
         var resConv = new VideoResolutionConverter();

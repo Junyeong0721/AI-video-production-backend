@@ -25,9 +25,18 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * v2.31 시나리오 완전 연동 통합 테스트:
- * 1) V9 scenario_presets 기본 7종 시드(전체 공식 사진 자동 첨부) + 관리자 CRUD + RBAC + 비활성 필터링
- * 2) V8 video_versions.plan_snapshot_json 버전별 스냅샷 노출 및 2인 대화 화자(speaker) 자막 자동 부여·수정·정규화
+ * 시나리오 프리셋(V9/V10)·버전별 기획 스냅샷(V8)·확장 영상 길이(10초/25초) 완전 연동 통합 테스트.
+ *
+ * <p>대상 엔드포인트:
+ * {@code /api/v1/admin/scenario-presets}, {@code /api/v1/requests},
+ * {@code /api/v1/requests/{id}/proposals}, {@code /api/v1/requests/{id}/versions/{v}/subtitles}
+ *
+ * <p>검증 항목:
+ * <ol>
+ *   <li>V9/V10 {@code scenario_presets} 기본 7종 시드({@code autoOfficialPhotos=false}) + 관리자 CRUD + RBAC + 비활성 숨김 필터링 + 5초 단위 영상 길이 검증</li>
+ *   <li>V8 {@code video_versions.plan_snapshot_json} 버전별 기획 스냅샷 노출 및 2인 대화 화자({@code speaker}) 자막 자동 부여·수정·정규화·제어문자 차단</li>
+ *   <li>V10 확장 영상 길이 10초(2컷)·25초(5컷) 요청 생성 및 시안 생성 종단간 정합성</li>
+ * </ol>
  */
 class ScenarioV8V9IntegrationTests extends ApiTestSupport {
 
@@ -37,6 +46,14 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
     @Autowired
     private ObjectMapper objectMapper;
 
+    // ==========================================================================
+    // 1. 시나리오 프리셋(V9/V10) 시드 · 관리자 CRUD · RBAC · 비활성 필터링 검증
+    // ==========================================================================
+
+    /**
+     * 기본 7종 시나리오 프리셋 시드 상태({@code autoOfficialPhotos=false}), 비관리자 생성 403 차단,
+     * 관리자의 등록·수정·비활성화(일반 요청자 숨김 / 관리자 노출)·삭제 및 5초 단위 영상 길이 검증을 확인한다.
+     */
     @Test
     void v9ScenarioPresetsSeedAndAdminCrudWithRbac() throws Exception {
         User admin = createUser(UserRole.ADMIN);
@@ -154,6 +171,15 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
                 .andExpect(status().isNoContent());
     }
 
+    // ==========================================================================
+    // 2. 버전별 기획 스냅샷(V8) 및 2인 대화 화자(speaker) 자막 편집·정규화 검증
+    // ==========================================================================
+
+    /**
+     * 2인 대화형 30초 요청을 생성하고 워커로 v1 영상을 완성한 뒤,
+     * 상세 응답에 {@code planSnapshot}(6컷)과 화자({@code 수험생/선배}) 자막이 자동 포함되는지 확인한다.
+     * 이어서 자막 수정 시 공백 화자 {@code null} 정규화 및 제어문자({@code BEL, 0x07}) 포함 화자 400 차단을 검증한다.
+     */
     @Test
     void v8PlanSnapshotAndDialogueSpeakerCuesWorkEndToEnd() throws Exception {
         User admin = createUser(UserRole.ADMIN);
@@ -279,6 +305,15 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("INVALID_SUBTITLE_TEXT"));
     }
 
+    // ==========================================================================
+    // 3. 확장 영상 길이(10초·25초, V10) 요청 및 시안 생성 종단간 검증
+    // ==========================================================================
+
+    /**
+     * V10에서 확장된 영상 길이 10초(5초×2컷) 및 25초(5초×5컷)가
+     * 요청 생성({@code POST /api/v1/requests})과 3안 시안 생성({@code POST /proposals})에서
+     * 정확한 컷 수로 처리되는지 종단간 검증한다.
+     */
     @Test
     void v10Duration10And25SecWorkEndToEnd() throws Exception {
         User admin = createUser(UserRole.ADMIN);

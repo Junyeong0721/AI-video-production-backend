@@ -101,34 +101,94 @@ import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * S02 대시보드 · S03~S06 영상 요청 / 첨부 / 시안 선택 / 진행 / 검수 핵심 서비스.
- * - AI 외부 모델 호출(clarify / proposals 생성 / Kling 렌더링 워커)을 제외한
- *   모든 요청 상태 전이·RBAC·비용 가드레일·DB 영속화를 처리합니다.
+ * 충남도립대학교 AI 입시 홍보영상 제작 포털의 핵심 영상 요청 오케스트레이터 서비스 (S02~S06).
+ *
+ * <p><b>전체 시스템에서의 역할</b>
+ * 프론트엔드 S02(대시보드) · S03(요청 작성/10항목 AI 코치/3안 시안) · S04(요청 목록) ·
+ * S05(생성 진행 현황) · S06(검수실/자막 무료 교정/부분·연속 재생성)의 모든 비즈니스 규칙,
+ * 상태 머신 전이, RBAC 접근 통제, 비용·예산 가드레일, 미디어 파일 정합성 및 DB 영속화를 담당합니다.
+ * 외부 AI 모델(LLM 코치·시안 기획) 호출은 {@link ScriptPlannerAdapter}로, 실제 영상 렌더링은
+ * {@code pipeline_jobs} 큐를 통해 비동기 워커로, 검수실 $0 자막 재합성은 {@link FfmpegVideoComposerService}로 위임합니다.
+ *
+ * <p><b>연결되는 주요 구성요소 및 테이블</b>
+ * <ul>
+ *   <li>상위 진입점: {@code ContentRequestController} (REST API {@code /api/v1/requests/**})</li>
+ *   <li>주요 DB 테이블: {@code content_requests}, {@code request_documents}, {@code request_assets},
+ *       {@code uploaded_media}, {@code request_proposals}, {@code proposal_scenes}, {@code job_steps},
+ *       {@code pipeline_jobs}, {@code job_cut_tasks}, {@code video_versions}, {@code reviews},
+ *       {@code ai_cost_ledger}, {@code system_policies}</li>
+ *   <li>연계 서비스: {@link AdminPolicyService}(정책·권한), {@link AuditLogService}(감사 로그),
+ *       {@link NotificationService}(알림), {@link MediaStorageService}/{@link MediaUrlSigner}(저장소·HMAC 서명 URL),
+ *       {@link SubtitleTimingAlignerService}/{@link SubtitleSrtService}(음성 싱크 정렬·SRT)</li>
+ * </ul>
+ *
+ * <p><b>파일 구성 목차 (영상 요청 전체 생애주기)</b>
+ * <ol>
+ *   <li>상수 · 의존성 · 인메모리 동시성 제어(멱등성/인플라이트 집합/256-스트라이프 락)</li>
+ *   <li>S02 대시보드 요약 ({@code dashboardSummary})</li>
+ *   <li>S04 목록 · 단건 조회 ({@code list}, {@code getById})</li>
+ *   <li>S03 요청 생성 · 수정 · 복제 · 일괄 삭제 · 대기 취소 ({@code create}, {@code update}, {@code duplicate}, {@code bulkDelete}, {@code cancel})</li>
+ *   <li>S03 참고 문서 업로드 · 삭제 ({@code uploadDocument}, {@code deleteDocument})</li>
+ *   <li>S03 Step 2~3 AI 보충 질문(10항목 코치) · 3안 시안 생성 ({@code clarify}, {@code generateProposals})</li>
+ *   <li>S03 Step 3 시안 편집 · 최종 시안 확정 및 잡 등록 ({@code updateProposal}, {@code selectProposal})</li>
+ *   <li>S05 진행 현황 조회 · 실패 단계 수동 재시도 ({@code getProgress}, {@code retryFailed})</li>
+ *   <li>S06 검수실 — $0 자막 교정/재합성 · 승인/반려 · 부분/연속 재생성 · MP4 다운로드 ({@code updateSubtitles}, {@code submitReview}, {@code requestPartialRegen}, {@code getDownloadUrl})</li>
+ *   <li>내부 도우미 — 권한(RBAC) · 입력 검증 · 상태 전이 규칙</li>
+ *   <li>내부 도우미 — 비용 가드레일 · 월 예산 원자 집계</li>
+ *   <li>내부 도우미 — 문서 · 사진 · 시안 동기화 및 교차 사용자 하이재킹/데드락 방어</li>
+ *   <li>내부 도우미 — 파이프라인 잡 · 단계 초기화 · 고아 파일 정리 · 멱등성 · SSRF 방어</li>
+ *   <li>내부 도우미 — DB 행 조회 · 배치 하이드레이션(7N+1 → O(1)) · 하위 엔티티 로더</li>
+ *   <li>내부 도우미 — JSON/V8 스냅샷/메타 직렬화 · 프롬프트 안전 정규화 · 내부 레코드</li>
+ * </ol>
+ *
+ * <p><b>핵심 불변식(Invariants) · 보안 · 비용 가드레일</b>
+ * <ul>
+ *   <li><b>3단계 트랜잭션 분리</b>: 문서 파싱, LLM 호출, FFmpeg 재합성 등 장기 I/O·연산은 반드시 트랜잭션 밖에서 수행하여 DB 커넥션 풀 고갈과 행 락 장기 점유를 원천 차단합니다.</li>
+ *   <li><b>이중 예산 가드레일</b>: {@code system_policies(id=1) FOR UPDATE} 직렬화 + Append-only {@code ai_cost_ledger} 원장 + 활성 잡({@code QUEUED/RUNNING}) 미집행 예약액 단일 MVCC 스냅샷 집계로 동시 요청·삭제 후 재요청을 통한 월 예산 우회를 차단합니다.</li>
+ *   <li><b>교차 사용자 미디어 격리 &amp; 데드락 방지</b>: 로컬 사진 첨부 시 {@code uploaded_media} 키를 오름차순 {@code FOR UPDATE}로 선잠금하고 소유권을 검증하며, 외부 URL은 SSRF 규칙({@code isSafeImageUrl})으로 필터링합니다.</li>
+ *   <li><b>RBAC &amp; 자기 승인 금지</b>: 검수 승인 시 비관리자 요청자의 자기 승인({@code SELF_APPROVAL_FORBIDDEN})을 차단하고, 생성·검수 이력이나 비용이 발생한 요청은 관리자만 삭제할 수 있습니다.</li>
+ * </ul>
  */
 @Service
 @RequiredArgsConstructor
 public class ContentRequestService {
 
+    // =========================================================================
+    // 1. 상수 · 의존성 · 인메모리 동시성 제어
+    // =========================================================================
+
     private static final Logger log = LoggerFactory.getLogger(ContentRequestService.class);
+    /** 모든 화면 표시 날짜·월 예산 경계 계산에 사용하는 기준 타임존 (한국 표준시) */
     private static final ZoneId KST = ZoneId.of("Asia/Seoul");
     private static final DateTimeFormatter KST_MINUTE =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(KST);
+    /** 허용 영상 길이(초): 5초 단위 컷 구성(2~6컷)에 대응 */
     private static final Set<Integer> ALLOWED_DURATIONS = Set.of(10, 15, 20, 25, 30);
+    /** 요청 본문·첨부·시안 수정이 허용되는 상태 집합 */
     private static final Set<RequestStatus> EDITABLE_STATUSES = EnumSet.of(
             RequestStatus.DRAFT, RequestStatus.PROPOSAL_READY, RequestStatus.REJECTED);
+    /** 워커 실행 중이거나 배포 파이프라인에 진입해 관리자도 삭제할 수 없는 보호 상태 */
     private static final Set<RequestStatus> NON_DELETABLE_STATUSES = EnumSet.of(
             RequestStatus.QUEUED, RequestStatus.GENERATING, RequestStatus.PUBLISH_SCHEDULED, RequestStatus.PUBLISHED);
+    /** 일반 요청자(비관리자)가 본인 요청을 삭제할 수 있는 상태(단, 비용/이력이 없어야 함) */
     private static final Set<RequestStatus> REQUESTER_DELETABLE_STATUSES = EnumSet.of(
             RequestStatus.DRAFT, RequestStatus.PROPOSAL_READY, RequestStatus.CANCELED);
+    /** S05 진행 현황 및 단계 리셋 기준 파이프라인 5단계 고정 순서 */
     private static final List<PipelineStep> ORDERED_STEPS = List.of(
             PipelineStep.SCRIPT, PipelineStep.TTS, PipelineStep.CLIPS,
             PipelineStep.SUBTITLE, PipelineStep.COMPOSE);
+    /** 목록 API 1회 최대 조회 건수(대량 조회 부하 방어) */
     private static final int MAX_PAGE_SIZE = 200;
+    /** POST /requests Idempotency-Key 캐시 유지 시간(5분) */
     private static final long IDEMPOTENCY_TTL_SECONDS = 300L;
+    /** 멱등성 캐시 메모리 상한(무제한 증가 방지) */
     private static final int MAX_IDEMPOTENCY_ENTRIES = 1000;
     private static final int MAX_IDEMPOTENCY_KEY_LEN = 128;
+    /** 자막 재합성 직렬화용 고정 락 스트라이프 개수 */
     private static final int SUBTITLE_LOCK_STRIPES = 256;
+    /** 외부 상용 LLM 시안 3안 생성 시 사전 예산 검증용 추정 비용(USD) */
     private static final BigDecimal PROPOSAL_GENERATION_EST_COST = new BigDecimal("0.01");
+    /** 로컬 사진/샘플 파일명 화이트리스트(경로 역참조·특수문자 차단) */
     private static final Pattern SAFE_LOCAL_IMAGE_FILENAME = Pattern.compile("^[A-Za-z0-9._-]{1,120}$");
     private static final Set<String> SAFE_PHOTO_EXTENSIONS = Set.of(".jpg", ".jpeg", ".png", ".webp");
     private static final Set<String> SAFE_SAMPLE_EXTENSIONS = Set.of(".jpg", ".jpeg", ".png", ".webp", ".svg");
@@ -149,6 +209,7 @@ public class ContentRequestService {
     private final ObjectMapper objectMapper;
     private final PlatformTransactionManager transactionManager;
 
+    /** 요청 생성 API 중복 클릭·재전송 방어용 인메모리 멱등성 캐시 (key = "{actorId}:{idempotencyKey}") */
     private final Map<String, IdempotentEntry> idempotencyCache = new ConcurrentHashMap<>();
     /** 동일 요청에 대한 동시 POST /proposals 중복 과금 차단용 인플라이트 집합 (QA10 P2-7) */
     private final Set<Long> activeProposalRequests = ConcurrentHashMap.newKeySet();
@@ -157,6 +218,7 @@ public class ContentRequestService {
     /** 고정 크기 256-스트라이프 자막 재합성 락 (무제한 requestId 힙 고갈 DoS 원천 차단 — QA13 P1-5) */
     private final Object[] subtitleEditLockStripes = createLockStripes();
 
+    /** 자막 편집 스트라이프 락 풀을 초기화합니다. */
     private static Object[] createLockStripes() {
         Object[] stripes = new Object[SUBTITLE_LOCK_STRIPES];
         for (int i = 0; i < stripes.length; i++) {
@@ -166,9 +228,16 @@ public class ContentRequestService {
     }
 
     // =========================================================================
-    // S02 대시보드 요약
+    // 2. S02 대시보드 요약
     // =========================================================================
 
+    /**
+     * S02 대시보드 상단 상태별 KPI 카운트, 당월 AI 누적 비용/예산, 최근 요청 12건을 집계합니다.
+     *
+     * <p>관리자 및 검수 권한이 있는 검수자는 전체 요청을 기준으로, 일반 요청자는 본인이 작성한
+     * 요청만 기준으로 상태 카운트와 최근 목록을 산출합니다. 단, 당월 누적 비용은 시스템 전체 월 예산
+     * 관리 지표이므로 전체 원장 기준으로 계산합니다.
+     */
     @Transactional(readOnly = true)
     public DashboardSummaryResponseDto dashboardSummary(Long actorId) {
         User actor = loadActiveUser(actorId);
@@ -189,6 +258,7 @@ public class ContentRequestService {
             });
         }
 
+        // 대시보드 KPI 카드 정의에 맞춰 대기+진행(QUEUED+GENERATING), 배포대기+예약(PUBLISH_PENDING+PUBLISH_SCHEDULED)을 합산
         long generating = countsByStatus.getOrDefault(RequestStatus.QUEUED.name(), 0L)
                 + countsByStatus.getOrDefault(RequestStatus.GENERATING.name(), 0L);
         long reviewPending = countsByStatus.getOrDefault(RequestStatus.REVIEW_PENDING.name(), 0L);
@@ -213,9 +283,19 @@ public class ContentRequestService {
     }
 
     // =========================================================================
-    // S04 목록 · 단건 조회
+    // 3. S04 목록 · 단건 조회
     // =========================================================================
 
+    /**
+     * S04 영상 요청 목록을 검색어·부서·상태·정렬·페이지 조건으로 조회하고 하위 연관 데이터를 배치 하이드레이션합니다.
+     *
+     * <p>보안 및 성능 가드:
+     * <ul>
+     *   <li>일반 요청자는 {@code requester_id = actor.id} 필터가 강제됩니다.</li>
+     *   <li>PostgreSQL 텍스트 컬럼 에러를 유발하는 NUL 제어 문자({@code \u0000})를 사전 차단하고 LIKE 와일드카드를 이스케이프합니다.</li>
+     *   <li>{@code size <= 200}, {@code page <= 500} 상한과 정렬 키 화이트리스트로 과도한 OFFSET 스캔·SQL 인젝션을 방어합니다.</li>
+     * </ul>
+     */
     @Transactional(readOnly = true)
     public List<ContentRequestResponseDto> list(
             Long actorId,
@@ -227,6 +307,7 @@ public class ContentRequestService {
             Integer size
     ) {
         User actor = loadActiveUser(actorId);
+        // 페이지 크기(최대 200)와 페이지 번호(최대 500)를 제한해 대용량 OFFSET 스캔 DoS 방지
         int pageSize = size == null || size < 1 ? 100 : Math.min(size, MAX_PAGE_SIZE);
         int pageNo = page == null || page < 0 ? 0 : Math.min(page, 500);
 
@@ -279,6 +360,9 @@ public class ContentRequestService {
         return hydrateAll(rows);
     }
 
+    /**
+     * 단건 영상 요청 상세(문서·사진·시안·진행단계·영상버전·검수이력 포함)를 권한 검증 후 조회합니다.
+     */
     @Transactional(readOnly = true)
     public ContentRequestResponseDto getById(Long actorId, Long requestId) {
         User actor = loadActiveUser(actorId);
@@ -288,9 +372,21 @@ public class ContentRequestService {
     }
 
     // =========================================================================
-    // S03 요청 생성 · 수정 · 복제 · 삭제 · 취소
+    // 4. S03 요청 생성 · 수정 · 복제 · 일괄 삭제 · 대기 취소
     // =========================================================================
 
+    /**
+     * 신규 영상 요청을 생성합니다(초안 저장 {@code DRAFT} · 시안 준비 {@code PROPOSAL_READY} · 즉시 제작 대기 {@code QUEUED}).
+     *
+     * <p>주요 처리 순서:
+     * <ol>
+     *   <li>{@code Idempotency-Key} 캐시 조회(사용자 ID 스코프 격리)로 중복 클릭에 의한 중복 생성·이중 과금 차단</li>
+     *   <li>입력값 검증 및 시스템 강제 AI 워터마크 정책 적용</li>
+     *   <li>즉시 {@code QUEUED} 생성 시 요청당 상한 및 월 예산 직렬화 검증({@code system_policies FOR UPDATE})</li>
+     *   <li>첨부 사진의 {@code uploaded_media} 오름차순 선잠금 및 소유권 검증(교차 사용자 하이재킹·데드락 차단)</li>
+     *   <li>{@code content_requests} INSERT → 초기 문서/사진/시안 동기화 → {@code job_steps} 초기화 → 필요 시 {@code FULL} 워커 잡 등록</li>
+     * </ol>
+     */
     @Transactional
     public ContentRequestResponseDto create(
             Long actorId,
@@ -300,6 +396,7 @@ public class ContentRequestService {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
 
+        // Idempotency-Key에 actorId를 접두어로 결합해 다른 사용자의 키 충돌 및 요청 정보 노출을 차단
         String cacheKey = null;
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
             String trimmedKey = idempotencyKey.trim();
@@ -321,6 +418,7 @@ public class ContentRequestService {
 
         ValidatedUpsert valid = validateUpsert(dto, true);
         SystemPolicyDto policy = policyService.get();
+        // 정책상 AI 워터마크 강제가 켜져 있으면 클라이언트 선택값과 무관하게 강제 활성화
         boolean effectiveWatermark = policy.enforceAiWatermark() || dto.showAiWatermark();
 
         RequestStatus initialStatus = normalizeCreateStatus(dto.status());
@@ -373,6 +471,7 @@ public class ContentRequestService {
 
         Long requestId = extractGeneratedId(keyHolder);
         syncInitialDocuments(requestId, dto.documents());
+        // syncPhotos가 반환한 (클라이언트 임시 ID -> DB 발급 photoId) 매핑을 시안 컷에 연결
         Map<String, String> photoIdMap = syncPhotos(actor, requestId, dto.photos());
         String mappedSelectedProposalId = (dto.proposals() != null && !dto.proposals().isEmpty())
                 ? syncProposals(actor, requestId, dto.proposals(), dto.selectedProposalId(), photoIdMap, valid.aspectRatio(), valid.durationSec())
@@ -399,6 +498,18 @@ public class ContentRequestService {
         return hydrateOne(loadRequestRow(requestId));
     }
 
+    /**
+     * 편집 가능 상태({@code DRAFT}, {@code PROPOSAL_READY}, {@code REJECTED})의 요청 본문·사진·시안을 수정합니다.
+     *
+     * <p>핵심 정합성 처리:
+     * <ul>
+     *   <li>{@code content_requests FOR UPDATE} 잠금으로 동시 수정·삭제·시안 확정 레이스를 직렬화합니다.</li>
+     *   <li>{@code dto.proposals()} 생략 시에도 영상 길이 축소(초과 컷 제거), 화면비율 변경(영문 프롬프트 비율 토큰 동기화),
+     *       길이 확장(컷 수 부족 구 시안 정리 및 필요 시 {@code DRAFT} 강등)을 자동 처리해 예산/컷 수 불일치를 차단합니다.</li>
+     *   <li>제거된 사진은 {@code syncProposals}가 구 참조를 비운 뒤({@code deferredRemovedPhotoKeys}) 일괄 미참조 정리합니다.</li>
+     *   <li>{@code QUEUED}로 전환 시 반려 상태이거나 기존 영상 버전이 존재하면 {@code current_version + 1}로 새 버전을 부여합니다.</li>
+     * </ul>
+     */
     @Transactional
     public ContentRequestResponseDto update(Long actorId, Long requestId, RequestUpsertRequestDto dto) {
         User actor = loadActiveUser(actorId);
@@ -435,6 +546,7 @@ public class ContentRequestService {
                     "UPDATE content_requests SET thumb_image_url = ?, updated_at = NOW() WHERE id = ?",
                     thumbImageUrl, requestId);
         }
+        // syncPhotos에서 제거된 키를 즉시 지우지 않고 수집해, syncProposals가 proposal_scenes 참조를 비운 뒤 정리
         Set<String> deferredRemovedPhotoKeys = new LinkedHashSet<>();
         Map<String, String> photoIdMap = dto.photos() != null
                 ? syncPhotos(actor, requestId, dto.photos(), deferredRemovedPhotoKeys)
@@ -512,6 +624,7 @@ public class ContentRequestService {
                 ? toJson(dto.selectedFacts())
                 : (row.selectedFactsJson() == null || row.selectedFactsJson().isBlank() ? "[]" : row.selectedFactsJson());
 
+        // 반려 후 재요청이거나 현재 버전에 완성 영상이 이미 있으면 기존 이력을 보존하기 위해 다음 버전 번호 발급
         int targetVersion = row.currentVersion();
         if (transitioningToQueued
                 && (row.status() == RequestStatus.REJECTED || hasExistingVideoVersion(requestId, row.currentVersion()))) {
@@ -544,6 +657,12 @@ public class ContentRequestService {
         return hydrateOne(loadRequestRow(requestId));
     }
 
+    /**
+     * 기존 영상 요청을 새 {@code DRAFT} 초안으로 복제합니다(본인 요청 또는 관리자만 허용).
+     *
+     * <p>비용·버전·검수 이력·시안은 초기화하고 기본 설정, 첨부 사진 메타데이터, 문서 추출 텍스트만 복제합니다.
+     * 복제된 문서는 원본 삭제 영향을 격리하기 위해 {@code storage_key}를 비우고, 과거 희망 배포일은 오늘+7일로 보정합니다.
+     */
     @Transactional
     public ContentRequestResponseDto duplicate(Long actorId, Long requestId) {
         User actor = loadActiveUser(actorId);
@@ -664,11 +783,22 @@ public class ContentRequestService {
         return hydrateOne(loadRequestRow(newId));
     }
 
+    /**
+     * 선택한 영상 요청 여러 건을 일괄 삭제하고, 다른 요청에서 더 이상 참조하지 않는 관련 물리 파일(문서·사진·영상·썸네일·클린 마스터·SRT·TTS)을 커밋 후 안전 정리합니다.
+     *
+     * <p>안전 규칙:
+     * <ul>
+     *   <li>요청 ID를 오름차순 정렬 후 {@code FOR UPDATE}로 잠가 다건 삭제 간 데드락을 방지합니다.</li>
+     *   <li>실행 중·배포 보호 상태({@code NON_DELETABLE_STATUSES})는 관리자도 삭제할 수 없습니다.</li>
+     *   <li>비관리자는 본인 요청 중 {@code DRAFT/PROPOSAL_READY/CANCELED} 상태이면서 영상/검수/컷 이력 및 비용이 전혀 없는 경우에만 삭제 가능합니다(비용 기록 은폐 차단).</li>
+     * </ul>
+     */
     @Transactional
     public void bulkDelete(Long actorId, BulkDeleteRequestDto dto) {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
 
+        // 데드락 방지를 위해 ID를 중복 제거·오름차순 정렬한 순서대로 행 잠금 획득
         List<Long> uniqueIds = dto.ids().stream().distinct().sorted().toList();
         for (Long id : uniqueIds) {
             RequestRow row = loadRequestRowForUpdate(id);
@@ -684,6 +814,7 @@ public class ContentRequestService {
                 throw new ApiException(HttpStatus.CONFLICT, "REQUEST_NOT_DELETABLE",
                         "관리자 외 계정은 임시저장·시안준비·취소 상태의 요청만 삭제할 수 있습니다. (#" + id + ")");
             }
+            // 생성·검수 이력이나 AI 과금이 발생한 요청은 감사 추적 보존을 위해 관리자만 삭제 허용
             if (actor.getRole() != UserRole.ADMIN) {
                 Integer historyCount = jdbcTemplate.queryForObject(
                         "SELECT (SELECT COUNT(*) FROM video_versions WHERE request_id = ?) "
@@ -698,6 +829,7 @@ public class ContentRequestService {
             }
         }
 
+        // DB CASCADE 삭제 전 연관된 모든 물리 스토리지 키(문서·사진·완성MP4·썸네일·클린마스터·컷클립·연속원본·SRT·TTS) 수집
         Set<String> candidateFiles = new LinkedHashSet<>();
         for (Long id : uniqueIds) {
             candidateFiles.addAll(jdbcTemplate.queryForList(
@@ -753,6 +885,7 @@ public class ContentRequestService {
             jdbcTemplate.update("DELETE FROM content_requests WHERE id = ?", id);
         }
 
+        // 복제본 등 타 요청에서 공유 중인 파일은 보호하고 완전히 미참조된 키만 커밋 후 물리 삭제
         Set<String> unreferencedFiles = filterUnreferencedStorageKeys(candidateFiles);
         for (String key : unreferencedFiles) {
             if (key.startsWith("photos/")) {
@@ -765,6 +898,13 @@ public class ContentRequestService {
                 uniqueIds.size() + "건 (" + uniqueIds + ")");
     }
 
+    /**
+     * 아직 워커가 집어 가지 않은 대기열({@code QUEUED}) 요청을 취소합니다.
+     *
+     * <p>최초 제작(v1) 대기 취소면 {@code CANCELED}로 전환하지만, 이미 완성된 이전 버전(v1 등)이 있는
+     * v2+ 재생성 대기 취소면 직전 완료 버전의 상태({@code REJECTED} 또는 {@code REVIEW_PENDING})·해상도·단계 상태를
+     * 복원하고 상위 버전의 잔존 클립·원본 추적 키를 정리합니다.
+     */
     @Transactional
     public ContentRequestResponseDto cancel(Long actorId, Long requestId) {
         User actor = loadActiveUser(actorId);
@@ -779,6 +919,7 @@ public class ContentRequestService {
                     "대기열(QUEUED) 상태의 요청만 취소할 수 있습니다.");
         }
 
+        // 워커와 경합 시 status = 'QUEUED' 조건부 UPDATE로 이미 RUNNING에 진입한 잡의 오취소를 방지
         int canceledJobs = jdbcTemplate.update(
                 "UPDATE pipeline_jobs SET status = 'CANCELED', finished_at = NOW(), updated_at = NOW() "
                         + "WHERE request_id = ? AND status = 'QUEUED'",
@@ -847,12 +988,12 @@ public class ContentRequestService {
     }
 
     // =========================================================================
-    // S03 참고 문서 업로드 / 삭제
+    // 5. S03 참고 문서 업로드 · 삭제
     // =========================================================================
 
     /**
      * 참고 문서 업로드 (3단계 트랜잭션 분리 — v2.24):
-     * 1단계(읽기 TX) 권한·첨부 상한 사전 검증 → 2단계(TX 밖) PDF/DOCX/HWPX 파싱·디스크 저장
+     * 1단계(읽기 TX) 권한·첨부 상한(최대 3건) 사전 검증 → 2단계(TX 밖) PDF/DOCX/HWPX 파싱·디스크 저장
      * → 3단계(FOR UPDATE 쓰기 TX) 재검증 및 INSERT (실패·롤백 시 저장 파일 즉시 정리).
      */
     public RequestDocumentDto uploadDocument(Long actorId, Long requestId, MultipartFile file) {
@@ -874,6 +1015,7 @@ public class ContentRequestService {
         MediaStorageService.StoredDocument stored = storageService.storeDocument(file);
         try {
             return txTemplate.execute(status -> {
+                // 쓰기 트랜잭션이 예외·롤백으로 끝나면 2단계에서 디스크에 저장한 파일이 고아로 남지 않도록 회수 등록
                 if (TransactionSynchronizationManager.isSynchronizationActive() && stored.storageKey() != null) {
                     final String storedKey = stored.storageKey();
                     TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -913,6 +1055,9 @@ public class ContentRequestService {
         }
     }
 
+    /**
+     * 요청에 첨부된 참고 문서 1건을 삭제하고, 타 요청에서 참조하지 않는 원본 파일은 커밋 후 물리 삭제합니다.
+     */
     @Transactional
     public void deleteDocument(Long actorId, Long requestId, String docId) {
         User actor = loadActiveUser(actorId);
@@ -936,9 +1081,16 @@ public class ContentRequestService {
     }
 
     // =========================================================================
-    // S03 Step 2~3 AI 보충 질문 · 3안 시안 생성 (ScriptPlannerAdapter 위임)
+    // 6. S03 Step 2~3 AI 보충 질문(10항목 코치) · 3안 시안 생성
     // =========================================================================
 
+    /**
+     * S03 Step 2 10항목 AI 프롬프트 보완 코치를 실행해 누락 슬롯 질문 또는 자동 보완 결과를 반환합니다.
+     *
+     * <p>1단계 짧은 트랜잭션에서 첨부 문서의 팩트·본문 텍스트와(전달된 경우) 사진 메타를 동기화·로드한 뒤
+     * 즉시 커밋하고, 2단계 트랜잭션 밖에서 {@link ScriptPlannerAdapter#buildClarifyQuestions}를 호출해
+     * 로컬 GPU LLM(Ollama) 추론 중 DB 커넥션을 점유하지 않도록 보장합니다.
+     */
     public ClarifyResponseDto clarify(Long actorId, Long requestId, ClarifyRequestDto dto) {
         // 1단계(짧은 TX): 권한·문서 조회 및(사진 전달 시) 사진 메타 동기화 후 즉시 커밋해 로컬 GPU LLM 추론 중 DB 커넥션 점유 0ms 보장 (v2.16)
         TransactionTemplate readTx = new TransactionTemplate(transactionManager);
@@ -1035,6 +1187,7 @@ public class ContentRequestService {
         ));
     }
 
+    /** 1단계 트랜잭션에서 추출해 2단계 LLM 코치 호출로 넘기는 불변 컨텍스트 */
     private record ClarifyContext(
             int durationSec,
             List<String> facts,
@@ -1047,6 +1200,12 @@ public class ContentRequestService {
             List<ScriptPlannerAdapter.PhotoContext> photos
     ) {}
 
+    /**
+     * S03 Step 3 AI 3안 시안(A/B/C) 생성 진입점.
+     *
+     * <p>동일 요청에 대한 중복 클릭·동시 요청으로 LLM 과금이 두 번 발생하는 것을 막기 위해
+     * JVM 인플라이트 집합({@code activeProposalRequests})으로 즉시 409 차단한 뒤 내부 3단계 흐름으로 위임합니다.
+     */
     public GenerateProposalsResponseDto generateProposals(
             Long actorId,
             Long requestId,
@@ -1063,6 +1222,15 @@ public class ContentRequestService {
         }
     }
 
+    /**
+     * AI 3안 시안 생성 3단계 트랜잭션 분리 구현:
+     * <ol>
+     *   <li><b>1단계(짧은 TX)</b>: 권한·편집 가능 상태·수동 대본 길이 상한·락 없는 사전 예산 검증({@code precheckBudgetDelta}) 및(사진 전달 시) 사진 동기화</li>
+     *   <li><b>2단계(TX 밖)</b>: {@link ScriptPlannerAdapter#generateProposals} 호출 — 외부/로컬 LLM 응답 대기 중 DB 커넥션·행 락 점유 0ms</li>
+     *   <li><b>3단계(짧은 쓰기 TX)</b>: {@code FOR UPDATE} + {@code updatedAt} 낙관적 충돌 감지({@code VERSION_CONFLICT}) +
+     *       {@code system_policies(1) FOR UPDATE} 최종 예산 검증 + 시안 저장 + 상태 {@code PROPOSAL_READY} + {@code ai_cost_ledger} 과금 원장 기록</li>
+     * </ol>
+     */
     private GenerateProposalsResponseDto generateProposalsInternal(
             Long actorId,
             Long requestId,
@@ -1201,9 +1369,16 @@ public class ContentRequestService {
     }
 
     // =========================================================================
-    // S03 Step 3 시안 편집 · 최종 시안 확정
+    // 7. S03 Step 3 시안 편집 · 최종 시안 확정 및 잡 등록
     // =========================================================================
 
+    /**
+     * 생성된 특정 시안(A/B/C안)의 컷별 한국어 나레이션, 영문 비주얼 프롬프트, 매핑 사진을 수정합니다.
+     *
+     * <p>전달된 {@code photoId}가 현재 요청의 {@code request_assets}에 실제로 존재할 때만 연결하며,
+     * 사진을 해제할 때 기존 내장 샘플 이미지({@code /samples/%})는 유지하고 사용자 업로드 사진 참조만 비웁니다.
+     * 영문 프롬프트는 {@link #enforceVisualPromptSafety}로 화면비율·교복/문자/워터마크 금지 규칙을 재적용합니다.
+     */
     @Transactional
     public ProposalVariantDto updateProposal(
             Long actorId,
@@ -1224,6 +1399,7 @@ public class ContentRequestService {
                     "시안을 찾을 수 없습니다.");
         }
 
+        // 현재 요청이 소유한 첨부 사진(id -> 공개/서명 전 URL) 맵을 구성해 타 요청 사진 ID 주입을 차단
         Map<String, String> photoUrlById = new HashMap<>();
         jdbcTemplate.query(
                 "SELECT id, image_url, storage_key FROM request_assets WHERE request_id = ?",
@@ -1257,6 +1433,7 @@ public class ContentRequestService {
                         scene.narrationKo().trim(), safeVisualPrompt, safePhotoId, syncedImageUrl,
                         proposalId, scene.sceneNo());
             } else {
+                // 사진 매핑 해제 시: 원래 내장 캠퍼스 샘플(/samples/...)이었던 컷만 보존하고 사용자 업로드 사진 URL은 초기화
                 updated = jdbcTemplate.update(
                         "UPDATE proposal_scenes SET narration_ko = ?, "
                                 + "visual_prompt_en = COALESCE(CAST(? AS text), visual_prompt_en), "
@@ -1280,6 +1457,12 @@ public class ContentRequestService {
                         "시안을 찾을 수 없습니다."));
     }
 
+    /**
+     * 3안 중 최종 시안 1개를 확정하고 전체 제작 파이프라인 잡({@code FULL})을 대기열({@code QUEUED})에 등록합니다.
+     *
+     * <p>실행 중인 중복 잡 부재, 시안 컷 수와 영상 길이 일치, 요청당·월간 예산 직렬화 검증을 모두 통과해야
+     * 큐에 진입하며, 확정 단계에서 해상도·화면비율·BGM을 최종 조정할 수 있습니다.
+     */
     @Transactional
     public ContentRequestResponseDto selectProposal(
             Long actorId,
@@ -1329,6 +1512,11 @@ public class ContentRequestService {
         return hydrateOne(loadRequestRow(requestId));
     }
 
+    /**
+     * 제작 대기 등록 전, 선택(또는 첫 번째) 시안의 컷 수가 요청 길이({@code durationSec / 5}컷)를 충족하는지 검증합니다.
+     *
+     * <p>영상 길이를 늘린 뒤 시안을 재생성하지 않고 구 시안으로 큐에 진입해 컷 수·비용이 어긋나는 문제를 차단합니다.
+     */
     private void assertProposalMatchesDuration(Long requestId, String candidateProposalId, int durationSec) {
         String effectiveProposalId = candidateProposalId;
         if (effectiveProposalId == null || effectiveProposalId.isBlank()) {
@@ -1353,6 +1541,9 @@ public class ContentRequestService {
         }
     }
 
+    /**
+     * 화면비율(16:9 ↔ 9:16) 변경 시 해당 요청의 모든 시안 컷 영문 프롬프트 내 비율 표현을 새 비율로 동기화합니다.
+     */
     private void resyncProposalSceneAspectRatio(Long requestId, AspectRatioCode aspectRatio) {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                 "SELECT ps.id, ps.visual_prompt_en FROM proposal_scenes ps "
@@ -1371,9 +1562,12 @@ public class ContentRequestService {
     }
 
     // =========================================================================
-    // S05 진행 현황 조회 · 실패 수동 재시도
+    // 8. S05 진행 현황 조회 · 실패 단계 수동 재시도
     // =========================================================================
 
+    /**
+     * S05 진행 현황 화면의 폴링 요청에 응답해 현재 상태·누적 비용·버전·5단계 진행 내역을 반환합니다.
+     */
     @Transactional(readOnly = true)
     public RequestProgressResponseDto getProgress(Long actorId, Long requestId) {
         User actor = loadActiveUser(actorId);
@@ -1389,6 +1583,18 @@ public class ContentRequestService {
         );
     }
 
+    /**
+     * {@code FAILED} 상태의 요청을 실패한 파이프라인 단계부터 수동 재시도 큐에 재등록합니다(재시도 권한 필요).
+     *
+     * <p>핵심 보존·과금 로직:
+     * <ul>
+     *   <li>직전 비취소 잡의 {@code job_type(FULL / PARTIAL_REGEN / SUBTITLE_ONLY)}, {@code target_step},
+     *       {@code target_scene_nos_json}, {@code resolution}을 승계하여 재시도 시 원래 작업 의도가 훼손되지 않도록 보장합니다.</li>
+     *   <li>현재 버전에서 동일 해상도·화면비율로 이미 {@code DONE} 처리·과금된 컷(및 부분 재생성 시 재사용 가능한 직전 버전 컷)은
+     *       예상 재시도 비용 계산에서 제외해 이중 예산 차단을 방지합니다.</li>
+     *   <li>실패 단계({@code retryTargetStep})부터 마지막 단계까지만 {@code PENDING}으로 리셋해 이전 성공 단계 결과를 재사용합니다.</li>
+     * </ul>
+     */
     @Transactional
     public ContentRequestResponseDto retryFailed(Long actorId, Long requestId) {
         User admin = loadActiveUser(actorId);
@@ -1440,6 +1646,7 @@ public class ContentRequestService {
                         .findFirst()
                         .orElse(PipelineStep.SCRIPT));
 
+        // TTS 전용 부분 재생성이 CLIPS 재사용 중 실패했다면 워커가 TTS 재사용 분기를 타도록 targetStep을 TTS로 유지
         boolean isIntentionalTtsOnlyRegen = "PARTIAL_REGEN".equals(retryJobType)
                 && PipelineStep.TTS.name().equals(origTargetStep);
         PipelineStep retryTargetStep;
@@ -1532,15 +1739,18 @@ public class ContentRequestService {
     }
 
     // =========================================================================
-    // S06 검수실: 자막 경량 수정 · 승인/반려 · 다운로드 URL
+    // 9. S06 검수실: $0 자막 교정/재합성 · 승인/반려 · 부분/연속 재생성 · MP4 다운로드
     // =========================================================================
 
     /**
-     * 검수실 $0 자막 교정 (QA10 P1-3, P1-4):
-     * - 1단계 짧은 TX: 권한·상태·버전·타임코드 검증 후 기존 비디오 키 확보
-     * - 2단계(TX 밖): 실MP4+FFmpeg 환경이면 클린 마스터 기반 자막 재합성 (DB 행 락 미점유)
-     * - 3단계 짧은 TX: content_requests FOR UPDATE 후 REVIEW_PENDING·currentVersion 재검증 →
-     *   신규 videoUrl까지 원자 반영하고 응답 반환 (구 URL 반환·배포본 덮어쓰기 원천 차단)
+     * 검수실 $0 자막 교정 · 음성 싱크 자동 정렬 · FFmpeg 클린 마스터 재합성 (QA10 P1-3, P1-4):
+     * <ul>
+     *   <li><b>진입 직렬화</b>: 고정 크기 256-스트라이프 락으로 동일 요청의 동시 자막 재합성 경합을 방지하면서 무제한 락 맵 OOM DoS를 차단합니다.</li>
+     *   <li><b>1단계(짧은 TX)</b>: 권한·{@code REVIEW_PENDING} 상태·최신 버전·화자명({@code normalizeSpeaker})/서식 태그 제외 1~60자/타임코드 검증 후 기존 비디오·원본 음성 키 확보</li>
+     *   <li><b>2단계(TX 밖)</b>: 요청 시 음성 싱크 자동 정렬($0) + 클린 마스터({@code -raw.mp4}) 기반 FFmpeg 자막·공식 엔딩카드 재합성(DB 락 미점유)</li>
+     *   <li><b>3단계(짧은 쓰기 TX)</b>: {@code FOR UPDATE} 후 상태·버전·{@code existingVideoKey} 낙관적 충돌({@code SUBTITLE_CONFLICT}) 재검증 →
+     *       신규 {@code video_url}·{@code cues_json}·내부 메타 원자 반영(실패 시 신규 합성 파일 즉시 정리, 커밋 후 대표 SRT 갱신 및 구 파일 정리)</li>
+     * </ul>
      */
     public ContentRequestResponseDto updateSubtitles(
             Long actorId,
@@ -1554,6 +1764,7 @@ public class ContentRequestService {
         }
     }
 
+    /** 스트라이프 락 내부에서 실행되는 3단계 자막 검증·정렬·FFmpeg 재합성·DB 반영 본체 */
     private ContentRequestResponseDto updateSubtitlesLocked(
             Long actorId,
             Long requestId,
@@ -1610,6 +1821,7 @@ public class ContentRequestService {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
                             (i + 1) + "컷 자막에 허용되지 않는 제어 문자가 포함되어 있습니다.");
                 }
+                // V8 화자명(speaker) 정규화(제어문자·공백 정리) 및 ASS/HTML 서식 태그 인젝션·빈 텍스트 방지
                 String speaker = SubtitleCueDto.normalizeSpeaker(rawSpeaker);
                 if (rawSpeaker.trim().length() > 30) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
@@ -1621,6 +1833,7 @@ public class ContentRequestService {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
                             (i + 1) + "컷 자막은 서식 태그 제외 1~60자 사이로 입력해 주세요.");
                 }
+                // 타임코드는 0.1초 단위 반올림 후 컷 간 겹침과 전체 길이(+0.6초 여유) 초과 여부를 검증
                 double roundedStart = Math.round(cue.startSec() * 10.0) / 10.0;
                 double roundedEnd = Math.round(cue.endSec() * 10.0) / 10.0;
                 if (roundedStart < 0.0 || roundedEnd <= roundedStart) {
@@ -1844,6 +2057,16 @@ public class ContentRequestService {
         return response;
     }
 
+    /**
+     * 검수 대기({@code REVIEW_PENDING}) 영상을 최종 승인({@code PUBLISH_PENDING}) 또는 반려({@code REJECTED}) 처리합니다.
+     *
+     * <p>내부 통제 규칙:
+     * <ul>
+     *   <li>비관리자 요청자가 본인이 신청한 영상을 직접 승인하는 자기 승인({@code SELF_APPROVAL_FORBIDDEN})을 차단합니다.</li>
+     *   <li>반려 시 반려 사유 코드와 4자 이상의 수정 안내 의견이 필수입니다.</li>
+     *   <li>승인 시 요청자·관리자에게 배포 대기 알림을, 반려 시 요청자에게 수정 요청 알림을 발송합니다.</li>
+     * </ul>
+     */
     @Transactional
     public ContentRequestResponseDto submitReview(
             Long actorId,
@@ -1862,6 +2085,7 @@ public class ContentRequestService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DECISION",
                     "검수 판정은 APPROVED 또는 REJECTED만 허용됩니다.");
         }
+        // 직무 분리(SoD): 관리자를 제외한 계정은 본인 요청 영상의 자기 승인을 원천 차단
         if (dto.decision() == ReviewDecision.APPROVED
                 && actor.getRole() != UserRole.ADMIN
                 && actor.getId().equals(row.requesterId())) {
@@ -1921,10 +2145,13 @@ public class ContentRequestService {
     }
 
     /**
-     * S06 부분 재생성 / 1차→2차 텍스트 지시 전체 수정 (v2.21 3단계 txTemplate 분리).
-     * - 1단계(짧은 읽기 TX): 권한·상태·예산 사전 검증 및 LLM 입력 로드 (system_policies 전역 락 미점유)
-     * - 2단계(TX 밖): 20~240초 걸릴 수 있는 로컬/외부 LLM 호출을 DB 커넥션 없이 수행
-     * - 3단계(짧은 쓰기 TX): 행 잠금·버전 재확인·최종 예산 락·DB 반영 및 워커 잡 등록
+     * S06 부분 재생성 / 1차→2차 텍스트 지시 전체·연속 수정 (v2.21 3단계 txTemplate 분리).
+     * <ul>
+     *   <li><b>진입 가드</b>: {@code activePartialRegenRequests}로 동일 요청 동시 재생성 LLM/과금 경합을 409 차단합니다.</li>
+     *   <li><b>1단계(짧은 읽기 TX)</b>: 권한·상태·재사용 컷 해상도/비율 호환성·예산 사전 검증 및 LLM 입력 스냅샷 로드({@code system_policies} 전역 락 미점유)</li>
+     *   <li><b>2단계(TX 밖)</b>: 20~240초 걸릴 수 있는 로컬/외부 LLM 시안 개정 또는 컷 수정 지시 영문 정제를 DB 커넥션 없이 수행</li>
+     *   <li><b>3단계(짧은 쓰기 TX)</b>: 행 잠금·6개 필드 낙관적 충돌 재확인({@code VERSION_CONFLICT})·최종 예산 락·{@code proposal_scenes}/이력 반영 및 워커 잡 등록</li>
+     * </ul>
      */
     public ContentRequestResponseDto requestPartialRegen(
             Long actorId,
@@ -1942,6 +2169,7 @@ public class ContentRequestService {
         }
     }
 
+    /** 부분·연속 재생성 3단계 트랜잭션 분리 실행 본체 */
     private ContentRequestResponseDto executePartialRegen(
             Long actorId,
             Long requestId,
@@ -2160,6 +2388,7 @@ public class ContentRequestService {
                 throw new ApiException(HttpStatus.CONFLICT, "NOT_REGENERATABLE",
                         "검수 대기(REVIEW_PENDING) 또는 반려(REJECTED) 상태에서만 부분 재생성을 요청할 수 있습니다.");
             }
+            // 2단계 LLM 호출 동안 다른 요청이 상태·버전·길이·해상도·시안을 바꿨는지 낙관적 충돌 검증
             if (row.currentVersion() != pre.baseVersion()
                     || row.status() != pre.baseStatus()
                     || row.durationSec() != pre.durationSec()
@@ -2277,6 +2506,12 @@ public class ContentRequestService {
         });
     }
 
+    /**
+     * 부분 재생성 대상 단계와 실제 신규 렌더링 컷 수({@code generatedCuts})를 기준으로 예상 추가 AI 비용(USD)을 산출합니다.
+     *
+     * <p>{@code SUBTITLE}/{@code COMPOSE}는 FFmpeg 로컬 작업이므로 $0이며,
+     * 클립 생성이 필요한 경우 {@code 컷 수 × 5초 × Kling 해상도별 초당 단가}로 계산하고 {@code SCRIPT} 재실행 시 $0.01을 가산합니다.
+     */
     private BigDecimal calculatePartialRegenCost(
             PipelineStep targetStep,
             int totalDurationSec,
@@ -2304,6 +2539,12 @@ public class ContentRequestService {
         return targetStep == PipelineStep.SCRIPT ? clipCost.add(new BigDecimal("0.01")) : clipCost;
     }
 
+    /**
+     * 특정 영상 버전의 MP4 로컬 다운로드용 단기 서명 URL과 안전한 논리 파일명을 발급하고 감사 로그를 기록합니다.
+     *
+     * <p>{@code FEATURE_DOWNLOAD_MP4} 권한 보유자만 호출 가능하며, 공개 배포 완료({@code PUBLISHED}) 상태라도
+     * 타 사용자는 최종 배포 버전({@code currentVersion}) 외 구 버전(반려·초안본)에는 접근할 수 없습니다.
+     */
     @Transactional
     public DownloadUrlResponseDto getDownloadUrl(Long actorId, Long requestId, int version) {
         User actor = loadActiveUser(actorId);
@@ -2324,6 +2565,7 @@ public class ContentRequestService {
             throw new ApiException(HttpStatus.NOT_FOUND, "VIDEO_NOT_READY",
                     "해당 버전(v" + version + ")의 완성 영상 파일이 아직 준비되지 않았습니다.");
         }
+        // Content-Disposition 헤더 인젝션·BiDi 스푸핑·OS 금지 경로 문자를 제거해 안전한 파일명 생성
         String safeTitle = row.title()
                 .replaceAll("[\\u0000-\\u001F\\u007F\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]+", "")
                 .replaceAll("[\\\\/:*?\"<>|\\s]+", "_")
@@ -2340,9 +2582,13 @@ public class ContentRequestService {
     }
 
     // =========================================================================
-    // 내부 도우미 (권한 · 검증 · 하이드레이션)
+    // 10. 내부 도우미 — 권한(RBAC) · 입력 검증 · 상태 전이
     // =========================================================================
 
+    /**
+     * 현재 설정된 LLM 제공자 기준으로 AI 3안 시안 생성 1회 예상 비용(USD)을 반환합니다.
+     * 로컬 Ollama는 무료($0), 외부 상용 LLM은 사전 예산 점검용 추정 단가($0.01)를 사용합니다.
+     */
     private BigDecimal estimatedProposalCost() {
         String provider = aiProperties.getLlm().getProvider();
         if (provider == null || "ollama".equalsIgnoreCase(provider.trim())) {
@@ -2351,6 +2597,7 @@ public class ContentRequestService {
         return PROPOSAL_GENERATION_EST_COST;
     }
 
+    /** 관리자 또는 검수 권한({@code FEATURE_REVIEW_VIDEO})을 가진 검수자라면 전사 요청 열람을 허용합니다. */
     private boolean canViewAllRequests(User actor) {
         if (actor.getRole() == UserRole.ADMIN) {
             return true;
@@ -2359,6 +2606,7 @@ public class ContentRequestService {
                 && policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_REVIEW_VIDEO);
     }
 
+    /** 활성 상태인 사용자 계정을 로드하고, 미존재·비활성 계정이면 401을 반환합니다. */
     private User loadActiveUser(Long userId) {
         return userRepository.findById(userId)
                 .filter(User::isActive)
@@ -2366,6 +2614,7 @@ public class ContentRequestService {
                         "로그인이 필요합니다."));
     }
 
+    /** 현재 역할에 영상 요청 생성·수정 권한({@code FEATURE_CREATE_REQUEST})이 있는지 검증합니다. */
     private void requireCreatorRole(User actor) {
         if (!policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_CREATE_REQUEST)) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
@@ -2373,6 +2622,7 @@ public class ContentRequestService {
         }
     }
 
+    /** 현재 역할에 영상 검수·자막 교정·부분 재생성 권한({@code FEATURE_REVIEW_VIDEO})이 있는지 검증합니다. */
     private void requireReviewerOrAdmin(User actor) {
         if (!policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_REVIEW_VIDEO)) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
@@ -2380,6 +2630,7 @@ public class ContentRequestService {
         }
     }
 
+    /** 전사 열람 권한이 없는 사용자는 본인이 작성한 요청만 열람할 수 있도록 강제합니다. */
     private void enforceCanView(User actor, RequestRow row) {
         if (!canViewAllRequests(actor) && !actor.getId().equals(row.requesterId())) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
@@ -2387,6 +2638,7 @@ public class ContentRequestService {
         }
     }
 
+    /** 요청 편집 권한(작성자 본인 또는 관리자)과 편집 가능 상태({@code DRAFT/PROPOSAL_READY/REJECTED})를 검증합니다. */
     private static void enforceCanEdit(User actor, RequestRow row) {
         if (actor.getRole() != UserRole.ADMIN && !actor.getId().equals(row.requesterId())) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
@@ -2398,6 +2650,10 @@ public class ContentRequestService {
         }
     }
 
+    /**
+     * 요청 생성·수정 페이로드의 필수값, 허용 길이(10~30초), 수동 대본 길이 상한, 첨부 사진 수(최대 6장)를
+     * 검증하고 누락된 옵션에 기본값을 채운 {@link ValidatedUpsert}를 반환합니다.
+     */
     private ValidatedUpsert validateUpsert(RequestUpsertRequestDto dto, boolean isCreate) {
         String title = dto.title() == null ? "" : dto.title().trim();
         String dept = dto.dept() == null ? "" : dto.dept().trim();
@@ -2442,6 +2698,7 @@ public class ContentRequestService {
                 scriptMode, scriptText, ttsVoice, subtitleStyle, desiredDate);
     }
 
+    /** 생성 시 요청 상태를 정규화합니다. 클라이언트가 {@code GENERATING}을 보내도 워커 큐 진입 규칙에 따라 {@code QUEUED}로 강제 변환합니다. */
     private static RequestStatus normalizeCreateStatus(RequestStatus requested) {
         if (requested == null || requested == RequestStatus.DRAFT) {
             return RequestStatus.DRAFT;
@@ -2456,6 +2713,7 @@ public class ContentRequestService {
                 "허용되지 않는 초기 요청 상태입니다.");
     }
 
+    /** 수정 API에서 허용하는 상태 전이({@code DRAFT/PROPOSAL_READY/QUEUED})만 통과시키고 {@code GENERATING}은 {@code QUEUED}로 정규화합니다. */
     private static RequestStatus resolveUpdateStatus(RequestStatus current, RequestStatus requested) {
         if (requested == null) {
             return current;
@@ -2470,6 +2728,14 @@ public class ContentRequestService {
                 "요청 수정 API에서는 DRAFT, PROPOSAL_READY, QUEUED 상태로만 전환할 수 있습니다.");
     }
 
+    // =========================================================================
+    // 11. 내부 도우미 — 비용 가드레일 · 월 예산 원자 집계
+    // =========================================================================
+
+    /**
+     * 전체 영상 제작({@code FULL}) 큐 등록 직전, 해상도별 Kling 초당 단가 × 영상 길이로 예상 비용을 산출해
+     * 요청당 상한 및 당월 월 예산 한도를 직렬화 검증합니다.
+     */
     private void enforceBudgetBeforeEnqueue(
             BigDecimal currentRequestCost,
             VideoResolution resolution,
@@ -2482,6 +2748,12 @@ public class ContentRequestService {
         enforceBudgetDelta(currentRequestCost, estClipCost, policy);
     }
 
+    /**
+     * 장기 LLM 호출 전 1단계 사전 점검용 락 없는(lock-free) 예산 검증.
+     *
+     * <p>{@code system_policies(1)} 행 락을 잡지 않으므로 동시 요청 경합은 3단계 {@link #enforceBudgetDelta}에서
+     * 최종 직렬화하며, 여기서는 명백한 예산 초과 요청이 불필요한 LLM 추론을 실행하지 않도록 빠르게 차단합니다.
+     */
     private void precheckBudgetDelta(
             BigDecimal currentRequestCost,
             BigDecimal projectedAddCost,
@@ -2503,6 +2775,12 @@ public class ContentRequestService {
         }
     }
 
+    /**
+     * 큐 등록 또는 과금 직전 최종 예산 가드레일({@code system_policies(1) FOR UPDATE} 직렬화).
+     *
+     * <p>단일 정책 행을 비관적 잠금으로 직렬화하고 DB의 최신 {@code cost_limit_usd}/{@code monthly_budget_usd}를
+     * 다시 읽어, 다수의 동시 요청이 월 예산 잔여분을 동시에 통과해 예산을 초과하는 레이스 컨디션을 원천 차단합니다.
+     */
     private void enforceBudgetDelta(
             BigDecimal currentRequestCost,
             BigDecimal projectedAddCost,
@@ -2540,6 +2818,13 @@ public class ContentRequestService {
         }
     }
 
+    /**
+     * KST 기준 이번 달 1일 00:00 이후 실제 집행된 AI 누적 비용(USD)을 집계합니다.
+     *
+     * <p>요청 삭제 후에도 영구 보존되는 Append-only {@code ai_cost_ledger} 합계와
+     * 라이브 테이블(당월 생성 요청 + 전월 생성 요청의 당월 컷 과금) 합계 중 최댓값을 취해
+     * 요청 삭제로 월 예산을 초기화하는 우회를 차단합니다.
+     */
     private BigDecimal calculateCurrentMonthSpentUsd() {
         ZonedDateTime startOfMonth = ZonedDateTime.now(KST).withDayOfMonth(1).toLocalDate().atStartOfDay(KST);
         Timestamp monthStart = Timestamp.from(startOfMonth.toInstant());
@@ -2555,7 +2840,10 @@ public class ContentRequestService {
         return sum == null ? BigDecimal.ZERO : sum;
     }
 
-    /** 단일 MVCC 스냅샷으로 당월 누적 실발생(원장 포함) + 월 경계 포함 전체 활성 잡 미집행 예약액을 함께 집계 (QA10 P1-10 · QA13 P2-9) */
+    /**
+     * 단일 MVCC 스냅샷으로 당월 누적 실발생(원장 포함) + 월 경계 포함 전체 활성 잡({@code QUEUED/RUNNING})의
+     * 미집행 예약액({@code 예상 비용 - 현재 버전 기집행액})을 원자적으로 합산합니다 (QA10 P1-10 · QA13 P2-9).
+     */
     private BigDecimal calculateCurrentMonthCommittedUsd() {
         ZonedDateTime startOfMonth = ZonedDateTime.now(KST).withDayOfMonth(1).toLocalDate().atStartOfDay(KST);
         Timestamp monthStart = Timestamp.from(startOfMonth.toInstant());
@@ -2635,6 +2923,14 @@ public class ContentRequestService {
         return monthlySpent.add(reservedTotal);
     }
 
+    // =========================================================================
+    // 12. 내부 도우미 — 문서 · 사진 · 시안 동기화 및 교차 사용자 보안/데드락 방지
+    // =========================================================================
+
+    /**
+     * 요청 최초 생성 시 JSON으로 함께 전달된 참고 문서 메타(최대 3건, 문서당 팩트 최대 10건)를 저장합니다.
+     * (실제 파일 업로드 기반 문서는 {@link #uploadDocument} 경로를 사용합니다.)
+     */
     private void syncInitialDocuments(Long requestId, List<RequestDocumentDto> documents) {
         if (documents == null || documents.isEmpty()) {
             return;
@@ -2667,10 +2963,24 @@ public class ContentRequestService {
         }
     }
 
+    /** 첨부 사진 목록을 {@code request_assets}에 동기화하고 제거된 미참조 파일을 즉시 정리합니다. */
     private Map<String, String> syncPhotos(User actor, Long requestId, List<RequestPhotoDto> photos) {
         return syncPhotos(actor, requestId, photos, null);
     }
 
+    /**
+     * 요청의 첨부 사진 목록(최대 6장)을 {@code request_assets}와 동기화하고
+     * {@code (클라이언트 임시/기존 ID -> DB 확정 photoId)} 매핑을 반환합니다.
+     *
+     * <p>핵심 규칙:
+     * <ul>
+     *   <li>{@code blob:} 미리보기 URL은 무시하고, 로컬/외부 URL은 서명 쿼리를 제거한 뒤 {@link #isSafeImageUrl}과
+     *       {@link #assertPhotoStorageKeyAllowed}로 SSRF·교차 사용자 하이재킹을 검증합니다.</li>
+     *   <li>기존 사진 교체 시 동일 요청의 {@code proposal_scenes.image_url}을 즉시 동기화하고, 삭제된 사진은
+     *       {@code proposal_scenes}의 참조를 비워 서명 URL 잔존·고아 파일 누수를 차단합니다.</li>
+     *   <li>{@code deferredRemovedKeys}가 주어지면 {@code syncProposals}가 구 참조를 정리한 뒤 일괄 삭제할 수 있도록 수집만 수행합니다.</li>
+     * </ul>
+     */
     private Map<String, String> syncPhotos(
             User actor,
             Long requestId,
@@ -2809,6 +3119,7 @@ public class ContentRequestService {
         return idMap;
     }
 
+    /** 제거된 사진 키 중 더 이상 어느 테이블에서도 참조하지 않는 키만 {@code uploaded_media}와 디스크(커밋 후)에서 정리합니다. */
     private void cleanupUnreferencedRemovedPhotos(Set<String> removedKeys) {
         if (removedKeys == null || removedKeys.isEmpty()) {
             return;
@@ -2820,6 +3131,12 @@ public class ContentRequestService {
         scheduleDeleteAfterCommit(unreferenced);
     }
 
+    /**
+     * 교차 트랜잭션 AB-BA 데드락 방지용 {@code uploaded_media} 통합 선잠금 도우미.
+     *
+     * <p>기존 {@code request_assets}, 신규 {@code incomingPhotos}, {@code incomingProposals} 내 씬 이미지에서
+     * 모든 {@code photos/*} 스토리지 키를 수집한 뒤 사전순(오름차순)으로 정렬하여 {@code FOR UPDATE} 잠금을 일괄 획득합니다.
+     */
     private void prelockUploadedMediaKeysForUpdate(
             Long requestId,
             List<RequestPhotoDto> incomingPhotos,
@@ -2875,6 +3192,7 @@ public class ContentRequestService {
                 String.class, k));
     }
 
+    /** 첨부 사진 목록의 URL 안전성({@link #isSafeImageUrl}), 오름차순 행 잠금, 교차 사용자 소유권을 일괄 검증합니다. */
     private void assertPhotoListAllowed(User actor, Long requestId, List<RequestPhotoDto> photos) {
         if (photos == null) {
             return;
@@ -2909,7 +3227,10 @@ public class ContentRequestService {
     }
 
     /**
-     * 로컬 저장 사진(/api/v1/files/photos/...) 첨부 시 교차 사용자 storage_key 하이재킹·HMAC 서명 오라클·무단 삭제 차단 (QA13 P0-1).
+     * 로컬 저장 사진({@code /api/v1/files/photos/...}) 첨부 시 교차 사용자 {@code storage_key} 하이재킹·HMAC 서명 오라클·무단 삭제를 차단합니다 (QA13 P0-1).
+     *
+     * <p>허용 조건: 관리자이거나, 시스템 내부 자동참조({@code photos/autoref_*})가 아닌 키 중에서
+     * ① 현재 요청에 이미 첨부된 자산 ② 본인이 업로드한 {@code uploaded_media} ③ 본인 작성 타 요청의 자산 중 하나에 해당해야 합니다.
      */
     private void assertPhotoStorageKeyAllowed(User actor, Long requestId, String storageKey) {
         if (storageKey == null || storageKey.isBlank()) {
@@ -2955,6 +3276,13 @@ public class ContentRequestService {
                 "본인이 업로드했거나 권한이 있는 사진만 첨부할 수 있습니다.");
     }
 
+    /**
+     * 요청의 3안 시안({@code request_proposals})과 컷 목록({@code proposal_scenes})을 전량 교체 동기화하고,
+     * 서버 결정적 ID({@code req-{requestId}-prop-{code}})로 매핑된 선택 시안 ID를 반환합니다.
+     *
+     * <p>검증 항목: 시안 코드(A/B/C) 중복, 요청 길이 대비 최대 컷 수 초과, 장면 번호 범위·중복,
+     * 컷 이미지 {@code photos/*} 소유권, 컷당 3~5초 길이 클램핑, 영문 프롬프트 안전 정규화.
+     */
     private String syncProposals(
             User actor,
             Long requestId,
@@ -3083,6 +3411,11 @@ public class ContentRequestService {
         return mappedSelected;
     }
 
+    // =========================================================================
+    // 13. 내부 도우미 — 파이프라인 잡 · 단계 · 고아 파일 정리 · 멱등성 · SSRF 방어
+    // =========================================================================
+
+    /** 파이프라인 5단계({@code job_steps})를 {@code PENDING} 상태로 생성 또는 초기화합니다. */
     private void initializeSteps(Long requestId, RequestStatus status) {
         String logText = status == RequestStatus.QUEUED ? "대기열 등록 완료 · AI 워커 대기 중" : "대기 중";
         for (PipelineStep step : ORDERED_STEPS) {
@@ -3097,6 +3430,7 @@ public class ContentRequestService {
         }
     }
 
+    /** 동일 요청에 이미 대기 중({@code QUEUED})이거나 실행 중({@code RUNNING})인 잡이 있으면 409 충돌을 발생시킵니다. */
     private void ensureNoActivePipelineJob(Long requestId) {
         Integer activeCount = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM pipeline_jobs WHERE request_id = ? AND status IN ('QUEUED', 'RUNNING')",
@@ -3107,6 +3441,7 @@ public class ContentRequestService {
         }
     }
 
+    /** 해당 요청의 지정 버전이 이미 완성 영상({@code video_versions})을 보유하고 있는지 확인합니다. */
     private boolean hasExistingVideoVersion(Long requestId, int version) {
         Integer count = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM video_versions WHERE request_id = ? AND version = ?",
@@ -3114,6 +3449,7 @@ public class ContentRequestService {
         return count != null && count > 0;
     }
 
+    /** 선택 시안의 실제 컷 수(미선택·비어 있으면 영상 길이 기준 기본 컷 수)를 반환합니다. */
     private int resolveActiveCutCount(Long requestId, String selectedProposalId, int durationSec) {
         if (selectedProposalId != null && !selectedProposalId.isBlank()) {
             Integer sceneCount = jdbcTemplate.queryForObject(
@@ -3128,10 +3464,16 @@ public class ContentRequestService {
         return cutCountForDuration(durationSec);
     }
 
+    /** 영상 길이(초)에 대응하는 표준 5초 컷 개수(최소 2컷 ~ 최대 6컷)를 계산합니다. */
     private static int cutCountForDuration(int durationSec) {
         return Math.max(2, Math.min(6, durationSec / 5));
     }
 
+    /**
+     * 삭제 후보 스토리지 키 목록 중 7개 참조 테이블(문서·사진·영상·컷·원본추적·커버썸네일·시안컷) 어디에도
+     * 남아 있지 않은 완전히 미참조된 키만 골라 반환합니다.
+     * ({@code photos/*} 키는 오름차순 {@code uploaded_media FOR UPDATE} 잠금 아래 판정해 동시 첨부와 경합을 막습니다.)
+     */
     private Set<String> filterUnreferencedStorageKeys(Set<String> candidateKeys) {
         List<String> sortedKeys = candidateKeys.stream()
                 .filter(k -> k != null && !k.isBlank())
@@ -3163,6 +3505,10 @@ public class ContentRequestService {
         return unreferenced;
     }
 
+    /**
+     * DB 트랜잭션이 정상 커밋된 직후({@code afterCommit})에만 물리 스토리지 파일을 삭제하도록 예약합니다.
+     * 롤백 시 살아 있어야 할 DB 참조의 파일이 먼저 지워지는 사고를 방지합니다.
+     */
     private void scheduleDeleteAfterCommit(Set<String> storageKeys) {
         if (storageKeys == null || storageKeys.isEmpty()) {
             return;
@@ -3180,6 +3526,10 @@ public class ContentRequestService {
         }
     }
 
+    /**
+     * 요청 생성 멱등성 캐시에 신규 항목(TTL 5분, 상한 1,000건)을 기록합니다.
+     * 트랜잭션이 커밋되지 않고 롤백되면 {@code afterCompletion}에서 해당 엔트리를 제거해 재시도가 막히지 않게 합니다.
+     */
     private void recordIdempotencyEntry(String cacheKey, Long requestId) {
         purgeExpiredIdempotency();
         if (idempotencyCache.size() >= MAX_IDEMPOTENCY_ENTRIES) {
@@ -3203,6 +3553,13 @@ public class ContentRequestService {
         }
     }
 
+    /**
+     * 사진·시안 컷 이미지 URL의 보안 화이트리스트 및 SSRF 방어 검증.
+     *
+     * <p>로컬 파일은 {@code /api/v1/files/photos/}, {@code /samples/campus/}, {@code /samples/}의 단일 안전 파일명만
+     * 허용하며 클린 마스터({@code -raw.mp4}) 및 경로 역참조({@code ..})를 차단합니다.
+     * 외부 URL은 {@code https://}만 허용하고 사설/루프백/링크로컬/IPv6/8·10·16진수 IP 우회·userinfo·내부 서명 경로를 원천 차단합니다.
+     */
     private static boolean isSafeImageUrl(String url) {
         if (url == null || url.isBlank()) {
             return false;
@@ -3264,6 +3621,7 @@ public class ContentRequestService {
         }
     }
 
+    /** JSON 정수 배열({@code target_scene_nos_json} 등)을 안전하게 역직렬화합니다. */
     private List<Integer> parseIntList(String json) {
         if (json == null || json.isBlank()) {
             return List.of();
@@ -3275,6 +3633,7 @@ public class ContentRequestService {
         }
     }
 
+    /** 비동기 영상 제작 워커가 폴링해 소비할 {@code pipeline_jobs(status='QUEUED')} 레코드를 적재합니다. */
     private void enqueuePipelineJob(
             Long requestId,
             int targetVersion,
@@ -3295,6 +3654,11 @@ public class ContentRequestService {
                 resolution.getCode());
     }
 
+    // =========================================================================
+    // 14. 내부 도우미 — DB 행 조회 · 배치 하이드레이션(7N+1 → O(1)) · 하위 엔티티 로더
+    // =========================================================================
+
+    /** {@code content_requests} 단건을 조회하며 없으면 {@code null}을 반환합니다. */
     private RequestRow findRequestRow(Long requestId) {
         List<RequestRow> list = jdbcTemplate.query(
                 "SELECT * FROM content_requests WHERE id = ?",
@@ -3303,6 +3667,7 @@ public class ContentRequestService {
         return list.isEmpty() ? null : list.get(0);
     }
 
+    /** {@code content_requests} 단건을 조회하며 없으면 404({@code REQUEST_NOT_FOUND})를 발생시킵니다. */
     private RequestRow loadRequestRow(Long requestId) {
         RequestRow row = findRequestRow(requestId);
         if (row == null) {
@@ -3312,6 +3677,7 @@ public class ContentRequestService {
         return row;
     }
 
+    /** 상태 전이·수정·삭제·검수 전 동시성 경합을 직렬화하기 위해 {@code FOR UPDATE} 배타 행 잠금으로 조회합니다. */
     private RequestRow loadRequestRowForUpdate(Long requestId) {
         List<RequestRow> list = jdbcTemplate.query(
                 "SELECT * FROM content_requests WHERE id = ? FOR UPDATE",
@@ -3325,7 +3691,10 @@ public class ContentRequestService {
     }
 
     /**
-     * 다건 목록 하이드레이션 7N+1 쿼리 폭주 해소: request_id = ANY(?) 7회 고정 배치 조회로 O(1)화 (v2.23).
+     * 다건 목록 하이드레이션 7N+1 쿼리 폭주 해소: {@code request_id = ANY(?)} 7회 고정 배치 조회로 O(1)화 (v2.23).
+     *
+     * <p>문서·사진·시안헤더·시안컷·진행단계·영상버전(V8 {@code plan_snapshot_json} 포함)·검수이력을
+     * 한 번씩만 배치 조회한 뒤 메모리에서 조립하고, 모든 로컬 미디어 URL에는 포털 열람용 HMAC 서명을 부여합니다.
      */
     private List<ContentRequestResponseDto> hydrateAll(List<RequestRow> rows) {
         if (rows == null || rows.isEmpty()) {
@@ -3555,6 +3924,7 @@ public class ContentRequestService {
         return result;
     }
 
+    /** 단건 요청 행에 7개 하위 연관 컬렉션과 서명된 미디어 URL을 채워 응답 DTO로 변환합니다. */
     private ContentRequestResponseDto hydrateOne(RequestRow row) {
         return new ContentRequestResponseDto(
                 row.id(),
@@ -3593,6 +3963,7 @@ public class ContentRequestService {
         );
     }
 
+    /** 요청에 첨부된 참고 문서 메타·추출 팩트 목록을 등록순으로 로드합니다. */
     private List<RequestDocumentDto> loadDocuments(Long requestId) {
         return jdbcTemplate.query(
                 "SELECT id, name, size_label, facts_json::text AS facts FROM request_documents "
@@ -3605,6 +3976,7 @@ public class ContentRequestService {
                 requestId);
     }
 
+    /** 요청의 첨부 사진 목록을 {@code sort_order} 순으로 로드하고 포털 열람용 HMAC 서명 URL을 부여합니다. */
     private List<RequestPhotoDto> loadPhotos(Long requestId) {
         return jdbcTemplate.query(
                 "SELECT id, name, color, storage_key, image_url, role, scene_tag, description FROM request_assets "
@@ -3629,6 +4001,7 @@ public class ContentRequestService {
                 requestId);
     }
 
+    /** 첨부 사진 DTO를 AI 프롬프트 코치·시안 기획 어댑터가 이해하는 {@code PhotoContext}(서명 쿼리 제거)로 변환합니다. */
     private static List<ScriptPlannerAdapter.PhotoContext> toPhotoContexts(List<RequestPhotoDto> photos) {
         if (photos == null || photos.isEmpty()) {
             return List.of();
@@ -3649,10 +4022,12 @@ public class ContentRequestService {
         return out;
     }
 
+    /** 첨부 사진의 AI 컷 자동 배정용 장면 태그 화이트리스트 */
     private static final Set<String> ALLOWED_SCENE_TAGS = Set.of(
             "CAMPUS_AERIAL", "CLASSROOM_LAB", "FACILITY", "CHARACTER", "EVENT"
     );
 
+    /** 허용된 장면 태그 화이트리스트에 속할 때만 대문자 정규화 값을 반환하고 그 외는 {@code null} 처리합니다. */
     private static String normalizeSceneTag(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
@@ -3661,6 +4036,7 @@ public class ContentRequestService {
         return ALLOWED_SCENE_TAGS.contains(upper) ? upper : null;
     }
 
+    /** 사진 설명 텍스트에서 줄바꿈·NUL 제어 문자를 제거하고 최대 300자로 정리합니다. */
     private static String normalizePhotoDescription(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
@@ -3669,6 +4045,7 @@ public class ContentRequestService {
         return clean.isEmpty() ? null : truncate(clean, 300);
     }
 
+    /** 요청의 3안 시안(A/B/C)과 각 시안의 컷 목록({@code proposal_scenes})을 조합해 반환합니다. */
     private List<ProposalVariantDto> loadProposals(Long requestId) {
         List<ProposalHeader> headers = jdbcTemplate.query(
                 "SELECT id, code, name, tone FROM request_proposals WHERE request_id = ? ORDER BY code ASC",
@@ -3717,6 +4094,7 @@ public class ContentRequestService {
         return result;
     }
 
+    /** 파이프라인 5단계 진행 상태를 {@link #ORDERED_STEPS} 고정 순서로 로드하며, 미등록 단계는 기본 {@code PENDING}으로 채웁니다. */
     private List<StepStateDto> loadSteps(Long requestId) {
         Map<PipelineStep, StepStateDto> byStep = new HashMap<>();
         jdbcTemplate.query(
@@ -3747,6 +4125,7 @@ public class ContentRequestService {
         return ordered;
     }
 
+    /** 완성된 영상 버전 목록(v1, v2...)을 자막 큐, V8 {@code planSnapshot}, 서명된 영상/썸네일 URL과 함께 로드합니다. */
     private List<VideoVersionDto> loadVersions(Long requestId) {
         return jdbcTemplate.query(
                 "SELECT version, created_at, video_s3_key, video_url, resolution, "
@@ -3771,6 +4150,7 @@ public class ContentRequestService {
                 requestId);
     }
 
+    /** 검수 승인·반려·부분 재생성 이력을 최신순으로 로드합니다. */
     private List<ReviewEntryDto> loadReviews(Long requestId) {
         return jdbcTemplate.query(
                 "SELECT id, version, reviewer_name, decision, reason_code, comment, created_at "
@@ -3789,6 +4169,7 @@ public class ContentRequestService {
                 requestId);
     }
 
+    /** {@code content_requests} ResultSet 1행을 내부 {@link RequestRow} 레코드로 매핑합니다. */
     private static RequestRow mapRequestRow(ResultSet rs) throws SQLException {
         return new RequestRow(
                 rs.getLong("id"),
@@ -3820,10 +4201,15 @@ public class ContentRequestService {
         );
     }
 
+    // =========================================================================
+    // 15. 내부 도우미 — JSON/V8 스냅샷/메타 직렬화 · 프롬프트 안전 정규화 · 내부 레코드
+    // =========================================================================
+
     private String toJson(Object value) {
         return objectMapper.writeValueAsString(value);
     }
 
+    /** {@code clarify_answers_json}을 내부 메타 키({@code _*}) 포함 원본 맵 그대로 역직렬화합니다. */
     private Map<String, List<String>> parseClarifyAnswersRaw(String json) {
         if (json == null || json.isBlank()) {
             return Map.of();
@@ -3836,7 +4222,7 @@ public class ContentRequestService {
         }
     }
 
-    /** 내부 메타 키(_subtitleMode, _keepProtagonist 등)를 제외한 사용자 응답만 반환합니다 (API 10키 상한 호환). */
+    /** 내부 메타 키(_subtitleMode, _keepProtagonist, _endingCard 등)를 제외한 사용자 응답만 반환합니다 (API 10키 상한 호환). */
     private Map<String, List<String>> parseClarifyAnswers(String json) {
         Map<String, List<String>> raw = parseClarifyAnswersRaw(json);
         if (raw.isEmpty()) {
@@ -3851,6 +4237,7 @@ public class ContentRequestService {
         return visible;
     }
 
+    /** {@code clarify_answers_json} 내부의 {@code _endingCard} 메타 플래그에서 공식 엔딩카드 포함 여부를 추출합니다. */
     private boolean extractIncludeEndingCard(String rawJson) {
         if (rawJson == null || rawJson.isBlank() || !rawJson.contains("\"_endingCard\"")) {
             return false;
@@ -3869,6 +4256,13 @@ public class ContentRequestService {
         return serializeClarifyWithMeta(publicAnswers, existingRawJson, subtitleStyle, keepProtagonist, null);
     }
 
+    /**
+     * 사용자 10항목 보충 응답과 시스템 내부 메타 키({@code _subtitleMode}, {@code _keepProtagonist}, {@code _endingCard})를
+     * 하나의 JSONB 문자열로 병합 직렬화합니다.
+     *
+     * <p>기존 {@code _*} 메타 키를 먼저 보존하고, 외부 입력의 {@code _*} 키는 무시하여 클라이언트가 내부 메타를
+     * 임의 변조하는 경로를 차단합니다.
+     */
     private String serializeClarifyWithMeta(
             Map<String, List<String>> publicAnswers,
             String existingRawJson,
@@ -3909,6 +4303,7 @@ public class ContentRequestService {
         return toJson(merged);
     }
 
+    /** JSON 문자열 배열({@code facts_json}, {@code selected_facts_json})을 안전하게 파싱합니다. */
     private List<String> parseStringList(String json) {
         if (json == null || json.isBlank()) {
             return List.of();
@@ -3920,6 +4315,7 @@ public class ContentRequestService {
         }
     }
 
+    /** {@code video_versions.cues_json}을 {@link SubtitleCueDto} 리스트(V8 {@code speaker} 필드 포함)로 파싱합니다. */
     private List<SubtitleCueDto> parseCueList(String json) {
         if (json == null || json.isBlank()) {
             return List.of();
@@ -3931,6 +4327,12 @@ public class ContentRequestService {
         }
     }
 
+    /**
+     * V8 {@code video_versions.plan_snapshot_json}을 파싱해 버전별 기획 스냅샷(제목·컷별 나레이션/프롬프트)으로 복원합니다.
+     *
+     * <p>V8 이전 구버전 영상의 기본값({@code "{}"} / {@code null})이나 빈 스냅샷은 {@code null}로 정규화해
+     * 검수실 UI가 불필요한 빈 기획 비교 패널을 렌더링하지 않도록 합니다.
+     */
     private VideoVersionPlanSnapshotDto parsePlanSnapshot(String json) {
         if (json == null || json.isBlank()) {
             return null;
@@ -3950,6 +4352,7 @@ public class ContentRequestService {
         }
     }
 
+    /** PostgreSQL {@code INSERT ... RETURNING} 키홀더에서 생성된 PK {@code id}를 안전하게 추출합니다. */
     private static Long extractGeneratedId(KeyHolder keyHolder) {
         Map<String, Object> keys = keyHolder.getKeys();
         if (keys != null && keys.get("id") instanceof Number num) {
@@ -3963,6 +4366,7 @@ public class ContentRequestService {
                 "요청 ID 생성에 실패했습니다.");
     }
 
+    /** 희망 배포일 문자열(YYYY-MM-DD, 2000~2100년 범위)을 파싱·검증합니다. */
     private static LocalDate parseDate(String value) {
         if (value == null || value.isBlank()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DATE",
@@ -3981,6 +4385,7 @@ public class ContentRequestService {
         }
     }
 
+    /** 첨부 사진 중 첫 번째 유효·안전 URL을 대표 커버 썸네일 URL(서명 쿼리 제거 상태)로 선택합니다. */
     private static String resolveThumbImageUrl(List<RequestPhotoDto> photos, String fallback) {
         if (photos != null) {
             for (RequestPhotoDto p : photos) {
@@ -3995,6 +4400,7 @@ public class ContentRequestService {
         return fallback;
     }
 
+    /** 6자리 HEX 색상 코드만 통과시키고 그 외에는 충남도립대학교 기본 네이비({@code #1B365D})로 폴백합니다. */
     private static String safeColor(String color) {
         if (color != null && color.matches("^#[0-9a-fA-F]{6}$")) {
             return color;
@@ -4010,15 +4416,18 @@ public class ContentRequestService {
         return ts == null ? "-" : KST_MINUTE.format(ts.toInstant());
     }
 
+    /** PostgreSQL {@code ILIKE ... ESCAPE '\'} 검색에서 메타문자({@code \}, {@code %}, {@code _})를 이스케이프합니다. */
     private static String escapeLike(String s) {
         return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
     }
 
+    /** 공백을 제외한 발화 글자 수를 유니코드 코드포인트 기준으로 정확히 집계합니다(이모지 등 서로게이트 페어 보정). */
     private static int countSpeechChars(String text) {
         String compact = text.replaceAll("\\s+", "");
         return compact.codePointCount(0, compact.length());
     }
 
+    /** 영상 길이(10~30초)별 한국어 자연 발화 속도(초당 약 4.8자)에 따른 수동 대본 공백 제외 최대 글자수 상한을 반환합니다. */
     private static int scriptHardMaxForDuration(int durationSec) {
         return switch (durationSec) {
             case 10 -> 48;
@@ -4068,6 +4477,7 @@ public class ContentRequestService {
         return normalized.replaceAll("[.\\s]+$", "") + ". " + String.join(", ", missing) + ".";
     }
 
+    /** 로컬 경로 접두어 뒤의 단일 파일명이 경로 구분자/역참조 없이 허용 확장자 화이트리스트를 만족하는지 확인합니다. */
     private static boolean isSafeSingleImageFilename(String filename, Set<String> allowedExts) {
         if (filename == null || filename.isBlank() || filename.contains("..")) {
             return false;
@@ -4091,13 +4501,16 @@ public class ContentRequestService {
         return s.length() <= max ? s : s.substring(0, max);
     }
 
+    /** TTL이 지난 멱등성 캐시 항목을 정리합니다. */
     private void purgeExpiredIdempotency() {
         Instant now = Instant.now();
         idempotencyCache.entrySet().removeIf(e -> now.isAfter(e.getValue().expiresAt()));
     }
 
+    /** 멱등성 캐시 값 레코드(생성된 요청 ID + 만료 시각) */
     private record IdempotentEntry(Long requestId, Instant expiresAt) {}
 
+    /** AI 3안 시안 생성 1단계(짧은 TX)에서 확보해 2단계(LLM) · 3단계(쓰기 TX)로 전달하는 스냅샷 */
     private record ProposalPrecheck(
             int durationSec,
             String scriptText,
@@ -4110,6 +4523,7 @@ public class ContentRequestService {
             Instant baseUpdatedAt
     ) {}
 
+    /** 특정 컷 수정 지시 영문 정제(2단계 LLM)에 전달할 컷별 원본·지시 입력 */
     private record CutDirectiveInput(
             int sceneNo,
             String existingPrompt,
@@ -4117,6 +4531,7 @@ public class ContentRequestService {
             String cleanedDir
     ) {}
 
+    /** 부분·연속 재생성 1단계(읽기 TX)에서 수집해 2단계(LLM) · 3단계(쓰기 TX 낙관적 검증)로 전달하는 스냅샷 */
     private record PartialRegenPrecheck(
             String title,
             String dept,
@@ -4142,6 +4557,7 @@ public class ContentRequestService {
             List<CutDirectiveInput> cutDirectiveInputs
     ) {}
 
+    /** NUL(\u0000), DEL(0x7F) 및 줄바꿈/탭을 제외한 ASCII 제어 문자 포함 여부를 검사합니다. */
     private static boolean containsDisallowedControlChar(String value) {
         if (value == null || value.isEmpty()) {
             return false;
@@ -4155,8 +4571,10 @@ public class ContentRequestService {
         return false;
     }
 
+    /** {@code request_proposals} 헤더 조회용 내부 레코드 */
     private record ProposalHeader(String id, ProposalCode code, String name, String tone) {}
 
+    /** 요청 생성·수정 입력 검증 완료 후 정규화된 필드 묶음 */
     private record ValidatedUpsert(
             String title,
             String dept,
@@ -4172,6 +4590,7 @@ public class ContentRequestService {
             LocalDate desiredPublishDate
     ) {}
 
+    /** {@code content_requests} 테이블 1행 매핑 내부 레코드 */
     private record RequestRow(
             Long id,
             String title,

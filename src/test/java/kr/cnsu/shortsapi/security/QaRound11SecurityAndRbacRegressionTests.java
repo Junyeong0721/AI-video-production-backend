@@ -30,13 +30,25 @@ import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * QA Round 11 (v2.15.2) P0~P3 회귀 검증 테스트:
- * - P0-1: HMAC 미디어 서명 오라클 및 *-raw.mp4 무워터마크 원본 차단
- * - P1-1: REQUESTER.reviewVideo=true 타인 요청 IDOR 및 자가 승인 차단 / REVIEWER.reviewVideo=false 초안 차단
- * - P1-2: REVIEWER.createRequest=true 비관리자 bulkDelete 상태 가드 강제
- * - P1-4 / P3-3: 10슬롯 기본 프리셋 음성 판별 단일화 및 ko_female_anchor 매핑
- * - P2-4: /uploads/presign 초상권 동의 서버 강제 및 감사 로그 기록
- * - P2-5: POST /api/v1/publications/{id}/unpublish 게시 철회 및 공개 뷰어 즉시 404
+ * QA Round 11 (v2.15.2) P0~P3 보안·RBAC·워크플로 회귀 검증 통합 테스트.
+ *
+ * <p>연결 구성요소:
+ * <ul>
+ *   <li>미디어 서명 및 파일 제공: {@code MediaUrlSigner}, {@code LocalFileStorageService}, {@code /api/v1/files/**}</li>
+ *   <li>권한·정책·요청·검수·배포 API: {@code /api/v1/admin/policy}, {@code /api/v1/requests/**}, {@code /api/v1/publications/**}</li>
+ *   <li>업로드 동의 및 감사 로그: {@code /api/v1/uploads/presign}, {@code audit_logs} 테이블</li>
+ *   <li>AI 프롬프트·음성 정책: {@code PromptChecklistSupport}, {@code KlingNativeAudioAdapter}, {@code PipelineJobWorker}</li>
+ * </ul>
+ *
+ * <p>검증 항목:
+ * <ul>
+ *   <li>P0-1: HMAC 미디어 서명 오라클 및 {@code *-raw.mp4} 무워터마크 원본 파일 노출 차단</li>
+ *   <li>P1-1: {@code REQUESTER.reviewVideo=true} 시도 시 타인 요청 IDOR 및 자가 승인 차단 / {@code REVIEWER.reviewVideo=false} 초안 열람 차단</li>
+ *   <li>P1-2: {@code REVIEWER.createRequest=true} 비관리자의 보호 상태 요청 {@code bulkDelete} 상태 가드 강제</li>
+ *   <li>P1-4 / P3-3: 10슬롯 기본 프리셋 음성 판별 단일화 및 {@code ko_female_anchor} 보이스 매핑 정합성</li>
+ *   <li>P2-4: {@code /uploads/presign} 초상권 동의 서버 강제 및 {@code audit_logs} 감사 기록</li>
+ *   <li>P2-5: {@code POST /api/v1/publications/{id}/unpublish} 게시 철회 및 공개 뷰어 즉시 404 전환</li>
+ * </ul>
  */
 class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
 
@@ -52,6 +64,15 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
     @Autowired
     private ObjectMapper objectMapper;
 
+    // ==========================================================================
+    // 1. P0-1: HMAC 미디어 서명 오라클 및 무워터마크 원본(-raw.mp4) 차단
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격: 외부 URL이나 다른 카테고리({@code videos})·무워터마크 원본({@code *-raw.mp4}) 경로를
+     * 요청 사진 URL로 주입해 서버가 유효한 HMAC 서명을 대신 발급하게 만드는 서명 오라클 공격 및 원본 영상 직접 탈취.
+     * 단위 서명기 거부, 디스크 실존 {@code *-raw.mp4} GET/HEAD 404 차단, 요청 생성 400 차단을 함께 검증한다.
+     */
     @Test
     void p0_1_mediaUrlSignerAndControllerBlockExternalSigningOracleAndRawMasterFiles() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -139,6 +160,16 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
                 .andExpect(status().isBadRequest());
     }
 
+    // ==========================================================================
+    // 2. P1-1 / P1-2: 역할 권한 매트릭스 · IDOR · 자가 승인 · 비관리자 보호 삭제 차단
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격: 정책 매트릭스가 완화된 상황에서도 (a) 요청자가 타인 요청을 수정·승인·재생성하는 IDOR,
+     * (b) 요청자/검수자가 본인이 생성한 영상을 스스로 승인하는 자가 승인(직무 분리 위반),
+     * (c) 검수 권한이 회수된 검수자의 타인 비공개 초안 열람,
+     * (d) 비관리자가 {@code REVIEW_PENDING} 상태의 보호된 요청을 일괄 삭제하는 행위를 모두 차단하는지 검증한다.
+     */
     @Test
     void p1_1_and_p1_2_rolePermissionMatrixBlocksCrossUserIdorSelfApprovalAndNonAdminProtectedDelete() throws Exception {
         User admin = createUser(UserRole.ADMIN);
@@ -261,6 +292,14 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("REQUEST_NOT_DELETABLE"));
     }
 
+    // ==========================================================================
+    // 3. P1-4 / P3-3: 프리셋 음성 판별 단일화 및 아나운서 보이스 매핑 검증
+    // ==========================================================================
+
+    /**
+     * 방어 대상 결함: "1컷 전경 무음" 문구가 포함된 기본 화자 프리셋을 무음 전용으로 오판해 대사가 누락되는 버그와,
+     * 신규 음성 프로필({@code ko_female_anchor})의 한국어 설명 및 영문 Kling 디렉티브 매핑 누락을 방지한다.
+     */
     @Test
     void p1_4_and_p3_3_talkingVoicePresetAndAnchorVoiceMappingWorkConsistently() {
         // 1순위 기본 프리셋("1컷 전경 무음 + 본론 주인공 직접 말하기")은 반드시 true
@@ -293,6 +332,15 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
                 .contains("anchor");
     }
 
+    // ==========================================================================
+    // 4. P2-4: 사진 업로드 Presign 초상권 동의 강제 및 감사 로그 기록
+    // ==========================================================================
+
+    /**
+     * 방어 대상 결함: 프론트엔드 체크박스를 우회해 직접 {@code POST /api/v1/uploads/presign}을 호출할 때
+     * 초상권 동의({@code portraitConsentConfirmed=true}) 없이 사진 업로드 URL이 발급되는 법적·개인정보 리스크를 차단하고,
+     * 동의 확인 시 {@code audit_logs}에 증적 행위가 기록되는지 검증한다.
+     */
     @Test
     void p2_4_presignEnforcesPortraitConsentAndRecordsAuditLog() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -335,6 +383,14 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
         assertThat(auditCnt).isGreaterThanOrEqualTo(1);
     }
 
+    // ==========================================================================
+    // 5. P2-5: 게시 철회(Unpublish) 상태 전이 및 공개 뷰어 즉시 차단
+    // ==========================================================================
+
+    /**
+     * 방어 대상 결함: 게시 완료({@code PUBLISHED}) 영상을 내린 뒤에도 공개 뷰어 URL에 영상이 계속 노출되거나
+     * 요청 상태가 재배포 가능한 {@code PUBLISH_PENDING}으로 복귀하지 않는 상태 불일치를 방지한다.
+     */
     @Test
     void p2_5_unpublishTransitionsPublishedToCanceledAndHidesPublicViewer() throws Exception {
         User admin = createUser(UserRole.ADMIN);
@@ -381,6 +437,13 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
                 .andExpect(status().isNotFound());
     }
 
+    // ==========================================================================
+    // 6. 테스트 픽스처 생성 헬퍼
+    // ==========================================================================
+
+    /**
+     * 지정한 사용자 소유의 비공개 {@code DRAFT} 제작 요청을 생성하고 생성된 요청 ID를 반환한다.
+     */
     private Long createDraft(User actor, String title) throws Exception {
         MvcResult res = mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(actor))
@@ -406,6 +469,10 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
         return ((Number) JsonPath.read(res.getResponse().getContentAsString(), "$.id")).longValue();
     }
 
+    /**
+     * 지정한 사용자 소유의 {@code QUEUED} 요청을 생성한 뒤 스텁 파이프라인 워커를 1회 실행해
+     * {@code REVIEW_PENDING} 상태(v1 영상 생성 완료)까지 전이시킨 요청 ID를 반환한다.
+     */
     private Long createQueuedAndRunToReviewPending(User actor, String title) throws Exception {
         MvcResult res = mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(actor))

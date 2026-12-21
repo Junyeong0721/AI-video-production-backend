@@ -24,10 +24,28 @@ import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
 import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
 import org.junit.jupiter.api.Test;
 
+/**
+ * 자막 SRT 렌더링({@link SubtitleSrtService}), FFmpeg 합성/자막 재합성 CLI 명령어 조립({@link FfmpegVideoComposerService}),
+ * CORS 오리진 화이트리스트 정화({@link CorsProperties}), stub 대본 기획기 null 방어 및
+ * 화자 발화 판별 유틸리티를 검증하는 고속 순수 단위 테스트 스위트.
+ *
+ * <p><b>검증 대상 계약</b>:
+ * <ul>
+ *   <li>UTF-8 SRT 타임코드 포맷·2줄 균등 줄바꿈 및 ASS/HTML 오버라이드 태그 인젝션 제거</li>
+ *   <li>FFmpeg xfade·오디오 트랙 분리/정규화·acrossfade·BGM 덕킹·{@code textfile} 기반 워터마크 필터 인젝션 격리</li>
+ *   <li>live 모드에서 클립/FFmpeg 누락 시 더미 폴백 거부(fail-fast) 및 위험 CORS 패턴 차단</li>
+ *   <li>Windows 맑은 고딕 폰트 감지, 10슬롯·레거시 {@code q4} 기반 발화 영상 판별 일관성</li>
+ * </ul>
+ * <p><b>유료 API 격리 ($0)</b>: 스프링 컨텍스트나 외부 네트워크 없이 순수 자바 객체만 인스턴스화해 검증하므로
+ * 유료 AI/Kling API 호출이 0건입니다.
+ */
 class SubtitleAndFfmpegUnitTests {
 
     private final SubtitleSrtService srtService = new SubtitleSrtService();
 
+    /**
+     * SRT 타임코드 포맷이 정확히 출력되며 20자를 넘는 긴 한글 자막이 가독성 좋게 2줄로 균등 줄바꿈되는지 검증한다.
+     */
     @Test
     void rendersValidUtf8SrtWithBalancedTwoLineWrapping() {
         List<SubtitleCueDto> cues = List.of(
@@ -43,6 +61,13 @@ class SubtitleAndFfmpegUnitTests {
         assertThat(firstCueBlock.lines().count()).isEqualTo(4);
     }
 
+    /**
+     * 다중 클립 합성 명령과 자막 전용 재합성 명령이 설계된 영상·오디오 필터 및 보안 규칙을 모두 충족하는지 검증한다.
+     *
+     * <p>불변 조건: 1080x1920 스케일, 0.3초 xfade/acrossfade, 1컷 무음(0.0)/2컷 대사(1.0) 오디오 분리 및
+     * 44.1kHz 스테레오 정규화·BGM 덕킹(0.22)·{@code faststart} 플래그, 그리고 악의적 워터마크 문자열의
+     * FFmpeg 필터 인젝션 차단({@code textfile=} + {@code expansion=none} 격리).
+     */
     @Test
     void buildsFfmpegComposeCommandWithXfadeAudioSplitWatermarkAndFaststart() {
         AiPipelineProperties props = new AiPipelineProperties();
@@ -110,6 +135,10 @@ class SubtitleAndFfmpegUnitTests {
                 .contains("-movflags +faststart");
     }
 
+    /**
+     * 사용자 입력 자막에 ASS 스타일 오버라이드({@code {\pos(0,0)}})나 HTML 태그({@code <b>})·개행 이스케이프가 섞여 있을 때
+     * 모두 안전하게 제거하고, 태그 제거 후 빈 문자열만 남은 큐는 SRT 출력에서 아예 제외하는지 검증한다.
+     */
     @Test
     void stripsAssAndHtmlOverrideTagsAndSkipsTagOnlyCues() {
         List<SubtitleCueDto> cues = List.of(
@@ -124,6 +153,11 @@ class SubtitleAndFfmpegUnitTests {
         assertThat(srt).doesNotContain("00:00:05,000 --> 00:00:10,000");
     }
 
+    /**
+     * {@code app.ai.mode=live} 운영 모드에서는 FFmpeg 바이너리나 클립 파일이 없을 때 조용히 24바이트 더미로 대체하지 않고
+     * 즉시 {@link IOException}을 던지는지, 그리고 {@link CorsProperties}가 와일드카드·{@code javascript:} 스킴을
+     * 제거하고 허용 도메인 끝 슬래시를 정규화하는지 검증한다.
+     */
     @Test
     void liveModeRejectsDummyFallbackWhenClipsOrFfmpegMissingAndCorsNormalizesTrailingSlash() {
         AiPipelineProperties liveProps = new AiPipelineProperties();
@@ -147,6 +181,10 @@ class SubtitleAndFfmpegUnitTests {
                 .containsExactly("http://localhost:3000", "https://shorts.cnsu.ac.kr");
     }
 
+    /**
+     * {@link StubScriptPlannerAdapter}가 {@code clarifyAnswers} 맵의 {@code null} 값이나
+     * 리스트 내부 {@code null} 원소를 만나도 {@code NullPointerException} 없이 정상적으로 3안을 생성하는지 검증한다.
+     */
     @Test
     void stubScriptPlannerHandlesNullClarifyValuesAndNullElementsSafely() {
         StubScriptPlannerAdapter adapter = new StubScriptPlannerAdapter();
@@ -168,6 +206,10 @@ class SubtitleAndFfmpegUnitTests {
                 .contains("He (Korean university student (male))");
     }
 
+    /**
+     * Windows 환경의 {@code malgun.ttf} 폰트 경로를 {@code FontName=Malgun Gothic}으로 자동 매핑하는지,
+     * 영문 프롬프트의 명시적 발화 지시 감지 및 10슬롯 코칭/레거시 {@code q4} 답변 기준 발화 영상 판별이 일관된지 검증한다.
+     */
     @Test
     void detectsWindowsMalgunSubtitleFontAndKlingNativeSpeechDirective() {
         AiPipelineProperties winProps = new AiPipelineProperties();

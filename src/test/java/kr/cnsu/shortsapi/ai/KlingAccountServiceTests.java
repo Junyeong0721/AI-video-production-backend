@@ -15,10 +15,27 @@ import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 
+/**
+ * Kling 계정 리소스 팩 잔여량(크레딧/유닛) 조회 서비스 {@link KlingAccountService}의 계약을 검증하는 단위 테스트.
+ *
+ * <p><b>검증 대상 계약</b>:
+ * <ul>
+ *   <li>{@code status="online"} 리소스 팩만 합산하고 만료({@code expired}) 팩은 잔여량에서 제외</li>
+ *   <li>Bearer 인증 헤더·조회 기간 쿼리 파라미터 전달 및 응답 DTO에 API 키가 절대 노출되지 않는 보안 규칙</li>
+ *   <li>5분 인메모리 캐싱 동작({@code refresh=false} 재사용 vs {@code refresh=true} 강제 재조회)</li>
+ *   <li>API 키 미설정({@code NOT_CONFIGURED}) 및 원격 5xx 오류({@code ERROR}) 시 예외 전파 없이 안전한 상태 DTO 반환</li>
+ * </ul>
+ * <p><b>유료 API 격리 ($0)</b>: 로컬 임시 {@link HttpServer}(127.0.0.1)로 {@code /account/costs} 엔드포인트를
+ * 모킹하므로 실제 Kling API나 네트워크를 전혀 호출하지 않습니다.
+ */
 class KlingAccountServiceTests {
 
     private final ObjectMapper objectMapper = JsonMapper.builder().build();
 
+    /**
+     * 정상 응답에서 {@code online} 팩만 합산(622/637)하고 만료 팩을 제외하며,
+     * 응답 문자열에 비밀 API 키가 포함되지 않고, 5분 캐시 및 강제 새로고침({@code refresh=true})이 정확히 동작하는지 검증한다.
+     */
     @Test
     void sumsOnlineResourcePacksCachesResultAndHidesKey() throws Exception {
         AtomicInteger calls = new AtomicInteger();
@@ -70,6 +87,10 @@ class KlingAccountServiceTests {
         }
     }
 
+    /**
+     * API 키가 비어 있을 때 {@code NOT_CONFIGURED}를, Kling 서버가 HTTP 500을 반환할 때 {@code ERROR} 상태 DTO를 반환하며
+     * 대시보드 UI가 깨지지 않도록 예외를 던지지 않는지 검증한다.
+     */
     @Test
     void reportsNotConfiguredAndErrorsWithoutThrowing() throws Exception {
         AiPipelineProperties noKey = new AiPipelineProperties();

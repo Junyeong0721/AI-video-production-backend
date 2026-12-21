@@ -9,8 +9,22 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 /**
- * AI 파이프라인 · 로컬 GPU LLM(Ollama / OpenAI 호환) · Kling 네이티브 음성/영상 · FFmpeg · BGM 외부화 설정 (app.ai.*).
- * - 모델명·엔드포인트·키는 프롬프트나 코드에 하드코딩하지 않고 환경변수·설정으로 주입합니다 (v2.13).
+ * AI 파이프라인 전역 외부화 설정 바인딩 클래스 (`app.ai.*`).
+ *
+ * <h3>시스템 내 역할 및 아키텍처</h3>
+ * <ul>
+ *   <li><b>LLM / 영상 모드 분리</b>: {@code APP_LLM_MODE}(app.ai.llm.mode)를 {@code APP_AI_MODE}(app.ai.mode)와
+ *       독립적으로 지정할 수 있도록 설계했습니다. 덕분에 Kling 유료 영상 API 키를 투입하기 전({@code APP_AI_MODE=stub})에도
+ *       로컬 GPU Ollama({@code APP_LLM_MODE=live}, $0)만으로 S03 10항목 프롬프트 코치와 3안 기획을 실연동 테스트할 수 있습니다.</li>
+ *   <li><b>Kling 네이티브 오디오 단일화</b>: 기존 외부 유료 TTS(Google Cloud TTS 등) 대신
+ *       {@code lipsyncMode = "kling-native"}를 고정 사용해 Kling 4.0이 영상·한국어 음성·립싱크를 한 번에 생성합니다.</li>
+ *   <li><b>설정 외부화 원칙</b>: 모델명·엔드포인트·API 키·타임아웃·단가 기준을 코드나 프롬프트에 하드코딩하지 않고
+ *       환경변수 및 {@code application.yml}로 주입합니다(v2.13).</li>
+ * </ul>
+ *
+ * <h3>연결 구성요소</h3>
+ * {@link ScriptPlannerConfiguration}, {@link kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter},
+ * Kling 영상 생성 어댑터, FFmpeg 후처리/자막 정렬 어댑터, 비용 추정 서비스가 이 빈을 주입받아 참조합니다.
  */
 @Getter
 @Setter
@@ -18,21 +32,33 @@ import org.springframework.stereotype.Component;
 @ConfigurationProperties(prefix = "app.ai")
 public class AiPipelineProperties {
 
-    /** stub (GPU/외부 키 없이 로컬·CI E2E 동작) | live (로컬 GPU Ollama + Kling API 실연동) */
+    // ==========================================================================
+    // 1. 전역 AI 파이프라인 실행 모드 및 하위 설정 그룹
+    // ==========================================================================
+
+    /** 전체 파이프라인 기본 모드 — stub(GPU·외부 키 없이 로컬/CI E2E 동작) | live(로컬 Ollama + Kling 실연동) */
     private String mode = "stub";
 
-    /** kling-native 단일 확정 (별도 유료 외부 TTS 미사용) */
+    /** 음성·립싱크 방식 — kling-native 단일 확정 (별도 유료 외부 TTS 미사용, $0.00) */
     private String lipsyncMode = "kling-native";
 
+    /** S03 프롬프트 코치 · S04 3안 기획 · S06 2차 수정용 LLM(Ollama / OpenAI 호환) 설정 */
     private LlmProperties llm = new LlmProperties();
+    /** Kling 영상 생성 API(연속 멀티샷 / 단컷 재생성 / 단가 계산) 설정 */
     private KlingProperties kling = new KlingProperties();
+    /** FFmpeg 영상 조립 · 로컬 Whisper/silencedetect 자막 자동 정렬 설정 */
     private FfmpegProperties ffmpeg = new FfmpegProperties();
+    /** 배경음악(BGM) 외부 프리셋 디렉터리 설정 */
     private BgmProperties bgm = new BgmProperties();
 
     /**
-     * 프롬프트 코치·3안 기획 LLM의 실효 모드를 반환합니다.
-     * - app.ai.llm.mode(APP_LLM_MODE)가 설정되어 있으면 이를 우선 적용하고, 비어 있으면 app.ai.mode(APP_AI_MODE)를 따릅니다.
-     * - 덕분에 Kling 키 투입 전(APP_AI_MODE=stub)에도 APP_LLM_MODE=live로 로컬 GPU Ollama만 단독 실연동 테스트할 수 있습니다.
+     * 프롬프트 코치·3안 기획 LLM의 실효 실행 모드({@code "live"} 또는 {@code "stub"})를 계산합니다.
+     *
+     * <p>우선순위: {@code app.ai.llm.mode}(환경변수 {@code APP_LLM_MODE})가 비어 있지 않으면 최우선 적용하고,
+     * 미지정 시 전역 {@code app.ai.mode}({@code APP_AI_MODE})로 폴백합니다.
+     * 이 분리 구조 덕분에 영상 생성은 스텁($0)으로 두면서 로컬 GPU Ollama만 단독 실연동할 수 있습니다.</p>
+     *
+     * @return 소문자로 정규화된 실효 LLM 모드 (기본값 {@code "stub"})
      */
     public String resolveLlmMode() {
         if (llm != null && llm.getMode() != null && !llm.getMode().isBlank()) {
@@ -41,6 +67,13 @@ public class AiPipelineProperties {
         return (mode != null && !mode.isBlank()) ? mode.trim().toLowerCase(Locale.ROOT) : "stub";
     }
 
+    // ==========================================================================
+    // 2. 로컬 GPU LLM (Ollama) 및 OpenAI 호환 엔드포인트 설정 (`app.ai.llm.*`)
+    // ==========================================================================
+
+    /**
+     * S03 10슬롯 프롬프트 코치, S04 3안 시안 생성기, S06 2차 수정기에서 호출하는 LLM 접속 설정.
+     */
     @Getter
     @Setter
     public static class LlmProperties {
@@ -60,6 +93,13 @@ public class AiPipelineProperties {
         private int maxInterviewTurns = 5;
     }
 
+    // ==========================================================================
+    // 3. Kling 4.0 영상 생성 API · 모델 라우팅 · 단가 설정 (`app.ai.kling.*`)
+    // ==========================================================================
+
+    /**
+     * Kling 영상 생성 API 호출, 폴링 타임아웃, 연속 멀티샷 모드 및 해상도별 모델 승격·단가 정책을 관리합니다.
+     */
     @Getter
     @Setter
     public static class KlingProperties {
@@ -72,9 +112,11 @@ public class AiPipelineProperties {
         private String baseUrl = "https://api-singapore.klingai.com";
         /** 기본 kling-4.0 (720p/1080p 풀지원) | 저비용 테스트 kling-4.0-flash (720p 전용 · 0.6 Units/초) | 레거시 kling-v2-master */
         private String model = "kling-4.0";
+        /** 비동기 영상 생성 태스크 상태 폴링 간격(밀리초, 기본 5초) */
         private long pollIntervalMs = 5000L;
         /** 5초 × 120회 = 최대 10분 대기 (1080p·혼잡 시간대 대비, 좀비 잡 판정 15분보다 짧게 유지) */
         private int maxPollAttempts = 120;
+        /** 단건 HTTP 요청(태스크 생성/조회/다운로드) 타임아웃(초) */
         private int timeoutSeconds = 60;
         /** 한 요청에서 동시에 생성할 컷 수 (Kling 계정 동시 생성 한도 5건보다 작게, 1이면 순서대로 생성) */
         private int maxParallelCuts = 3;
@@ -108,6 +150,10 @@ public class AiPipelineProperties {
                     || m.startsWith("kling-2.");
         }
 
+        /**
+         * 모델명이 경량 저비용 Flash 계열(예: {@code kling-4.0-flash})인지 판별합니다.
+         * Flash 모델은 720p 전용이며 1회 연속 생성 상한이 20초로 제한됩니다.
+         */
         public static boolean isFlashModel(String modelName) {
             return modelName != null && modelName.trim().toLowerCase(Locale.ROOT).contains("flash");
         }
@@ -146,10 +192,19 @@ public class AiPipelineProperties {
         }
     }
 
+    // ==========================================================================
+    // 4. FFmpeg 영상 조립 · 자막 자동 정렬 · BGM 프리셋 설정
+    // ==========================================================================
+
+    /**
+     * 로컬 FFmpeg 바이너리, 한글 자막 폰트, 그리고 $0 무료 자막 타임코드 정렬(Whisper / silencedetect) 설정.
+     */
     @Getter
     @Setter
     public static class FfmpegProperties {
+        /** 실행할 FFmpeg 바이너리 경로 또는 PATH 등록 명령어명 */
         private String binary = "ffmpeg";
+        /** 한글 자막 번인(drawtext/ass)에 사용할 폰트 파일 경로(미지정 시 OS 기본 한글 폰트 탐색) */
         private String fontPath = "";
         /** 선택: FFmpeg 9.1 내장 whisper.cpp 필터용 로컬 ggml 모델 경로 (예: models/whisper/ggml-small.bin, $0 무료) */
         private String whisperModelPath = "";
@@ -159,6 +214,9 @@ public class AiPipelineProperties {
         private boolean autoAlignSubtitles = true;
     }
 
+    /**
+     * 배경음악(BGM) 오디오 파일 저장 위치 설정 (`app.ai.bgm.*`).
+     */
     @Getter
     @Setter
     public static class BgmProperties {

@@ -15,8 +15,26 @@ import kr.cnsu.shortsapi.support.ApiTestSupport;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 
+/**
+ * 입시 일정({@code admission_schedules}) 기반 영상 자동 생성 규칙({@code auto_triggers}) API의
+ * CRUD·활성화 토글·입력 유효성 검증·관리자 RBAC·감사 로그 기록을 검증하는 통합 테스트.
+ *
+ * <p>연결 구성요소:
+ * <ul>
+ *   <li>컨트롤러/서비스: {@code AutoTriggerController}({@code /api/v1/triggers}), {@code AutoTriggerService}</li>
+ *   <li>DB 테이블: {@code admission_schedules}, {@code auto_triggers}, {@code audit_logs}</li>
+ * </ul>
+ */
 class AutoTriggerApiTests extends ApiTestSupport {
 
+    // ==========================================================================
+    // 1. 관리자 자동 생성 규칙 CRUD · 토글 · 감사 로그 검증
+    // ==========================================================================
+
+    /**
+     * 관리자가 자동 생성 규칙을 생성 → 수정 → 비활성화 토글 → 목록 조회 → 삭제하는 전체 수명주기를 수행하고,
+     * 각 변경 행위(4건 이상)가 {@code audit_logs}에 누락 없이 기록되는지 검증한다.
+     */
     @Test
     void adminCreatesUpdatesTogglesAndDeletesTrigger() throws Exception {
         String admin = bearer(createUser(UserRole.ADMIN));
@@ -59,6 +77,15 @@ class AutoTriggerApiTests extends ApiTestSupport {
         assertThat(audits).isGreaterThanOrEqualTo(4);
     }
 
+    // ==========================================================================
+    // 2. 입력 유효성 검증 · 비관리자 RBAC 차단 · 미존재 404 검증
+    // ==========================================================================
+
+    /**
+     * 방어 대상 결함: 지원하지 않는 영상 길이(예: 22초 → {@code INVALID_DURATION}),
+     * 존재하지 않는 입시 일정 참조({@code SCHEDULE_NOT_FOUND}), 허용 범위를 벗어난 D-day 오프셋(100일 → {@code VALIDATION_FAILED})이
+     * 잘못된 스케줄 규칙으로 저장되어 배치 실행 시 장애를 유발하는 것을 400 응답으로 사전 차단한다.
+     */
     @Test
     void validation() throws Exception {
         String admin = bearer(createUser(UserRole.ADMIN));
@@ -82,12 +109,19 @@ class AutoTriggerApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
     }
 
+    /**
+     * 방어 대상 공격: 관리자 권한이 없는 일반 요청자({@code REQUESTER})가 자동 생성 규칙 목록에 접근하는
+     * 수직 권한 상승 시도를 HTTP 403(Forbidden)으로 차단하는지 검증한다.
+     */
     @Test
     void nonAdminCannotUseTriggers() throws Exception {
         mockMvc.perform(get("/api/v1/triggers").header("Authorization", bearer(createUser(UserRole.REQUESTER))))
                 .andExpect(status().isForbidden());
     }
 
+    /**
+     * 존재하지 않는 자동 생성 규칙 ID 삭제 요청 시 500 대신 404({@code TRIGGER_NOT_FOUND})를 반환하는지 검증한다.
+     */
     @Test
     void unknownTriggerIs404() throws Exception {
         mockMvc.perform(delete("/api/v1/triggers/999999999").header("Authorization", bearer(createUser(UserRole.ADMIN))))
@@ -95,12 +129,22 @@ class AutoTriggerApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("TRIGGER_NOT_FOUND"));
     }
 
+    // ==========================================================================
+    // 3. 테스트 픽스처 생성 헬퍼
+    // ==========================================================================
+
+    /**
+     * 테스트용 입시 일정 레코드를 {@code admission_schedules} 테이블에 직접 삽입하고 생성된 ID를 반환한다.
+     */
     private Long anySchedule() {
         return jdbcTemplate.queryForObject(
                 "INSERT INTO admission_schedules (name, base_date) VALUES ('테스트 일정', DATE '2027-03-01') RETURNING id",
                 Long.class);
     }
 
+    /**
+     * 자동 생성 규칙 생성/수정 API 호출용 JSON 요청 본문 문자열을 조립한다.
+     */
     private static String json(String name, Long scheduleId, int offsetDays, int durationSec) {
         return "{\"name\":\"" + name + "\",\"scheduleId\":" + scheduleId + ",\"offsetDays\":" + offsetDays
                 + ",\"durationSec\":" + durationSec + ",\"ttsVoice\":\"ko_female_bright\",\"active\":true}";

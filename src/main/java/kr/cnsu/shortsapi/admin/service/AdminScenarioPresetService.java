@@ -28,16 +28,31 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * S03 스튜디오 · S08 관리자 시나리오 프리셋 CRUD 서비스 (v2.31, V9 scenario_presets).
- * - 조회: 로그인한 모든 활성 사용자 (관리자는 비활성 포함 전체, 일반 사용자는 활성 프리셋만)
- * - 등록·수정·삭제: 관리자 전용 + 감사 로그 기록
+ * S03 스튜디오 · S08 관리자 시나리오 프리셋 CRUD 서비스 (v2.31, V9 {@code scenario_presets}).
+ *
+ * <ul>
+ *   <li>연결 화면/API: {@code AdminScenarioPresetController} ({@code /api/v1/admin/scenario-presets})</li>
+ *   <li>연결 DB: {@code scenario_presets} 테이블 ({@link JdbcTemplate} 직접 SQL 사용)</li>
+ *   <li>권한 및 운영 규칙:
+ *     <ul>
+ *       <li>조회: 로그인한 모든 활성 사용자 허용. 단, 비관리자는 숨김({@code active = FALSE}) 프리셋을 볼 수 없도록 강제 필터링합니다.</li>
+ *       <li>등록·수정·삭제: 활성 관리자(ADMIN) 전용 + {@link AuditLogService} 감사 로그 기록</li>
+ *       <li>최대 등록 한도({@code 50}개), 허용 길이(10/15/20/25/30초), 제어 문자·유니코드 Bidi 문자 차단으로 S03 프롬프트 안전성을 지킵니다.</li>
+ *     </ul>
+ *   </li>
+ * </ul>
  */
 @Service
 @RequiredArgsConstructor
 public class AdminScenarioPresetService {
 
+    // ==========================================================================
+    // 1. 정책 상수 및 의존성
+    // ==========================================================================
+
     private static final Set<String> VALID_CATEGORIES = Set.of("STORY", "DEPT", "ADMISSION", "CUSTOM");
     private static final Set<Integer> VALID_DURATIONS = Set.of(10, 15, 20, 25, 30);
+    /** S03 프리셋 선택 UI 가독성과 DB 과부하를 지키기 위한 전체 등록 상한 */
     private static final int MAX_PRESETS = 50;
     private static final DateTimeFormatter KST_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.of("Asia/Seoul"));
@@ -47,6 +62,16 @@ public class AdminScenarioPresetService {
     private final AuditLogService auditLogService;
     private final UserRepository userRepository;
 
+    // ==========================================================================
+    // 2. 시나리오 프리셋 조회 · 등록 · 수정 · 삭제
+    // ==========================================================================
+
+    /**
+     * 시나리오 프리셋 목록을 {@code sort_order ASC, id ASC} 순으로 조회합니다.
+     *
+     * <p><strong>보안 규칙:</strong> 요청자가 {@code ADMIN}이 아니면 {@code activeOnlyParam=false}로 호출하더라도
+     * 서버에서 강제로 {@code active = TRUE} 조건을 적용해 작성 중이거나 숨긴 프리셋 노출을 막습니다.
+     */
     @Transactional(readOnly = true)
     public List<ScenarioPresetDto> list(Long actorId, boolean activeOnlyParam) {
         User actor = userRepository.findById(actorId)
@@ -63,6 +88,11 @@ public class AdminScenarioPresetService {
         return jdbcTemplate.query(sql, (rs, rowNum) -> mapRow(rs));
     }
 
+    /**
+     * 새 시나리오 프리셋을 검증·등록하고 감사 로그를 남깁니다. (관리자 전용)
+     *
+     * <p>관리자가 생성한 프리셋은 마이그레이션 시드 프리셋과 구분되도록 {@code custom-<12자리HEX>} 고유 코드를 부여합니다.
+     */
     @Transactional
     public ScenarioPresetDto create(Long actorId, ScenarioPresetRequestDto req) {
         User actor = adminGuard.requireActiveAdmin(actorId);
@@ -105,6 +135,9 @@ public class AdminScenarioPresetService {
         return loadById(id);
     }
 
+    /**
+     * 기존 시나리오 프리셋을 수정합니다. (관리자 전용, 존재하지 않는 ID이면 404 반환)
+     */
     @Transactional
     public ScenarioPresetDto update(Long actorId, Long id, ScenarioPresetRequestDto req) {
         User actor = adminGuard.requireActiveAdmin(actorId);
@@ -127,6 +160,9 @@ public class AdminScenarioPresetService {
         return loadById(id);
     }
 
+    /**
+     * 지정된 시나리오 프리셋을 삭제하고, 삭제 전 이름·부서 스냅샷을 감사 로그에 남깁니다. (관리자 전용)
+     */
     @Transactional
     public void delete(Long actorId, Long id) {
         User actor = adminGuard.requireActiveAdmin(actorId);
@@ -136,6 +172,11 @@ public class AdminScenarioPresetService {
                 existing.label() + " (" + existing.dept() + ")");
     }
 
+    // ==========================================================================
+    // 3. 단건 조회 및 ResultSet 매핑 헬퍼
+    // ==========================================================================
+
+    /** PK로 프리셋 단건을 조회하며 없으면 {@code 404 PRESET_NOT_FOUND}를 발생시킵니다. */
     private ScenarioPresetDto loadById(Long id) {
         List<ScenarioPresetDto> rows = jdbcTemplate.query(
                 "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
@@ -150,6 +191,7 @@ public class AdminScenarioPresetService {
         return rows.get(0);
     }
 
+    /** JDBC {@link ResultSet} 한 행을 KST 포맷이 적용된 {@link ScenarioPresetDto}로 변환합니다. */
     private static ScenarioPresetDto mapRow(ResultSet rs) throws SQLException {
         Timestamp updatedAt = rs.getTimestamp("updated_at");
         return new ScenarioPresetDto(
@@ -171,6 +213,13 @@ public class AdminScenarioPresetService {
         );
     }
 
+    // ==========================================================================
+    // 4. 입력 정제 · 제어 문자 차단 · 생성 키 추출 헬퍼
+    // ==========================================================================
+
+    /**
+     * 요청 DTO의 모든 문자열·카테고리·영상 길이·정렬 순서를 정규화하고 도메인 규칙을 검증합니다.
+     */
     private static ValidatedPreset validate(ScenarioPresetRequestDto req) {
         String label = cleanSingleLine(req.label(), "프리셋 이름", 60, true);
         String dept = cleanSingleLine(req.dept(), "학과·부서", 80, true);
@@ -202,6 +251,7 @@ public class AdminScenarioPresetService {
                 voicePreset, charPreset, autoOfficialPhotos, sortOrder, active);
     }
 
+    /** 단일 행 필드(이름·부서·제목 등)의 공백·길이·제어 문자(줄바꿈 포함 금지)를 검증합니다. */
     private static String cleanSingleLine(String raw, String fieldLabel, int maxLen, boolean required) {
         if (raw == null || raw.isBlank()) {
             if (required) {
@@ -222,6 +272,7 @@ public class AdminScenarioPresetService {
         return trimmed;
     }
 
+    /** 멀티라인 필드(기획 의도·추천 대본)의 개행을 {@code \n}으로 통일하고 금지 제어 문자를 검사합니다. */
     private static String cleanMultiline(String raw, String fieldLabel, int maxLen, boolean required) {
         if (raw == null || raw.isBlank()) {
             if (required) {
@@ -242,6 +293,13 @@ public class AdminScenarioPresetService {
         return normalized;
     }
 
+    /**
+     * 허용되지 않는 제어 문자가 포함되어 있는지 검사합니다.
+     *
+     * <p><strong>보안 이유:</strong> ASCII 제어 문자({@code < 0x20}, {@code 0x7F})뿐만 아니라
+     * 유니코드 양방향(Bidi) 오버라이드/격리 문자({@code U+202A..202E}, {@code U+2066..2069})도 함께 차단해
+     * 화면 표기 위조(Trojan Source류)와 LLM 프롬프트·자막 렌더링 오작동을 방지합니다.
+     */
     private static boolean hasControlChars(String text, boolean allowNewline) {
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
@@ -255,6 +313,12 @@ public class AdminScenarioPresetService {
         return false;
     }
 
+    /**
+     * PostgreSQL JDBC {@link KeyHolder}에서 새로 생성된 {@code id} 값을 안전하게 추출합니다.
+     *
+     * <p>PostgreSQL 드라이버는 {@code RETURN_GENERATED_KEYS} 사용 시 전체 컬럼 맵을 반환하므로
+     * 단일 {@code getKey()}를 호출하기 전에 {@code keys.get("id")}를 우선 확인합니다.
+     */
     private static Long extractGeneratedId(KeyHolder keyHolder) {
         Map<String, Object> keys = keyHolder.getKeys();
         if (keys != null && keys.get("id") instanceof Number n) {
@@ -268,6 +332,7 @@ public class AdminScenarioPresetService {
                 "프리셋 ID 생성에 실패했습니다.");
     }
 
+    /** 검증 및 정규화를 마친 시나리오 프리셋 값 묶음(내부 전달용). */
     private record ValidatedPreset(
             String label,
             String category,

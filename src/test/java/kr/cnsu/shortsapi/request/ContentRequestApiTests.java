@@ -24,19 +24,41 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MvcResult;
 
+/**
+ * 영상 제작 요청 핵심 API({@code /api/v1/requests}, {@code /api/v1/uploads/presign},
+ * {@code /api/v1/files}, {@code /api/v1/dashboard/summary}) 종합 통합 테스트.
+ *
+ * <p>요청 작성부터 문서·사진 첨부, 시안 편집·선택, 파이프라인 재시도, 자막 교정, 검수 승인,
+ * MP4 다운로드 통제, 컷별 프롬프트 재수정까지 전체 제작 생명주기와 보안 가드레일을 검증한다:
+ * <ul>
+ *   <li>요청 CRUD·멱등성({@code Idempotency-Key})·소유권 격리(RBAC)·복제·일괄 삭제</li>
+ *   <li>참고 문서(TXT/HWPX) 팩트 추출, Presign 이미지 업로드, HMAC 서명 미디어 URL 및 HTTP Range 스트리밍</li>
+ *   <li>프롬프트 비율·금지어 자동 정규화, 수동 대본 글자수 상한, 매직바이트·NUL 바이트·IDOR·자막 타임코드 겹침 차단</li>
+ *   <li>역할별 세부 권한 토글({@code rolePermissions}) 권한 상승 방지 및 5초 컷별 수정 프롬프트({@code cutPrompts}) 덮어쓰기</li>
+ * </ul>
+ */
 class ContentRequestApiTests extends ApiTestSupport {
 
+    /** 업로드 매직바이트 검증을 통과하는 최소 PNG 헤더 바이트 배열(12바이트). */
     private static final byte[] MINIMAL_PNG = new byte[] {
             (byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D
     };
 
+    // ==========================================================================
+    // 1. 요청 생성 · 멱등성 · 소유권 격리 · 상태 전이 · 복제 · 일괄 삭제 검증
+    // ==========================================================================
+
+    /**
+     * 요청자/검수자 간 생성·조회 권한 경계, {@code Idempotency-Key} 중복 요청 방지,
+     * 전역 워터마크 강제 적용, {@code DRAFT -> QUEUED -> CANCELED} 상태 전환, 복제 및 일괄 삭제 흐름을 검증한다.
+     */
     @Test
     void createListGetUpdateDuplicateCancelAndBulkDeleteFlow() throws Exception {
         User requesterA = createUser(UserRole.REQUESTER);
         User requesterB = createUser(UserRole.REQUESTER);
         User reviewer = createUser(UserRole.REVIEWER);
 
-        // 1) REVIEWER cannot create
+        // 1) 검수자(REVIEWER)는 신규 요청 생성 불가 -> 403 FORBIDDEN
         mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(reviewer))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -44,7 +66,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("FORBIDDEN"));
 
-        // 2) REQUESTER A creates DRAFT with Idempotency-Key (enforceAiWatermark forces true)
+        // 2) 요청자 A가 Idempotency-Key로 DRAFT 생성 (전역 enforceAiWatermark 정책에 의해 showAiWatermark=true 강제)
         MvcResult createRes = mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(requesterA))
                         .header("Idempotency-Key", "idem-key-001")
@@ -58,7 +80,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andReturn();
         Long reqId = ((Number) JsonPath.read(createRes.getResponse().getContentAsString(), "$.id")).longValue();
 
-        // Duplicate Idempotency-Key returns same request ID without inserting duplicate
+        // 동일 Idempotency-Key 재전송 시 중복 생성 없이 기존 요청 ID 반환
         mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(requesterA))
                         .header("Idempotency-Key", "idem-key-001")
@@ -67,7 +89,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.id").value(reqId));
 
-        // 3) REQUESTER B cannot view REQUESTER A's request, REVIEWER can
+        // 3) 다른 요청자(B)는 A의 요청 조회 403 차단, 검수자(REVIEWER)는 조회 허용
         mockMvc.perform(get("/api/v1/requests/" + reqId)
                         .header("Authorization", bearer(requesterB)))
                 .andExpect(status().isForbidden());
@@ -76,7 +98,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(reqId));
 
-        // 4) Update DRAFT -> QUEUED, then cancel QUEUED -> CANCELED
+        // 4) DRAFT -> QUEUED 수정 후 취소(CANCELED) 전환
         mockMvc.perform(put("/api/v1/requests/" + reqId)
                         .header("Authorization", bearer(requesterA))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -90,7 +112,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("CANCELED"));
 
-        // 5) Duplicate and bulk delete
+        // 5) 요청 복제(DRAFT) 및 일괄 삭제 후 404 확인
         MvcResult dupRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/duplicate")
                         .header("Authorization", bearer(requesterA)))
                 .andExpect(status().isCreated())
@@ -109,12 +131,21 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isNotFound());
     }
 
+    // ==========================================================================
+    // 2. 문서 업로드 · 사진 Presign/서명 URL · 시안/검수/자막/다운로드/대시보드 검증
+    // ==========================================================================
+
+    /**
+     * TXT 참고 문서 업로드·팩트 추출·삭제와 PNG Presign 직접 업로드,
+     * HMAC 서명 미디어 URL({@code ?exp=&sig=}) 접근 제어, 그리고 {@code request_assets} 메타데이터 정합화
+     * ({@code storage_key} 단독 행의 서명 URL 자동 복원 포함)를 검증한다.
+     */
     @Test
     void documentUploadDeleteAndPhotoPresignFlow() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
         Long reqId = createDraft(requester, "문서·사진 테스트");
 
-        // Upload TXT document -> facts extracted
+        // TXT 문서 업로드 -> 본문 팩트 자동 추출 확인
         MockMultipartFile txtFile = new MockMultipartFile(
                 "file",
                 "입시요강.txt",
@@ -134,7 +165,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                         .header("Authorization", bearer(requester)))
                 .andExpect(status().isNoContent());
 
-        // Presign PNG upload -> PUT direct -> GET /api/v1/files/...
+        // PNG 업로드 Presign 발급 -> direct PUT 업로드 -> 서명된 publicUrl로 조회(nosniff 헤더 확인)
         MvcResult presignRes = mockMvc.perform(post("/api/v1/uploads/presign")
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -164,7 +195,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("MEDIA_URL_INVALID_OR_EXPIRED"));
 
-        // Attach uploaded PNG to request -> verify storage_key / mime_type / size_bytes populated in request_assets
+        // 업로드한 PNG를 요청에 첨부 -> request_assets에 storage_key·mime_type·size_bytes가 정합화되어 저장되는지 검증
         String updateWithPhoto = """
                 {
                   "title": "문서·사진 테스트",
@@ -202,7 +233,7 @@ class ContentRequestApiTests extends ApiTestSupport {
         assertThat(assetMeta.get("mime_type")).isEqualTo("image/png");
         assertThat(((Number) assetMeta.get("size_bytes")).longValue()).isEqualTo(12L);
 
-        // Verify storage_key-only row (image_url IS NULL) resolves to signed /api/v1/files/{storage_key}?exp=...&sig=...
+        // image_url이 NULL이고 storage_key만 있는 레코드도 조회 시 서명 URL로 자동 복원되는지 확인
         jdbcTemplate.update(
                 "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, sort_order) "
                         + "VALUES ('ph-null-url', ?, 'manual.jpg', '#1B365D', 'photos/manual.jpg', NULL, 'image/jpeg', 2048, 'I2V_REF', 1)",
@@ -214,13 +245,18 @@ class ContentRequestApiTests extends ApiTestSupport {
         assertThat(manualUrl).startsWith("/api/v1/files/photos/manual.jpg?exp=").contains("&sig=");
     }
 
+    /**
+     * 시안 컷 수정 → 시안 선택({@code QUEUED}) → 진행률 조회 → 실패 건 관리자 재시도(요청자 403 차단) →
+     * 무료 자막 교정 → MP4 다운로드 권한 통제(기본 ADMIN 전용) → 검수 승인({@code PUBLISH_PENDING}) →
+     * 대시보드 요약 카운트 반영까지의 핵심 제작 파이프라인 API 연동을 검증한다.
+     */
     @Test
     void proposalEditSelectProgressRetryReviewSubtitlesDownloadAndDashboard() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
         User reviewer = createUser(UserRole.REVIEWER);
         User admin = createUser(UserRole.ADMIN);
 
-        // Create request with embedded proposal A
+        // A안이 포함된 PROPOSAL_READY 상태 요청 생성
         String body = """
                 {
                   "title": "컴퓨터공학과 홍보영상",
@@ -261,7 +297,7 @@ class ContentRequestApiTests extends ApiTestSupport {
         Long reqId = ((Number) JsonPath.read(created.getResponse().getContentAsString(), "$.id")).longValue();
         String proposalId = JsonPath.read(created.getResponse().getContentAsString(), "$.proposals[0].id");
 
-        // PATCH proposal scene
+        // 시안 1컷 대본·프롬프트 부분 수정(PATCH)
         mockMvc.perform(patch("/api/v1/requests/" + reqId + "/proposals/" + proposalId)
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -271,7 +307,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.scenes[0].narrationKo").value("수정된 컷 대본입니다."));
 
-        // POST select proposal -> QUEUED + pipeline_jobs created
+        // 시안 선택 제출 -> QUEUED 전환 및 파이프라인 작업 생성
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals/" + proposalId + "/select")
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -280,14 +316,14 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.status").value("QUEUED"))
                 .andExpect(jsonPath("$.selectedProposalId").value(proposalId));
 
-        // GET progress
+        // 5단계 파이프라인 진행 상태 조회
         mockMvc.perform(get("/api/v1/requests/" + reqId + "/progress")
                         .header("Authorization", bearer(requester)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("QUEUED"))
                 .andExpect(jsonPath("$.steps.length()").value(5));
 
-        // Simulate FAILED -> ADMIN retry
+        // 실패(FAILED) 상태 모의 -> 일반 요청자 재시도 403 차단, 관리자 재시도 시 QUEUED 복구
         jdbcTemplate.update("UPDATE content_requests SET status = 'FAILED' WHERE id = ?", reqId);
         jdbcTemplate.update("UPDATE job_steps SET status = 'FAILED', error_message = '일시 지연' WHERE request_id = ? AND step = 'CLIPS'", reqId);
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/retry")
@@ -298,14 +334,14 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("QUEUED"));
 
-        // Simulate REVIEW_PENDING + video_version v1
+        // 검수 대기(REVIEW_PENDING) 및 영상 버전 v1 모의 생성
         jdbcTemplate.update("UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = 1 WHERE id = ?", reqId);
         jdbcTemplate.update(
                 "INSERT INTO video_versions (request_id, version, resolution, video_url, cues_json) "
                         + "VALUES (?, 1, '720p', '/api/v1/files/videos/demo.mp4', '[{\"index\":1,\"startSec\":0,\"endSec\":5,\"sceneLabel\":\"1컷\",\"text\":\"원본 자막\"}]'::jsonb)",
                 reqId);
 
-        // PATCH subtitles ($0)
+        // 무료($0) 자막 텍스트 교정(PATCH)
         mockMvc.perform(patch("/api/v1/requests/" + reqId + "/versions/1/subtitles")
                         .header("Authorization", bearer(reviewer))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -315,7 +351,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.versions[0].cues[0].text").value("교정된 자막입니다."));
 
-        // GET download URL (v2.14: 기본값 ADMIN 전용 보안 통제 — 요청자/검수자 403, 관리자 200 HMAC 서명 URL 발급)
+        // 다운로드 URL 발급 (v2.14: 기본값 ADMIN 전용 보안 통제 — 요청자/검수자 403, 관리자 200 HMAC 서명 URL 발급)
         mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
                         .header("Authorization", bearer(requester)))
                 .andExpect(status().isForbidden())
@@ -332,7 +368,7 @@ class ContentRequestApiTests extends ApiTestSupport {
         String dlUrl = JsonPath.read(dlRes.getResponse().getContentAsString(), "$.downloadUrl");
         assertThat(dlUrl).startsWith("/api/v1/files/videos/demo.mp4?exp=").contains("&sig=");
 
-        // POST review APPROVED -> PUBLISH_PENDING + notification sent
+        // 검수 승인(APPROVED) -> PUBLISH_PENDING 전환 및 검수 이력 기록
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
                         .header("Authorization", bearer(reviewer))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -341,7 +377,7 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.status").value("PUBLISH_PENDING"))
                 .andExpect(jsonPath("$.reviews[0].decision").value("APPROVED"));
 
-        // GET dashboard summary reflects publishPending >= 1
+        // 대시보드 요약 API에 배포 대기 건수(publishPending >= 1) 반영 확인
         MvcResult dashRes = mockMvc.perform(get("/api/v1/dashboard/summary")
                         .header("Authorization", bearer(admin)))
                 .andExpect(status().isOk())
@@ -351,6 +387,15 @@ class ContentRequestApiTests extends ApiTestSupport {
         assertThat(publishPending.longValue()).isGreaterThanOrEqualTo(1L);
     }
 
+    // ==========================================================================
+    // 3. 프롬프트 안전 정규화 · 수동 대본 상한 · 보안 가드레일(IDOR/위조/자막) 검증
+    // ==========================================================================
+
+    /**
+     * {@code clarifyAnswers}/{@code selectedFacts} 저장 및 복제 보존,
+     * 세로형({@code 9:16}) 요청에서 상충하는 {@code 16:9} 프롬프트 치환 및 금지 가드(교복·화면 텍스트·워터마크 배제) 자동 주입,
+     * 그리고 15초 수동 대본 글자수 상한(공백 제외 72자) 초과 시 {@code SCRIPT_TOO_LONG} 차단을 검증한다.
+     */
     @Test
     void clarifyFactsPersistencePromptSafetyAndScriptLimitEnforcement() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -419,14 +464,14 @@ class ContentRequestApiTests extends ApiTestSupport {
         assertThat(normalizedPrompt).contains("no text on screen");
         assertThat(normalizedPrompt).contains("no watermark");
 
-        // Duplicate preserves clarifyAnswers and selectedFacts
+        // 요청 복제 시에도 clarifyAnswers와 selectedFacts가 그대로 유지되는지 확인
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/duplicate")
                         .header("Authorization", bearer(requester)))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.clarifyAnswers.q5[0]").value("대학생(남)"))
                 .andExpect(jsonPath("$.selectedFacts.length()").value(2));
 
-        // PATCH proposal scene also normalizes conflicting 16:9 & missing guards
+        // 시안 컷 수정(PATCH) 시에도 상충하는 16:9 비율 표기와 누락된 금지 가드가 자동 정규화되는지 확인
         MvcResult patched = mockMvc.perform(patch("/api/v1/requests/" + reqId + "/proposals/" + propId)
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -440,7 +485,7 @@ class ContentRequestApiTests extends ApiTestSupport {
         assertThat(patchedPrompt).doesNotContain("16:9");
         assertThat(patchedPrompt).contains("no high school uniforms");
 
-        // MANUAL script exceeding 15s hard limit (72 non-whitespace chars) is rejected with SCRIPT_TOO_LONG
+        // 15초 수동 대본(MANUAL) 상한(공백 제외 72자)을 초과하면 400 SCRIPT_TOO_LONG으로 거절
         String over72 = "가".repeat(73);
         String overLimitPayload = """
                 {
@@ -468,6 +513,11 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("SCRIPT_TOO_LONG"));
     }
 
+    /**
+     * 비공개 문서·자막({@code docs/}, {@code .srt}) 직접 접근 404 차단, 복제 문서 영속화,
+     * 위조된 PDF 매직바이트 거절, 타 요청 시안 ID 주입(IDOR) 차단,
+     * {@code REVIEW_PENDING} 삭제 차단 및 겹치거나 영상 길이를 초과하는 자막 타임코드 차단을 검증한다.
+     */
     @Test
     void securityGuardsBlockPublicDocsSpoofedMagicIdorSubtitleOverlapsAndPersistCopiedDocs() throws Exception {
         User requesterA = createUser(UserRole.REQUESTER);
@@ -603,6 +653,15 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("INVALID_SUBTITLE_TIMECODE"));
     }
 
+    // ==========================================================================
+    // 4. 입력 유효성 · Range 스트리밍 · HWPX 추출 · 역할 권한 토글 및 컷 재수정 검증
+    // ==========================================================================
+
+    /**
+     * 배열 내 {@code null} 원소({@code 400 VALIDATION_FAILED}), 미지원 {@code Content-Type}({@code 415}),
+     * 멀티파트 파일 누락({@code 400})의 안전한 예외 응답과,
+     * 30초(6컷) 요청을 15초(3컷)로 단축 저장할 때 초과 컷({@code scene_no > 3})이 자동 정리되는지 검증한다.
+     */
     @Test
     void validationGuardsNullElementsUnsupportedMediaTypesAndPrunesExcessScenesOnDurationShorten() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -698,6 +757,11 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.proposals[0].scenes.length()").value(3));
     }
 
+    /**
+     * 서명된 미디어 파일의 HTTP {@code Range} 부분 스트리밍({@code 206 Partial Content} 및 범위 초과 {@code 416}),
+     * HWPX(ZIP XML) 한글 문서의 본문 팩트 추출, 그리고 4KB 오프셋 이후 숨겨진 NUL 바이트가 포함된
+     * 위장 텍스트 파일의 {@code 400 INVALID_DOCUMENT_CONTENT} 차단을 검증한다.
+     */
     @Test
     void fileRangeStreamingHwpxExtractionAndNulByteGuards() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -759,6 +823,14 @@ class ContentRequestApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("INVALID_DOCUMENT_CONTENT"));
     }
 
+    /**
+     * v2.14 역할별 세부 권한 토글({@code rolePermissions}) 및 5초 컷별 수정 프롬프트({@code cutPrompts}) 종단간 검증:
+     * <ul>
+     *   <li>관리자가 {@code REVIEWER}에게 MP4 다운로드를 허용해도 비관리자의 관리 권한 상승 시도는 서버가 자동 차단</li>
+     *   <li>검수자가 2컷만 지정해 재수정 프롬프트를 전달하면 해당 컷에만 {@code [Revision directive: ...]}가 비율·금지어 정규화되어 반영</li>
+     *   <li>같은 컷을 대괄호가 포함된 지시로 재수정해도 기존 지시가 깨끗이 치환되어 중복 꼬리표가 생기지 않음</li>
+     * </ul>
+     */
     @Test
     void v214RolePermissionToggleGuardrailsAndCutPromptRevisionWorkEndToEnd() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -918,6 +990,11 @@ class ContentRequestApiTests extends ApiTestSupport {
         assertThat(revisedAgain).doesNotContain("Bright sunlit campus computer lab");
     }
 
+    // ==========================================================================
+    // 5. 테스트 픽스처 및 샘플 파일 생성 헬퍼
+    // ==========================================================================
+
+    /** 지정한 문단 목록을 담은 최소 구조의 HWPX(ZIP + {@code Contents/section0.xml}) 바이트 배열을 생성한다. */
     private static byte[] buildSampleHwpx(String... paragraphs) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (ZipOutputStream zos = new ZipOutputStream(out)) {
@@ -933,6 +1010,7 @@ class ContentRequestApiTests extends ApiTestSupport {
         return out.toByteArray();
     }
 
+    /** 지정 사용자로 기본 {@code DRAFT} 상태 요청을 생성하고 발급된 요청 ID를 반환한다. */
     private Long createDraft(User actor, String title) throws Exception {
         MvcResult res = mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(actor))
@@ -943,6 +1021,7 @@ class ContentRequestApiTests extends ApiTestSupport {
         return ((Number) JsonPath.read(res.getResponse().getContentAsString(), "$.id")).longValue();
     }
 
+    /** 기본 20초 16:9 영상 요청 생성 JSON 문자열을 조립한다. */
     private static String createRequestJson(String title, String status) {
         return """
                 {

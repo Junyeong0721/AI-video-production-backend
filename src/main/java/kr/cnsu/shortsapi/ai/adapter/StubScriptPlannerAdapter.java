@@ -12,25 +12,70 @@ import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.ProposalVariantDto;
 
 /**
- * 기본 로컬 프롬프트 코치 · 3안 기획 어댑터 (app.ai.llm.mode=stub).
- * - GPU/외부 API 키 없이도 10개 세부 항목 다중 턴 인터뷰와 Kling 네이티브 음성 규격 3안을 생성합니다.
+ * 로컬 결정적(Deterministic) 프롬프트 코치 · 3안 기획 · 2차 수정 어댑터 ({@code APP_LLM_MODE=stub}).
+ *
+ * <h3>AI 파이프라인 내 이중 역할</h3>
+ * <ol>
+ *   <li><b>스텁 모드 기본 구현체</b>: {@code APP_LLM_MODE} 및 {@code APP_AI_MODE}가 {@code stub}일 때
+ *       GPU·Ollama·외부 유료 키 없이도 S03 10슬롯 체크리스트 인터뷰, S04 3안(2~6컷) 시안 생성,
+ *       S06 2차 수정까지 전체 워크플로우를 100% 결정적으로 실행합니다($0.00).</li>
+ *   <li><b>7B Live LLM 안전 폴백(Fallback) 엔진</b>: {@link LiveScriptPlannerAdapter} 실행 중
+ *       7B 모델이 3안 중 일부(B/C안 등)를 누락하거나 2차 수정 JSON 파싱에 실패했을 때,
+ *       동일 시안을 단순 복사하지 않고 이 어댑터의 결정적 변형 시안으로 누락분을 보완합니다.</li>
+ * </ol>
+ *
+ * <h3>핵심 설계 규칙</h3>
+ * <ul>
+ *   <li><b>Kling 네이티브 음성 규격</b>: 별도 Google TTS를 쓰지 않고 2컷 이후 영문 프롬프트에 한국어 대사·음성 프로필·
+ *       립싱크 지시문과 2인 대화 화자 분리({@code Speaker A/B} 교대 발화 + 상대방 무음 경청)를 직접 삽입합니다.</li>
+ *   <li><b>10~30초 2~6컷 분배</b>: 6개 표준 캠퍼스 블루프린트 중 1컷(드론 오프닝)과 6컷(지원 CTA 엔딩)을
+ *       항상 양 끝에 고정하고 영상 길이에 맞춰 중간 컷을 선별합니다.</li>
+ * </ul>
+ *
+ * <h3>연결 구성요소</h3>
+ * {@link kr.cnsu.shortsapi.ai.config.ScriptPlannerConfiguration}이 스텁 모드일 때 빈으로 등록하며,
+ * {@link PromptChecklistSupport}의 10슬롯 추론·사진 매칭 규칙과 {@link LiveScriptPlannerAdapter}의 폴백 호출과 연결됩니다.
  */
 public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
 
+    /** 모든 영상은 5초 단위 컷(10초=2컷 ~ 30초=6컷)으로 분할합니다. */
     private static final int CUT_SEC = 5;
 
+    // ==========================================================================
+    // 1. S03 10슬롯 프롬프트 보완 코치 인터뷰
+    // ==========================================================================
+
+    /**
+     * LLM 호출 없이 규칙 기반으로 10슬롯 체크리스트를 채우고 다음 추천 질문을 생성합니다.
+     * 실제 추론·질문 생성·통합 프롬프트 초안 조립은 {@link PromptChecklistSupport}에 위임합니다.
+     */
     @Override
     public ClarifyResponseDto buildClarifyQuestions(ClarifyCommand cmd) {
         Map<String, String> slots = PromptChecklistSupport.inferBaseSlots(cmd);
         return PromptChecklistSupport.buildResponse(cmd, slots, null, null, 5);
     }
 
+    // ==========================================================================
+    // 2. S04 3안(A/B/C) · 2~6컷 결정적 시안 생성
+    // ==========================================================================
+
+    /**
+     * 요청 길이(10~30초 → 2~6컷)와 S03 체크리스트 답변을 반영해 A·B·C 3개 시안을 결정적으로 조립합니다.
+     *
+     * <p>처리 흐름:
+     * 1) 슬롯 답변에서 핵심 강점·CTA·조명·복장·화자(1인/2인, 성별) 지시문 추출
+     * 2) 수동 대본({@link ScriptMode#MANUAL})일 경우 단어 수 기준으로 컷별 대사 균등 분할
+     * 3) 6개 캠퍼스 표준 블루프린트 중 컷 수에 맞는 인덱스 조합({@code selectedIndices}) 선별
+     * 4) A(공식·신뢰), B(스토리/반전 드라마), C(시네마틱·미래비전) 3개 시안 조립 후 $0.00 비용 반환</p>
+     */
     @Override
     public ProposalPlanResult generateProposals(ProposalCommand cmd) {
+        // 10~30초를 5초 단위 2~6컷 범위로 안전하게 클램핑
         int cutCount = Math.max(2, Math.min(6, cmd.durationSec() / 5));
         AspectRatioCode ratio = cmd.aspectRatio() == null ? AspectRatioCode.LANDSCAPE_16_9 : cmd.aspectRatio();
         Map<String, List<String>> qa = cmd.clarifyAnswers() == null ? Map.of() : cmd.clarifyAnswers();
 
+        // 신규 슬롯 키 우선 조회 + 레거시 질문 키(q1~q5) 하위 호환 폴백
         String strengthAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_KEY_STRENGTHS, "q1");
         String moodAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_LIGHTING_MOOD, "q2");
         String ctaAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_CALL_TO_ACTION, "q3");
@@ -49,6 +94,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                         : "2027 모집요강, 입학처에서 확인하세요.";
         String toneTag = moodAns == null ? "" : " (" + truncate(moodAns, 16) + ")";
 
+        // 발화 여부 · 2인 교대 대화 여부 · 반전 시나리오 여부 · 주인공 성별/음성 프로필 결정
         boolean isTalking = PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, true);
         boolean isTwoPerson = isTalking && PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns);
         boolean isTwist = PromptChecklistSupport.isTwistScenario(cmd.title(), cmd.purpose(), cmd.scriptText());
@@ -63,6 +109,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                 ? "young Korean female voice, bright and reassuring tone, standard Seoul accent"
                 : "warm Korean male senior voice, friendly and reassuring tenor, standard Seoul accent";
 
+        // Kling 화면 생성 안전 가드(교복 금지·화면 문자/로고/워터마크 금지·참조 인물 일관성) 접미사 조립
         String outfitDirective = (charAns != null && charAns.contains("실습복"))
                 ? "college students wearing authentic department lab or uniform attire, no high school uniforms"
                 : "college students in casual clothes or college varsity jackets, no high school uniforms";
@@ -84,11 +131,13 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                 + ", cinematic, photorealistic, same character as the reference image, "
                 + "no text on screen, no letters, no numbers on screens or signs, no logos, no watermark.";
 
+        // 수동 대본(MANUAL) 모드이면 사용자가 작성한 텍스트를 컷 수에 맞춰 균등 분할
         List<String> manualParts = cmd.scriptMode() == ScriptMode.MANUAL
                 && cmd.scriptText() != null && !cmd.scriptText().isBlank()
                 ? splitManualScript(cmd.scriptText().trim(), cutCount)
                 : List.of();
 
+        // 30초(6컷) 기준 표준 캠퍼스 홍보 스토리보드 블루프린트 (인덱스 0=드론 오프닝, 5=지원 엔딩)
         List<CutBlueprint> blueprints = List.of(
                 new CutBlueprint(dept + " 드론 오프닝", "핵심 혜택 시선 집중", "칠갑산 아침 캠퍼스", "#1B365D", false,
                         "충남 공립대, " + dept + " 안내입니다.",
@@ -122,6 +171,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                         "Korean university student smiles warmly toward the camera as it pulls back over campus. " + characterSuffix)
         );
 
+        // 10~30초(2~6컷) 길이에 맞춰 오프닝(0)·엔딩(5)을 양 끝에 고정하고 핵심 중간 컷을 단계적으로 포함
         int[] selectedIndices = switch (cutCount) {
             case 2 -> new int[] {0, 5};
             case 3 -> new int[] {0, 2, 5};
@@ -149,6 +199,18 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         return new ProposalPlanResult(variants, BigDecimal.ZERO.setScale(2));
     }
 
+    // ==========================================================================
+    // 3. S06 1차→2차 텍스트 수정 지시 반영 (스텁 및 Live LLM 실패 시 폴백)
+    // ==========================================================================
+
+    /**
+     * LLM 호출 없이 사용자의 2차 수정 지시({@code revisionPrompt})를 2컷 이후 영문 연출에 결정적으로 반영합니다.
+     *
+     * <p>안전 처리 사항:
+     * - 제어문자 제거 및 대괄호 치환으로 마커 구조 깨짐 방지
+     * - 기존 {@code [Revision directive: ...]} 블록을 먼저 제거해 2차·3차 반복 수정 시 지시문이 누적되지 않도록 방지
+     * - 1컷(캠퍼스 드론 오프닝)은 원형을 보존하고 2컷 이후 인물/전개 컷에만 수정 지시와 주인공 유지 플래그 부착</p>
+     */
     @Override
     public List<ProposalSceneDto> reviseProposalScenes(RevisionCommand command) {
         List<ProposalSceneDto> base = command.existingScenes() == null ? List.of() : command.existingScenes();
@@ -159,6 +221,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                 .replace('[', '(').replace(']', ')').trim();
         List<ProposalSceneDto> out = new ArrayList<>(base.size());
         for (ProposalSceneDto sc : base) {
+            // 이전 수정 라운드에서 붙은 마커를 제거해 동일 마커가 중복 누적되지 않게 함
             String basePrompt = (sc.visualPromptEn() == null ? "" : sc.visualPromptEn())
                     .replaceAll("\\s*\\[Revision directive:[^\\]]*\\]", "").trim();
             String updatedPrompt = basePrompt;
@@ -175,6 +238,20 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         return out;
     }
 
+    // ==========================================================================
+    // 4. 시안 컷 조립 · Kling 네이티브 1인/2인 화자 분리 · 참조 사진 매칭
+    // ==========================================================================
+
+    /**
+     * 단일 시안(A/B/C)에 대해 선별된 컷 목록을 조립합니다.
+     *
+     * <p>핵심 처리:
+     * - 인물이 등장하는 2컷 이후 발화 컷에는 Kling 네이티브 한국어 대사 지시문 주입
+     * - 2인 대화형({@code isTwoPerson})이면 컷 번호 홀/짝으로 화자 A(수험생)·화자 B(선배)를 교대 지정하고
+     *   {@code the other remains silent}를 명시해 Kling 동시 발화·립싱크 꼬임을 차단
+     * - 첨부 사진 중 컷 맥락에 가장 잘 맞는 사진을 연속 중복 없이 매칭하며,
+     *   강의실/실습실 사진({@code CLASSROOM_LAB})이면 부드러운 push-in zoom과 얕은 심도를 자동 보강</p>
+     */
     private ProposalVariantDto buildVariant(
             Long requestId,
             ProposalCode code,
@@ -211,6 +288,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
             if (isTalking && bp.hasCharacter() && !narration.isBlank()) {
                 String safeNarration = narration.replace("\"", "'").trim();
                 if (isTwoPerson) {
+                    // 2인 대화 화자 분리: 짝수 컷(2,4,6)은 수험생(Speaker A), 홀수 컷(3,5)은 선배(Speaker B)가 단독 발화
                     boolean seniorTurn = ((i + 1) % 2 == 1);
                     String activeSpeaker = seniorTurn ? "Speaker B (friendly university senior)" : "Speaker A (curious prospective student)";
                     String activeVoice = seniorTurn ? secondVoiceProfile : voiceProfile;
@@ -227,6 +305,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                 }
             }
             String range = String.format("00:%02d~00:%02d", i * CUT_SEC, (i + 1) * CUT_SEC);
+            // 직전 컷과 동일한 사진이 연달아 배정되지 않도록 prevPhotoId를 함께 전달해 최적 사진 선택
             String matchedPhotoId = PromptChecklistSupport.resolveBestPhotoIdForCut(
                     i + 1, selectedIndices.length, label, narration, promptEn, null, prevPhotoId, photos);
             prevPhotoId = matchedPhotoId;
@@ -241,6 +320,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                     }
                 }
             }
+            // 실제 강의실·실습실 참조 사진이 매칭된 컷은 인물 집중도를 높이기 위해 줌인·심도 연출 자동 추가
             if ("CLASSROOM_LAB".equalsIgnoreCase(matchedTag)) {
                 promptEn = promptEn.replaceAll("[.\\s]+$", "")
                         + ", smooth slow camera push-in zoom toward the active student in medium close-up, shallow depth of field.";
@@ -253,6 +333,14 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         return new ProposalVariantDto(scopedId, code, name, tone, scenes);
     }
 
+    // ==========================================================================
+    // 5. 수동 대본 분할 · 문자열 보조 유틸 · 표준 컷 블루프린트 레코드
+    // ==========================================================================
+
+    /**
+     * 사용자가 {@link ScriptMode#MANUAL}로 직접 입력한 전체 대본을 어절(공백) 단위로 {@code count}개 컷에 고르게 나눕니다.
+     * 남은 어절 수를 남은 컷 수로 올림 나눗셈({@code ceil})해 앞쪽 컷부터 균형 있게 배분합니다.
+     */
     private static List<String> splitManualScript(String text, int count) {
         String[] words = text.split("\\s+");
         if (words.length <= count) {
@@ -308,6 +396,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         return s.length() <= max ? s : s.substring(0, max);
     }
 
+    /** A/B/C 각 시안의 컷 제목·배경색·인물 등장 여부·시안별 기본 한국어 대사·영문 베이스 프롬프트를 묶는 내부 블루프린트 */
     private record CutBlueprint(
             String labelA, String labelB, String labelC,
             String bg, boolean hasCharacter,

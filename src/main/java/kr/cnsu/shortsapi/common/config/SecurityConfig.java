@@ -39,10 +39,17 @@ import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 보안 및 CORS 설정 (프론트엔드 Next.js ↔ Spring Boot 연동)
- * - 인증: Authorization: Bearer &lt;JWT&gt; (로그인 응답의 accessToken)
- * - 권한: JWT role 클레임 → ROLE_REQUESTER / ROLE_REVIEWER / ROLE_ADMIN
- * - 미인증·토큰 만료: 401 { code: "UNAUTHORIZED" }, 권한 없음: 403 { code: "FORBIDDEN" }
+ * 전역 Spring Security 인증·인가·CORS 및 커스텀 보안 필터 체인 설정.
+ *
+ * <p>시스템 내 역할 및 연결 구조:
+ * <ul>
+ *   <li>프론트엔드(Next.js {@code apiFetch}) ↔ Spring Boot REST API 간의 CORS 정책과 JWT 기반 무상태(STATELESS) 보안을 총괄합니다.</li>
+ *   <li>필터 실행 순서: {@link ApiRateLimitFilter} → {@code BearerTokenAuthenticationFilter}(JWT 서명 검증)
+ *       → {@link AccountEnforcementFilter}(토큰 폐기·계정 상태·최신 역할 동기화·비밀번호 변경 강제) → URL/메서드 인가.</li>
+ *   <li>권한 체계: JWT {@code role} 클레임 → {@code ROLE_REQUESTER} / {@code ROLE_REVIEWER} / {@code ROLE_ADMIN}.</li>
+ *   <li>오류 응답 규약: 미인증·토큰 만료 시 {@code 401 UNAUTHORIZED}, 권한 부족 시 {@code 403 FORBIDDEN}을
+ *       {@link ErrorResponseDto} JSON 형식으로 통일 반환합니다.</li>
+ * </ul>
  */
 @Configuration
 @EnableWebSecurity
@@ -50,7 +57,11 @@ import tools.jackson.databind.ObjectMapper;
 @EnableConfigurationProperties(CorsProperties.class)
 public class SecurityConfig {
 
-    /** 로그인 없이 부르는 주소. 만료된 토큰이 붙어 와도 무시합니다. */
+    // ==========================================================================
+    // 1. 공개 경로 상수 및 기본 보안 빈(PasswordEncoder, CORS)
+    // ==========================================================================
+
+    /** 로그인 없이 호출 가능한 고정 공개 주소. 만료된 토큰이 헤더에 남아 있더라도 파싱하지 않고 통과시킵니다. */
     private static final Set<String> PUBLIC_PATHS = Set.of(
             "/api/v1/health",
             "/api/v1/auth/login",
@@ -59,11 +70,19 @@ public class SecurityConfig {
             "/error"
     );
 
+    /** 사용자 비밀번호 단방향 해싱/검증용 BCrypt 인코더 (AuthService, UserService에서 사용) */
     @Bean
     public PasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder();
     }
 
+    /**
+     * 프론트엔드 브라우저의 크로스-오리진 요청 및 영상 스트리밍 헤더를 허용하는 CORS 정책 빈.
+     *
+     * <p>{@code Range}, {@code Accept-Ranges}, {@code Content-Range} 헤더는 브라우저 {@code <video>}의
+     * 구간 탐색(seek)과 미디어 스트리밍을 위해 반드시 허용·노출되어야 하며,
+     * {@code Idempotency-Key}는 중복 요청 생성/배포 방지를 위해 허용합니다.
+     */
     @Bean
     public CorsConfigurationSource corsConfigurationSource(CorsProperties corsProperties) {
         CorsConfiguration config = new CorsConfiguration();
@@ -79,6 +98,23 @@ public class SecurityConfig {
         return source;
     }
 
+    // ==========================================================================
+    // 2. 메인 HTTP 보안 필터 체인 (인가 규칙 · JWT 리소스 서버 · 커스텀 필터)
+    // ==========================================================================
+
+    /**
+     * 모든 HTTP 요청에 적용되는 메인 {@link SecurityFilterChain}을 구성합니다.
+     *
+     * <p>핵심 규칙:
+     * <ul>
+     *   <li>REST JWT 인증을 사용하므로 세션·폼 로그인·HTTP Basic·CSRF를 비활성화하고 완전 무상태(STATELESS)로 동작합니다.</li>
+     *   <li>공개 뷰어({@code /api/v1/public/publications/**})와 미디어 파일({@code /api/v1/files/**})은
+     *       브라우저 플레이어 사전 확인(HEAD)을 포함해 비로그인 접근을 허용합니다.</li>
+     *   <li>관리자 하위 경로라도 스케줄·정책·시나리오 프리셋 조회(GET)는 홈/스튜디오 화면에서 공용으로 사용하므로 인증 사용자 전체에게 개방합니다.</li>
+     *   <li>배포 목록 조회({@code GET /api/v1/publications})는 관리자 외에 동적 검수 권한 보유자도 조회할 수 있도록
+     *       URL 단에서는 {@code authenticated()}로 열고, 세부 권한 검증은 {@code PublicationService}에서 수행합니다.</li>
+     * </ul>
+     */
     @Bean
     public SecurityFilterChain securityFilterChain(
             HttpSecurity http,
@@ -94,6 +130,7 @@ public class SecurityConfig {
             @Value("${app.security.rate-limit.uploads-per-minute:20}") int uploadsPerMin,
             @Value("${app.security.rate-limit.public-per-minute:120}") int publicPerMin
     ) throws Exception {
+        // 401/403 응답을 Spring 기본 HTML/빈 바디 대신 프론트엔드가 파싱하는 공통 JSON 규격으로 통일
         AuthenticationEntryPoint unauthorized = (request, response, authException) ->
                 writeError(response, objectMapper, HttpServletResponse.SC_UNAUTHORIZED,
                         "UNAUTHORIZED", "로그인이 필요합니다.");
@@ -117,6 +154,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules", "/api/v1/admin/policy", "/api/v1/admin/scenario-presets").authenticated()
                         // 배포 현황(GET)은 관리자 또는 동적 검수 권한(reviewVideo)을 보유한 활성 계정에 한해 서비스 계층에서 검증 (v2.23)
                         .requestMatchers(HttpMethod.GET, "/api/v1/publications").authenticated()
+                        // 나머지 관리자·트리거·배포 변경 API는 ADMIN 역할 전용
                         .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**", "/api/v1/publications/**").hasRole("ADMIN")
                         .anyRequest().authenticated()
                 )
@@ -132,14 +170,20 @@ public class SecurityConfig {
                         .authenticationEntryPoint(unauthorized)
                         .accessDeniedHandler(forbidden)
                 )
+                // Rate Limit은 JWT 검증보다 앞서 실행해 무효 토큰 폭주로부터 CPU/DB 보호
                 .addFilterBefore(
                         new ApiRateLimitFilter(rateLimitEnabled, loginPerMin, resetPerMin, clarifyPerMin, proposalsPerMin,
                                 uploadsPerMin, publicPerMin, objectMapper),
                         BearerTokenAuthenticationFilter.class)
+                // 계정 강제 필터는 JWT 검증 직후 실행해 DB 최신 상태·토큰 폐기·역할 변경을 즉시 반영
                 .addFilterAfter(new AccountEnforcementFilter(userRepository, tokenRevocationService, objectMapper),
                         BearerTokenAuthenticationFilter.class)
                 .build();
     }
+
+    // ==========================================================================
+    // 3. JWT 권한 변환기 · 공개 경로 토큰 리졸버 · 에러 응답 헬퍼
+    // ==========================================================================
 
     /** JWT의 role 클레임(ADMIN 등)을 ROLE_ADMIN 권한으로 바꿉니다. */
     private static JwtAuthenticationConverter jwtAuthenticationConverter() {
@@ -153,8 +197,10 @@ public class SecurityConfig {
     }
 
     /**
-     * 프론트 apiFetch는 저장된 토큰을 모든 요청에 붙입니다.
-     * 만료된 토큰이 남아 있어도 로그인·로그아웃·초기화 요청은 막히지 않도록 공개 주소에서는 토큰을 읽지 않습니다.
+     * 프론트 {@code apiFetch}는 localStorage에 저장된 토큰을 모든 요청에 자동으로 붙입니다.
+     *
+     * <p>만료되거나 폐기된 토큰이 브라우저에 남아 있어도 로그인·로그아웃·비밀번호 초기화·공개 뷰어·파일 조회·직접 업로드가
+     * 401로 막히지 않도록, 공개 주소에서는 Authorization 헤더의 Bearer 토큰을 아예 읽지 않고 {@code null}을 반환합니다.
      */
     private static BearerTokenResolver publicPathAwareTokenResolver() {
         DefaultBearerTokenResolver delegate = new DefaultBearerTokenResolver();
@@ -170,6 +216,7 @@ public class SecurityConfig {
         };
     }
 
+    /** 인증/인가 실패 시 표준 {@link ErrorResponseDto} JSON을 UTF-8로 직접 응답 본문에 기록합니다. */
     private static void writeError(
             HttpServletResponse response,
             ObjectMapper objectMapper,

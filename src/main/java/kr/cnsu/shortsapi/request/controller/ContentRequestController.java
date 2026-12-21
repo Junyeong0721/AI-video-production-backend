@@ -41,14 +41,32 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
 /**
- * S03~S06 영상 요청 · 문서 첨부 · 시안 선택 · 진행 추적 · 검수 REST API.
- * 프론트엔드 src/lib/api/requests.ts 와 1:1 대응합니다.
+ * S03~S06 영상 제작 요청 · 문서 첨부 · 프롬프트 보완 인터뷰 · 시안 생성/선택 · 진행 추적 · 검수 REST API 컨트롤러.
+ *
+ * <p><b>전체 시스템에서의 역할 및 연결 구성요소:</b>
+ * <ul>
+ *   <li>프론트엔드 {@code src/lib/api/requests.ts}와 1:1로 대응하는 핵심 업무 엔드포인트입니다.</li>
+ *   <li>모든 엔드포인트는 Spring Security JWT({@code @AuthenticationPrincipal Jwt})에서 요청자 ID({@code sub})를 추출해
+ *       {@link ContentRequestService}로 위임하며, 역할 권한 및 본인 소유 여부 검증은 서비스 계층에서 일관 수행합니다.</li>
+ *   <li>요청 생성({@code POST /api/v1/requests})은 네트워크 재시도·더블클릭으로 인한 중복 요청 생성을 막기 위해
+ *       고정 크기 스트라이프 락({@link #idempotencyLockStripes})으로 동일 {@code (actorId:Idempotency-Key)} 동시 호출을 직렬화합니다.</li>
+ * </ul>
  */
 @RestController
 @RequestMapping("/api/v1/requests")
 @RequiredArgsConstructor
 public class ContentRequestController {
 
+    // ==========================================================================
+    // 1. 멱등성 스트라이프 락 및 의존성
+    // ==========================================================================
+
+    /**
+     * 동시 중복 생성 직렬화를 위한 고정 스트라이프 락 개수.
+     * {@code ConcurrentHashMap<String, Object>} 기반 동적 락 맵 대신 고정 배열(256개)을 쓰는 이유는,
+     * 사용이 끝난 키를 {@code remove()}/{@code clear()}하는 순간 다른 스레드가 새 락 객체를 잡아
+     * 동시 진입하는 레이스 컨디션과 메모리 무한 증가를 원천 차단하기 위함입니다.
+     */
     private static final int IDEMPOTENCY_LOCK_STRIPES = 256;
     private final ContentRequestService requestService;
     /** 고정 크기 스트라이프 락으로 동일 (actorId:Idempotency-Key) 동시 생성 요청을 직렬화해 clear()/remove() 레이스를 차단합니다. */
@@ -62,6 +80,14 @@ public class ContentRequestController {
         return stripes;
     }
 
+    // ==========================================================================
+    // 2. 영상 제작 요청 CRUD · 복제 · 일괄 삭제 · 취소 (S02 / S03 / S04)
+    // ==========================================================================
+
+    /**
+     * S04 제작 요청 목록 조회 (검색어, 부서, 상태 필터, 정렬, 페이지네이션 지원).
+     * 일반 요청자는 본인/허용 범위 요청만, 관리자/검수자는 정책에 따른 전체 목록을 조회합니다.
+     */
     @GetMapping
     public List<ContentRequestResponseDto> list(
             @AuthenticationPrincipal Jwt jwt,
@@ -75,6 +101,7 @@ public class ContentRequestController {
         return requestService.list(actorId(jwt), q, dept, status, sort, page, size);
     }
 
+    /** S03/S05/S06 상세 조회: 첨부 문서·사진·시안·파이프라인 단계·영상 버전·검수 이력을 모두 포함해 반환합니다. */
     @GetMapping("/{id}")
     public ContentRequestResponseDto getById(
             @AuthenticationPrincipal Jwt jwt,
@@ -83,6 +110,12 @@ public class ContentRequestController {
         return requestService.getById(actorId(jwt), id);
     }
 
+    /**
+     * S03 신규 영상 제작 요청 생성 (초안 저장 또는 제작 시작).
+     *
+     * <p>{@code Idempotency-Key} 헤더가 유효하게 전달되면 {@code actorId:key} 해시 기반 스트라이프 락을 획득한 뒤
+     * {@link ContentRequestService#create}를 호출하여, 동시에 들어온 중복 재시도가 DB에 2건 생성되는 현상을 방지합니다.
+     */
     @PostMapping
     public ResponseEntity<ContentRequestResponseDto> create(
             @AuthenticationPrincipal Jwt jwt,
@@ -95,6 +128,7 @@ public class ContentRequestController {
                     .body(requestService.create(actorId, request, idempotencyKey));
         }
         String lockKey = actorId + ":" + idempotencyKey.trim();
+        // Math.floorMod로 hashCode()가 Integer.MIN_VALUE 또는 음수일 때도 항상 0~255 안전 인덱스 보장
         Object lock = idempotencyLockStripes[Math.floorMod(lockKey.hashCode(), IDEMPOTENCY_LOCK_STRIPES)];
         synchronized (lock) {
             return ResponseEntity.status(HttpStatus.CREATED)
@@ -102,6 +136,7 @@ public class ContentRequestController {
         }
     }
 
+    /** S03 제작 요청 수정 (초안·시안 선택 전 단계의 기본 정보·옵션·사진·시안 정보 갱신). */
     @PutMapping("/{id}")
     public ContentRequestResponseDto update(
             @AuthenticationPrincipal Jwt jwt,
@@ -111,6 +146,7 @@ public class ContentRequestController {
         return requestService.update(actorId(jwt), id, request);
     }
 
+    /** S04 기존 제작 요청 복제: 이전 입시 홍보 설정·프롬프트·소재를 복사해 새 초안 요청을 생성합니다. */
     @PostMapping("/{id}/duplicate")
     public ResponseEntity<ContentRequestResponseDto> duplicate(
             @AuthenticationPrincipal Jwt jwt,
@@ -120,6 +156,7 @@ public class ContentRequestController {
                 .body(requestService.duplicate(actorId(jwt), id));
     }
 
+    /** S04 선택된 다건 제작 요청 일괄 삭제 (최대 50건, 연관 로컬 미디어 정리 포함). */
     @DeleteMapping("/bulk")
     public ResponseEntity<Void> bulkDelete(
             @AuthenticationPrincipal Jwt jwt,
@@ -129,6 +166,7 @@ public class ContentRequestController {
         return ResponseEntity.noContent().build();
     }
 
+    /** S05 진행 중인 영상 생성 요청 취소 (파이프라인 중단 신호 및 상태 전이). */
     @PostMapping("/{id}/cancel")
     public ContentRequestResponseDto cancel(
             @AuthenticationPrincipal Jwt jwt,
@@ -137,6 +175,14 @@ public class ContentRequestController {
         return requestService.cancel(actorId(jwt), id);
     }
 
+    // ==========================================================================
+    // 3. 입시 안내 문서 첨부 · 삭제 (S03 Step 1)
+    // ==========================================================================
+
+    /**
+     * S03 Step 1 입시 안내 문서(PDF · DOCX · HWP · HWPX · TXT · MD) 첨부.
+     * 스토리지 서비스에서 매직바이트·ZIP-Bomb 검증 후 본문 텍스트와 핵심 팩트 문장을 자동 추출합니다.
+     */
     @PostMapping(value = "/{id}/documents", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<RequestDocumentDto> uploadDocument(
             @AuthenticationPrincipal Jwt jwt,
@@ -147,6 +193,7 @@ public class ContentRequestController {
                 .body(requestService.uploadDocument(actorId(jwt), id, file));
     }
 
+    /** S03 Step 1 첨부 문서 단건 삭제 (DB 메타데이터 및 로컬 {@code docs/} 파일 함께 정리). */
     @DeleteMapping("/{id}/documents/{docId}")
     public ResponseEntity<Void> deleteDocument(
             @AuthenticationPrincipal Jwt jwt,
@@ -157,6 +204,14 @@ public class ContentRequestController {
         return ResponseEntity.noContent().build();
     }
 
+    // ==========================================================================
+    // 4. AI 프롬프트 보완 인터뷰 · 시안 생성/수정/선택 (S03 Step 2~3)
+    // ==========================================================================
+
+    /**
+     * S03 Step 2 다중 턴 프롬프트 보완 인터뷰.
+     * 첨부 문서·사진·현재 대화 내역을 분석해 부족한 기획 슬롯(10개 체크리스트)과 맞춤 보완 질문을 반환합니다.
+     */
     @PostMapping("/{id}/clarify")
     public ClarifyResponseDto clarify(
             @AuthenticationPrincipal Jwt jwt,
@@ -166,6 +221,7 @@ public class ContentRequestController {
         return requestService.clarify(actorId(jwt), id, request);
     }
 
+    /** S03 Step 3 AI 시안(A/B/C 안 등) 생성 요청: 시나리오·장면별 내레이션·영문 영상 프롬프트를 생성합니다. */
     @PostMapping("/{id}/proposals")
     public GenerateProposalsResponseDto generateProposals(
             @AuthenticationPrincipal Jwt jwt,
@@ -175,6 +231,7 @@ public class ContentRequestController {
         return requestService.generateProposals(actorId(jwt), id, request);
     }
 
+    /** S03 Step 3 시안 편집: 사용자가 특정 시안의 컷별 한국어 내레이션·영문 비주얼 프롬프트·매핑 사진을 수정합니다. */
     @PatchMapping("/{id}/proposals/{proposalId}")
     public ProposalVariantDto updateProposal(
             @AuthenticationPrincipal Jwt jwt,
@@ -185,6 +242,7 @@ public class ContentRequestController {
         return requestService.updateProposal(actorId(jwt), id, proposalId, request);
     }
 
+    /** S03 Step 3 최종 시안 확정 및 AI 영상 생성 파이프라인(대본→TTS→클립→합성) 착수. */
     @PostMapping("/{id}/proposals/{proposalId}/select")
     public ContentRequestResponseDto selectProposal(
             @AuthenticationPrincipal Jwt jwt,
@@ -195,6 +253,11 @@ public class ContentRequestController {
         return requestService.selectProposal(actorId(jwt), id, proposalId, request);
     }
 
+    // ==========================================================================
+    // 5. 파이프라인 진행 추적 · 재시도 · 검수 · 자막 교정 · 부분 재생성 · 다운로드 (S05 / S06)
+    // ==========================================================================
+
+    /** S05 실시간 진행률 폴링용 경량 응답: 현재 상태, 누적 비용, 버전, 단계별 진행 로그만 반환합니다. */
     @GetMapping("/{id}/progress")
     public RequestProgressResponseDto getProgress(
             @AuthenticationPrincipal Jwt jwt,
@@ -203,6 +266,7 @@ public class ContentRequestController {
         return requestService.getProgress(actorId(jwt), id);
     }
 
+    /** S05 실패한 파이프라인 단계부터 재시도합니다. */
     @PostMapping("/{id}/retry")
     public ContentRequestResponseDto retryFailed(
             @AuthenticationPrincipal Jwt jwt,
@@ -211,6 +275,10 @@ public class ContentRequestController {
         return requestService.retryFailed(actorId(jwt), id);
     }
 
+    /**
+     * S06 검수실 $0 자막 교정·스타일 전환·음성 싱크 정렬·공식 엔딩카드 토글.
+     * 외부 유료 AI 모델을 재호출하지 않고 클린 마스터({@code *-raw.mp4})에 FFmpeg 재합성만 수행합니다.
+     */
     @PatchMapping("/{id}/versions/{version}/subtitles")
     public ContentRequestResponseDto updateSubtitles(
             @AuthenticationPrincipal Jwt jwt,
@@ -221,6 +289,7 @@ public class ContentRequestController {
         return requestService.updateSubtitles(actorId(jwt), id, version, request);
     }
 
+    /** S06 검수 결과 제출 (승인 {@code APPROVED} 또는 반려 {@code REJECTED} + 사유 코드·코멘트 기록). */
     @PostMapping("/{id}/review")
     public ContentRequestResponseDto submitReview(
             @AuthenticationPrincipal Jwt jwt,
@@ -230,6 +299,10 @@ public class ContentRequestController {
         return requestService.submitReview(actorId(jwt), id, request);
     }
 
+    /**
+     * S06 검수실 부분 재생성 또는 1차→2차 텍스트 수정 지시 기반 연속 재생성 요청.
+     * 특정 컷/자막/음성/전체 재렌더링을 수행해 새 버전({@code currentVersion + 1})을 생성합니다.
+     */
     @PostMapping("/{id}/regenerate")
     public ContentRequestResponseDto requestPartialRegen(
             @AuthenticationPrincipal Jwt jwt,
@@ -239,6 +312,7 @@ public class ContentRequestController {
         return requestService.requestPartialRegen(actorId(jwt), id, request);
     }
 
+    /** S06 특정 영상 버전의 단기(10분) HMAC 서명 MP4 다운로드 URL 및 권장 파일명을 발급합니다. */
     @GetMapping("/{id}/versions/{version}/download")
     public DownloadUrlResponseDto getDownloadUrl(
             @AuthenticationPrincipal Jwt jwt,
@@ -248,6 +322,7 @@ public class ContentRequestController {
         return requestService.getDownloadUrl(actorId(jwt), id, version);
     }
 
+    /** JWT {@code sub} 클레임에서 현재 로그인 사용자의 숫자 PK를 파싱합니다. */
     private static Long actorId(Jwt jwt) {
         return Long.valueOf(jwt.getSubject());
     }

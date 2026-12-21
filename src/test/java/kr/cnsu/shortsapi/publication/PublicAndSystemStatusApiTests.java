@@ -21,8 +21,21 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 비인증 공개 영상 API(/api/v1/public/publications/{id}) 및
- * 관리자 시스템 런타임 진단 API(/api/v1/admin/system-status) 통합 테스트.
+ * 비인증 공개 영상 API 및 관리자 시스템 런타임 진단 API 통합 테스트.
+ *
+ * <p>대상 엔드포인트:
+ * <ul>
+ *   <li>공개 뷰어: {@code GET/HEAD /api/v1/public/publications}, {@code GET/HEAD /api/v1/public/publications/{id}},
+ *       {@code GET/HEAD /api/v1/files/videos/{fileName}}</li>
+ *   <li>관리자 진단: {@code GET /api/v1/admin/system-status}, {@code GET /api/v1/admin/system-status/kling-quota}</li>
+ * </ul>
+ *
+ * <p>핵심 검증 규칙:
+ * <ul>
+ *   <li>미배포 영상({@code DRAFT}, {@code PUBLISH_PENDING})은 비인증 공개 API에서 404로 은닉</li>
+ *   <li>배포 완료({@code PUBLISHED}) 영상만 공개 노출하며 내부 PII(이메일)·비용·프롬프트 제거 및 HMAC 서명 MP4 URL 적용</li>
+ *   <li>시스템 진단 및 Kling 쿼터 API는 {@code ADMIN} 전용이며 API 키·시크릿을 응답에 절대 포함하지 않음</li>
+ * </ul>
  */
 class PublicAndSystemStatusApiTests extends ApiTestSupport {
 
@@ -32,6 +45,15 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
     @Autowired
     private ObjectMapper objectMapper;
 
+    // ==========================================================================
+    // 1. 비인증 공개 영상 뷰어 노출 범위 · PII 차단 · HMAC 서명 URL 검증
+    // ==========================================================================
+
+    /**
+     * 요청 생성부터 파이프라인 완료·승인·즉시 배포까지의 전체 흐름을 거쳐,
+     * 배포 완료({@code PUBLISHED}) 상태에서만 비인증 공개 API(단건/목록/HEAD/publicationId 폴백)가 열리고
+     * 내부 민감 필드(이메일·비용·영문 프롬프트) 제외 및 미서명 MP4 접근 403 차단이 동작하는지 검증한다.
+     */
     @Test
     void publicPublicationEndpointOnlyExposesPublishedVideosWithoutInternalPii() throws Exception {
         User admin = createUser(UserRole.ADMIN);
@@ -172,6 +194,14 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("MEDIA_URL_INVALID_OR_EXPIRED"));
     }
 
+    // ==========================================================================
+    // 2. 관리자 전용 런타임 진단 및 Kling 쿼터 조회 API 검증
+    // ==========================================================================
+
+    /**
+     * Kling 잔여 쿼터 진단 API가 비관리자({@code REQUESTER})에게는 403으로 차단되고,
+     * API 키가 미설정된 테스트 환경에서는 관리자에게 {@code NOT_CONFIGURED}(잔여 0.0)를 응답하는지 검증한다.
+     */
     @Test
     void klingQuotaIsAdminOnlyAndReportsNotConfiguredWithoutKey() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -187,6 +217,10 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.remainingUnits").value(0.0));
     }
 
+    /**
+     * 시스템 런타임 상태 진단 API가 미인증(401)·요청자(403)·검수자(403)를 모두 차단하고,
+     * 관리자에게만 v2.33 AI/FFmpeg/스토리지/스케줄러 메타 정보를 반환하며 비밀 키가 누출되지 않는지 검증한다.
+     */
     @Test
     void systemStatusRequiresAdminAndNeverLeaksSecrets() throws Exception {
         // 1) 미인증 -> 401

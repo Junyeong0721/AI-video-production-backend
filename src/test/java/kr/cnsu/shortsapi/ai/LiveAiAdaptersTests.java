@@ -35,13 +35,39 @@ import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * app.ai.mode=live 어댑터 3종(로컬 GPU Ollama/OpenAI 호환 프롬프트 코치·기획 · Kling 영상 · Kling 네이티브 음성) 검증.
- * - 외부 API 키나 네트워크 없이 전체 live HTTP 계약, JWT/API 키 헤더, 안전 가드, 비동기 폴링, 파일 저장을 검증합니다.
+ * {@code app.ai.mode=live} 환경의 핵심 AI 어댑터 3종(로컬 GPU Ollama/OpenAI 호환 프롬프트 코치·대본 기획기,
+ * Kling 영상 생성기, Kling 네이티브 음성 어댑터)의 HTTP 프로토콜 계약과 보안·품질 가드를 검증하는 테스트 스위트.
+ *
+ * <p><b>검증 대상 계약</b>:
+ * <ul>
+ *   <li>{@link LiveScriptPlannerAdapter}: 10슬롯 프롬프트 코치, XML 인젝션 이스케이프, {@code <think>} 태그 제거,
+ *       타임아웃 보호, 캐멀케이스 키 정화, Kling 네이티브 발화 주입, 교명·성별 오인 가드</li>
+ *   <li>{@link LiveVideoGeneratorAdapter}: 레거시 I2V HS256 JWT 인증, Kling 4.0/Flash 경로 기반 API·1080p 자동 승격·1303 재시도,
+ *       다중 참조({@code @ref_1}/{@code @ref_2}) Omni-Video, SSRF/스트리밍 상한 차단, 저장된 작업 이어받기(이중 과금 방지)</li>
+ *   <li>{@link KlingNativeAudioAdapter} 및 {@link ScriptPlannerConfiguration}: $0 네이티브 음성 처리 및 LLM/AI 모드 독립 분리</li>
+ * </ul>
+ * <p><b>유료 API 격리 ($0)</b>: 실제 외부 API 키나 인터넷 통신을 일절 사용하지 않고,
+ * 각 테스트 내부에서 띄우는 로컬 임시 {@link HttpServer}(127.0.0.1 랜덤 포트)로 모든 live HTTP 요청/응답·MP4 다운로드를
+ * 완전 에뮬레이션하여 0원으로 실행됩니다.
  */
 class LiveAiAdaptersTests {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
+    // ==========================================================================
+    // 1. LiveScriptPlannerAdapter (Ollama / OpenAI 호환 LLM 기획 및 코칭)
+    // ==========================================================================
+
+    /**
+     * 로컬 Ollama(무키 OpenAI 호환 API) 환경에서 10슬롯 코치와 3안 기획 생성의 핵심 보안·품질 계약을 검증한다.
+     *
+     * <p>불변 조건:
+     * <ol>
+     *   <li>Ollama 무키 호출 시 {@code Authorization} 헤더 미전송, {@code </USER_REQUEST>} XML 인젝션 탈출, {@code <think>} 추론문 제거</li>
+     *   <li>9:16 세로 비율 강제 치환, 1컷 드론 샷의 인물 참조 구문 제거, 교복·화면 텍스트 금지 태그 삽입, 24자 대사 상한, $0 비용</li>
+     *   <li>외부 {@code openai-compatible} 공급자에 API 키가 없으면 fail-closed({@link ApiException})로 즉시 차단</li>
+     * </ol>
+     */
     @Test
     void liveScriptPlannerUsesOllamaOpenAiCompatibleApiFor10SlotCoachAndProposalSafety() throws Exception {
         AtomicReference<String> seenAuthHeader = new AtomicReference<>();
@@ -138,6 +164,10 @@ class LiveAiAdaptersTests {
         }
     }
 
+    /**
+     * 로컬 LLM 응답이 지연될 때 리버스 프록시/터널이 연결을 강제 절단하기 전에
+     * 설정된 타임아웃(테스트 5초, 기본값 90초)으로 먼저 끊고 {@code AI_PROVIDER_TIMEOUT} 오류 코드와 안내 메시지를 반환하는지 검증한다.
+     */
     @Test
     void liveScriptPlannerReturnsClearTimeoutErrorBeforeTunnelCutsTheConnection() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -170,6 +200,15 @@ class LiveAiAdaptersTests {
         }
     }
 
+    // ==========================================================================
+    // 2. LiveVideoGeneratorAdapter (레거시 JWT I2V · SSRF 방어 · Kling 4.0/Flash · 작업 이어받기)
+    // ==========================================================================
+
+    /**
+     * 레거시 Kling v2 모델의 Image-to-Video 경로({@code /v1/videos/image2video})에서
+     * AK/SK 기반 3-세그먼트 HS256 JWT 생성, {@code sound=on}/{@code mode=pro} 페이로드, 비동기 2회 폴링,
+     * MP4 다운로드 저장 및 단가($0.5900) 계산이 정확히 동작하는지 검증한다.
+     */
     @Test
     void liveVideoGeneratorHandlesI2vJwtPollingAndMp4Download(@TempDir Path tempDir) throws Exception {
         LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
@@ -252,6 +291,13 @@ class LiveAiAdaptersTests {
         }
     }
 
+    /**
+     * Kling 응답에 악성 또는 내부망 다운로드 URL이 내려올 때 SSRF 및 메모리 폭주 공격을 차단하는 다층 보안 가드를 검증한다.
+     *
+     * <p>차단 대상 불변 조건(기본값 {@code allowPrivateDownloadUrls=false}):
+     * 평문 HTTP, 루프백(127.0.0.1), 클라우드 메타데이터(169.254.169.254), {@code file://} 스킴,
+     * 자격 증명({@code user:pass@}) 포함 URL, 그리고 {@link BoundedHttpReader}의 스트리밍 바이트 상한 초과.
+     */
     @Test
     void liveVideoGeneratorBlocksPrivateAndMetadataSsrfDownloadUrlsByDefault(@TempDir Path tempDir) throws Exception {
         LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
@@ -332,6 +378,17 @@ class LiveAiAdaptersTests {
         }
     }
 
+    /**
+     * Kling 4.0 및 4.0-Flash의 경로 기반 API 계약·과금·폴백·재시도를 종합 검증한다.
+     *
+     * <p>검증 시나리오:
+     * <ol>
+     *   <li>Flash T2V(720p·5초·3유닛 = $0.4710): {@code dynamic_range} 생략, {@code GET /tasks?task_ids=...} 폴링</li>
+     *   <li>Flash 설정에서 1080p + 참조 사진 요청 시 {@code kling-4.0} 자동 승격 + {@code /omni-video/kling-4.0} + HTTP 429(code=1303) 동시 한도 자동 재시도</li>
+     *   <li>미지원 WebP 참조 사진 입력 시 400 크래시 대신 T2V 경로로 안전 폴백</li>
+     *   <li>Kling 4.0에서 {@code KLING_API_KEY} 없이 레거시 AK/SK만 설정된 경우 명확한 오류로 즉시 차단</li>
+     * </ol>
+     */
     @Test
     void liveVideoGeneratorSupportsKling4AndFlashPathBasedApiBillingAndRetries(@TempDir Path tempDir) throws Exception {
         LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
@@ -467,6 +524,13 @@ class LiveAiAdaptersTests {
         }
     }
 
+    /**
+     * {@link VideoGeneratorAdapter.CutTaskTracker}를 통한 작업 이어받기 상태 전이를 검증하여
+     * 어떤 장애 상황에서도 중복 POST 제출(이중 과금)이 발생하지 않음을 보장한다.
+     *
+     * <p>불변 조건: 기존 작업 성공 시 0회 제출로 결과 재수령, 실패/만료 시에만 신규 제출하되 첫 폴링 전에
+     * {@code onTaskSubmitted} 콜백을 먼저 기록, 503 등 결과를 알 수 없는 일시 오류 시에는 절대 재제출하지 않고 실패 반환.
+     */
     @Test
     void liveVideoGeneratorResumesStoredTaskInsteadOfResubmittingAndNeverResubmitsOnUnknownOutcome(@TempDir Path tempDir) throws Exception {
         LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
@@ -557,6 +621,7 @@ class LiveAiAdaptersTests {
         }
     }
 
+    /** 이어받을 작업 ID를 제공하고 신규 제출된 작업 ID를 수집하는 테스트용 추적기 팩토리 */
     private static VideoGeneratorAdapter.CutTaskTracker tracker(String resumableId, List<String> submittedIds) {
         return new VideoGeneratorAdapter.CutTaskTracker() {
             @Override
@@ -571,6 +636,14 @@ class LiveAiAdaptersTests {
         };
     }
 
+    // ==========================================================================
+    // 3. KlingNativeAudioAdapter & 모드 분리 구성
+    // ==========================================================================
+
+    /**
+     * {@link KlingNativeAudioAdapter}가 외부 TTS 호출·스토리지 파일 생성 없이 $0 비용으로 통과하며,
+     * 각 한국어 음성 프리셋 코드를 Kling 영문 음색 지시문으로 정확히 매핑하는지 검증한다.
+     */
     @Test
     void klingNativeAudioAdapterReturnsZeroCostWithoutExternalTts() {
         KlingNativeAudioAdapter adapter = new KlingNativeAudioAdapter();
@@ -588,6 +661,10 @@ class LiveAiAdaptersTests {
         assertThat(KlingNativeAudioAdapter.toEnglishVoiceDirective("ko_female_bright")).contains("bright");
     }
 
+    /**
+     * 전역 AI 모드({@code app.ai.mode})와 LLM 기획 모드({@code app.ai.llm.mode})가 독립적으로 조합되어,
+     * 하이브리드(Kling stub + Ollama live) 및 강제 stub 오버라이드가 올바른 빈 구현체로 분기되는지 검증한다.
+     */
     @Test
     void scriptPlannerModeDecouplesFromGlobalAiModeAndFallsBackSafely() {
         ScriptPlannerConfiguration config = new ScriptPlannerConfiguration();
@@ -623,6 +700,17 @@ class LiveAiAdaptersTests {
                 .isInstanceOf(StubScriptPlannerAdapter.class);
     }
 
+    // ==========================================================================
+    // 4. LLM 출력 후처리 가드 & v2.16 내장 실사 다중 참조 Omni-Video
+    // ==========================================================================
+
+    /**
+     * 로컬 LLM의 출력 품질 결함을 방어하는 정화·후처리 규칙을 종합 검증한다.
+     *
+     * <p>검증 항목: 영문 캐멀케이스 슬롯 키 한글 치환, 이미 채워진 질문 제거, 중국어 환각 칩 필터링,
+     * 영문 대문자 기획안 제목·라벨 한글화, 2·3컷 Kling 네이티브 발화 주입(1컷 드론은 미주입),
+     * 문장/어절 경계 절단, '남색 과잠' 성별 오인 방지, 'Chungnam National University' 영문 교명 오번역 교정.
+     */
     @Test
     void liveScriptPlannerSanitizesCamelCaseKeysDropsFilledQuestionsAndInjectsKlingNativeSpeech() throws Exception {
         AtomicInteger callCount = new AtomicInteger();
@@ -718,6 +806,11 @@ class LiveAiAdaptersTests {
         }
     }
 
+    /**
+     * v2.16 내장 충남도립대 공식 캠퍼스/실습실 실사 4장의 클래스패스 로드·경로 탈출 차단과,
+     * 배경 사진({@code @ref_1}) + 주인공 인물 사진({@code @ref_2})을 동시 바인딩하는
+     * Kling 4.0 다중 참조 Omni-Video 페이로드 및 역할 기반 심도·현수막 블러 안전 지시를 종단 간 검증한다.
+     */
     @Test
     void v216BuiltInCnsuPhotosMultiRefOmniVideoAndRoleSafetyWorkEndToEnd(@TempDir Path tempDir) throws Exception {
         LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
@@ -814,6 +907,7 @@ class LiveAiAdaptersTests {
         }
     }
 
+    /** 로컬 모의 HTTP 서버의 JSON 응답 송신 헬퍼 */
     private static void sendJson(com.sun.net.httpserver.HttpExchange ex, int status, String json) throws IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().add("Content-Type", "application/json; charset=UTF-8");

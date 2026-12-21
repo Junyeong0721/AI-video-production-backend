@@ -21,10 +21,25 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * BGM 프리셋 실오디오 생성, 썸네일 추출 명령, 자막 재합성, MediaStorageService 보안 경계 단위 테스트.
+ * 영상 후처리 파이프라인(BGM 프리셋 실오디오 생성, FFmpeg 썸네일·합성·클린 마스터 명령어 조립,
+ * 자막 재합성 방어 처리)과 {@link MediaStorageService}의 파일 노출 보안 경계를 검증하는 순수 단위 테스트.
+ *
+ * <p><b>검증 대상 계약</b>:
+ * <ul>
+ *   <li>{@link BgmAssetResolver}: 3종 활성 프리셋의 유효한 RIFF/WAVE 루프 오디오 생성</li>
+ *   <li>{@link FfmpegVideoComposerService}: 물리 파일 토큰 형식, 썸네일/클린 마스터 키 파생, 3-입력 {@code amix} 오디오 믹싱,
+ *       클린 마스터의 자막/워터마크 미소각(이중 소각 방지), stub 더미 MP4에 대한 안전한 무작업 반환</li>
+ *   <li>{@link LocalFileStorageService}: 공개 허용 미디어(썸네일 JPG, TTS MP3)와 차단 대상(.srt, docs/) 접근 제어</li>
+ * </ul>
+ * <p><b>유료 API 격리 ($0)</b>: 외부 AI/Kling API를 전혀 호출하지 않으며, JUnit {@code @TempDir} 임시 디렉토리에서
+ * 로컬 파일 시스템과 FFmpeg 명령어 빌더만 직접 검증합니다.
  */
 class MediaAndFfmpegPipelineTests {
 
+    /**
+     * {@code NONE} 프리셋은 {@code null}을 반환하고, 나머지 3종 활성 BGM 프리셋은 각각
+     * 100KB 이상의 유효한 RIFF/WAVE 헤더를 가진 루프 WAV 파일로 생성·해석되는지 검증한다.
+     */
     @Test
     void bgmAssetResolverGeneratesValidLoopWavForAllActivePresets(@TempDir Path tempDir) throws Exception {
         AiPipelineProperties props = new AiPipelineProperties();
@@ -46,6 +61,17 @@ class MediaAndFfmpegPipelineTests {
         }
     }
 
+    /**
+     * FFmpeg 합성 서비스의 핵심 유틸리티와 필터 그래프 조립 계약을 한 번에 검증한다.
+     *
+     * <p>불변 조건:
+     * <ul>
+     *   <li>물리 파일 토큰({@code yyyyMMddHHmmss_16hex}), 썸네일(.jpg)/클린 마스터(-raw.mp4) 스토리지 키 파생 규칙</li>
+     *   <li>24바이트 stub 더미 MP4에 자막 재합성 요청 시 예외 없이 {@code Optional.empty()}를 반환하고 임시 SRT를 남기지 않음</li>
+     *   <li>TTS+BGM+원본 오디오 3-입력 {@code amix(normalize=0)} 필터와 볼륨 비율(TTS 1.0 / BGM 0.22) 정확성</li>
+     *   <li>클린 마스터 명령에는 {@code subtitles=}/{@code drawtext=}가 절대 포함되지 않아 추후 자막 재합성 시 이중 소각을 방지</li>
+     * </ul>
+     */
     @Test
     void thumbnailCommandAndSubtitleRecomposeHandleStubPlaceholderSafely(@TempDir Path tempDir) throws Exception {
         AiPipelineProperties props = new AiPipelineProperties();
@@ -129,6 +155,11 @@ class MediaAndFfmpegPipelineTests {
         assertThat(cleanFilter).contains("amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
     }
 
+    /**
+     * 공개 미디어 조회 엔드포인트가 사용하는 {@link MediaStorageService#loadFile}이
+     * 영상 썸네일({@code image/jpeg})과 TTS 오디오({@code audio/mpeg})는 정상 허용하면서,
+     * 내부용 자막 파일({@code .srt})과 문서 디렉토리({@code docs/}) 직접 열람은 {@link ApiException}으로 차단하는지 검증한다.
+     */
     @Test
     void mediaStorageAllowsVideoThumbnailsAndTtsMp3WhileBlockingDocsAndSrt(@TempDir Path tempDir) {
         MediaStorageService storage = new LocalFileStorageService(tempDir.toString());

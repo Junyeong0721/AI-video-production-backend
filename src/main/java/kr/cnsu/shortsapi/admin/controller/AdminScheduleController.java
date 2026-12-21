@@ -20,8 +20,18 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * S08 입시 일정 API — 프론트엔드 src/lib/api/admin.ts (Admission Schedules)와 1:1 대응.
- * GET은 홈 화면 D-n 카드용으로 로그인한 모든 사용자에게 열려 있고, 나머지는 관리자 전용입니다.
+ * S08 입시 일정 관리 API 컨트롤러.
+ *
+ * <ul>
+ *   <li>연결 화면/API: 프론트엔드 {@code src/lib/api/admin.ts}(Admission Schedules) 및 홈 대시보드 D-day 카드 → {@code /api/v1/admin/schedules}</li>
+ *   <li>연결 서비스/DB: {@link AdminScheduleService} → {@code admission_schedules} 테이블(자동 생성 규칙 {@code auto_triggers}가 참조)</li>
+ *   <li>접근 제어 규칙:
+ *     <ul>
+ *       <li>{@code GET}: 홈 화면 D-n 일정 표시와 자동 트리거 기준일 선택을 위해 로그인한 모든 사용자에게 개방</li>
+ *       <li>{@code POST / PUT / DELETE}: 관리자(ADMIN) 전용. 연결된 {@code auto_triggers}가 존재하면 삭제를 차단합니다.</li>
+ *     </ul>
+ *   </li>
+ * </ul>
  */
 @RestController
 @RequestMapping("/api/v1/admin/schedules")
@@ -30,11 +40,17 @@ public class AdminScheduleController {
 
     private final AdminScheduleService scheduleService;
 
+    /**
+     * 전체 입시 일정을 기준일자 오름차순으로 조회합니다. (로그인 사용자 전체 허용)
+     */
     @GetMapping
     public List<AdmissionScheduleResponseDto> list() {
         return scheduleService.list();
     }
 
+    /**
+     * 새 입시 일정을 등록합니다. (관리자 전용)
+     */
     @PostMapping
     public ResponseEntity<AdmissionScheduleResponseDto> create(
             @AuthenticationPrincipal Jwt jwt,
@@ -44,6 +60,9 @@ public class AdminScheduleController {
                 .body(scheduleService.create(actorId(jwt), request));
     }
 
+    /**
+     * 기존 입시 일정의 일정명 또는 기준일자를 수정합니다. (관리자 전용)
+     */
     @PutMapping("/{id}")
     public AdmissionScheduleResponseDto update(
             @AuthenticationPrincipal Jwt jwt,
@@ -53,12 +72,16 @@ public class AdminScheduleController {
         return scheduleService.update(actorId(jwt), id, request);
     }
 
+    /**
+     * 입시 일정을 삭제합니다. (관리자 전용, 연결된 자동 생성 규칙이 있으면 409 CONFLICT 반환)
+     */
     @DeleteMapping("/{id}")
     public ResponseEntity<Void> delete(@AuthenticationPrincipal Jwt jwt, @PathVariable Long id) {
         scheduleService.delete(actorId(jwt), id);
         return ResponseEntity.noContent().build();
     }
 
+    /** JWT {@code sub} 클레임에서 요청 관리자 ID를 추출합니다. */
     private static Long actorId(Jwt jwt) {
         return Long.valueOf(jwt.getSubject());
     }

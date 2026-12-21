@@ -17,10 +17,27 @@ import org.springframework.mock.web.MockHttpServletResponse;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * v2.13 보안 3종(HMAC-SHA256 만료 서명 URL · 무손실 EXIF/XMP 바이너리 제거 · 메모리 바운드 API Rate Limiter) 단위 테스트.
+ * v2.13 핵심 보안 강화 모듈 3종의 순수 단위 테스트.
+ *
+ * <p>검증 대상 모듈:
+ * <ul>
+ *   <li>{@code MediaUrlSigner}: HMAC-SHA256 만료 서명 URL 발급·검증·변조 차단·DB 저장 전 쿼리 제거</li>
+ *   <li>{@code ImageMetadataStripper}: JPEG/PNG/WebP 업로드 이미지의 GPS·EXIF·XMP·COM 메타데이터 무손실 바이너리 제거</li>
+ *   <li>{@code ApiRateLimitFilter}: IP 및 엔드포인트(로그인·로컬 GPU 시안 생성)별 메모리 바운드 속도 제한</li>
+ * </ul>
+ *
+ * <p>Spring 컨텍스트 없이 실행되므로 저수준 암호화·바이너리 파싱·서블릿 필터 불변식을 빠르게 회귀 검증한다.
  */
 class SecurityHardeningTests {
 
+    // ==========================================================================
+    // 1. HMAC-SHA256 만료 서명 URL 발급·검증·변조 차단
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격: 미디어 URL의 파일명/카테고리 변조(IDOR), 서명 위조, 만료된 서명 재사용(Replay) 공격을
+     * {@code MediaUrlSigner}가 정확히 거부하고, 정적/외부 경로 보존 및 DB 저장 전 서명 쿼리 제거가 동작하는지 검증한다.
+     */
     @Test
     void mediaUrlSignerSignsVerifiesRejectsTamperingAndStripsQueryCleanly() {
         SecretKey key = new SecretKeySpec(
@@ -51,6 +68,15 @@ class SecurityHardeningTests {
                 .isEqualTo("https://example.com/a?keep=1");
     }
 
+    // ==========================================================================
+    // 2. JPEG / PNG / WebP 무손실 메타데이터(EXIF·GPS·XMP·COM) 제거
+    // ==========================================================================
+
+    /**
+     * 방어 대상 위협: 학생/교직원 업로드 사진에 포함된 촬영 위치(GPS), 카메라 시리얼, 작성자 정보(EXIF/COM/tEXt/XMP)가
+     * 외부 노출되는 개인정보 유출을 막기 위해, JPEG/PNG/WebP 핵심 픽셀 구조는 유지한 채 민감 메타데이터 청크만
+     * 무손실 제거하고 WebP VP8X 플래그 및 RIFF 전체 크기를 일관되게 갱신하는지 검증한다.
+     */
     @Test
     void imageMetadataStripperRemovesJpegExifComPngExifTextAndWebpExifXmpLosslessly() throws Exception {
         // 1) JPEG: SOI + APP0(JFIF) + APP1(GPS EXIF) + COM(secret) + SOS(pixel payload) + EOI
@@ -107,6 +133,14 @@ class SecurityHardeningTests {
         assertThat(declaredRiffSize).isEqualTo(cleanWebp.length - 8);
     }
 
+    // ==========================================================================
+    // 3. IP별 API 속도 제한(로그인 · GPU 시안 생성 전용 버킷)
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격: 동일 IP에서의 반복 로그인 시도(크리덴셜 스터핑/브루트포스)가 임계치를 넘기면
+     * HTTP 429({@code TOO_MANY_REQUESTS})와 {@code Retry-After} 헤더로 차단하고, 다른 IP는 독립 버킷으로 영향받지 않는지 검증한다.
+     */
     @Test
     void apiRateLimitFilterReturns429WithRetryAfterWhenLimitExceeded() throws Exception {
         ApiRateLimitFilter filter = new ApiRateLimitFilter(true, 3, 2, 2, 5, new ObjectMapper());
@@ -136,6 +170,11 @@ class SecurityHardeningTests {
         assertThat(otherIpRes.getStatus()).isEqualTo(200);
     }
 
+    /**
+     * 방어 대상 공격: 로컬 LLM/GPU 연산 비용이 큰 시안 생성 엔드포인트({@code POST /requests/{id}/proposals})를
+     * 집중 호출해 GPU 자원을 고갈시키는 DoS를 전용 Rate Limit 버킷으로 차단하되,
+     * 가벼운 시안 선택({@code /select}) 등 하위 경로는 불필요하게 막지 않는지 검증한다.
+     */
     @Test
     void proposalsEndpointHasItsOwnRateLimitToProtectLocalGpu() throws Exception {
         ApiRateLimitFilter filter = new ApiRateLimitFilter(true, 30, 10, 20, 2, 120, new ObjectMapper());
@@ -160,6 +199,14 @@ class SecurityHardeningTests {
         assertThat(selectRes.getStatus()).isEqualTo(200);
     }
 
+    // ==========================================================================
+    // 4. 테스트용 이미지 바이너리(JPEG/PNG/RIFF) 조립 헬퍼
+    // ==========================================================================
+
+    /**
+     * JPEG 세그먼트({@code 0xFF + 마커 + 2바이트 빅엔디안 길이 + 페이로드})를 출력 스트림에 기록한다.
+     * JPEG 규격상 길이 필드에는 길이 자체 2바이트가 포함된다.
+     */
     private static void writeJpegSegment(ByteArrayOutputStream out, int marker, byte[] payload) throws Exception {
         int len = payload.length + 2;
         out.write(0xFF);
@@ -169,6 +216,9 @@ class SecurityHardeningTests {
         out.write(payload);
     }
 
+    /**
+     * PNG 청크({@code 4바이트 빅엔디안 길이 + 4바이트 ASCII 타입 + 페이로드 + 4바이트 더미 CRC})를 기록한다.
+     */
     private static void writePngChunk(ByteArrayOutputStream out, String type, byte[] payload) throws Exception {
         int len = payload.length;
         out.write((len >>> 24) & 0xFF);
@@ -180,6 +230,9 @@ class SecurityHardeningTests {
         out.write(new byte[4]); // dummy CRC
     }
 
+    /**
+     * WebP/RIFF 청크({@code 4바이트 FourCC + 4바이트 리틀엔디안 길이 + 페이로드 + 홀수 길이 시 1바이트 0 패딩})를 기록한다.
+     */
     private static void writeRiffChunk(ByteArrayOutputStream out, String fourCc, byte[] payload) throws Exception {
         out.write(fourCc.getBytes(StandardCharsets.US_ASCII));
         int len = payload.length;
@@ -193,6 +246,9 @@ class SecurityHardeningTests {
         }
     }
 
+    /**
+     * 조립된 WebP 본문 바이트 배열을 {@code RIFF} 매직 헤더와 리틀엔디안 본문 길이로 감싸 완전한 RIFF 컨테이너를 생성한다.
+     */
     private static byte[] wrapRiff(byte[] body) throws Exception {
         ByteArrayOutputStream out = new ByteArrayOutputStream(body.length + 8);
         out.write("RIFF".getBytes(StandardCharsets.US_ASCII));

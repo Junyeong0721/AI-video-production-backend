@@ -40,10 +40,23 @@ import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * QA Round 13 (v2.16.1) 보안 · 동시성 · 예산 무결성 회귀 검증 테스트.
+ * QA Round 13 (v2.16.1) 및 Round 14 보안 · 동시성 · 예산 무결성 · 이미지 파서 회귀 검증 통합 테스트.
+ *
+ * <p>연결 구성요소:
+ * <ul>
+ *   <li>파일/미디어 보안: {@code /api/v1/uploads/presign}, {@code /api/v1/uploads/direct/**}, {@code ImageMetadataStripper}, {@code LocalFileStorageService}</li>
+ *   <li>인증·세션·속도 제한: {@code TokenRevocationService}, {@code ApiRateLimitFilter}, {@code RequestPathNormalizer}, {@code /api/v1/auth/**}</li>
+ *   <li>요청·부분 재생성·예산 원장: {@code /api/v1/requests/**}, {@code /api/v1/dashboard/summary}, {@code ai_cost_ledger}, {@code system_policies}</li>
+ *   <li>외부 AI 계정 캐시: {@code KlingAccountService}</li>
+ * </ul>
+ *
+ * <p>핵심 방어 시나리오: 타인 사진 하이재킹/HMAC 오라클, 퍼센트 인코딩 Rate Limit 우회,
+ * 반려 후 컷 확장 시 해상도/예산/누락컷 우회, JWT 폐기 서버 재시작 영속성, 삭제 후 월예산 보존,
+ * WebP 정수 오버플로 및 손상 이미지 Fail-Closed, 미배포 구버전 다운로드 격리, BCrypt 72바이트 초과 안전 처리.
  */
 class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
 
+    /** PNG 8바이트 시그니처와 최소 헤더만 포함한 테스트용 정상 최소 PNG 바이트 시퀀스 */
     private static final byte[] VALID_MINIMAL_PNG = new byte[] {
             (byte) 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
             0x00, 0x00, 0x00, 0x00
@@ -64,6 +77,15 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
     @Autowired
     private JwtDecoder jwtDecoder;
 
+    // ==========================================================================
+    // 1. P0-1: 교차 테넌트 사진 하이재킹 · HMAC 오라클 · 디스크 삭제 방지
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격: 피해자가 업로드한 사진의 {@code storage_key} 경로(또는 서명 URL)를 공격자가
+     * 자신의 신규 요청이나 {@code clarify} 요청에 첨부해 타인 사진에 대한 서명을 얻거나 소유권을 탈취·삭제하려는 IDOR 공격.
+     * {@code uploaded_media.owner_id} 검증으로 403 {@code PHOTO_ACCESS_DENIED} 차단 및 원본 파일 보존을 확인한다.
+     */
     @Test
     void p0_1_blocksCrossTenantPhotoHijackingHmacOracleAndDiskDeletion() throws Exception {
         User victim = createUser(UserRole.REQUESTER);
@@ -137,6 +159,15 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
         assertThat(Files.exists(storedFile)).isTrue();
     }
 
+    // ==========================================================================
+    // 2. P1-2: 퍼센트 인코딩 경로 정규화 및 Presign Rate Limit 검증
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격: {@code /api/v1/auth/log%69n}이나 세미콜론 파라미터({@code ;jsessionid=1}) 같은
+     * URL 인코딩 변형으로 {@code ApiRateLimitFilter}의 경로 매칭을 회피하려는 시도와
+     * {@code /api/v1/uploads/presign} 무제한 호출을 통한 스토리지 고갈 공격을 차단하는지 검증한다.
+     */
     @Test
     void p1_2_percentEncodedPathsCannotBypassRateLimitAndPresignIsRateLimited() throws Exception {
         assertThat(RequestPathNormalizer.normalize("/api/v1/auth/log%69n")).isEqualTo("/api/v1/auth/login");
@@ -174,6 +205,15 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
         assertThat(blockedUploadRes.getStatus()).isEqualTo(429);
     }
 
+    // ==========================================================================
+    // 3. P1-3: 반려 후 영상 길이 확장 시 누락 컷 예산·해상도 우회 차단
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격: 15초(3컷) 720p로 생성·반려된 요청을 30초(6컷) 시안으로 확장한 뒤,
+     * 부분 재생성({@code TTS})을 호출해 (1) 기존 클립과 다른 1080p 해상도로 우회 상향하거나
+     * (2) 새로 추가된 4~6컷 생성 비용이 누락되어 요청당 예산 상한을 우회하는 취약점을 차단한다.
+     */
     @Test
     void p1_3_rejectedDurationExpansionPartialRegenEnforcesMissingCutBudgetAndResolution() throws Exception {
         User admin = createUser(UserRole.ADMIN);
@@ -246,6 +286,14 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("BUDGET_EXCEEDED"));
     }
 
+    // ==========================================================================
+    // 4. P1-4: JWT 강제 폐기 DB 영속화(서버 재시작 후 부활 방지)
+    // ==========================================================================
+
+    /**
+     * 방어 대상 결함: 강제 로그아웃·비밀번호 변경 등으로 사용자 토큰을 폐기한 뒤 서버 재시작(인메모리 캐시 소실)이
+     * 발생하더라도 이전에 발급된 JWT가 다시 유효해지지 않고 DB 기준 시각으로 계속 차단되는지 검증한다.
+     */
     @Test
     void p1_4_tokenRevocationPersistsAndNeverResurrectsAfterCacheClear() {
         User user = createUser(UserRole.REQUESTER);
@@ -261,6 +309,15 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
         assertThat(tokenRevocationService.isRevoked(oldJwt, user.getId())).isTrue();
     }
 
+    // ==========================================================================
+    // 5. P2-9: 유료 생성 요청 삭제 후 ai_cost_ledger 기반 월예산 보존
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격/결함: 유료 AI 파이프라인을 실행해 비용이 발생한 요청을 {@code bulkDelete}로 삭제했을 때
+     * 월간 누적 집행액({@code monthlySpentUsd})이 0으로 초기화되어 월 예산 한도를 무한 우회하는 문제를
+     * 독립 비용 원장({@code ai_cost_ledger})으로 방지하는지 검증한다.
+     */
     @Test
     void p2_9_bulkDeletePaidRequestPreservesMonthlySpendViaCostLedger() throws Exception {
         User admin = createUser(UserRole.ADMIN);
@@ -292,6 +349,15 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
         assertThat(spentAfter).isGreaterThanOrEqualTo(spentBefore);
     }
 
+    // ==========================================================================
+    // 6. P2-10: WebP 청크 크기 정수 오버플로 DoS/500 방어
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격: WebP 청크 크기에 {@code 0x7FFFFFFF}(홀수 최대 양수)를 넣어 짝수 패딩 덧셈({@code chunkSize + 1}) 시
+     * 부호 있는 32비트 정수 오버플로(음수 전환)로 무한 루프나 HTTP 500을 유발하는 악성 파일 업로드를
+     * {@code IllegalArgumentException} 및 HTTP 400 {@code INVALID_IMAGE_CONTENT}로 안전 차단하는지 검증한다.
+     */
     @Test
     void p2_10_webpChunkSizeOverflowThrowsIllegalArgumentAndDirectUploadReturns400() throws Exception {
         // 0x7FFFFFFF (2147483647) 홀수 청크 크기 -> 이전 int padded = chunkSize + 1 음수 오버플로 500 재현 payload
@@ -324,6 +390,14 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("INVALID_IMAGE_CONTENT"));
     }
 
+    // ==========================================================================
+    // 7. P2-12: 게시 완료 요청의 미배포 구버전 타인 다운로드 격리
+    // ==========================================================================
+
+    /**
+     * 방어 대상 공격: 요청자 역할에 MP4 다운로드 권한이 허용된 정책에서, 게시 완료({@code PUBLISHED})된 타인 요청의
+     * 최종 배포 버전(v2) 외에 반려·교체된 미배포 구버전(v1)까지 타인이 다운로드할 수 있는 버전 격리 누락을 차단한다.
+     */
     @Test
     void p2_12_crossUserCannotDownloadPriorRejectedVersionOfPublishedRequest() throws Exception {
         User owner = createUser(UserRole.REQUESTER);
@@ -363,6 +437,14 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
                 .andExpect(status().isForbidden());
     }
 
+    // ==========================================================================
+    // 8. P3-16: 외부 AI 계정 오류 캐시 TTL 상한 검증
+    // ==========================================================================
+
+    /**
+     * 방어 대상 장애 모드: Kling 계정 잔액/상태 조회가 일시적 네트워크 오류로 실패했을 때 오류 응답이 너무 오래 캐시되어
+     * 복구 후에도 운영 화면에 장시간 장애 상태로 고정되는 문제를 막기 위해 {@code ERROR_CACHE_TTL}이 30초 이하인지 검증한다.
+     */
     @Test
     void p3_16_klingAccountServiceErrorTtlIsShort() throws Exception {
         var field = KlingAccountService.class.getDeclaredField("ERROR_CACHE_TTL");
@@ -371,6 +453,15 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
         assertThat(errTtl).isLessThanOrEqualTo(Duration.ofSeconds(30));
     }
 
+    // ==========================================================================
+    // 9. Round 14: BCrypt 72바이트 · 손상 이미지 Fail-Closed · 누락컷 자막 재생성 차단
+    // ==========================================================================
+
+    /**
+     * 방어 대상 장애/공격: Spring Security 7의 BCrypt 72바이트 UTF-8 길이 제한을 초과하는 멀티바이트(한글) 비밀번호 입력 시
+     * 서버가 처리되지 않은 예외(HTTP 500)를 내는 대신, 비밀번호 변경은 400 {@code PASSWORD_TOO_LONG}으로,
+     * 로그인은 401 {@code INVALID_CREDENTIALS}로 일관되게 응답하는지 검증한다.
+     */
     @Test
     void r14_p1_3_changePasswordAndLoginRejectOver72Utf8BytesCleanlyWithout500() throws Exception {
         User user = createUser(UserRole.REQUESTER);
@@ -398,6 +489,10 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("INVALID_CREDENTIALS"));
     }
 
+    /**
+     * 방어 대상 공격: 앞 4바이트만 위장한 가짜 PNG나 3바이트 초단형 깨진 JPEG처럼 파싱할 수 없는 비정상 바이너리를
+     * 메타데이터 제거 없이 통과(Fail-Open)시키지 않고 400 {@code INVALID_IMAGE_CONTENT}로 Fail-Closed 차단하는지 검증한다.
+     */
     @Test
     void r14_p2_1_malformedShortImagesAndBadPngSignatureFailClosedWith400() throws Exception {
         User requester = createUser(UserRole.REQUESTER);
@@ -435,6 +530,10 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("INVALID_IMAGE_CONTENT"));
     }
 
+    /**
+     * 방어 대상 결함/우회: 반려 후 영상 길이를 15초(3컷)에서 30초(6컷)로 늘린 상태에서 4~6컷 원본 클립이 존재하지 않는데도
+     * 무료 자막 부분 재생성({@code SUBTITLE})을 실행해 깨진 합성이 진행되는 것을 409 {@code MISSING_PRIOR_CLIPS}로 차단한다.
+     */
     @Test
     void r14_p2_2_subtitlePartialRegenAfterRejectedDurationExpansionReturns409MissingPriorClips() throws Exception {
         User admin = createUser(UserRole.ADMIN);
@@ -489,6 +588,13 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.code").value("MISSING_PRIOR_CLIPS"));
     }
 
+    // ==========================================================================
+    // 10. 테스트 픽스처 및 워커 실행 헬퍼
+    // ==========================================================================
+
+    /**
+     * 지정한 사용자와 목표 재생 길이로 {@code DRAFT} 제작 요청을 생성하고 ID를 반환한다.
+     */
     private Long createDraft(User actor, String title, int durationSec) throws Exception {
         MvcResult res = mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", bearer(actor))
@@ -514,6 +620,10 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
         return ((Number) JsonPath.read(res.getResponse().getContentAsString(), "$.id")).longValue();
     }
 
+    /**
+     * 초안 생성 → 시안 생성 → 첫 번째 시안 선택(720p) → 대기 파이프라인 워커 실행까지 일괄 수행해
+     * {@code REVIEW_PENDING} 상태의 요청 ID를 반환한다.
+     */
     private Long createQueuedAndRunToReviewPending(User actor, String title, int durationSec) throws Exception {
         Long reqId = createDraft(actor, title, durationSec);
         MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
@@ -544,6 +654,10 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
         return reqId;
     }
 
+    /**
+     * 큐에 쌓인 스텁 파이프라인 작업을 최대 10회까지 순차 실행해 테스트 상태를 안정화한다.
+     * 무한 루프 방지를 위해 상한(10회)을 둔다.
+     */
     private void drainQueue() {
         int processed = 0;
         while (processed < 10 && pipelineJobWorker.processNextQueuedJob()) {

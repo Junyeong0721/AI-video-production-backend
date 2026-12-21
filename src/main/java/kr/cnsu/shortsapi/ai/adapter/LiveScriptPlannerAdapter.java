@@ -31,38 +31,87 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 로컬 GPU LLM(Ollama · 기본 $0 무료 · LG 한국어 특화 exaone3.5:7.8b) 및 OpenAI 호환 프롬프트 보완·기획 어댑터.
- * - OpenAI 호환 `/chat/completions` 표준을 사용하므로 Ollama(exaone3.5:7.8b, qwen2.5:7b 등), vLLM, LM Studio 등
- *   GPU 로컬 모델과 외부 OpenAI 호환 엔드포인트를 환경변수만으로 자유롭게 전환합니다.
- * - <user_request> XML 격리 + JSON 강제 + 10개 항목 체크리스트 병합 + 영문 안전 가드를 이중 적용합니다.
+ * 로컬 GPU LLM(Ollama · 기본 $0 무료 · LG 한국어 특화 {@code exaone3.5:7.8b}) 및 OpenAI 호환 API 기반
+ * S03 프롬프트 코치 · S04 3안(2~6컷) 기획 · S06 반복 수정 실연동 어댑터.
+ *
+ * <h3>AI 파이프라인 내 역할 및 아키텍처</h3>
+ * <ul>
+ *   <li><b>모드 분리 ({@code APP_LLM_MODE})</b>: {@link kr.cnsu.shortsapi.ai.config.ScriptPlannerConfiguration}이
+ *       {@code APP_LLM_MODE=live}일 때 활성화합니다. Kling 영상 API({@code APP_AI_MODE})와 독립적으로 동작하므로
+ *       영상 생성은 스텁($0)으로 두면서 로컬 GPU Ollama만으로 기획·코칭 품질을 검증할 수 있습니다.</li>
+ *   <li><b>Kling 네이티브 음성 연동</b>: 외부 유료 Google TTS를 호출하지 않고, 각 컷의 {@code visualPromptEn}에
+ *       한국어 발화 지시문과 음색 프로필을 직접 삽입해 Kling 4.0 네이티브 음성·립싱크로 직결합니다.</li>
+ *   <li><b>10슬롯 프롬프트 코치 ({@link #buildClarifyQuestions})</b>: 10개 체크리스트 항목(필수 6 + 선택 2 + 자동 규격/안전 2)을
+ *       {@link PromptChecklistSupport}와 병합해 이미 채워진 항목은 재질문하지 않고 빈 항목만 1~2개씩 질문합니다.</li>
+ *   <li><b>3안 2~6컷 생성기 ({@link #generateProposals})</b>: 10~30초 요청 길이에 맞춰 A(핵심 혜택 직구)·B(스토리 시나리오)·
+ *       C(시네마틱 비전) 3개 시안을 생성하고, 사용자 핵심 포인트를 컷별로 순서대로 배정합니다.</li>
+ * </ul>
+ *
+ * <h3>7~8B 경량 로컬 LLM 전용 다중 안전 가드 &amp; 복구 전략</h3>
+ * <ol>
+ *   <li><b>프롬프트 인젝션 격리</b>: 사용자 입력을 {@code <user_request>} XML 태그로 감싸고 제어문자·채팅 템플릿 토큰을 제거합니다.</li>
+ *   <li><b>언어·도메인 오류 정제</b>: 다국어 7B 모델의 한자(중문) 혼입, 사용자 요청에 없는 임의 인명("민수", "지민" 등),
+ *       타 대학 교명 오기("충남대" → "충남도립대", "Chungnam National University" → "Chungnam State University")를 자동 교정합니다.</li>
+ *   <li><b>5초 컷 대사 길이·완결성 교정</b>: 공백 제외 21자(전체 28자) 초과 또는 조사 미완성 끝맺음 대사를 감지해
+ *       남은 Cloudflare 타임아웃 예산 안에서 최대 2라운드 LLM 재작성을 수행하고, 최종 안전장치({@link #clampKoreanNarration})로 보정합니다.</li>
+ *   <li><b>2인 대화 화자 분리</b>: 짝수/홀수 컷마다 Speaker A(수험생)·Speaker B(선배)와 성별별 음색을 교대 강제하고
+ *       상대방 무음 경청({@code listens silently}) 지시문을 보강해 Kling 립싱크 꼬임을 차단합니다.</li>
+ *   <li><b>관대한 JSON 복구 &amp; 스텁 폴백</b>: {@code <think>} 사고 블록·마크다운 코드 펜스를 벗겨 JSON을 복구하며,
+ *       7B 모델이 3안 중 일부를 누락하거나 2차 수정 JSON 생성에 실패하면 {@link StubScriptPlannerAdapter}로 결정적 폴백합니다.</li>
+ * </ol>
+ *
+ * <h3>연결 구성요소</h3>
+ * {@link AiPipelineProperties} 설정을 주입받으며 {@link PromptChecklistSupport}, {@link BoundedHttpReader},
+ * {@link StubScriptPlannerAdapter}(폴백)와 협력합니다.
  */
 public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
 
+    // ==========================================================================
+    // 1. 상수 · 7B LLM 출력 정제 정규식 가드 · 10슬롯 메타데이터
+    // ==========================================================================
+
     private static final Logger log = LoggerFactory.getLogger(LiveScriptPlannerAdapter.class);
+    /** 표준 컷 단위 길이(초) — 10~30초 영상을 2~6개의 5초 컷으로 분할 */
     private static final int CUT_SEC = 5;
+    /** 5초 컷 한국어 발화 상한(공백 제외) — 자연스러운 발화 속도 4.2자/초 × 5초 기준 */
     private static final int MAX_NARRATION_NON_SPACE = 21; // 5초 * 4.2자/초
+    /** 공백 포함 최대 글자 수 상한 (자막 가독성 및 Kling 5초 발화 완결 보장) */
     private static final int MAX_NARRATION_TOTAL_CHARS = 28;
     /** 마침표·느낌표·물음표·물결이나 '요/다/죠/까/네/자/야'로 끝나면 완결된 문장으로 봅니다. */
     private static final String FINISHED_SENTENCE_ENDINGS = ".!?~요다죠까네자야";
+    /** 대사 길이 초과·미완성 컷을 LLM에 일괄 교정 요청하는 최대 재시도 라운드 */
     private static final int MAX_NARRATION_REWRITE_ROUNDS = 2;
+    /** 단건 대사 재작성 호출의 최대 타임아웃 상한(초) */
     private static final int NARRATION_REWRITE_TIMEOUT_SEC = 40;
+    /** 재작성 호출을 시도하기 위한 최소 잔여 타임아웃 예산(초) — 이보다 적으면 즉시 로컬 클램핑으로 폴백 */
     private static final long MIN_REWRITE_REMAINING_SEC = 12L;
+    /** Cloudflare 프록시 524 타임아웃 직전 응답 직렬화·전송 여유 마진(초) */
     private static final long REWRITE_SAFETY_MARGIN_SEC = 5L;
+    /** LLM HTTP 응답 본문 최대 허용 바이트(10MB — 비정상 대용량 응답으로 인한 OOM 방어) */
     private static final long MAX_JSON_BYTES = 10L * 1024 * 1024;
+    /** 컷 카드 UI 미리보기용 기본 캠퍼스 네이비·틸 계열 배경색 팔레트 */
     private static final String[] PALETTE = {
             "#1B365D", "#254E85", "#1F5B78", "#2B6A6C", "#3A4E7A", "#162C4E"
     };
+    /** LLM이 순수 JSON 대신 마크다운 ```json ... ``` 코드 펜스로 감싸 반환할 때 내부 JSON만 추출 */
     private static final Pattern CODE_FENCE_PATTERN =
             Pattern.compile("```(?:json)?\\s*([\\s\\S]*?)\\s*```", Pattern.CASE_INSENSITIVE);
+    /** 영문 프롬프트에 잘못 기재된 화면비율(16:9 / 9:16)을 요청 비율로 통일 치환 */
     private static final Pattern RATIO_TOKEN_PATTERN = Pattern.compile("\\b(16:9|9:16)\\b");
+    /** 사용자 입력 안에 숨긴 XML/역할 탈출 태그(<user_request>, <system> 등)를 무력화하는 프롬프트 인젝션 방어 패턴 */
     private static final Pattern USER_REQUEST_TAG_PATTERN =
             Pattern.compile("<\\s*/?\\s*(?:user_request|system|assistant|user)\\b[^>]*>?", Pattern.CASE_INSENSITIVE);
+    /** EXAONE([|endofturn|]) · Qwen/Llama(<|im_start|>) 특수 채팅 템플릿 토큰 탈출 차단 패턴 */
     private static final Pattern CHAT_TEMPLATE_TOKEN_PATTERN =
             Pattern.compile("\\[\\|[^\\]|]{1,32}\\|\\]|<\\|[^>|\r\n]{1,32}\\|>");
+    /** 추론형 모델(DeepSeek/Qwen-Thinking 등)이 JSON 앞에 출력하는 <think>...</think> 사고 블록 제거 */
     private static final Pattern THINK_BLOCK_PATTERN =
             Pattern.compile("<think>[\\s\\S]*?</think>", Pattern.CASE_INSENSITIVE);
+    /** 한국어 필드(시안명·톤·장면명·대사)가 영문/기호로만 생성되는 오작동을 걸러내기 위한 한글 존재 검사 */
     private static final Pattern HANGUL_PATTERN = Pattern.compile("[가-힣]");
+    /** 타 대학 명칭("충남대", "충남대학교")을 교정하되 "충남대표", "충남대전" 등 일반 합성어는 오탐하지 않도록 부정 전방탐색 적용 */
     private static final Pattern WRONG_SCHOOL_NAME_PATTERN = Pattern.compile("충남\\s*대(학교)?(?![표전회])");
+    /** 사용자가 줄바꿈 목록("1.", "2)", "-", "•")으로 입력한 핵심 포인트의 앞 번호·기호 제거 */
     private static final Pattern KEY_POINT_BULLET_PATTERN =
             Pattern.compile("^\\s*(?:\\d{1,2}\\s*[.)]|[-•·*▪◦])\\s*");
     /** Qwen 등 다국어 7B 모델이 간헐적으로 중국어(한자)를 혼입하는 현상을 차단하기 위한 필터 */
@@ -76,6 +125,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     /** 영문 연출 속 금지된 화면 텍스트 표기("displayed '등록금 0원'", "text '...'") 제거 (대사 따옴표 외부) */
     private static final Pattern FORBIDDEN_ONSCREEN_TEXT_PATTERN = Pattern.compile(
             "(?i)(?:,\\s*)?(?:with\\s+[^,.;]*?)?(?:prominently\\s+)?(?:displayed|displaying|reading|showing\\s+text|banner\\s+with\\s+text|sign\\s+reading)\\s*['\"][^'\"]{1,40}['\"]");
+    /** 영문 프롬프트 괄호 안 음색 프로필(예: "(... voice ...)")을 탐지해 화자 성별 불일치를 강제 교정 */
     private static final Pattern VOICE_PAREN_PATTERN =
             Pattern.compile("\\(([^()]*\\bvoice\\b[^()]*)\\)", Pattern.CASE_INSENSITIVE);
     /** 무음/인물 없음 컷에서 LLM이 혼입한 한국어 대사 지시 제거 (v2.27) */
@@ -86,7 +136,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     /** 말하는 컷에서 재작성된 최종 narrationKo와 visualPromptEn 내 따옴표 대사를 동기화 (v2.27) */
     private static final Pattern KOREAN_SPEECH_QUOTE_PATTERN = Pattern.compile(
             "(?i)(\\b(?:speaks?|says?)\\s+(?:clearly\\s+)?in\\s+Korean\\b[^\"\\u201C.;]{0,140})[\"\\u201C][^\"\\u201D]*[\"\\u201D]");
+    /** 10개 프롬프트 체크리스트 중 사용자 편집 가능 8개 슬롯의 영문 키 → 자연어 한국어 항목명 매핑 */
     private static final Map<String, String> SLOT_LABELS_KO = createSlotLabelsKo();
+    /** S03 코치에서 우선적으로 반드시 채워야 하는 필수 6개 슬롯 순서 */
     private static final List<String> REQUIRED_EDITABLE_SLOTS = List.of(
             PromptChecklistSupport.SLOT_TARGET_AUDIENCE,
             PromptChecklistSupport.SLOT_KEY_STRENGTHS,
@@ -95,11 +147,13 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             PromptChecklistSupport.SLOT_VOICE_DIALOGUE,
             PromptChecklistSupport.SLOT_SCENE_LOCATIONS
     );
+    /** 필수 6개 슬롯이 모두 채워진 뒤에 질문하는 선택 2개 슬롯 (조명·카메라) */
     private static final List<String> OPTIONAL_EDITABLE_SLOTS = List.of(
             PromptChecklistSupport.SLOT_LIGHTING_MOOD,
             PromptChecklistSupport.SLOT_CAMERA_WORK
     );
 
+    /** 요청 제목·목적·장면 설명에 스토리/드라마/브이로그 등 서사 전개 키워드가 포함되었는지 판별합니다. */
     static boolean isStoryScenarioPrompt(String... texts) {
         if (texts == null) {
             return false;
@@ -129,10 +183,20 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return Map.copyOf(map);
     }
 
+    // ==========================================================================
+    // 2. 의존성 필드 · HTTP 클라이언트 초기화
+    // ==========================================================================
+
     private final AiPipelineProperties aiProperties;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
 
+    /**
+     * 설정된 LLM 타임아웃을 반영한 전용 {@link HttpClient}를 초기화합니다.
+     *
+     * <p>SSRF·예기치 않은 외부 리다이렉트 추적을 차단하기 위해 {@link HttpClient.Redirect#NEVER}를 고정하며,
+     * 연결 타임아웃은 최대 15초로 상한을 두어 로컬 Ollama 미기동 시 빠르게 오류를 감지합니다.</p>
+     */
     public LiveScriptPlannerAdapter(AiPipelineProperties aiProperties, ObjectMapper objectMapper) {
         this.aiProperties = aiProperties;
         this.objectMapper = objectMapper;
@@ -143,6 +207,21 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 .build();
     }
 
+    // ==========================================================================
+    // 3. S03 10슬롯 프롬프트 보완 코치 인터뷰 (buildClarifyQuestions)
+    // ==========================================================================
+
+    /**
+     * S03 10슬롯 프롬프트 체크리스트 코치 인터뷰 1턴을 수행합니다.
+     *
+     * <p>처리 흐름:
+     * 1) {@link PromptChecklistSupport#inferBaseSlots}로 현재 입력·대화에서 규칙 기반 선행 슬롯을 추론
+     * 2) 채워진 항목 / 비어있는 필수 6항목 / 비어있는 선택 2항목으로 분류해 LLM에 컨텍스트 전달(temperature=0.2)
+     * 3) LLM이 반환한 {@code updatedSlots}에서 한자·자동고정 슬롯(규격/안전가드)을 거르고 교명 정규화 후 병합
+     * 4) {@code autoFillRemaining=true} 요청 시 남은 빈 슬롯을 기본값으로 일괄 채움
+     * 5) 이미 채워진 슬롯을 LLM이 중복 질문하거나 한자·선택지 부족으로 오염된 질문은 자동 필터링
+     * 6) 10개 항목이 모두 완성되면 7B 모델의 관성적 추가 질문 문구를 차단하고 명확한 완료 안내 반환</p>
+     */
     @Override
     public ClarifyResponseDto buildClarifyQuestions(ClarifyCommand command) {
         Map<String, String> mergedSlots = PromptChecklistSupport.inferBaseSlots(command);
@@ -239,6 +318,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         LlmCallResult call = invokeOpenAiCompatibleJson(systemInstruction, userPayload, 0.2);
         JsonNode root = parseJsonLenient(call.text());
 
+        // LLM이 추출한 updatedSlots 병합: 한자 혼입·허용되지 않은 키·자동 고정 슬롯(규격/안전가드) 덮어쓰기 차단
         JsonNode updatedNode = root.path("updatedSlots");
         if (updatedNode.isObject()) {
             updatedNode.propertyNames().forEach(k -> {
@@ -260,6 +340,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 }
             });
         }
+        // 사용자가 "나머지 자동 완성"을 눌렀으면 빈 슬롯을 학과/요청 기본값으로 일괄 채움
         if (command.autoFillRemaining()) {
             PromptChecklistSupport.fillDefaultsForRemaining(mergedSlots, command);
         }
@@ -321,12 +402,29 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             return PromptChecklistSupport.buildResponse(
                     command, mergedSlots, assistantMessage, List.of(), maxTurns);
         }
+        // 모든 LLM 질문이 필터링되어 비었으면 null을 넘겨 PromptChecklistSupport의 결정적 추천 질문으로 안전 폴백
         return PromptChecklistSupport.buildResponse(
                 command, mergedSlots, assistantMessage, llmQuestions.isEmpty() ? null : llmQuestions, maxTurns);
     }
 
+    // ==========================================================================
+    // 4. S04 3안(A/B/C) · 2~6컷 시안 생성 파이프라인 (generateProposals)
+    // ==========================================================================
+
+    /**
+     * S04 3안(A·B·C) 시안과 10~30초(5초 × 2~6컷) 대사·Kling 영문 연출 프롬프트를 생성합니다.
+     *
+     * <p>핵심 단계:
+     * 1) 영상 길이(10~30초 → 2~6컷), 화자 구성(인물 없음 / 1인 / 2인 대화), 스토리/반전 전개 여부 판별
+     * 2) {@link #buildCutKeyPointBlock}으로 사용자가 입력한 핵심 포인트를 컷별 1:1(10초 2컷은 압축) 배정해 LLM에 전달
+     * 3) 7B 모델이 1~2개 시안만 생성한 경우 누락 시안을 {@link StubScriptPlannerAdapter}의 결정적 변형 시안으로 폴백
+     * 4) {@link #fitNarrationsToCutLength}로 21자 초과·미완성 대사만 선별 일괄 재작성(최대 2회, 남은 타임아웃 예산 준수)
+     * 5) 각 컷마다 임의 인명 제거 → 최종 길이 클램핑 → {@link #enforceVisualPromptSafety}(Kling 안전 가드·대사 따옴표 동기화)
+     *    → 2인 대화 화자 무음 경청 보강 → 참조 사진 매칭(실습실 줌인 보정 포함)을 거쳐 최종 DTO 조립</p>
+     */
     @Override
     public ProposalPlanResult generateProposals(ProposalCommand command) {
+        // 10~30초 영상 길이를 5초 단위 2~6컷으로 환산
         int cutCount = Math.max(2, Math.min(6, command.durationSec() / 5));
         AspectRatioCode ratio = command.aspectRatio() == null ? AspectRatioCode.LANDSCAPE_16_9 : command.aspectRatio();
         Map<String, List<String>> qa = command.clarifyAnswers() == null ? Map.of() : command.clarifyAnswers();
@@ -339,6 +437,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         String moodAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_LIGHTING_MOOD, "q2");
         String cameraAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_CAMERA_WORK);
 
+        // 화자 모드 판별: 인물 없음 / 1인 발화 / 2인 교대 대화(수험생+선배) 및 성별별 음색 프로필 지정
         boolean isNoCharacter = charAns != null && (charAns.contains("인물 없") || charAns.contains("장비 중심"));
         boolean isTalking = PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, true);
         boolean isTwoPerson = isTalking && PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns);
@@ -351,6 +450,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 ? "young Korean female voice, bright and reassuring tone, standard Seoul accent"
                 : "warm Korean male senior voice, friendly and reassuring tenor, standard Seoul accent";
 
+        // 후속 대사 교정 라운드가 전체 HTTP 타임아웃 예산을 넘지 않도록 시작 시각 기록
         long startedNanos = System.nanoTime();
         int maxNarrationNonSpacePerCut = MAX_NARRATION_NON_SPACE;
         String ratioDesc = ratio == AspectRatioCode.PORTRAIT_9_16 ? "vertical 9:16" : "widescreen 16:9";
@@ -472,6 +572,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                     "로컬 기획 LLM이 유효한 3안 시안 JSON을 반환하지 않았습니다.");
         }
 
+        // 7B 모델 출력의 A/B/C 코드 매칭 및 누락 시안 복구:
+        // code="A/B/C" 기준으로 먼저 매핑하고, 누락된 슬롯은 StubScriptPlannerAdapter의 결정적 시안으로 폴백
         ProposalCode[] expectedCodes = { ProposalCode.A, ProposalCode.B, ProposalCode.C };
         String[] defaultNames = {
                 "A안 · " + command.dept() + " 핵심 강점 직구형",
@@ -581,6 +683,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 String rawVisual = (sc != null && !sc.path("visualPromptEn").asText("").isBlank())
                         ? sc.path("visualPromptEn").asText().trim()
                         : "Cinematic shot of Korean university campus in golden hour";
+                // 1컷은 캠퍼스 전경(무발화), 2컷 이후는 발화 설정에 따라 Kling 네이티브 음성 주입
+                // 2인 대화형이면 짝수 컷(2,4,6)=화자 A(수험생), 홀수 컷(3,5)=화자 B(선배)로 성별·음색 교대
                 boolean injectNativeSpeech = isTalking && sceneNo > 1;
                 boolean useSecondSpeaker = isTwoPerson && (sceneNo % 2 == 1);
                 String cutPronoun = useSecondSpeaker ? (isMale ? "She" : "He") : pronoun;
@@ -588,6 +692,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 String safeVisual = enforceVisualPromptSafety(
                         rawVisual, ratio, sceneNo > 1 && !isNoCharacter,
                         injectNativeSpeech, cutPronoun, cutVoice, narration);
+                // 2인 대화에서 LLM이 상대방 무음 지시를 빠뜨린 경우 명시적으로 덧붙여 동시 발화·립싱크 꼬임 방지
                 if (isTwoPerson && sceneNo > 1) {
                     String lowerVis = safeVisual.toLowerCase(Locale.ROOT);
                     if (!lowerVis.contains("remains silent") && !lowerVis.contains("listens silently")) {
@@ -600,11 +705,13 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                     }
                 }
 
+                // LLM이 고른 photoId를 우선 존중하되 무효/직전 컷 중복 시 맥락 최적 사진으로 재매칭
                 String llmPhotoId = sc != null ? sc.path("photoId").asText("").trim() : "";
                 String resolvedPhotoId = PromptChecklistSupport.resolveBestPhotoIdForCut(
                         sceneNo, cutCount, label, narration, safeVisual, llmPhotoId, prevPhotoId, command.photos());
                 prevPhotoId = resolvedPhotoId;
                 PhotoContext matchedPhoto = resolvedPhotoId == null ? null : photoById.get(resolvedPhotoId);
+                // 실제 강의실·실습실 참조 사진이 매칭된 컷에는 카메라 줌인·얕은 심도 연출을 보강해 현장감 강화
                 if (matchedPhoto != null && "CLASSROOM_LAB".equalsIgnoreCase(matchedPhoto.sceneTag())) {
                     String lv = safeVisual.toLowerCase(Locale.ROOT);
                     if (!lv.contains("push-in") && !lv.contains("zoom-in") && !lv.contains("dolly-in")) {
@@ -640,9 +747,19 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return new ProposalPlanResult(variants, call.estimatedCostUsd().add(rewriteCostUsd));
     }
 
+    // ==========================================================================
+    // 5. S06 1차→2차 반복 수정 및 5초 단컷 디렉팅 번역
+    // ==========================================================================
+
     /**
      * S06 1차 영상 기반 2차 텍스트 수정 지시 반영 (v2.18 — 로컬 GPU Ollama $0 무료).
-     * - 1차 시안의 장면 흐름과 주인공 일관성을 유지하면서 사용자의 수정 요청을 반영한 2차 컷 목록을 생성합니다.
+     *
+     * <p>안전 및 폴백 전략:
+     * - 1차 시안의 장면 흐름과 주인공 일관성({@code keepProtagonist})을 유지하면서 사용자의 수정 요청을 반영합니다.
+     * - 7B 모델이 일부 컷만 JSON으로 반환하더라도 배열 인덱스가 아닌 {@code sceneNo} 기준으로 매칭해
+     *   수정하지 않은 1컷 오프닝 등이 덮어쓰이는 버그를 원천 차단합니다(v2.21).
+     * - LLM 호출·JSON 파싱 실패 시 예외를 던져 작업을 중단하지 않고 {@link StubScriptPlannerAdapter#reviseProposalScenes}로
+     *   결정적 폴백합니다.</p>
      */
     @Override
     public List<ProposalSceneDto> reviseProposalScenes(RevisionCommand command) {
@@ -800,7 +917,12 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         }
     }
 
-    /** S06 5초 단컷 수정 요청(한국어 포함)을 Kling 영문 디렉팅 문장으로 정리합니다 (실패 시 원문 유지). */
+    /**
+     * S06 5초 단컷 부분 수정 요청(한국어 포함)을 Kling 영문 카메라·조명·동작 디렉팅 문장으로 번역·보정합니다.
+     *
+     * <p>입력이 이미 영문이거나 비어 있으면 LLM을 호출하지 않고 즉시 반환하며,
+     * 20초 단기 타임아웃 내에 실패하거나 한자가 섞이면 원문을 300자 이내로 잘라 안전 폴백합니다.</p>
+     */
     @Override
     public String refineCutRevisionDirective(CutDirectiveCommand command) {
         String raw = command.userDirective() == null ? "" : command.userDirective().trim();
@@ -831,9 +953,18 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         }
     }
 
+    // ==========================================================================
+    // 6. 5초 컷 대사 길이·완결성 교정 재작성 루프 (Cloudflare 타임아웃 예산 연동)
+    // ==========================================================================
+
     /**
      * 21자 초과·미완성 컷 대사만 모아 LLM에게 한 번에 다시 쓰게 합니다(최대 2회).
-     * 다시 쓰기 호출이 실패하거나 시간이 부족하면 그대로 두고, 이후 clampKoreanNarration이 마지막으로 자릅니다.
+     *
+     * <p>동작 원리:
+     * - 3안 × 최대 6컷 = 18개 대사 중 {@link #needsNarrationRewrite}에 걸린 불량 대사만 {@code A-1} 키로 묶어 배치 교정합니다.
+     * - 최초 3안 생성 시작 시각({@code startedNanos})으로부터 경과 시간을 빼 잔여 타임아웃 예산을 계산하며,
+     *   Cloudflare 524 방지 여유분({@value #REWRITE_SAFETY_MARGIN_SEC}초)을 뺀 잔여 시간이
+     *   {@value #MIN_REWRITE_REMAINING_SEC}초 미만이면 추가 호출을 생략하고 후속 {@link #clampKoreanNarration}에 맡깁니다.</p>
      *
      * @return 다시 쓰기 호출에 든 추정 비용(로컬 Ollama는 0)
      */
@@ -892,6 +1023,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return cost;
     }
 
+    /** 불량 대사 목록({@code id -> text})과 원인("너무 김" / "문장이 끝나지 않음")을 묶어 LLM에 일괄 교정 요청합니다. */
     private LlmCallResult requestNarrationRewrite(Map<String, String> pending, String dept, int timeoutSec) {
         String systemInstruction = """
                 당신은 대학 입시 홍보 쇼츠의 한국어 대사 교정자입니다.
@@ -918,6 +1050,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return invokeOpenAiCompatibleJson(systemInstruction, payload.toString(), 0.3, boundedTimeoutSec);
     }
 
+    /** 교정 응답 JSON의 {@code lines: [{id, text}]} 배열을 {@code id(대문자) -> 교정 대사} 맵으로 추출합니다. */
     private static Map<String, String> readRewrittenLines(JsonNode root) {
         Map<String, String> out = new LinkedHashMap<>();
         JsonNode lines = root == null ? null : root.path("lines");
@@ -933,11 +1066,26 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return out;
     }
 
+    // ==========================================================================
+    // 7. OpenAI 호환 LLM HTTP 호출 · 사고 블록 제거 · 관대한 JSON 복구
+    // ==========================================================================
+
+    /** 설정 기본 타임아웃({@code app.ai.llm.timeout-seconds})으로 OpenAI 호환 JSON 완성 API를 호출합니다. */
     private LlmCallResult invokeOpenAiCompatibleJson(String systemInstruction, String userPayload, double temperature) {
         return invokeOpenAiCompatibleJson(systemInstruction, userPayload, temperature,
                 Math.max(5, aiProperties.getLlm().getTimeoutSeconds()));
     }
 
+    /**
+     * Ollama({@code /v1/chat/completions}) 또는 외부 OpenAI 호환 서버에 JSON 모드 요청을 전송하고 결과를 반환합니다.
+     *
+     * <p>주요 처리 사항:
+     * - {@code provider != "ollama"}일 때만 Bearer API 키 필수 검증 (로컬 Ollama는 무인증·$0 무료 실행)
+     * - {@code response_format: {type: "json_object"}}와 {@code max_tokens: 2800}(3안×6컷 전체 수용) 고정
+     * - {@link BoundedHttpReader}로 응답 크기를 10MB 이하로 제한해 비정상 응답에 의한 OOM 방어
+     * - 추론형 모델이 본문 앞에 붙이는 {@code <think>...</think>} 블록 제거
+     * - Ollama는 비용 {@code $0.0000}, 외부 호환 API는 토큰 사용량 기반 추정 USD 비용 산출</p>
+     */
     private LlmCallResult invokeOpenAiCompatibleJson(
             String systemInstruction, String userPayload, double temperature, int timeoutSeconds) {
         String provider = aiProperties.getLlm().getProvider() == null
@@ -1028,6 +1176,14 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         }
     }
 
+    /**
+     * 7~8B 경량 LLM이 JSON 앞뒤에 설명 문장이나 마크다운 코드 펜스를 덧붙였을 때 안전하게 JSON 객체를 복구합니다.
+     *
+     * <p>복구 순서:
+     * 1) ```json ... ``` 코드 펜스가 있으면 내부 본문만 추출
+     * 2) 첫 번째 '{'부터 마지막 '}'까지 구간을 잘라 앞뒤 군더더기 텍스트 제거
+     * 3) Jackson 파싱 후 루트가 JSON 객체가 아니면 {@code AI_INVALID_JSON(502)} 예외 발생</p>
+     */
     private JsonNode parseJsonLenient(String raw) {
         String candidate = raw == null ? "" : raw.trim();
         Matcher fence = CODE_FENCE_PATTERN.matcher(candidate);
@@ -1054,10 +1210,26 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         }
     }
 
+    // ==========================================================================
+    // 8. Kling 영문 연출 프롬프트 안전 가드 · 네이티브 음성 동기화
+    // ==========================================================================
+
+    /** 음성 주입 없이 화면비율·인물·안전 태그(교복/문자/로고/워터마크 금지)만 적용하는 축약 오버로드입니다. */
     public static String enforceVisualPromptSafety(String rawPrompt, AspectRatioCode ratio, boolean includeCharacterRef) {
         return enforceVisualPromptSafety(rawPrompt, ratio, includeCharacterRef, false, "She", "", "");
     }
 
+    /**
+     * 7B LLM이 생성한 영문 Kling 프롬프트({@code visualPromptEn})에 도메인·안전·네이티브 음성 규칙을 강제 보정합니다.
+     *
+     * <p>순차 보정 내역:
+     * 1) 교명 오번역("Chungnam National University" → "Chungnam State University") 및 한글 교명 정규화
+     * 2) 화면에 글자를 그리라는 금지 지시({@code displayed '...'}) 제거 및 화면비율 토큰(16:9/9:16) 통일
+     * 3) 발화 컷이면 괄호 속 성별 불일치 음색 프로필 교정 + 재작성된 최종 {@code narrationKo}를 따옴표 대사에 동기화(v2.27)
+     * 4) 무발화/인물 없음 컷이면 LLM이 몰래 끼워 넣은 한국어 발화 절({@link #KOREAN_SPEECH_CLAUSE_PATTERN}) 제거
+     * 5) 필수 네거티브 가드(교복 금지, 인물 없음 시 전경 인물 금지, 화면 텍스트·로고·워터마크 금지) 누락분 자동 부착
+     * 6) 인물 미등장 컷에서는 {@code same character as the reference image} 구절을 제거해 1컷 드론 오프닝에 인물이 끼어드는 현상 차단</p>
+     */
     static String enforceVisualPromptSafety(
             String rawPrompt,
             AspectRatioCode ratio,
@@ -1134,6 +1306,10 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         }
         return sb.toString().trim();
     }
+
+    // ==========================================================================
+    // 9. 7B LLM 한국어 안전 가드 · 2~6컷 핵심포인트 분배 · 인젝션 방지 유틸
+    // ==========================================================================
 
     private static boolean isSlotFilled(Map<String, String> slots, String key) {
         String v = slots.get(key);
@@ -1313,6 +1489,15 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return FINISHED_SENTENCE_ENDINGS.indexOf(last) >= 0;
     }
 
+    /**
+     * 7B LLM이 대사 길이를 넘겼거나 재작성 라운드가 타임아웃/실패했을 때 동작하는 최종 5초 컷 한국어 대사 클램핑 안전장치입니다.
+     *
+     * <p>단순 글자 수 절단으로 문장이 어색하게 뚝 끊기지 않도록 다음 우선순위로 절단 지점을 선택합니다:
+     * 1) 상한 이내(공백 제외 {@code maxNonSpaceChars}자, 전체 28자)의 마침표·느낌표·물음표({@code .!?})로 끝나는 완전한 첫 문장
+     * 2) 절반 이상 위치의 쉼표({@code ,}) 앞 절(쉼표 뒤 잘린 단어 파편 방지)
+     * 3) 절반 이상 위치의 마지막 공백(어절 경계 유지)
+     * 4) 마지막으로 {@link #polishDanglingNarrationEnding}으로 미완성 조사를 정리합니다.</p>
+     */
     public static String clampKoreanNarration(String text, int maxNonSpaceChars) {
         if (text == null) {
             return "";
@@ -1416,6 +1601,13 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return null;
     }
 
+    /**
+     * 사용자 입력을 {@code <user_request>} XML 블록 안에 안전하게 격리하기 위한 프롬프트 인젝션 방어 이스케이프입니다.
+     *
+     * <p>제어문자(탭·줄바꿈 제외), EXAONE/Qwen 특수 채팅 템플릿 토큰({@code [|...|]}, {@code <|...|>}),
+     * 그리고 XML/역할 탈출 태그({@code </user_request>}, {@code <system>} 등)를 무력화해
+     * 사용자가 시스템 지시문을 덮어쓰는 프롬프트 인젝션 공격을 차단합니다.</p>
+     */
     public static String escapeXml(String s) {
         if (s == null) {
             return "";
@@ -1432,5 +1624,6 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return s.length() <= maxLen ? s : s.substring(0, maxLen);
     }
 
+    /** LLM 단일 호출의 정제된 응답 텍스트와 추정 USD 비용(로컬 Ollama는 0)을 담는 내부 결과 레코드 */
     private record LlmCallResult(String text, BigDecimal estimatedCostUsd) {}
 }
