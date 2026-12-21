@@ -174,12 +174,15 @@ public class PublicPublicationController {
                 int cueIndex = item.has("index")
                         ? item.path("index").asInt(idx)
                         : item.path("id").asInt(idx);
+                String rawSpeaker = item.has("speaker") && !item.path("speaker").isNull()
+                        ? item.path("speaker").asText(null) : null;
                 out.add(new SubtitleCueDto(
                         cueIndex,
                         item.path("startSec").asDouble(0.0),
                         item.path("endSec").asDouble(5.0),
                         item.path("sceneLabel").asText(idx + "컷"),
-                        item.path("text").asText("")
+                        item.path("text").asText(""),
+                        SubtitleCueDto.normalizeSpeaker(rawSpeaker)
                 ));
                 idx++;
             }

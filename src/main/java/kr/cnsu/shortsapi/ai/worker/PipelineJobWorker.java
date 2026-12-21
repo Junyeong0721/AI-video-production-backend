@@ -40,6 +40,7 @@ import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import kr.cnsu.shortsapi.notification.service.NotificationService;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
+import kr.cnsu.shortsapi.request.dto.VideoVersionPlanSnapshotDto;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -586,7 +587,7 @@ public class PipelineJobWorker {
                         c != null && c.startSec() >= 0.0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec() + 1.0);
         cues = validCarriedCues
                 ? subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, carriedCues, ctx.durationSec())
-                : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec());
+                : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec(), ctx.twoPersonDialogue());
         String alignSuffix = "";
         if (!validCarriedCues && !clipInputs.isEmpty()) {
             if (startIdx <= 3) {
@@ -643,6 +644,7 @@ public class PipelineJobWorker {
         }
 
         final String cuesJson = objectMapper.writeValueAsString(cues);
+        final String planSnapshotJson = buildPlanSnapshotJson(ctx, scenes);
         String versionNote = switch (job.jobType()) {
             case "SUBTITLE_ONLY" -> "자막 경량 재합성 ($0)";
             case "PARTIAL_REGEN" -> job.targetSceneNos().isEmpty()
@@ -680,13 +682,17 @@ public class PipelineJobWorker {
                         "배경음악·자막 하나로 합치기 완료", composed.summaryLog(), null);
 
                 jdbcTemplate.update(
-                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note) "
-                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?) "
+                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note, plan_snapshot_json) "
+                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb) "
                                 + "ON CONFLICT (request_id, version) DO UPDATE SET "
                                 + "resolution = EXCLUDED.resolution, video_s3_key = EXCLUDED.video_s3_key, "
-                                + "video_url = EXCLUDED.video_url, cues_json = EXCLUDED.cues_json, note = EXCLUDED.note",
+                                + "video_url = EXCLUDED.video_url, cues_json = EXCLUDED.cues_json, note = EXCLUDED.note, "
+                                + "plan_snapshot_json = CASE "
+                                + "WHEN video_versions.plan_snapshot_json = '{}'::jsonb OR ? <> 'SUBTITLE_ONLY' "
+                                + "THEN EXCLUDED.plan_snapshot_json ELSE video_versions.plan_snapshot_json END",
                         job.requestId(), job.targetVersion(), job.resolution().getCode(),
-                        composed.videoStorageKey(), composed.videoPublicUrl(), cuesJson, versionNote);
+                        composed.videoStorageKey(), composed.videoPublicUrl(), cuesJson, versionNote,
+                        planSnapshotJson, job.jobType());
 
                 jdbcTemplate.update(
                         "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, "
@@ -1691,17 +1697,70 @@ public class PipelineJobWorker {
                 durationSec, logMsg, previewText, audioPreviewUrl);
     }
 
+    private String buildPlanSnapshotJson(RequestContext ctx, List<ProposalSceneDto> scenes) {
+        try {
+            record ProposalMeta(String id, String code, String name, String tone) {}
+            List<ProposalMeta> metas = jdbcTemplate.query(
+                    "SELECT rp.id, rp.code, rp.name, rp.tone "
+                            + "FROM request_proposals rp "
+                            + "WHERE rp.request_id = ? "
+                            + "AND (NULLIF(btrim(?), '') IS NULL OR rp.id = ?) "
+                            + "ORDER BY rp.code ASC LIMIT 1",
+                    (rs, rowNum) -> new ProposalMeta(
+                            rs.getString("id"),
+                            rs.getString("code"),
+                            rs.getString("name"),
+                            rs.getString("tone")),
+                    ctx.id(), ctx.selectedProposalId(), ctx.selectedProposalId());
+            ProposalMeta meta = metas.isEmpty() ? null : metas.get(0);
+            List<VideoVersionPlanSnapshotDto.SceneSnapshot> sceneSnapshots = new ArrayList<>();
+            if (scenes != null) {
+                for (ProposalSceneDto sc : scenes) {
+                    sceneSnapshots.add(new VideoVersionPlanSnapshotDto.SceneSnapshot(
+                            sc.sceneNo(),
+                            sc.durationSec(),
+                            sc.timeRangeLabel(),
+                            sc.label(),
+                            sc.narrationKo(),
+                            sc.visualPromptEn(),
+                            sc.photoId(),
+                            sc.bg()));
+                }
+            }
+            VideoVersionPlanSnapshotDto snapshot = new VideoVersionPlanSnapshotDto(
+                    ctx.title(),
+                    ctx.dept(),
+                    ctx.purpose(),
+                    ctx.durationSec(),
+                    ctx.scriptMode(),
+                    ctx.scriptText(),
+                    meta == null ? ctx.selectedProposalId() : meta.id(),
+                    meta == null ? null : meta.code(),
+                    meta == null ? null : meta.name(),
+                    meta == null ? null : meta.tone(),
+                    sceneSnapshots);
+            return objectMapper.writeValueAsString(snapshot);
+        } catch (Exception e) {
+            log.warn("Failed to build plan_snapshot_json for request #{}, falling back to V8 DB trigger: {}",
+                    ctx.id(), e.getMessage());
+            return "{}";
+        }
+    }
+
     private RequestContext loadRequestContext(Long requestId) {
         List<RequestContext> list = jdbcTemplate.query(
-                "SELECT id, title, dept, purpose, requester_id, duration_sec, aspect_ratio, bgm_preset, tts_voice, "
+                "SELECT id, title, dept, purpose, script_mode, script_text, requester_id, duration_sec, aspect_ratio, bgm_preset, tts_voice, "
                         + "subtitle_style, show_ai_watermark, selected_proposal_id, desired_publish_date, "
                         + "clarify_answers_json::text AS qa, selected_facts_json::text AS facts "
                         + "FROM content_requests WHERE id = ?",
                 (rs, rowNum) -> {
                     String title = rs.getString("title");
                     String purpose = rs.getString("purpose");
+                    String scriptMode = rs.getString("script_mode");
+                    String scriptText = rs.getString("script_text");
                     String qaRaw = rs.getString("qa");
                     boolean talking = isTalkingVideoFromClarifyJson(qaRaw);
+                    boolean twoPerson = isTwoPersonFromClarifyJson(qaRaw, title, purpose);
                     boolean storyMode = isStoryScenarioText(title, purpose, qaRaw);
                     boolean keepProtagonist = readClarifyTopLevelFlag(qaRaw, "_keepProtagonist", true);
                     boolean includeEndingCard = readClarifyTopLevelFlag(qaRaw, "_endingCard", false);
@@ -1712,6 +1771,9 @@ public class PipelineJobWorker {
                             rs.getLong("id"),
                             title,
                             rs.getString("dept"),
+                            purpose,
+                            scriptMode,
+                            scriptText,
                             rs.getLong("requester_id"),
                             rs.getShort("duration_sec"),
                             AspectRatioCode.from(rs.getString("aspect_ratio")),
@@ -1721,6 +1783,7 @@ public class PipelineJobWorker {
                             rs.getBoolean("show_ai_watermark"),
                             rs.getString("selected_proposal_id"),
                             talking,
+                            twoPerson,
                             storyMode,
                             keepProtagonist,
                             includeEndingCard,
@@ -1730,6 +1793,23 @@ public class PipelineJobWorker {
                 },
                 requestId);
         return list.isEmpty() ? null : list.get(0);
+    }
+
+    private boolean isTwoPersonFromClarifyJson(String qaRaw, String title, String purpose) {
+        if (qaRaw != null && !qaRaw.isBlank()) {
+            try {
+                Map<String, List<String>> qa = objectMapper.readValue(
+                        qaRaw, new TypeReference<Map<String, List<String>>>() {});
+                String charAns = firstNonBlankAnswer(qa, "charactersAndOutfit", "q5");
+                String voiceAns = firstNonBlankAnswer(qa, "voiceAndDialogueStyle", "q4");
+                if (kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns)) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+                // fallback to title/purpose check below
+            }
+        }
+        return kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTwoPersonDialogue(title, purpose);
     }
 
     private List<String> parseStringListQuietly(String json) {
@@ -2098,6 +2178,9 @@ public class PipelineJobWorker {
             Long id,
             String title,
             String dept,
+            String purpose,
+            String scriptMode,
+            String scriptText,
             Long requesterId,
             int durationSec,
             AspectRatioCode aspectRatio,
@@ -2107,6 +2190,7 @@ public class PipelineJobWorker {
             boolean showAiWatermark,
             String selectedProposalId,
             boolean talkingVideo,
+            boolean twoPersonDialogue,
             boolean storyScenarioMode,
             boolean keepProtagonist,
             boolean includeEndingCard,

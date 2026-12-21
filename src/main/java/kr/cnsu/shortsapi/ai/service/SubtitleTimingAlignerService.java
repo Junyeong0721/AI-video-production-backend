@@ -588,7 +588,7 @@ public class SubtitleTimingAlignerService {
                 }
                 prevEnd = e;
                 segCursor = bestEndIdx + 1;
-                out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text()));
+                out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text(), cue.speaker()));
             } else {
                 double s = round1(Math.max(prevEnd, Math.min(fallback.startSec(), maxStartForCue)));
                 double e = round1(Math.min(maxEndForCue, Math.max(s + minSlot, fallback.endSec())));
@@ -596,7 +596,7 @@ public class SubtitleTimingAlignerService {
                     e = round1(Math.min(totalActualSec, s + minSlot));
                 }
                 prevEnd = e;
-                out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text()));
+                out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text(), cue.speaker()));
             }
         }
         List<SubtitleCueDto> safeOut = enforceMonotonicNonOverlapping(out, totalActualSec);
@@ -751,7 +751,8 @@ public class SubtitleTimingAlignerService {
                     finalStart,
                     finalEnd,
                     cue.sceneLabel(),
-                    cue.text()
+                    cue.text(),
+                    cue.speaker()
             ));
         }
         return enforceMonotonicNonOverlapping(aligned, totalActualSec);
@@ -794,7 +795,7 @@ public class SubtitleTimingAlignerService {
                     ? round1(actualDurationSec)
                     : round1(Math.min(maxEndForCue, Math.max(s + minSlot, c.endSec() * scale)));
             prevEnd = e;
-            out.add(new SubtitleCueDto(c.index(), s, e, c.sceneLabel(), c.text()));
+            out.add(new SubtitleCueDto(c.index(), s, e, c.sceneLabel(), c.text(), c.speaker()));
         }
         return enforceMonotonicNonOverlapping(out, actualDurationSec);
     }
@@ -873,13 +874,13 @@ public class SubtitleTimingAlignerService {
                 if (e <= s) {
                     e = round1(s + 0.1);
                 }
-                result.add(new SubtitleCueDto(c.index(), s, e, c.sceneLabel(), c.text()));
+                result.add(new SubtitleCueDto(c.index(), s, e, c.sceneLabel(), c.text(), c.speaker()));
             }
             return result;
         }
         for (int i = 0; i < n; i++) {
             SubtitleCueDto c = cues.get(i);
-            result.add(new SubtitleCueDto(c.index(), starts[i], ends[i], c.sceneLabel(), c.text()));
+            result.add(new SubtitleCueDto(c.index(), starts[i], ends[i], c.sceneLabel(), c.text(), c.speaker()));
         }
         return result;
     }

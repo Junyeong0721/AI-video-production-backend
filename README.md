@@ -1,6 +1,6 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.30`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.31`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
 > **처음 내려받는 팀원·개발자라면?**
 > GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
@@ -11,17 +11,18 @@
 
 | 영역 | 저장소 / URL | 기술 스택 |
 | --- | --- | --- |
-| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V8`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), `Kling 4.0 / 4.0 Flash` (연속 멀티샷 15~30초 · 네이티브 한국어 음성), `FFmpeg` |
+| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V9`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), `Kling 4.0 / 4.0 Flash` (연속 멀티샷 15~30초 · 네이티브 한국어 음성), `FFmpeg` |
 | **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest |
 | **Frontend 미리보기** | https://admission-shorts-studio.vercel.app | Vercel 자동 배포 |
 
 ---
 
-## 최근 주요 변경 사항 (`v2.30` 기준)
+## 최근 주요 변경 사항 (`v2.31` 기준)
 
 | 날짜 | 버전 / PR | 핵심 내용 |
 | --- | --- | --- |
-| 2026-12-16 | **`v2.26` ~ `v2.30`** | **연속 Round 9~18 심층 QA·2차 회귀 감사 142건 전수 해소** — 문서 PDFBox 글리프 폭주 OOM 차단·DOCX/HWPX XML 전용 상한·MS949/UTF-16LE BOM 한글 `.txt` 복구 · 사전서명 업로드 토큰 단조 시계 즉시 폐기(비밀번호 초기화·변경 후 재활성화 차단) · 전역 JSON `\u0000` NUL `400` 차단(`JacksonNullByteGuardConfig`) · 고아 업로드 MVCC 직렬화 · FFmpeg/ffprobe 경화(단일 클립 `apad/atrim`, 엔딩카드 비율 보존, 꼬리 링 버퍼·프로세스 트리 정리) · `MediaUrlSigner` Fail-Closed · `AutoTrigger`/`AdminPolicy` 비관적 락 · 연속 마스터 재사용·컷 업서트·자막 싱크 클램핑 (`V1`~`V7` 무변경) |
+| 2026-12-21 | **`v2.31`** | **`V8` 버전별 시나리오 스냅샷(`planSnapshot`)·화자(`speaker`) 풀스택 연동 + `V9` 관리자 시나리오 프리셋 DB CRUD** — `V9__scenario_presets.sql` (`scenario_presets` 테이블 + 충남도립대 기본 7종 전부 공식 사진 4장 자동 첨부 시드) 및 `/api/v1/admin/scenario-presets` CRUD · 2인 대화 시 `"수험생"`/`"선배"` 화자 자동 배정 및 자막 수정 시 공백→`null` 정규화(`V8` 체크 제약 준수) · S06 버전별 시나리오 스냅샷 비교 (`V1`~`V8` 100% 무변경) |
+| 2026-12-16 | `v2.26` ~ `v2.30` | **연속 Round 9~18 심층 QA·2차 회귀 감사 142건 전수 해소** — 문서 PDFBox 글리프 폭주 OOM 차단·DOCX/HWPX XML 전용 상한·MS949/UTF-16LE BOM 한글 `.txt` 복구 · 사전서명 업로드 토큰 단조 시계 즉시 폐기(비밀번호 초기화·변경 후 재활성화 차단) · 전역 JSON `\u0000` NUL `400` 차단(`JacksonNullByteGuardConfig`) · 고아 업로드 MVCC 직렬화 · FFmpeg/ffprobe 경화(단일 클립 `apad/atrim`, 엔딩카드 비율 보존, 꼬리 링 버퍼·프로세스 트리 정리) · `MediaUrlSigner` Fail-Closed · `AutoTrigger`/`AdminPolicy` 비관적 락 · 연속 마스터 재사용·컷 업서트·자막 싱크 클램핑 (`V1`~`V7` 무변경) |
 | 2026-12-15 | `v2.20` ~ `v2.25` | **5-페르소나 UX 대수술 및 Round 1~8 풀스택 QA 하드닝** — 비인증 공개 목록 API(`GET /api/v1/public/publications`) 및 `publicationId` 폴백 · 검수자(`REVIEWER`) `GET /api/v1/publications` 읽기 전용 열람 · CORS `HEAD` 메서드 허용 · HTTP 응답 스트리밍 데드라인(`BoundedHttpReader`) · AI 코치 교명(`충남대`→`충남도립대`) 자동 교정 · 권한·락 순서·JSON 파싱·SSR/OG 정합성 보강 |
 | 2026-12-14 | `v2.19` | **30초 6컷 프롬프트 2,400자 잘림 원천 해소**(`[Voice]` 헤더 통합 + 6컷 균등 글자 예산 배분으로 6컷 엔딩 100% 보존) · **로컬 7B 대본 가드 4종**(임의 인명·미완성 조사·금지 화면 글자 제거 · 2인 화자 남/여 목소리 강제 분리) · **`FFmpeg 9.1` 내장 `whisper.cpp` GPU 정밀 싱크(`queue=10` 14.5초 · 대본 의미 정렬 · 자동 발음 검수) + `v2` 길이 보정** · **2.5초 공식 대학 그래픽 엔딩카드(`$0` 토글 · `V1`~`V7` 무변경)** |
 | 2026-12-14 | `v2.18` ~ `v2.18.1` | **4종 시나리오(반전/체험 × 1인 독백/2인 대화) 실측 고도화** · **주인공 외형 자동 유지(`@ref_2`/`@ref_char`, 복장 변경 인식) + `1차→2차` 반복 수정(방안 A+B)** · **`자막 없음(none)` 및 무료 음성 싱크** · **학교 리눅스 SSH·PostgreSQL(SQL) 설치 가이드(`docs/sql/README.md`) · `720p` vs `1080p` 실연동 소비량 로그 · 대표님 30분 시연 대본(`docs/09`)** |
@@ -33,7 +34,7 @@
 | 2026-12-09 | `v2.13` ~ `v2.14` | Google TTS 영구 제거(`Kling` 네이티브 음성 단일화) · 10항목 다중 턴 AI 프롬프트 코치 · HMAC 서명 미디어 URL · 무손실 EXIF/GPS 자동 제거 · MP4 관리자 전용 통제 & `V2` 역할별 체크박스 권한 매트릭스 · S06 컷별 수정 프롬프트(`cutPrompts`) |
 | 2026-12-04 ~ 12-07 | `v2.0` ~ `v2.12` | S01~S08 전체 REST API 100% 완성 · `PipelineJobWorker` 비동기 워커 · D-n 자동 트리거/예약 배포 스케줄러 · PDF/DOCX/HWPX 텍스트 추출 · FFmpeg 클린 마스터(`-raw.mp4`) `$0` 자막 재합성 · Docker Compose 배포 패키지 |
 
-- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **166/166 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
+- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **168/168 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
 
 ---
 

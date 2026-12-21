@@ -1,18 +1,18 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-16 *(v2.30 — S01~S08 총 58개 REST API 100% 구현 완료 · Flyway `V1`~`V7` · Kling 4.0 연속 멀티샷 15~30초 · `FFmpeg 9.1` `whisper.cpp` GPU 정밀 싱크 · 2.5초 공식 엔딩카드(`$0`) · `SubtitleStyleCode.NONE` · `REVIEWER` 읽기 전용 `/publications` · 공개 목록 `/public/publications` · 18라운드 QA 백엔드 166/166 + 프론트 41/41 통과)*
+- **최종 개정일**: 2026-12-21 *(v2.31 — S01~S08 총 62개 REST API 100% 구현 완료 · Flyway `V1`~`V9` · `V8` 버전별 시나리오 스냅샷(`planSnapshot`)·화자(`speaker`) 풀스택 연동 · `V9` 관리자 시나리오 프리셋 CRUD · Kling 4.0 연속 멀티샷 15~30초 · `FFmpeg 9.1` `whisper.cpp` GPU 정밀 싱크 · 2.5초 공식 엔딩카드(`$0`) · 백엔드 168/168 + 프론트 42/42 통과)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
   - **문서 변경 이력 (패치노트)**: [`docs/00_문서_변경이력_패치노트.md`](./00_문서_변경이력_패치노트.md)
-  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) + [`V2`](./sql/V2__system_policy_role_permissions.sql) + [`V3`](./sql/V3__users_locked_until.sql) + [`V4`](./sql/V4__users_token_cutoff.sql) + [`V5`](./sql/V5__request_assets_scene_meta.sql) + [`V6`](./sql/V6__security_and_cost_hardening.sql) + [`V7`](./sql/V7__continuous_video_source_columns.sql) (`src/main/resources/db/migration/` 반영 완료 · `V1` 17테이블 무변경)
+  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) + [`V2`](./sql/V2__system_policy_role_permissions.sql) + [`V3`](./sql/V3__users_locked_until.sql) + [`V4`](./sql/V4__users_token_cutoff.sql) + [`V5`](./sql/V5__request_assets_scene_meta.sql) + [`V6`](./sql/V6__security_and_cost_hardening.sql) + [`V7`](./sql/V7__continuous_video_source_columns.sql) + [`V8`](./sql/V8__video_version_plan_and_dialogue.sql) + [`V9`](./sql/V9__scenario_presets.sql) (`src/main/resources/db/migration/` 반영 완료 · `V1`~`V8` 무변경)
   - **Java 21 Enum · Record DTO 전체 명세**: [`docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md`](./02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
   - **프롬프트·영상 변화이력 로그**: [`docs/04_프롬프트_및_영상_변화이력_로그.md`](./04_프롬프트_및_영상_변화이력_로그.md)
   - **학교 상시 PC 배포·운영 가이드**: [`docs/05_학교서버_배포_및_운영_가이드.md`](./05_학교서버_배포_및_운영_가이드.md)
-- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.30` · 2026-12-16)**:
-  - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (16~18 호환 · Flyway `V1`~`V7`) / 자동화 테스트 **166/166 통과**
-  - **완료된 실 API 58개 · 워커 · 인프라 (404 제로 · 테스트 `.env` 완전 격리)**:
+- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.31` · 2026-12-21)**:
+  - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (16~18 호환 · Flyway `V1`~`V9`) / 자동화 테스트 **168/168 통과**
+  - **완료된 실 API 62개 · 워커 · 인프라 (404 제로 · 테스트 `.env` 완전 격리)**:
     - **S01 인증/로그인 (`/api/v1/auth/*`)**: ✅ 완료 (`AccountEnforcementFilter`, 단조 ms JWT 즉시 폐기 · `V3` 15분 자동 잠금 해제 · `V4` 토큰 무효화 영속화 · `ApiRateLimitFilter` 429 속도 제한 · `JacksonNullByteGuardConfig` 전역 `\u0000` 400 차단)
     - **S02 대시보드 · 알림 (`/api/v1/dashboard/summary`, `/api/v1/notifications/*`)**: ✅ 완료
     - **S03~S06 요청 · 첨부 · 10항목 프롬프트 코치 · 진행 · 검수 · 부분/2차 연속 재생성 (`/api/v1/requests/*`, `/api/v1/uploads/*`, `/api/v1/files/*`)**: ✅ **전 엔드포인트 완료** (10항목 4분류 다중 턴 `POST /clarify` · `proposals` · `regenerate`(방안 A/B), PDF/DOCX/HWP/HWPX/TXT·MD(MS949·UTF-16LE/BE BOM 포함) 실추출, 업로드 이미지 무손실 EXIF/GPS/XMP 제거 + 사전서명 토큰 단조 시계 즉시 폐기, **HMAC-SHA256 만료 서명 미디어 URL(`?exp=&sig=`, Fail-Closed)** 기반 HTTP `GET`/`HEAD` `Range 206` 지연 오픈 O(1) 스트리밍, `PipelineJobWorker` 4스레드 전용 풀 + 하트비트 워커, FFmpeg 클린 마스터(`-raw.mp4`) 기반 자막 4종(`none` 포함)·`whisper.cpp` GPU 정밀 싱크·2.5초 공식 엔딩카드 `$0` 실재합성)
@@ -20,7 +20,7 @@
     - **S08 시스템 설정 · 런타임 진단 · Kling 쿼터 · 자동 규칙 (`/api/v1/admin/*`, `/api/v1/admin/system-status/**`, `/api/v1/triggers/*`)**: ✅ 완료 (`AutoTriggerScheduler` D-n 자동 요청 생성 + 비관적 락 + 관리자 로컬 GPU LLM/Kling 남은 유닛/`whisper-gpu`/FFmpeg/스토리지/워커 실시간 진단)
     - **AI 실연동 어댑터 (`app.ai.mode=live`)**: ✅ **`LiveScriptPlannerAdapter`(로컬 GPU `Ollama exaone3.5:7.8b`, 기본 `$0`) · `LiveVideoGeneratorAdapter`(Kling 4.0/4.0 Flash 연속 멀티샷 15~30초 · 최대 10장 `@ref` · SSRF/스트리밍 데드라인 방어) · `KlingNativeAudioAdapter`(Kling 네이티브 한국어 음성 단일화 · Google TTS 영구 제거)** 3종 실연동 완료
 
-> **요약**: 프론트엔드(Next.js 16)와 백엔드(Spring Boot 4.2.0) 간 **S01~S08 총 58개 REST API(`/api/v1/**`)가 100% 연동 완료**되어 있으며, `v2.30` 기준 하드코딩 0건으로 실서버에서 동작합니다. 아래 명세는 프론트엔드 `src/lib/api/`와 백엔드 컨트롤러의 단일 계약 기준서입니다.
+> **요약**: 프론트엔드(Next.js 16)와 백엔드(Spring Boot 4.2.0) 간 **S01~S08 총 62개 REST API(`/api/v1/**`)가 100% 연동 완료**되어 있으며, `v2.31` 기준 하드코딩 0건으로 실서버에서 동작합니다. 아래 명세는 프론트엔드 `src/lib/api/`와 백엔드 컨트롤러의 단일 계약 기준서입니다.
 
 ---
 
@@ -157,8 +157,9 @@
 | `PATCH` | `/admin/users/{id}/status` | ADMIN | ✅ 구현 완료 — 계정 활성/비활성 전환 (본인 및 마지막 활성 `ADMIN` 비활성화 차단 + 기존 JWT 즉시 폐기) |
 | `POST` | `/admin/users/{id}/unlock` | ADMIN | ✅ 구현 완료 — 5회 실패 잠금 해제 |
 | `POST` | `/admin/users/{id}/reset-password` | ADMIN | ✅ 구현 완료 — 1회용 임시 비밀번호 발급 (`mustChangePassword=true`, 본인 계정 초기화 `400 CANNOT_RESET_OWN_PASSWORD` 차단) |
-| `GET` | `/admin/schedules`, `/admin/policy` | 로그인 전체 (`authenticated`) | ✅ 구현 완료 — 스튜디오·규칙 화면에서 입시 일정 및 AI 워터마크·비용 정책 조회 |
+| `GET` | `/admin/schedules`, `/admin/policy`, `/admin/scenario-presets` | 로그인 전체 (`authenticated`) | ✅ 구현 완료 — 스튜디오·규칙 화면에서 입시 일정, AI 워터마크·비용 정책, 활성 시나리오 프리셋(관리자는 비활성 포함 전체) 조회 |
 | `POST` / `PUT` / `DELETE` | `/admin/schedules`, `/admin/schedules/{id}` | ADMIN | ✅ 구현 완료 — 입시 일정 마스터 CUD (연결된 자동 규칙 존재 시 삭제 차단) |
+| `POST` / `PUT` / `DELETE` | `/admin/scenario-presets`, `/admin/scenario-presets/{id}` | ADMIN | ✅ 구현 완료 *(v2.31 V9 신규)* — 시나리오 프리셋 마스터 CUD (`autoOfficialPhotos`·화자/캐릭터 기본값 포함 · 감사 로그 기록) |
 | `PUT` | `/admin/policy` | ADMIN | ✅ 구현 완료 — `costLimitUsd`, `monthlyBudgetUsd`, `aiWatermarkEnabled`, `enforceAiWatermark`, `aiWatermarkText`, **`rolePermissions` (`v2.14` 체크박스 권한 · `ADMIN` 고정 및 비관리자 권한상승 자동 차단)** 수정 |
 | `GET` | `/admin/audit-logs` | ADMIN | ✅ 구현 완료 — 감사 로그 조회 (`q`, `page`, `size`) |
 | `GET` | `/admin/system-status` | ADMIN | ✅ 구현 완료 — AI 모드(`aiMode`)·LLM 독립 모드(`providers.llmMode`)·API 키/Ollama 연결 여부(값 미노출)·FFmpeg/폰트/BGM 상태·스토리지 여유 공간·스케줄러 큐 실시간 진단 |
@@ -196,13 +197,13 @@
 
 ---
 
-## 5. 단계별 협업 구현 완료 현황 (`v2.30` 기준 전 단계 100% 완료)
+## 5. 단계별 협업 구현 완료 현황 (`v2.31` 기준 전 단계 100% 완료)
 
-| 단계 | 백엔드 구현 목표 | 완료 상태 (`v2.30`) |
+| 단계 | 백엔드 구현 목표 | 완료 상태 (`v2.31`) |
 | --- | --- | :---: |
-| **1단계 (핵심 MVP)** | Flyway `V1`~`V7` + Security/JWT + `/auth/*` + `/requests` + 파일 저장소 + `Kling 4.0` 연속 멀티샷 워커 + `/progress` + 서명 MP4 재생/다운로드 | ✅ **완료** |
-| **2단계 (반복 수정 · 검수)** | 10항목 `/clarify` · `/proposals` 3안 + `/regenerate`(방안 A/B) + `$0` 자막/싱크/엔딩카드(`subtitles`) + 검수 승인/반려(`/review`) | ✅ **완료** |
-| **3단계 (배포 · 운영 · QA)** | `/dashboard/summary` + `/notifications` + `/publications` + `/public/publications/**` + `/triggers` + `/admin/**` + 18라운드 QA(207건 테스트) | ✅ **완료** |
+| **1단계 (핵심 MVP)** | Flyway `V1`~`V9` + Security/JWT + `/auth/*` + `/requests` + 파일 저장소 + `Kling 4.0` 연속 멀티샷 워커 + `/progress` + 서명 MP4 재생/다운로드 | ✅ **완료** |
+| **2단계 (반복 수정 · 검수)** | 10항목 `/clarify` · `/proposals` 3안 + `/regenerate`(방안 A/B) + `V8` `planSnapshot`·화자(`speaker`) + `$0` 자막/싱크/엔딩카드(`subtitles`) + 검수 승인/반려(`/review`) | ✅ **완료** |
+| **3단계 (배포 · 운영 · QA)** | `/dashboard/summary` + `/notifications` + `/publications` + `/public/publications/**` + `/triggers` + `/admin/**`(시나리오 프리셋 `V9` 포함) + 210건 자동화 테스트 | ✅ **완료** |
 
 > **프론트엔드 실서버 연동 방법 (Fail-Closed 기본값 적용)**  
 > 프론트엔드 저장소의 [`src/lib/api/`](../src/lib/api/) 모듈(`client.ts`, `types.ts`, `auth.ts`, `requests.ts`, `publications.ts`, `admin.ts`)에 위 모든 엔드포인트 호출 코드가 이미 구현되어 있습니다.  

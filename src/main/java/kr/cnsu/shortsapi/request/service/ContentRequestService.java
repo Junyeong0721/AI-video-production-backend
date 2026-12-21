@@ -58,6 +58,7 @@ import kr.cnsu.shortsapi.request.dto.BulkDeleteRequestDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyRequestDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyResponseDto;
 import kr.cnsu.shortsapi.request.dto.ContentRequestResponseDto;
+import kr.cnsu.shortsapi.request.dto.VideoVersionPlanSnapshotDto;
 import kr.cnsu.shortsapi.request.dto.DashboardSummaryResponseDto;
 import kr.cnsu.shortsapi.request.dto.DownloadUrlResponseDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsRequestDto;
@@ -1602,9 +1603,17 @@ public class ContentRequestService {
                 SubtitleCueDto cue = dto.cues().get(i);
                 String rawText = cue.text() == null ? "" : cue.text();
                 String rawLabel = cue.sceneLabel() == null ? "" : cue.sceneLabel();
-                if (containsDisallowedControlChar(rawText) || containsDisallowedControlChar(rawLabel)) {
+                String rawSpeaker = cue.speaker() == null ? "" : cue.speaker();
+                if (containsDisallowedControlChar(rawText)
+                        || containsDisallowedControlChar(rawLabel)
+                        || containsDisallowedControlChar(rawSpeaker)) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
                             (i + 1) + "컷 자막에 허용되지 않는 제어 문자가 포함되어 있습니다.");
+                }
+                String speaker = SubtitleCueDto.normalizeSpeaker(rawSpeaker);
+                if (rawSpeaker.trim().length() > 30) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
+                            (i + 1) + "컷 화자 이름은 30자 이내로 입력해 주세요.");
                 }
                 String text = rawText.trim();
                 String visibleText = text.replaceAll("\\{[^}]*\\}|<[^>]*>", "").replace("\\", "").trim();
@@ -1632,7 +1641,8 @@ public class ContentRequestService {
                         roundedStart,
                         roundedEnd,
                         cue.sceneLabel() == null || cue.sceneLabel().isBlank() ? (i + 1) + "컷" : cue.sceneLabel(),
-                        text
+                        text,
+                        speaker
                 ));
             }
 
@@ -3446,10 +3456,11 @@ public class ContentRequestService {
                     rs.getString("error_message")));
         });
 
-        // 6) video_versions
+        // 6) video_versions (V8 plan_snapshot_json 포함)
         jdbcTemplate.query(con -> {
             var ps = con.prepareStatement(
-                    "SELECT request_id, version, created_at, video_s3_key, video_url, resolution, cues_json::text AS cues, note "
+                    "SELECT request_id, version, created_at, video_s3_key, video_url, resolution, "
+                            + "cues_json::text AS cues, note, plan_snapshot_json::text AS plan_snapshot "
                             + "FROM video_versions WHERE request_id = ANY(?) ORDER BY request_id ASC, version ASC");
             ps.setArray(1, con.createArrayOf("bigint", idArray));
             return ps;
@@ -3467,7 +3478,8 @@ public class ContentRequestService {
                     mediaUrlSigner.signUrl(thumbUrl, "videos", MediaUrlSigner.PORTAL_TTL_SECONDS),
                     VideoResolution.from(rs.getString("resolution")),
                     parseCueList(rs.getString("cues")),
-                    rs.getString("note")));
+                    rs.getString("note"),
+                    parsePlanSnapshot(rs.getString("plan_snapshot"))));
         });
 
         // 7) reviews
@@ -3737,7 +3749,8 @@ public class ContentRequestService {
 
     private List<VideoVersionDto> loadVersions(Long requestId) {
         return jdbcTemplate.query(
-                "SELECT version, created_at, video_s3_key, video_url, resolution, cues_json::text AS cues, note "
+                "SELECT version, created_at, video_s3_key, video_url, resolution, "
+                        + "cues_json::text AS cues, note, plan_snapshot_json::text AS plan_snapshot "
                         + "FROM video_versions WHERE request_id = ? ORDER BY version ASC",
                 (rs, rowNum) -> {
                     String videoKey = rs.getString("video_s3_key");
@@ -3752,7 +3765,8 @@ public class ContentRequestService {
                             mediaUrlSigner.signUrl(thumbUrl, "videos", MediaUrlSigner.PORTAL_TTL_SECONDS),
                             VideoResolution.from(rs.getString("resolution")),
                             parseCueList(rs.getString("cues")),
-                            rs.getString("note"));
+                            rs.getString("note"),
+                            parsePlanSnapshot(rs.getString("plan_snapshot")));
                 },
                 requestId);
     }
@@ -3914,6 +3928,25 @@ public class ContentRequestService {
             return objectMapper.readValue(json, new TypeReference<List<SubtitleCueDto>>() {});
         } catch (Exception e) {
             return List.of();
+        }
+    }
+
+    private VideoVersionPlanSnapshotDto parsePlanSnapshot(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        String trimmed = json.trim();
+        if ("{}".equals(trimmed) || "null".equals(trimmed)) {
+            return null;
+        }
+        try {
+            VideoVersionPlanSnapshotDto dto = objectMapper.readValue(trimmed, VideoVersionPlanSnapshotDto.class);
+            if (dto == null || (dto.title() == null && (dto.scenes() == null || dto.scenes().isEmpty()))) {
+                return null;
+            }
+            return dto;
+        } catch (Exception e) {
+            return null;
         }
     }
 

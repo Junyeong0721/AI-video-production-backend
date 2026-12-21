@@ -123,7 +123,9 @@ public class AccountEnforcementFilter extends OncePerRequestFilter {
             return false;
         }
         boolean isSharedRead = HttpMethod.GET.matches(method)
-                && ("/api/v1/admin/schedules".equals(path) || "/api/v1/admin/policy".equals(path));
+                && ("/api/v1/admin/schedules".equals(path)
+                        || "/api/v1/admin/policy".equals(path)
+                        || "/api/v1/admin/scenario-presets".equals(path));
         return !isSharedRead;
     }
 

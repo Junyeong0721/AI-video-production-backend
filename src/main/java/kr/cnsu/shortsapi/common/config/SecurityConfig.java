@@ -113,8 +113,8 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.PUT, "/api/v1/uploads/direct/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/files/**", "/api/v1/public/publications", "/api/v1/public/publications/**").permitAll()
                         .requestMatchers(HttpMethod.HEAD, "/api/v1/files/**", "/api/v1/public/publications", "/api/v1/public/publications/**").permitAll()
-                        // 홈 화면이 모든 역할에게 보여주는 조회 API
-                        .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules", "/api/v1/admin/policy").authenticated()
+                        // 홈·스튜디오 화면이 모든 역할에게 보여주는 조회 API
+                        .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules", "/api/v1/admin/policy", "/api/v1/admin/scenario-presets").authenticated()
                         // 배포 현황(GET)은 관리자 또는 동적 검수 권한(reviewVideo)을 보유한 활성 계정에 한해 서비스 계층에서 검증 (v2.23)
                         .requestMatchers(HttpMethod.GET, "/api/v1/publications").authenticated()
                         .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**", "/api/v1/publications/**").hasRole("ADMIN")

@@ -1,9 +1,9 @@
 # PostgreSQL Flyway DDL(`V1__init.sql`) 및 Spring Boot 4.2 Java 21 DTO 가이드
 
-- **최종 개정일**: 2026-12-16 *(v2.30 — PostgreSQL `16.16` Flyway `V1__init.sql` 17테이블 원형 무변경 유지 + 증분 마이그레이션 `V2`~`V7` · `Kling 4.0 / 4.0 Flash` 연속 멀티샷 15~30초 · `FFmpeg 9.1` `whisper.cpp` GPU 정밀 싱크 · 2.5초 공식 엔딩카드(`$0`) · 로컬 GPU `Ollama exaone3.5:7.8b` · 54종 DTO · 백엔드 테스트 **166/166 통과** 반영)*
+- **최종 개정일**: 2026-12-21 *(v2.31 — PostgreSQL `16.16` Flyway `V1__init.sql` 17테이블 원형 무변경 유지 + 증분 마이그레이션 `V2`~`V9` · `V8` 버전별 시나리오 스냅샷(`VideoVersionPlanSnapshotDto`)·화자(`SubtitleCueDto.speaker`) 연동 · `V9` 시나리오 프리셋(`ScenarioPresetDto`) CRUD · 57종 DTO · 백엔드 테스트 **168/168 통과** 반영)*
 - **전달 대상**: 백엔드 개발 담당 (`https://github.com/Junyeong0721/AI-video-production-backend`, `kr.cnsu.shortsapi`)
-- **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway (`V1`~`V7`) · Jackson 3 / Spring WebMVC
-- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` · 체크섬 `88FD3F0FF71878AACC1FD7B376A23D759FD2E95736B4E92604CAB6D04E4B9AB1` 100% 보존)* + 증분 [`V2`](./sql/V2__system_policy_role_permissions.sql) · [`V3`](./sql/V3__users_locked_until.sql) · [`V4`](./sql/V4__users_token_cutoff.sql) · [`V5`](./sql/V5__request_assets_scene_meta.sql) · [`V6`](./sql/V6__security_and_cost_hardening.sql) · [`V7`](./sql/V7__continuous_video_source_columns.sql) *(PostgreSQL 통합·단위 테스트 **166/166 통과**)*
+- **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway (`V1`~`V9`) · Jackson 3 / Spring WebMVC
+- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` · 체크섬 `88FD3F0FF71878AACC1FD7B376A23D759FD2E95736B4E92604CAB6D04E4B9AB1` 100% 보존)* + 증분 [`V2`](./sql/V2__system_policy_role_permissions.sql) · [`V3`](./sql/V3__users_locked_until.sql) · [`V4`](./sql/V4__users_token_cutoff.sql) · [`V5`](./sql/V5__request_assets_scene_meta.sql) · [`V6`](./sql/V6__security_and_cost_hardening.sql) · [`V7`](./sql/V7__continuous_video_source_columns.sql) · [`V8`](./sql/V8__video_version_plan_and_dialogue.sql) · [`V9`](./sql/V9__scenario_presets.sql) *(PostgreSQL 통합·단위 테스트 **168/168 통과**)*
 - **연계 문서**:
   - [00. 문서 변경 이력 (패치노트)](./00_문서_변경이력_패치노트.md)
   - [01. Spring Boot 4.2.0 백엔드 연동 요청서](./01_SpringBoot_백엔드_연동_요청서.md)

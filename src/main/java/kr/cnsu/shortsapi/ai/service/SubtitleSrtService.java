@@ -21,6 +21,19 @@ public class SubtitleSrtService {
     private static final int MAX_LINE_CHARS = 20;
 
     public List<SubtitleCueDto> buildCuesFromScenes(List<ProposalSceneDto> scenes, int totalDurationSec) {
+        return buildCuesFromScenes(scenes, totalDurationSec, false);
+    }
+
+    /**
+     * 컷별 대본을 자막 큐 목록으로 변환합니다.
+     * - 2인 대화 시나리오(또는 영문 프롬프트에 Speaker A/B 표기)일 때는 V8 speaker 필드를 자동 부여합니다.
+     *   (1컷 캠퍼스 전경 오프닝은 안내 내레이션으로 두어 speaker=null 유지)
+     */
+    public List<SubtitleCueDto> buildCuesFromScenes(
+            List<ProposalSceneDto> scenes,
+            int totalDurationSec,
+            boolean twoPersonDialogue
+    ) {
         if (scenes == null || scenes.isEmpty()) {
             return List.of(new SubtitleCueDto(1, 0, Math.max(5, totalDurationSec), "1컷", "충남도립대학교 입시 안내"));
         }
@@ -36,10 +49,29 @@ public class SubtitleSrtService {
                     ? (sc.label() == null || sc.label().isBlank() ? (i + 1) + "컷" : sc.label())
                     : sc.narrationKo().trim();
             String label = sc.label() == null || sc.label().isBlank() ? (i + 1) + "컷" : sc.label();
-            cues.add(new SubtitleCueDto(i + 1, cursorSec, endSec, label, text));
+            String speaker = resolveSceneSpeaker(sc, i + 1, twoPersonDialogue);
+            cues.add(new SubtitleCueDto(i + 1, cursorSec, endSec, label, text, speaker));
             cursorSec = endSec;
         }
         return cues;
+    }
+
+    static String resolveSceneSpeaker(ProposalSceneDto sc, int sceneNo, boolean twoPersonDialogue) {
+        String prompt = sc == null || sc.visualPromptEn() == null
+                ? "" : sc.visualPromptEn().toLowerCase(java.util.Locale.ROOT);
+        if (prompt.contains("speaker b") || prompt.contains("university senior")) {
+            return "선배";
+        }
+        if (prompt.contains("speaker a") || prompt.contains("curious student protagonist")) {
+            return "수험생";
+        }
+        if (!twoPersonDialogue) {
+            return null;
+        }
+        if (sceneNo <= 1) {
+            return null;
+        }
+        return (sceneNo % 2 == 1) ? "선배" : "수험생";
     }
 
     public String renderSrt(List<SubtitleCueDto> cues) {
