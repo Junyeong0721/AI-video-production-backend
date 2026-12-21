@@ -30,8 +30,8 @@ public record ScenarioPresetRequestDto(
         String purpose,
 
         @NotNull(message = "영상 길이를 선택해 주세요.")
-        @Min(value = 15, message = "영상 길이는 15, 20, 30초 중 하나여야 합니다.")
-        @Max(value = 30, message = "영상 길이는 15, 20, 30초 중 하나여야 합니다.")
+        @Min(value = 10, message = "영상 길이는 10, 15, 20, 25, 30초 중 하나여야 합니다.")
+        @Max(value = 30, message = "영상 길이는 10, 15, 20, 25, 30초 중 하나여야 합니다.")
         Integer durationSec,
 
         @Size(max = 2000, message = "추천 대본은 2,000자 이내로 입력해 주세요.")

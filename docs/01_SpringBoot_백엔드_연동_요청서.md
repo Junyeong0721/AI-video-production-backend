@@ -1,17 +1,17 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-21 *(v2.31 — S01~S08 총 62개 REST API 100% 구현 완료 · Flyway `V1`~`V9` · `V8` 버전별 시나리오 스냅샷(`planSnapshot`)·화자(`speaker`) 풀스택 연동 · `V9` 관리자 시나리오 프리셋 CRUD · Kling 4.0 연속 멀티샷 15~30초 · `FFmpeg 9.1` `whisper.cpp` GPU 정밀 싱크 · 2.5초 공식 엔딩카드(`$0`) · 백엔드 168/168 + 프론트 42/42 통과)*
+- **최종 개정일**: 2026-12-21 *(v2.32 — S01~S08 총 62개 REST API 100% 구현 완료 · Flyway `V1`~`V10` · 5초 단위 길이 `10·15·20·25·30초` 확장 · `V8` 스냅샷·화자 · `V9` 시나리오 프리셋 CRUD · 백엔드 169/169 + 프론트 42/42 통과)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
   - **문서 변경 이력 (패치노트)**: [`docs/00_문서_변경이력_패치노트.md`](./00_문서_변경이력_패치노트.md)
-  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) + [`V2`](./sql/V2__system_policy_role_permissions.sql) + [`V3`](./sql/V3__users_locked_until.sql) + [`V4`](./sql/V4__users_token_cutoff.sql) + [`V5`](./sql/V5__request_assets_scene_meta.sql) + [`V6`](./sql/V6__security_and_cost_hardening.sql) + [`V7`](./sql/V7__continuous_video_source_columns.sql) + [`V8`](./sql/V8__video_version_plan_and_dialogue.sql) + [`V9`](./sql/V9__scenario_presets.sql) (`src/main/resources/db/migration/` 반영 완료 · `V1`~`V8` 무변경)
+  - **PostgreSQL Flyway DDL**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) + [`V2`](./sql/V2__system_policy_role_permissions.sql) + [`V3`](./sql/V3__users_locked_until.sql) + [`V4`](./sql/V4__users_token_cutoff.sql) + [`V5`](./sql/V5__request_assets_scene_meta.sql) + [`V6`](./sql/V6__security_and_cost_hardening.sql) + [`V7`](./sql/V7__continuous_video_source_columns.sql) + [`V8`](./sql/V8__video_version_plan_and_dialogue.sql) + [`V9`](./sql/V9__scenario_presets.sql) + [`V10`](./sql/V10__duration_5sec_steps_and_preset_defaults.sql) (`src/main/resources/db/migration/` 반영 완료 · `V1`~`V9` 무변경)
   - **Java 21 Enum · Record DTO 전체 명세**: [`docs/02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md`](./02_PostgreSQL_Flyway_DDL_및_SpringBoot_DTO_가이드.md)
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
   - **프롬프트·영상 변화이력 로그**: [`docs/04_프롬프트_및_영상_변화이력_로그.md`](./04_프롬프트_및_영상_변화이력_로그.md)
   - **학교 상시 PC 배포·운영 가이드**: [`docs/05_학교서버_배포_및_운영_가이드.md`](./05_학교서버_배포_및_운영_가이드.md)
-- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.31` · 2026-12-21)**:
-  - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (16~18 호환 · Flyway `V1`~`V9`) / 자동화 테스트 **168/168 통과**
+- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.32` · 2026-12-21)**:
+  - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (16~18 호환 · Flyway `V1`~`V10`) / 자동화 테스트 **169/169 통과**
   - **완료된 실 API 62개 · 워커 · 인프라 (404 제로 · 테스트 `.env` 완전 격리)**:
     - **S01 인증/로그인 (`/api/v1/auth/*`)**: ✅ 완료 (`AccountEnforcementFilter`, 단조 ms JWT 즉시 폐기 · `V3` 15분 자동 잠금 해제 · `V4` 토큰 무효화 영속화 · `ApiRateLimitFilter` 429 속도 제한 · `JacksonNullByteGuardConfig` 전역 `\u0000` 400 차단)
     - **S02 대시보드 · 알림 (`/api/v1/dashboard/summary`, `/api/v1/notifications/*`)**: ✅ 완료
@@ -74,7 +74,7 @@
 - **`PipelineStep` (5단계)**: `SCRIPT` | `TTS` | `CLIPS` | `SUBTITLE` | `COMPOSE`
 - **`StepStatus`**: `PENDING` | `RUNNING` | `DONE` | `FAILED`
 - **`ScriptMode`**: `AI` | `MANUAL`
-- **`VideoDurationSec`**: `15` | `20` | `30`
+- **`VideoDurationSec`**: `10` | `15` | `20` | `25` | `30` *(5초 단위 2~6컷)*
 - **`VideoResolution`**: `"720p"` (기본 권장) | `"1080p"` (고화질)
 - **`AspectRatioCode`**: `"16:9"` (기본 가로형) | `"9:16"` (숏폼 세로형)
 - **`BgmPresetCode`**: `"campus_bright"` | `"acoustic_calm"` | `"trendy_beat"` | `"none"`

@@ -327,7 +327,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
 
     @Override
     public ProposalPlanResult generateProposals(ProposalCommand command) {
-        int cutCount = command.durationSec() == 15 ? 3 : (command.durationSec() == 20 ? 4 : 6);
+        int cutCount = Math.max(2, Math.min(6, command.durationSec() / 5));
         AspectRatioCode ratio = command.aspectRatio() == null ? AspectRatioCode.LANDSCAPE_16_9 : command.aspectRatio();
         Map<String, List<String>> qa = command.clarifyAnswers() == null ? Map.of() : command.clarifyAnswers();
         String audienceAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_TARGET_AUDIENCE);

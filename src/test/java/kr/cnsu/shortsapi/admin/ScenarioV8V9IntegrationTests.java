@@ -44,7 +44,7 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
         String adminAuth = bearer(admin);
         String reqAuth = bearer(requester);
 
-        // 1) 기본 7종 시드 확인 (모든 기본 프리셋 autoOfficialPhotos = true)
+        // 1) 기본 7종 시드 확인 (V10 이후 모든 기본 프리셋 autoOfficialPhotos = false: 글·시나리오만 채움)
         MvcResult listRes = mockMvc.perform(get("/api/v1/admin/scenario-presets")
                         .header("Authorization", reqAuth))
                 .andExpect(status().isOk())
@@ -56,7 +56,7 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
             if (p.path("code").asText().startsWith("admission-")
                     || p.path("code").asText().startsWith("dept-")
                     || p.path("code").asText().startsWith("story-")) {
-                assertThat(p.path("autoOfficialPhotos").asBoolean()).isTrue();
+                assertThat(p.path("autoOfficialPhotos").asBoolean()).isFalse();
             }
         }
 
@@ -121,15 +121,32 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
         adminAfterHide.forEach(n -> adminIds.add(n.path("id").asLong()));
         assertThat(adminIds).contains(presetId);
 
-        // 5) 잘못된 영상 길이(25초) -> 400
+        // 5) V10: 10초·25초 허용, 5초 단위가 아닌 잘못된 영상 길이(22초) -> 400
         Map<String, Object> badDur = new HashMap<>(createPayload);
-        badDur.put("durationSec", 25);
+        badDur.put("durationSec", 22);
         mockMvc.perform(post("/api/v1/admin/scenario-presets")
                         .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(badDur)))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_DURATION"));
+
+        Map<String, Object> valid25 = new HashMap<>(createPayload);
+        valid25.put("label", "25초 5컷 테스트 프리셋");
+        valid25.put("durationSec", 25);
+        valid25.put("autoOfficialPhotos", false);
+        MvcResult created25 = mockMvc.perform(post("/api/v1/admin/scenario-presets")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(valid25)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.durationSec").value(25))
+                .andExpect(jsonPath("$.autoOfficialPhotos").value(false))
+                .andReturn();
+        long preset25Id = objectMapper.readTree(created25.getResponse().getContentAsString()).path("id").asLong();
+        mockMvc.perform(delete("/api/v1/admin/scenario-presets/" + preset25Id)
+                        .header("Authorization", adminAuth))
+                .andExpect(status().isNoContent());
 
         // 6) 관리자 삭제 -> 204
         mockMvc.perform(delete("/api/v1/admin/scenario-presets/" + presetId)
@@ -260,5 +277,85 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
                         .content(objectMapper.writeValueAsString(Map.of("cues", editedCues))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_SUBTITLE_TEXT"));
+    }
+
+    @Test
+    void v10Duration10And25SecWorkEndToEnd() throws Exception {
+        User admin = createUser(UserRole.ADMIN);
+        String adminAuth = bearer(admin);
+
+        // 1) 10초 (2컷) 요청 생성 + 3안 시안 생성 검증
+        MvcResult create10 = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.ofEntries(
+                                Map.entry("title", "10초 티저 안내"),
+                                Map.entry("dept", "입학홍보처"),
+                                Map.entry("purpose", "수시 1차 마감 임박 10초 티저"),
+                                Map.entry("durationSec", 10),
+                                Map.entry("resolution", "720p"),
+                                Map.entry("aspectRatio", "9:16"),
+                                Map.entry("bgmPreset", "trendy_beat"),
+                                Map.entry("scriptMode", "AI"),
+                                Map.entry("ttsVoice", "ko_female_bright"),
+                                Map.entry("subtitleStyle", "clean_white"),
+                                Map.entry("showAiWatermark", true),
+                                Map.entry("desiredPublishDate", "2027-09-01"),
+                                Map.entry("status", "DRAFT")
+                        ))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.durationSec").value(10))
+                .andReturn();
+        long req10Id = objectMapper.readTree(create10.getResponse().getContentAsString()).path("id").asLong();
+
+        mockMvc.perform(post("/api/v1/requests/" + req10Id + "/proposals")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "title", "10초 티저 안내",
+                                "dept", "입학홍보처",
+                                "purpose", "수시 1차 마감 임박 10초 티저",
+                                "durationSec", 10,
+                                "scriptMode", "AI"
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.proposals[0].scenes.length()").value(2));
+
+        // 2) 25초 (5컷) 요청 생성 + 3안 시안 생성 검증
+        MvcResult create25 = mockMvc.perform(post("/api/v1/requests")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.ofEntries(
+                                Map.entry("title", "25초 학과 소개"),
+                                Map.entry("dept", "자치행정학과"),
+                                Map.entry("purpose", "공직 진출과 전액장학금 25초 소개"),
+                                Map.entry("durationSec", 25),
+                                Map.entry("resolution", "1080p"),
+                                Map.entry("aspectRatio", "16:9"),
+                                Map.entry("bgmPreset", "campus_bright"),
+                                Map.entry("scriptMode", "AI"),
+                                Map.entry("ttsVoice", "ko_male_trust"),
+                                Map.entry("subtitleStyle", "navy_bar"),
+                                Map.entry("showAiWatermark", true),
+                                Map.entry("desiredPublishDate", "2027-09-01"),
+                                Map.entry("status", "DRAFT")
+                        ))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.durationSec").value(25))
+                .andReturn();
+        long req25Id = objectMapper.readTree(create25.getResponse().getContentAsString()).path("id").asLong();
+
+        mockMvc.perform(post("/api/v1/requests/" + req25Id + "/proposals")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "title", "25초 학과 소개",
+                                "dept", "자치행정학과",
+                                "purpose", "공직 진출과 전액장학금 25초 소개",
+                                "durationSec", 25,
+                                "scriptMode", "AI"
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.proposals[0].scenes.length()").value(5));
     }
 }

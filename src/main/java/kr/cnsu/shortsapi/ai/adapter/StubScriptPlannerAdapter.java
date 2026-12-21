@@ -27,7 +27,7 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
 
     @Override
     public ProposalPlanResult generateProposals(ProposalCommand cmd) {
-        int cutCount = cmd.durationSec() == 15 ? 3 : (cmd.durationSec() == 20 ? 4 : 6);
+        int cutCount = Math.max(2, Math.min(6, cmd.durationSec() / 5));
         AspectRatioCode ratio = cmd.aspectRatio() == null ? AspectRatioCode.LANDSCAPE_16_9 : cmd.aspectRatio();
         Map<String, List<String>> qa = cmd.clarifyAnswers() == null ? Map.of() : cmd.clarifyAnswers();
 
@@ -122,9 +122,13 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                         "Korean university student smiles warmly toward the camera as it pulls back over campus. " + characterSuffix)
         );
 
-        int[] selectedIndices = cutCount == 3
-                ? new int[] {0, 2, 5}
-                : (cutCount == 4 ? new int[] {0, 1, 2, 5} : new int[] {0, 1, 2, 3, 4, 5});
+        int[] selectedIndices = switch (cutCount) {
+            case 2 -> new int[] {0, 5};
+            case 3 -> new int[] {0, 2, 5};
+            case 4 -> new int[] {0, 1, 2, 5};
+            case 5 -> new int[] {0, 1, 2, 3, 5};
+            default -> new int[] {0, 1, 2, 3, 4, 5};
+        };
 
         List<ProposalVariantDto> variants = List.of(
                 buildVariant(cmd.requestId(), ProposalCode.A,

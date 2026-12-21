@@ -37,7 +37,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class AdminScenarioPresetService {
 
     private static final Set<String> VALID_CATEGORIES = Set.of("STORY", "DEPT", "ADMISSION", "CUSTOM");
-    private static final Set<Integer> VALID_DURATIONS = Set.of(15, 20, 30);
+    private static final Set<Integer> VALID_DURATIONS = Set.of(10, 15, 20, 25, 30);
     private static final int MAX_PRESETS = 50;
     private static final DateTimeFormatter KST_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.of("Asia/Seoul"));
@@ -190,9 +190,9 @@ public class AdminScenarioPresetService {
         int durationSec = req.durationSec() == null ? 30 : req.durationSec();
         if (!VALID_DURATIONS.contains(durationSec)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
-                    "영상 길이는 15, 20, 30초 중 하나를 선택해 주세요.");
+                    "영상 길이는 10, 15, 20, 25, 30초 중 하나를 선택해 주세요.");
         }
-        boolean autoOfficialPhotos = req.autoOfficialPhotos() == null || req.autoOfficialPhotos();
+        boolean autoOfficialPhotos = Boolean.TRUE.equals(req.autoOfficialPhotos());
         int sortOrder = req.sortOrder() == null ? 100 : Math.max(0, Math.min(9999, req.sortOrder()));
         boolean active = req.active() == null || req.active();
 

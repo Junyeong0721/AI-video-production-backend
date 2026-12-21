@@ -25,7 +25,7 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class AutoTriggerService {
 
-    private static final Set<Integer> ALLOWED_DURATIONS = Set.of(15, 20, 30);
+    private static final Set<Integer> ALLOWED_DURATIONS = Set.of(10, 15, 20, 25, 30);
 
     private final AutoTriggerRepository triggerRepository;
     private final AdmissionScheduleRepository scheduleRepository;
@@ -83,7 +83,7 @@ public class AutoTriggerService {
     private void validate(AutoTriggerRequestDto request) {
         if (!ALLOWED_DURATIONS.contains(request.durationSec())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
-                    "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
+                    "영상 길이는 10초, 15초, 20초, 25초, 30초 중 하나여야 합니다.");
         }
         if (scheduleRepository.findForUpdateById(request.scheduleId()).isEmpty()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "SCHEDULE_NOT_FOUND",

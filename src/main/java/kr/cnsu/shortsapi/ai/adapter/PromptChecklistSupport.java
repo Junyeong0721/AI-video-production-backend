@@ -291,7 +291,7 @@ public final class PromptChecklistSupport {
         String res = nonBlankOr(cmd.resolution(), "720p");
         String bgm = nonBlankOr(cmd.bgmPreset(), "campus_bright");
         slots.put(SLOT_FORMAT_BGM, aspect + " · " + cmd.durationSec() + "초(5초×"
-                + (cmd.durationSec() == 15 ? 3 : cmd.durationSec() == 20 ? 4 : 6) + "컷) · " + res + " · BGM(" + bgm + ")");
+                + Math.max(2, Math.min(6, cmd.durationSec() / 5)) + "컷) · " + res + " · BGM(" + bgm + ")");
 
         // 10. 금지 규칙 & AI 기본법 표기 (자동 충족)
         String subStyle = nonBlankOr(cmd.subtitleStyle(), "clean_white");

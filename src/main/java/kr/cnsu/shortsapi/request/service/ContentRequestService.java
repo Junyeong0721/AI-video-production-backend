@@ -113,7 +113,7 @@ public class ContentRequestService {
     private static final ZoneId KST = ZoneId.of("Asia/Seoul");
     private static final DateTimeFormatter KST_MINUTE =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(KST);
-    private static final Set<Integer> ALLOWED_DURATIONS = Set.of(15, 20, 30);
+    private static final Set<Integer> ALLOWED_DURATIONS = Set.of(10, 15, 20, 25, 30);
     private static final Set<RequestStatus> EDITABLE_STATUSES = EnumSet.of(
             RequestStatus.DRAFT, RequestStatus.PROPOSAL_READY, RequestStatus.REJECTED);
     private static final Set<RequestStatus> NON_DELETABLE_STATUSES = EnumSet.of(
@@ -952,7 +952,7 @@ public class ContentRequestService {
             int durationSec = dto.durationSec() == null ? row.durationSec() : dto.durationSec();
             if (!ALLOWED_DURATIONS.contains(durationSec)) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
-                        "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
+                        "영상 길이는 10초, 15초, 20초, 25초, 30초 중 하나여야 합니다.");
             }
 
             List<Map<String, Object>> docs = jdbcTemplate.queryForList(
@@ -1079,7 +1079,7 @@ public class ContentRequestService {
             int durationSec = dto.durationSec() == null ? row.durationSec() : dto.durationSec();
             if (!ALLOWED_DURATIONS.contains(durationSec)) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
-                        "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
+                        "영상 길이는 10초, 15초, 20초, 25초, 30초 중 하나여야 합니다.");
             }
             String scriptText = dto.scriptText() == null ? "" : dto.scriptText().trim();
             if (dto.scriptMode() == ScriptMode.MANUAL && !scriptText.isEmpty()) {
@@ -2411,7 +2411,7 @@ public class ContentRequestService {
         int durationSec = dto.durationSec() == null ? 20 : dto.durationSec();
         if (!ALLOWED_DURATIONS.contains(durationSec)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
-                    "영상 길이는 15초, 20초, 30초 중 하나여야 합니다.");
+                    "영상 길이는 10초, 15초, 20초, 25초, 30초 중 하나여야 합니다.");
         }
         LocalDate desiredDate = parseDate(dto.desiredPublishDate());
         VideoResolution resolution = dto.resolution() == null ? VideoResolution.P720 : dto.resolution();
@@ -2574,7 +2574,7 @@ public class ContentRequestService {
                         + "         COALESCE((SELECT COUNT(DISTINCT jct2.scene_no) FROM job_cut_tasks jct2 "
                         + "           WHERE jct2.request_id = j.request_id AND jct2.version < j.target_version "
                         + "           AND jct2.status = 'DONE' "
-                        + "           AND jct2.scene_no <= (CASE WHEN r.duration_sec = 15 THEN 3 WHEN r.duration_sec = 20 THEN 4 ELSE 6 END)), 0) AS prior_done_cuts, "
+                        + "           AND jct2.scene_no <= GREATEST(2, LEAST(6, r.duration_sec / 5))), 0) AS prior_done_cuts, "
                         + "         COALESCE((SELECT SUM(jct.cost_usd) FROM job_cut_tasks jct "
                         + "           WHERE jct.request_id = j.request_id AND jct.version = j.target_version "
                         + "           AND jct.status = 'DONE'), 0) AS version_billed_usd "
@@ -3129,7 +3129,7 @@ public class ContentRequestService {
     }
 
     private static int cutCountForDuration(int durationSec) {
-        return durationSec == 15 ? 3 : (durationSec == 20 ? 4 : 6);
+        return Math.max(2, Math.min(6, durationSec / 5));
     }
 
     private Set<String> filterUnreferencedStorageKeys(Set<String> candidateKeys) {
@@ -4021,8 +4021,10 @@ public class ContentRequestService {
 
     private static int scriptHardMaxForDuration(int durationSec) {
         return switch (durationSec) {
+            case 10 -> 48;
             case 15 -> 72;
             case 20 -> 96;
+            case 25 -> 120;
             default -> 144;
         };
     }

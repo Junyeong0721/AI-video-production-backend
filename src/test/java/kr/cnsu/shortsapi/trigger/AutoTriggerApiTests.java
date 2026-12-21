@@ -65,7 +65,7 @@ class AutoTriggerApiTests extends ApiTestSupport {
 
         mockMvc.perform(post("/api/v1/triggers").header("Authorization", admin)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(json("길이 오류", anySchedule(), 7, 25)))
+                        .content(json("길이 오류", anySchedule(), 7, 22)))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_DURATION"));
 

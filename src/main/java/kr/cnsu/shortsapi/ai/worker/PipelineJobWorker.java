@@ -1905,7 +1905,7 @@ public class PipelineJobWorker {
                 proposalId = ids.get(0);
             }
         }
-        int maxCuts = ctx.durationSec() == 15 ? 3 : (ctx.durationSec() == 20 ? 4 : 6);
+        int maxCuts = Math.max(2, Math.min(6, ctx.durationSec() / 5));
         if (proposalId != null) {
             // request_proposals.request_id 조인 강제(IDOR 차단) + 요청 길이 상한(maxCuts) 클램프
             List<ProposalSceneDto> scenes = jdbcTemplate.query(
