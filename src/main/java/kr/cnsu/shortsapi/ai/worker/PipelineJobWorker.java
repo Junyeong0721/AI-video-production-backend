@@ -357,7 +357,7 @@ public class PipelineJobWorker {
         if (startIdx <= 1) {
             activeStep.set(PipelineStep.TTS);
             txTemplate.executeWithoutResult(s -> markStepRunning(
-                    job.requestId(), job.id(), PipelineStep.TTS, "Kling 네이티브 한국어 음성·대사 규칙을 구성 중입니다."));
+                    job.requestId(), job.id(), PipelineStep.TTS, "자연어 통합 한국어 음성·대사 규칙을 구성 중입니다."));
             String fullNarration = scenes.stream()
                     .map(s -> s.narrationKo() == null ? "" : s.narrationKo().trim())
                     .filter(s -> !s.isEmpty())
@@ -378,7 +378,7 @@ public class PipelineJobWorker {
                             && prevUrls.get(0).trim().startsWith("/api/v1/files/"))
                             ? prevUrls.get(0).trim().substring("/api/v1/files/".length()) : null;
                     markStepDone(job.requestId(), job.id(), PipelineStep.TTS, ttsCost, 1,
-                            "Kling 네이티브 음성 설정 완료", tts.summaryLog(), tts.audioPublicUrl());
+                            "자연어 통합 한국어 음성 설정 완료", tts.summaryLog(), tts.audioPublicUrl());
                     if (ttsCost.compareTo(BigDecimal.ZERO) > 0) {
                         jdbcTemplate.update(
                                 "UPDATE content_requests SET total_cost_usd = total_cost_usd + ?, updated_at = NOW() WHERE id = ?",
@@ -607,7 +607,7 @@ public class PipelineJobWorker {
         if (startIdx <= 3) {
             final String subPreview = ctx.subtitleStyle() == kr.cnsu.shortsapi.common.enums.SubtitleStyleCode.NONE
                     ? "자막 없음 설정 적용 (대본 " + cues.size() + "개 구간 보관 · 검수실서 언제든 자막 켜기 가능)" + alignSuffix
-                    : "총 " + cues.size() + "개 컷 자막 SRT 생성 완료" + alignSuffix;
+                    : "총 " + cues.size() + "개 컷 자막 파일 생성 완료" + alignSuffix;
             txTemplate.executeWithoutResult(s -> markStepRunning(
                     job.requestId(), job.id(), PipelineStep.SUBTITLE, "한글 자막 타임코드를 정렬 중입니다."));
             txTemplate.executeWithoutResult(s -> markStepDone(

@@ -93,7 +93,7 @@ public record RolePermissionsDto(
                         Boolean.TRUE.equals(req.downloadMp4()),
                         false,
                         Boolean.TRUE.equals(req.retryFailed()),
-                        Boolean.TRUE.equals(req.reviewVideo()),
+                        false,
                         false,
                         false
                 ),

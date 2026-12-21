@@ -200,15 +200,52 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
                                 """))
                 .andExpect(status().isForbidden());
 
-        // P1-1(b): 비관리자는 본인 요청 자가 승인 403 SELF_APPROVAL_FORBIDDEN 차단
+        // P1-1(b): v2.33 REQUESTER.reviewVideo는 서버에서 항상 false 정규화되어 403 차단되며,
+        //          REVIEWER.reviewVideo=true + createRequest=true일 때 본인 요청 자가 승인은 403 SELF_APPROVAL_FORBIDDEN 차단
         mockMvc.perform(post("/api/v1/requests/" + requesterReqId + "/review")
                         .header("Authorization", bearer(requester))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"decision":"APPROVED","comment":"셀프 승인 시도"}
+                                {"decision":"APPROVED","comment":"권한 없는 요청자 셀프 승인 시도"}
+                                """))
+                .andExpect(status().isForbidden());
+
+        String reviewerSelfPolicy = """
+                {
+                  "costLimitUsd": 15.0,
+                  "monthlyBudgetUsd": 200.0,
+                  "aiWatermarkEnabled": true,
+                  "enforceAiWatermark": true,
+                  "aiWatermarkText": "본 영상은 AI로 제작되었습니다.",
+                  "rolePermissions": {
+                    "REQUESTER": {"createRequest": true, "downloadMp4": false, "manageTriggers": false, "retryFailed": false, "reviewVideo": false, "publishVideo": false, "manageSettings": false},
+                    "REVIEWER": {"createRequest": true, "downloadMp4": false, "manageTriggers": false, "retryFailed": false, "reviewVideo": true, "publishVideo": false, "manageSettings": false},
+                    "ADMIN": {"createRequest": true, "downloadMp4": true, "manageTriggers": true, "retryFailed": true, "reviewVideo": true, "publishVideo": true, "manageSettings": true}
+                  }
+                }
+                """;
+        mockMvc.perform(put("/api/v1/admin/policy")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(reviewerSelfPolicy))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/requests/" + reviewerReqId + "/review")
+                        .header("Authorization", bearer(reviewer))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"decision":"APPROVED","comment":"검수자 본인 요청 자가 승인 시도"}
                                 """))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("SELF_APPROVAL_FORBIDDEN"));
+
+        // 이후 P1-1(c) 테스트를 위해 REVIEWER.reviewVideo=false 상태 복원
+        mockMvc.perform(put("/api/v1/admin/policy")
+                        .header("Authorization", bearer(admin))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(policyPayload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rolePermissions.REQUESTER.reviewVideo").value(false));
 
         // P1-1(c): REVIEWER.reviewVideo=false이면 타인 비공개 DRAFT 열람 403 차단
         mockMvc.perform(get("/api/v1/requests/" + requesterDraftId)

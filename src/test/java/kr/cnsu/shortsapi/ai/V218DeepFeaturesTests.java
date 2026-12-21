@@ -322,11 +322,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.32 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.33 및 subtitleAlignMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.32"))
+                .andExpect(jsonPath("$.appVersion").value("v2.33"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
     }
 
@@ -1970,6 +1970,24 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .andReturn();
         assertThat(utf16Res.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8))
                 .contains("충남도립대학교 신축 기숙사 안내");
+    }
+
+    @Test
+    void v233TenSecPurposeAndYellowBarTests() {
+        // 1) 10초(2컷) 요청에서도 핵심 전달 포인트가 누락되지 않고 1컷·2컷에 분산 유지된다.
+        String tenSecBlock = LiveScriptPlannerAdapter.buildCutKeyPointBlock(
+                List.of("등록금 0원 (전액장학금)", "9월 8일 수시 1차 마감"), 2);
+        assertThat(tenSecBlock).contains("등록금 0원");
+        assertThat(tenSecBlock).contains("9월 8일 수시 1차 마감");
+        assertThat(tenSecBlock).doesNotContain("미지정");
+
+        // 2) highlight_yellow 자막 스타일이 노란 배경 박스(#FACC15 → &H0015CCFA) + 진한 굵은 글씨(#111827 → &H00271811)로 통일된다.
+        String yellowStyle = FfmpegVideoComposerService.forceStyleFor(SubtitleStyleCode.HIGHLIGHT_YELLOW);
+        assertThat(yellowStyle)
+                .contains("BorderStyle=4")
+                .contains("BackColour=&H0015CCFA")
+                .contains("PrimaryColour=&H00271811")
+                .contains("Bold=1");
     }
 
     private static List<SubtitleTimingAlignerService.SpeechSegment> invokeParseSilence(String stderr, double dur) {

@@ -1213,18 +1213,18 @@ public class FfmpegVideoComposerService {
         return true;
     }
 
-    static String forceStyleFor(SubtitleStyleCode style) {
+    public static String forceStyleFor(SubtitleStyleCode style) {
         return forceStyleFor(style, null);
     }
 
-    static String forceStyleFor(SubtitleStyleCode style, String fontPath) {
+    public static String forceStyleFor(SubtitleStyleCode style, String fontPath) {
         SubtitleStyleCode safe = style == null ? SubtitleStyleCode.CLEAN_WHITE : style;
         String fontName = (fontPath != null && fontPath.toLowerCase(java.util.Locale.ROOT).contains("malgun"))
                 ? "Malgun Gothic"
                 : "Noto Sans CJK KR";
         return switch (safe) {
             case HIGHLIGHT_YELLOW ->
-                    "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H0000E5FF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36";
+                    "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00271811,BackColour=&H0015CCFA,BorderStyle=4,Outline=0,Bold=1,Alignment=2,MarginV=36";
             case NAVY_BAR ->
                     "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00FFFFFF,BackColour=&HBF753D0F,BorderStyle=4,Outline=0,Alignment=2,MarginV=36";
             case CLEAN_WHITE, NONE ->

@@ -1,6 +1,6 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.32`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v2.33`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
 > **처음 내려받는 팀원·개발자라면?**
 > GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
@@ -17,11 +17,12 @@
 
 ---
 
-## 최근 주요 변경 사항 (`v2.32` 기준)
+## 최근 주요 변경 사항 (`v2.33` 기준)
 
 | 날짜 | 버전 / PR | 핵심 내용 |
 | --- | --- | --- |
-| 2026-12-21 | **`v2.32`** | **`V10` 5초 간격 길이(`10·15·20·25·30초`) 확장 및 스튜디오 UX 대정비** — `V10__duration_5sec_steps_and_preset_defaults.sql`로 `10·15·20·25·30초`(2~6컷) 지원 및 기본 프리셋 `auto_official_photos = FALSE` 전환(스토리/사진 역할 분리) · 스튜디오 가로 슬라이더·자막 색상 미리보기 드롭다운·`표준 (720p)` 표기·우측 패널 다이어트 (`V1`~`V9` 100% 무변경) |
+| 2026-12-21 | **`v2.33`** | **전 화면 IA·논리 일관화 및 `highlight_yellow` 4계층 통일 대정비** — GNB `검수실`을 `제작 현황`(검수 대기 배지+6단계 1줄 칩)으로 통합 · `일정 알림·초안 예약`을 S08 `입시 일정 · 예약` 탭으로 이관 · `highlight_yellow`를 스튜디오·검수실·공개뷰어·FFmpeg MP4 전부 노란 박스(`#FACC15`+`#111827`)로 통일 · `10초(2컷)` 프롬프트 핵심포인트 보존 · `REQUESTER.reviewVideo` 자체승인 잠금 · 로그 정제 (`V1`~`V10` 100% 무변경 · **170/170 JUnit 통과**) |
+| 2026-12-21 | `v2.32` | **`V10` 5초 간격 길이(`10·15·20·25·30초`) 확장 및 스튜디오 UX 대정비** — `V10__duration_5sec_steps_and_preset_defaults.sql`로 `10·15·20·25·30초`(2~6컷) 지원 및 기본 프리셋 `auto_official_photos = FALSE` 전환(스토리/사진 역할 분리) · 스튜디오 가로 슬라이더·자막 색상 미리보기 드롭다운·`표준 (720p)` 표기·우측 패널 다이어트 (`V1`~`V9` 100% 무변경) |
 | 2026-12-21 | `v2.31` | **`V8` 버전별 시나리오 스냅샷(`planSnapshot`)·화자(`speaker`) 풀스택 연동 + `V9` 관리자 시나리오 프리셋 DB CRUD** — `V9__scenario_presets.sql` (`scenario_presets` 테이블 + 기본 7종 시드) 및 `/api/v1/admin/scenario-presets` CRUD · 2인 대화 시 `"수험생"`/`"선배"` 화자 자동 배정 및 자막 수정 시 공백→`null` 정규화(`V8` 체크 제약 준수) · S06 버전별 시나리오 스냅샷 비교 (`V1`~`V8` 100% 무변경) |
 | 2026-12-16 | `v2.26` ~ `v2.30` | **연속 Round 9~18 심층 QA·2차 회귀 감사 142건 전수 해소** — 문서 PDFBox 글리프 폭주 OOM 차단·DOCX/HWPX XML 전용 상한·MS949/UTF-16LE BOM 한글 `.txt` 복구 · 사전서명 업로드 토큰 단조 시계 즉시 폐기(비밀번호 초기화·변경 후 재활성화 차단) · 전역 JSON `\u0000` NUL `400` 차단(`JacksonNullByteGuardConfig`) · 고아 업로드 MVCC 직렬화 · FFmpeg/ffprobe 경화(단일 클립 `apad/atrim`, 엔딩카드 비율 보존, 꼬리 링 버퍼·프로세스 트리 정리) · `MediaUrlSigner` Fail-Closed · `AutoTrigger`/`AdminPolicy` 비관적 락 · 연속 마스터 재사용·컷 업서트·자막 싱크 클램핑 (`V1`~`V7` 무변경) |
 | 2026-12-15 | `v2.20` ~ `v2.25` | **5-페르소나 UX 대수술 및 Round 1~8 풀스택 QA 하드닝** — 비인증 공개 목록 API(`GET /api/v1/public/publications`) 및 `publicationId` 폴백 · 검수자(`REVIEWER`) `GET /api/v1/publications` 읽기 전용 열람 · CORS `HEAD` 메서드 허용 · HTTP 응답 스트리밍 데드라인(`BoundedHttpReader`) · AI 코치 교명(`충남대`→`충남도립대`) 자동 교정 · 권한·락 순서·JSON 파싱·SSR/OG 정합성 보강 |
@@ -35,7 +36,7 @@
 | 2026-12-09 | `v2.13` ~ `v2.14` | Google TTS 영구 제거(`Kling` 네이티브 음성 단일화) · 10항목 다중 턴 AI 프롬프트 코치 · HMAC 서명 미디어 URL · 무손실 EXIF/GPS 자동 제거 · MP4 관리자 전용 통제 & `V2` 역할별 체크박스 권한 매트릭스 · S06 컷별 수정 프롬프트(`cutPrompts`) |
 | 2026-12-04 ~ 12-07 | `v2.0` ~ `v2.12` | S01~S08 전체 REST API 100% 완성 · `PipelineJobWorker` 비동기 워커 · D-n 자동 트리거/예약 배포 스케줄러 · PDF/DOCX/HWPX 텍스트 추출 · FFmpeg 클린 마스터(`-raw.mp4`) `$0` 자막 재합성 · Docker Compose 배포 패키지 |
 
-- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **169/169 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
+- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **170/170 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
 
 ---
 

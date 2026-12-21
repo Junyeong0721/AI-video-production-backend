@@ -176,7 +176,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 4) assistantMessage와 question에는 영문 변수명(charactersAndOutfit, voiceAndDialogueStyle 등)을 절대 쓰지 말고 반드시 자연스러운 한국어 항목명(등장인물·복장, 말하는 방식·대사 톤 등)으로 친절하게 안내하세요.
                 5) [첨부된 실제 캠퍼스·강의실 사진] 목록이 제공되면 각 사진의 이름·역할·설명을 자연스럽게 읽고, assistantMessage에서 어떤 컷에 배치하면 좋을지 제안하며, 사용자가 대화로 사진 설명이나 컷 배치를 보충하면 updatedSlots.sceneFlowAndLocations에 구체적으로 반영하세요.
                 6) 각 질문의 options는 해당 학과(예: 컴퓨터공학과·소방·호텔조리 등)에 딱 맞는 구체적이고 실용적인 한국어 선택지 3~4개로 작성하세요. 어색한 번역투나 중국어(한자)는 절대 쓰지 마세요.
-                7) 학교 이름은 반드시 정식 명칭 "충남도립대학교"(또는 "충남도립대")로 쓰고 "충남대/충남대학교"는 절대 쓰지 마세요. 장면 수는 영상 길이(15초=3장면, 20초=4장면, 30초=6장면)에 정확히 맞춰 제안하세요.
+                7) 학교 이름은 반드시 정식 명칭 "충남도립대학교"(또는 "충남도립대")로 쓰고 "충남대/충남대학교"는 절대 쓰지 마세요. 장면 수는 영상 길이(10초=2장면, 15초=3장면, 20초=4장면, 25초=5장면, 30초=6장면)에 정확히 맞춰 제안하세요.
                 8) 반드시 순수 JSON 객체만 출력하세요.
 
                 출력 예시:
@@ -1212,12 +1212,14 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     }
 
     /**
-     * 핵심 내용을 컷에 하나씩 배정한 블록을 만듭니다. 1컷은 오프닝, 마지막 컷은 마무리 CTA,
-     * 그 사이 컷에 핵심 내용을 입력 순서대로 넣고, 컷이 모자라면 앞에서부터 들어가는 만큼만 씁니다.
+     * 핵심 내용을 컷에 하나씩 배정한 블록을 만듭니다.
+     * - 15~30초(3~6컷): 1컷은 오프닝, 마지막 컷은 마무리 CTA, 그 사이 컷에 핵심 내용을 입력 순서대로 배정합니다.
+     * - 10초(2컷): 중간 컷이 없으므로 핵심 내용을 버리지 않고 1~2컷 안에 자연스럽게 압축 배정합니다 (v2.33).
      */
-    private static String buildCutKeyPointBlock(List<String> keyPoints, int cutCount) {
-        int middleCuts = Math.max(0, cutCount - 2);
-        List<String> fitted = keyPoints.subList(0, Math.min(keyPoints.size(), middleCuts));
+    public static String buildCutKeyPointBlock(List<String> keyPoints, int cutCount) {
+        List<String> safeKeyPoints = keyPoints == null ? List.of() : keyPoints;
+        int maxFitted = cutCount <= 2 ? Math.min(2, safeKeyPoints.size()) : Math.min(safeKeyPoints.size(), cutCount - 2);
+        List<String> fitted = safeKeyPoints.subList(0, maxFitted);
         StringBuilder sb = new StringBuilder();
         if (fitted.isEmpty()) {
             sb.append("전달할 핵심 내용: 미지정\n");
@@ -1226,6 +1228,20 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             for (int i = 0; i < fitted.size(); i++) {
                 sb.append(i + 1).append(") ").append(escapeXml(fitted.get(i))).append('\n');
             }
+        }
+        if (cutCount <= 2) {
+            sb.append("[컷별 핵심 내용]\n");
+            if (fitted.isEmpty()) {
+                sb.append("1컷: 캠퍼스 전경 오프닝 + 핵심 강점 소개\n");
+                sb.append("2컷: 핵심 혜택 강조 + 마무리 CTA\n");
+            } else if (fitted.size() == 1) {
+                sb.append("1컷: 캠퍼스 전경 오프닝 + ").append(escapeXml(fitted.get(0))).append('\n');
+                sb.append("2컷: ").append(escapeXml(fitted.get(0))).append(" + 마무리 CTA\n");
+            } else {
+                sb.append("1컷: 캠퍼스 전경 오프닝 + ").append(escapeXml(fitted.get(0))).append('\n');
+                sb.append("2컷: ").append(escapeXml(fitted.get(1))).append(" + 마무리 CTA\n");
+            }
+            return sb.toString();
         }
         sb.append("[컷별 핵심 내용]\n1컷: 캠퍼스 전경 오프닝\n");
         for (int c = 2; c <= cutCount - 1; c++) {
