@@ -1,6 +1,6 @@
 # 충남도립대학교 입시 홍보영상 포털 — Spring Boot 백엔드 연동 요청서
 
-- **최종 개정일**: 2026-12-21 *(v2.33 — S01~S08 총 62개 REST API 100% 구현 완료 · Flyway `V1`~`V10` · 5초 단위 길이 `10·15·20·25·30초` · `V8` 스냅샷·화자 · `V9` 시나리오 프리셋 CRUD · 전 화면 IA·필터·`highlight_yellow` 4계층·RBAC 정합화 · 백엔드 170/170 + 프론트 44/44 통과)*
+- **최종 개정일**: 2026-12-22 *(프론트엔드 `v2.38` · 백엔드 API `v2.33` — S01~S08 총 62개 REST API 100% 구현 완료 · Flyway `V1`~`V10` · 5초 단위 길이 `10·15·20·25·30초` · `V8` 스냅샷·화자 · `V9` 시나리오 프리셋 CRUD · 전 화면 IA/성능/KWCAG 2.2 접근성 고도화 · 백엔드 170/170 + 프론트 45/45 = 총 **215건** 통과)*
 - **프론트엔드 저장소**: `https://github.com/tjgksmf1012/AI-video-production-frontend` (Next.js 16 · Vercel 배포 `https://admission-shorts-studio.vercel.app`)
 - **백엔드 대상 저장소**: `https://github.com/Junyeong0721/AI-video-production-backend` (`kr.cnsu.shortsapi`)
 - **바로 복붙·참조 가능한 연계 문서**:
@@ -10,7 +10,7 @@
   - **AI 영상생성 모델 비교 · 파이프라인 가이드**: [`docs/03_AI_영상생성_모델비교_및_파이프라인_가이드.md`](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
   - **프롬프트·영상 변화이력 로그**: [`docs/04_프롬프트_및_영상_변화이력_로그.md`](./04_프롬프트_및_영상_변화이력_로그.md)
   - **학교 상시 PC 배포·운영 가이드**: [`docs/05_학교서버_배포_및_운영_가이드.md`](./05_학교서버_배포_및_운영_가이드.md)
-- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, `v2.33` · 2026-12-21)**:
+- **백엔드 현재 구현 완료 현황 (`AI-video-production-backend` `main` 기준, BE `v2.33` / FE `v2.38` · 2026-12-22)**:
   - Spring Boot `4.2.0` / Java `21` / Gradle (`rootProject.name = 'shortsapi'`) / **PostgreSQL `16.16`** (16~18 호환 · Flyway `V1`~`V10`) / 자동화 테스트 **170/170 통과**
   - **완료된 실 API 62개 · 워커 · 인프라 (404 제로 · 테스트 `.env` 완전 격리)**:
     - **S01 인증/로그인 (`/api/v1/auth/*`)**: ✅ 완료 (`AccountEnforcementFilter`, 단조 ms JWT 즉시 폐기 · `V3` 15분 자동 잠금 해제 · `V4` 토큰 무효화 영속화 · `ApiRateLimitFilter` 429 속도 제한 · `JacksonNullByteGuardConfig` 전역 `\u0000` 400 차단)
@@ -18,15 +18,15 @@
     - **S03~S06 요청 · 첨부 · 10항목 프롬프트 코치 · 진행 · 검수 · 부분/2차 연속 재생성 (`/api/v1/requests/*`, `/api/v1/uploads/*`, `/api/v1/files/*`)**: ✅ **전 엔드포인트 완료** (10항목 4분류 다중 턴 `POST /clarify` · `proposals` · `regenerate`(방안 A/B), PDF/DOCX/HWP/HWPX/TXT·MD(MS949·UTF-16LE/BE BOM 포함) 실추출, 업로드 이미지 무손실 EXIF/GPS/XMP 제거 + 사전서명 토큰 단조 시계 즉시 폐기, **HMAC-SHA256 만료 서명 미디어 URL(`?exp=&sig=`, Fail-Closed)** 기반 HTTP `GET`/`HEAD` `Range 206` 지연 오픈 O(1) 스트리밍, `PipelineJobWorker` 4스레드 전용 풀 + 하트비트 워커, FFmpeg 클린 마스터(`-raw.mp4`) 기반 자막 4종(`none` 포함)·`whisper.cpp` GPU 정밀 싱크·2.5초 공식 엔딩카드 `$0` 실재합성)
     - **S07 배포 관리 · 공개 목록/뷰어 (`/api/v1/publications/*`, `GET` `/api/v1/public/publications`, `GET`/`HEAD` `/api/v1/public/publications/{id}`)**: ✅ 완료 (`ADMIN` 관리 + `reviewVideo` 보유 검수자 읽기 전용 목록 열람, 즉시/예약 배포 · 예약 취소 · 게시 내리기 `unpublish` + `PublicationScheduler` + 비인증 공개 카탈로그/뷰어 `/shorts/[id]` `requestId`/`publicationId` 폴백 · 2시간 서명 MP4/썸네일 URL)
     - **S08 시스템 설정 · 런타임 진단 · Kling 쿼터 · 자동 규칙 (`/api/v1/admin/*`, `/api/v1/admin/system-status/**`, `/api/v1/triggers/*`)**: ✅ 완료 (`AutoTriggerScheduler` D-n 자동 요청 생성 + 비관적 락 + 관리자 로컬 GPU LLM/Kling 남은 유닛/`whisper-gpu`/FFmpeg/스토리지/워커 실시간 진단)
-    - **AI 실연동 어댑터 (`app.ai.mode=live`)**: ✅ **`LiveScriptPlannerAdapter`(로컬 GPU `Ollama exaone3.5:7.8b`, 기본 `$0`) · `LiveVideoGeneratorAdapter`(Kling 4.0/4.0 Flash 연속 멀티샷 15~30초 · 최대 10장 `@ref` · SSRF/스트리밍 데드라인 방어) · `KlingNativeAudioAdapter`(Kling 네이티브 한국어 음성 단일화 · Google TTS 영구 제거)** 3종 실연동 완료
+    - **AI 실연동 어댑터 (`app.ai.mode=live`)**: ✅ **`LiveScriptPlannerAdapter`(로컬 GPU `Ollama exaone3.5:7.8b`, 기본 `$0`) · `LiveVideoGeneratorAdapter`(Kling 4.0/4.0 Flash 연속 멀티샷 `10~30초` · 최대 10장 `@ref` · SSRF/스트리밍 데드라인 방어) · `KlingNativeAudioAdapter`(Kling 네이티브 한국어 음성 단일화 · Google TTS 영구 제거)** 3종 실연동 완료
 
-> **요약**: 프론트엔드(Next.js 16)와 백엔드(Spring Boot 4.2.0) 간 **S01~S08 총 62개 REST API(`/api/v1/**`)가 100% 연동 완료**되어 있으며, `v2.33` 기준 하드코딩 0건으로 실서버에서 동작합니다. 아래 명세는 프론트엔드 `src/lib/api/`와 백엔드 컨트롤러의 단일 계약 기준서입니다.
+> **요약**: 프론트엔드(Next.js 16 · `v2.38`)와 백엔드(Spring Boot 4.2.0 · `v2.33`) 간 **S01~S08 총 62개 REST API(`/api/v1/**`)가 100% 연동 완료**되어 있으며, 하드코딩 0건으로 실서버에서 동작합니다. 아래 명세는 프론트엔드 `src/lib/api/`와 백엔드 컨트롤러의 단일 계약 기준서입니다.
 
 ---
 
 ## 1. 백엔드 세팅 시 추가/확인 항목
 
-### 1.1 `build.gradle` 의존성 및 런타임 도구 (`v2.30` 반영 완료)
+### 1.1 `build.gradle` 의존성 및 런타임 도구 (`v2.33` 반영 완료)
 현재 `build.gradle`에는 Spring Boot 4.2.0 스타터(JPA, Flyway, Security, OAuth2 Resource Server JWT, Validation, WebMVC, PostgreSQL)와 참고 문서 추출 라이브러리(`pdfbox:3.0.4`, `poi-ooxml:5.4.0`)가 모두 반영되어 있으며, 외부 AI REST 호출(Kling / Ollama)은 JDK 21 `java.net.http.HttpClient` + `BoundedHttpReader`로 추가 SDK 없이 처리합니다. *(추후 S3/R2 전환 시 `MediaStorageService` 구현체만 교체)*
 
 - **환경변수 (`.env` 자동 로드 적용 완료)**: `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `JWT_SECRET`, `APP_SEED_ENABLED`, `APP_SEED_PASSWORD`, `APP_AI_MODE`(`stub`/`live`), `APP_LLM_MODE`(독립 스위치 · `live` 시 Kling과 분리해 로컬 Ollama만 실연동), `APP_LLM_PROVIDER`(`ollama` 기본 · `$0`), `APP_LLM_BASE_URL`(`http://127.0.0.1:11434/v1`), `APP_LLM_MODEL`(`exaone3.5:7.8b`), `APP_LLM_TIMEOUT_SECONDS`(`90`), `KLING_API_KEY`, `KLING_BASE_URL`(`https://api-singapore.klingai.com`), `KLING_MODEL`(`kling-4.0` / `kling-4.0-flash`), `KLING_CONTINUOUS_MODE`(`true`), `KLING_MAX_PARALLEL_CUTS`, `KLING_MAX_POLL_ATTEMPTS`, `APP_FFMPEG_BINARY`, `APP_FFMPEG_FONT_PATH`, `APP_SUBTITLE_AUTO_ALIGN`(`true`), `APP_FFMPEG_WHISPER_MODEL`(`models/whisper/ggml-small.bin`), `APP_WHISPER_USE_GPU`(`true`), `APP_TRUSTED_PROXY_REGEX`, `APP_PUBLIC_API_ORIGIN`, `APP_CORS_ALLOWED_ORIGINS`, `APP_RATE_LIMIT_*_PER_MIN` *(Google TTS·Gemini 키 영구 제거)*
@@ -55,7 +55,7 @@
 
 ## 2. 반드시 일치해야 하는 공통 Enum 코드값
 
-프론트엔드 [`src/types/domain.ts`](../src/types/domain.ts)와 문자열이 정확히 같아야 합니다.
+프론트엔드 저장소의 `src/types/domain.ts`([GitHub 보기](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/types/domain.ts))와 문자열이 정확히 같아야 합니다.
 
 - **`UserRole`**: `REQUESTER` (요청자) | `REVIEWER` (검수자) | `ADMIN` (관리자)
 - **`UserStatus`**: `ACTIVE` | `INACTIVE` | `LOCKED`
@@ -105,7 +105,7 @@
 ### 3.3 새 영상 만들기 · 3단계 스마트 제작 (S03) — 🔥 1단계 핵심 연동
 | Method | Endpoint | 권한 | 설명 / 핵심 Payload |
 | --- | --- | --- | --- |
-| `POST` | `/requests` | REQUESTER, ADMIN | 요청 생성(`DRAFT` / `PROPOSAL_READY` / `QUEUED`). `title`, `dept`, `purpose`, `durationSec(15\|20\|30)`, `resolution("720p"\|"1080p")`, `aspectRatio("16:9"\|"9:16")`, `bgmPreset`, `scriptMode`, `scriptText`(직접 입력 시 공백 제외 `15s≤72자`, `20s≤96자`, `30s≤144자`), `ttsVoice`, `subtitleStyle`(4종 `none` 포함), `showAiWatermark`, `includeEndingCard?`(v2.19 2.5초 공식 엔딩카드), `desiredPublishDate`, `documents?`, `photos?`, `proposals?`, `clarifyAnswers?`, `selectedFacts?` |
+| `POST` | `/requests` | REQUESTER, ADMIN | 요청 생성(`DRAFT` / `PROPOSAL_READY` / `QUEUED`). `title`, `dept`, `purpose`, `durationSec(10\|15\|20\|25\|30)`, `resolution("720p"\|"1080p")`, `aspectRatio("16:9"\|"9:16")`, `bgmPreset`, `scriptMode`, `scriptText`(직접 입력 시 공백 제외 `10s≤48자`, `15s≤72자`, `20s≤96자`, `25s≤120자`, `30s≤144자`), `ttsVoice`, `subtitleStyle`(4종 `none` 포함), `showAiWatermark`, `includeEndingCard?`(v2.19 2.5초 공식 엔딩카드), `desiredPublishDate`, `documents?`, `photos?`, `proposals?`, `clarifyAnswers?`, `selectedFacts?` |
 | `PUT` | `/requests/{id}` | 본인(DRAFT/PROPOSAL_READY/REJECTED), ADMIN | 요청 수정 및 반려 건 재제출 (`clarifyAnswers?`/`selectedFacts?` 생략 시 기존 값 유지, `proposals` 영문 프롬프트 서버측 화면비율·교복/문자 금지 안전 정규화, 길이 변경 시 컷수 검증) |
 | `POST` | `/requests/{id}/duplicate` | REQUESTER, ADMIN | 기존 요청을 복제해 새 `DRAFT` 생성 후 반환 |
 | `POST` | `/requests/{id}/documents` | 본인, ADMIN | `multipart/form-data` (필드명 **`file`**, `PDF/DOCX/HWP/HWPX/TXT/MD` · MS949/UTF-16LE·BE BOM 지원, ≤15MB) → `{ id, name, sizeLabel, facts: string[] }` |
@@ -116,7 +116,7 @@
 | `PATCH` | `/requests/{id}/proposals/{proposalId}` | 본인, ADMIN | Req: `{ scenes: [{ sceneNo, narrationKo, visualPromptEn?, photoId }] }` — 장면별 한글 대본·영문 프롬프트 수정 및 참조 사진(`photoId`) 매핑 |
 | `POST` | `/requests/{id}/proposals/{proposalId}/select` | 본인, ADMIN | Req(선택): `{ resolution?, aspectRatio?, bgmPreset? }` → 최종 시안 확정, `ContentRequestItem` 반환 (`status = QUEUED`, 비동기 `Kling` 파이프라인 잡 등록) |
 
-### 3.4 제작 현황 · 자동 생성 규칙 (S04)
+### 3.4 제작 현황 (S04) · 자동 초안 예약 규칙 (S08 `입시 일정 · 예약` 탭 이관)
 | Method | Endpoint | 권한 | 설명 |
 | --- | --- | --- | --- |
 | `GET` | `/requests` | 로그인 | 쿼리: `q`, `dept`, `status`, `sort(latest\|date\|cost)`, `page`, `size(10\|20\|50)` (`REQUESTER`는 본인 요청만 반환) |
@@ -176,7 +176,7 @@
 | --- | --- | --- |
 | **프롬프트 코치 · 대본 · 장면 분할 (`SCRIPT`)** | **로컬 GPU LLM (`Ollama` · `exaone3.5:7.8b` 기본 / `qwen2.5:7b` 대안, `$0`)** | OpenAI 호환 `/chat/completions` 표준 · RTX 4070(8GB) 1:1 벤치마크 우승 · `APP_LLM_MODE=live` 단독 실행 지원 · 한글 대본(`narrationKo`) + 영문 Kling 프롬프트(`visualPromptEn`) 분리 |
 | **한국어 음성 · 립싱크 설정 (`TTS` 단계명 DB 유지)** | **`KlingNativeAudioAdapter` (`$0.00`)** | Google TTS 영구 제거 · 선택 음성 톤을 Kling 4.0 네이티브 한국어 음성 지시문으로 직결 |
-| **영상 생성 · 네이티브 음성 · 립싱크 (`CLIPS`)** | **`Kling 4.0` (`1.0`/`1.5 Units/초`) & `Kling 4.0 Flash` (`0.6 Units/초`, 720p)** | `https://api-singapore.klingai.com` · **`KLING_CONTINUOUS_MODE=true`** 15~30초 연속 멀티샷 (`POST /omni-video/{model}` 최대 10장 `@ref` + `settings.audio="native"`) + `V7` 원본 추적 & FFmpeg 5초 슬라이스 분할(`$0` 부분재생성 호환) · 조회 `GET /tasks?task_ids={id}` |
+| **영상 생성 · 네이티브 음성 · 립싱크 (`CLIPS`)** | **`Kling 4.0` (`1.0`/`1.5 Units/초`) & `Kling 4.0 Flash` (`0.6 Units/초`, 720p)** | `https://api-singapore.klingai.com` · **`KLING_CONTINUOUS_MODE=true`** `10~30초` 연속 멀티샷 (`POST /omni-video/{model}` 최대 10장 `@ref` + `settings.audio="native"`) + `V7` 원본 추적 & FFmpeg 5초 슬라이스 분할(`$0` 부분재생성 호환) · 조회 `GET /tasks?task_ids={id}` |
 | **자막 · 최종 합성 (`SUBTITLE` · `COMPOSE`)** | `FFmpeg 9.1` (`whisper.cpp` GPU 정밀 싱크 + `silencedetect` 폴백) + DB `cues_json` + 로컬 파일시스템(`/uploads`) | 클린 마스터(`-raw.mp4`) 분리, 통 BGM 덕킹, 한글 자막 **4종(`none` 포함)**, **2.5초 공식 그래픽 엔딩카드(`$0`)**, 2026 AI 기본법 워터마크, `-movflags +faststart`, **HMAC-SHA256 만료 서명 URL(Fail-Closed)** 보호 |
 
 ### 4.2 백엔드 구현 시 5가지 핵심 주의사항 (Java / Spring Boot)
@@ -197,15 +197,15 @@
 
 ---
 
-## 5. 단계별 협업 구현 완료 현황 (`v2.31` 기준 전 단계 100% 완료)
+## 5. 단계별 협업 구현 완료 현황 (BE `v2.33` · FE `v2.38` 기준 전 단계 100% 완료)
 
-| 단계 | 백엔드 구현 목표 | 완료 상태 (`v2.31`) |
+| 단계 | 백엔드 구현 목표 | 완료 상태 (`v2.38`) |
 | --- | --- | :---: |
-| **1단계 (핵심 MVP)** | Flyway `V1`~`V9` + Security/JWT + `/auth/*` + `/requests` + 파일 저장소 + `Kling 4.0` 연속 멀티샷 워커 + `/progress` + 서명 MP4 재생/다운로드 | ✅ **완료** |
+| **1단계 (핵심 MVP)** | Flyway `V1`~`V10` + Security/JWT + `/auth/*` + `/requests` + 파일 저장소 + `Kling 4.0` 연속 멀티샷 워커(`10~30초`) + `/progress` + 서명 MP4 재생/다운로드 | ✅ **완료** |
 | **2단계 (반복 수정 · 검수)** | 10항목 `/clarify` · `/proposals` 3안 + `/regenerate`(방안 A/B) + `V8` `planSnapshot`·화자(`speaker`) + `$0` 자막/싱크/엔딩카드(`subtitles`) + 검수 승인/반려(`/review`) | ✅ **완료** |
-| **3단계 (배포 · 운영 · QA)** | `/dashboard/summary` + `/notifications` + `/publications` + `/public/publications/**` + `/triggers` + `/admin/**`(시나리오 프리셋 `V9` 포함) + 210건 자동화 테스트 | ✅ **완료** |
+| **3단계 (배포 · 운영 · QA)** | `/dashboard/summary` + `/notifications` + `/publications` + `/public/publications/**`(`?embed=1` 지원) + `/triggers` + `/admin/**`(시나리오 프리셋 `V9`/`V10` 포함) + 총 **215건** 자동화 테스트(`170 BE + 45 FE`) | ✅ **완료** |
 
 > **프론트엔드 실서버 연동 방법 (Fail-Closed 기본값 적용)**  
-> 프론트엔드 저장소의 [`src/lib/api/`](../src/lib/api/) 모듈(`client.ts`, `types.ts`, `auth.ts`, `requests.ts`, `publications.ts`, `admin.ts`)에 위 모든 엔드포인트 호출 코드가 이미 구현되어 있습니다.  
+> 프론트엔드 저장소의 `src/lib/api/`([GitHub 보기](https://github.com/tjgksmf1012/AI-video-production-frontend/tree/main/src/lib/api)) 모듈(`client.ts`, `types.ts`, `auth.ts`, `requests.ts`, `publications.ts`, `admin.ts`)에 위 모든 엔드포인트 호출 코드가 이미 구현되어 있습니다.  
 > - **기본값 (`NEXT_PUBLIC_USE_MOCK=false` 또는 미설정)**: 실제 Spring Boot 백엔드(`NEXT_PUBLIC_API_BASE_URL`, 기본 `http://localhost:8080/api/v1`)와 즉시 통신합니다.  
 > - **로컬 단독 미리보기 모드**: `NEXT_PUBLIC_USE_MOCK=true`를 명시적으로 설정한 경우에만 브라우저 목업 스토어로 동작합니다.

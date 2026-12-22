@@ -1,6 +1,6 @@
 # PostgreSQL DB 구축 및 SQL 마이그레이션 가이드 (학교 리눅스 SSH 서버 · 로컬 공용)
 
-- **작성일**: 2026-12-14 *(최종 최신화: `2026-12-21` · `Admission Shorts Studio v2.32` · `V1`~`V10` 및 공용 SSH 터널 DB 반영)*
+- **작성일**: 2026-12-14 *(최종 최신화: `2026-12-22` · `Admission Shorts Studio FE v2.38 · BE v2.33` · `V1`~`V10` 및 공용 SSH 터널 DB 반영)*
 - **작성 목적**:
   1. **학교 리눅스(Ubuntu) SSH 통합 서버 · 공용 DB(`shorts-db`)**에 PostgreSQL 16과 `shortsapi` 데이터베이스를 처음부터 설치·초기화하기 위한 실행 가이드 *(최소 권한 계정 `shorts_app`/`shorts_read` + SSH 터널 127.0.0.1:15432 접속 절차는 [`DB_SSH_QUICKSTART.md`](./DB_SSH_QUICKSTART.md) 참고)*
   2. **기관 평가 및 프로젝트 결과물 공유** 시 누구나 동일한 DB 구조(`V1`~`V10`)를 5분 안에 재현할 수 있도록 절차 문서화
@@ -80,7 +80,7 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
 #### 4단계: SQL 스키마 적용 (자동 vs 수동 택 1)
 
 - **① 자동 적용 (⭐ 가장 권장 — 백엔드 실행 시 Flyway 자동 반영)**
-  - 백엔드 `.env`에 아래 3줄을 넣고 서버를 실행하면 `V1`~`V9`가 자동 적용되고 `flyway_schema_history` 테이블로 버전이 관리됩니다.
+  - 백엔드 `.env`에 아래 3줄을 넣고 서버를 실행하면 `V1`~`V10`이 자동 적용되고 `flyway_schema_history` 테이블로 버전이 관리됩니다.
     ```env
     DB_URL=jdbc:postgresql://127.0.0.1:5432/shortsapi
     DB_USERNAME=postgres
@@ -110,7 +110,7 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
     PGPASSWORD='<강력한_DB_비밀번호>' psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d shortsapi -f "$f"
   done
   ```
-  > **주의**: 수동으로 `V1`~`V9`를 먼저 넣은 DB에 나중에 Spring Boot Flyway를 처음 연결하면 `Found non-empty schema without schema history table` 오류가 날 수 있습니다. **운영 서버에서는 백엔드 실행 시 Flyway 자동 적용(①)을 표준**으로 사용하시고, 수동 적용 후 Flyway를 켤 경우에만 `SPRING_FLYWAY_BASELINE_ON_MIGRATE=true` 또는 DB 초기화 후 ①로 실행하세요.
+  > **주의**: 수동으로 `V1`~`V10`을 먼저 넣은 DB에 나중에 Spring Boot Flyway를 처음 연결하면 `Found non-empty schema without schema history table` 오류가 날 수 있습니다. **운영 서버에서는 백엔드 실행 시 Flyway 자동 적용(①)을 표준**으로 사용하시고, 수동 적용 후 Flyway를 켤 경우에만 `SPRING_FLYWAY_BASELINE_ON_MIGRATE=true` 또는 DB 초기화 후 ①로 실행하세요.
 
 ---
 
@@ -138,7 +138,7 @@ docker run -d --name cnsu-postgres \
 # 1) 전체 테이블 목록 확인 (핵심 17개 + V6 2개 + V9 1개 + flyway_schema_history = 총 21개)
 PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shortsapi -c "\dt"
 
-# 2) Flyway 마이그레이션 적용 이력 확인 (V1~V9 모두 success = t)
+# 2) Flyway 마이그레이션 적용 이력 확인 (V1~V10 모두 success = t)
 PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shortsapi \
   -c "SELECT version, description, success, installed_on FROM flyway_schema_history ORDER BY installed_rank;"
 
@@ -179,7 +179,7 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
    - 백엔드 적용 경로: `AI-video-production-backend/src/main/resources/db/migration/V11__<영문_스네이크케이스>.sql`
    - 문서 동기화 경로: `docs/sql/V11__<영문_스네이크케이스>.sql` (프론트/백엔드 양쪽 동일 복사)
 3. `ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS` 구문을 사용해 재실행 안전성을 확보합니다.
-4. 새 `V11` 파일을 커밋하기 전에 로컬에서 `./gradlew test --no-daemon`을 실행해 기존 테스트(현재 **169건**)와 Flyway 적용이 모두 통과하는지 확인하고, `main`에 머지된 것만 공용 DB(`shorts-db`)에 적용합니다.
+4. 새 `V11` 파일을 커밋하기 전에 로컬에서 `./gradlew test --no-daemon`을 실행해 기존 테스트(현재 **170건**)와 Flyway 적용이 모두 통과하는지 확인하고, `main`에 머지된 것만 공용 DB(`shorts-db`)에 적용합니다.
 5. **공용 SSH 터널 DB(`shorts-db`) 운영 가이드**: 팀원별 SSH 공개키 등록, `127.0.0.1:15432` 터널 및 DBeaver 조회 권한(`shorts_read`), `shorts_app` 백엔드 단일 실행 원칙은 [`DB_SSH_QUICKSTART.md`](./DB_SSH_QUICKSTART.md)를 참고하세요.
 
 ---
@@ -188,7 +188,7 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
 
 | 오류 메시지 / 증상 | 원인 | 해결 방법 |
 | :--- | :--- | :--- |
-| `Migration checksum mismatch for migration version X` | 이미 적용된 `V1`~`V9` 파일을 수정함 | 수정된 `V1`~`V9`을 원복하고 변경 사항을 새 `V10__*.sql`로 분리 |
+| `Migration checksum mismatch for migration version X` | 이미 적용된 `V1`~`V10` 파일을 수정함 | 수정된 `V1`~`V10`을 원복하고 변경 사항을 새 `V11__*.sql`로 분리 |
 | `password authentication failed for user "postgres"` | `.env`의 `DB_PASSWORD`와 PostgreSQL 비밀번호 불일치 | `sudo -u postgres psql -c "ALTER USER postgres WITH PASSWORD '<비밀번호>';"` 후 `.env` 일치 |
 | `database "shortsapi" does not exist` | 빈 DB 미생성 | 2단계 `CREATE DATABASE shortsapi ...;` 실행 |
 | `Connection refused (127.0.0.1:5432)` | PostgreSQL 서비스 미기동 또는 포트 다름 | `sudo systemctl start postgresql` 후 `ss -tlnp \| grep 5432` 확인 |

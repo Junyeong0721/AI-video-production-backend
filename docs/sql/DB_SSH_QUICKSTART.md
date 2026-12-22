@@ -113,7 +113,7 @@ ssh.exe -F "$HOME\.ssh\shorts_db.conf" -N -T shorts-db
 6. 백엔드에서 테이블 생성 · 백엔드 담당자 한 명
 1. Microsoft OpenJDK 21 LTS에서 Windows x64 MSI를 설치한다. PATH와 JAVA_HOME 설정을 선택한다.
 2. 백엔드 저장소의 `main` 브랜치를 `git clone` / `git pull` 받거나 Code → Download ZIP으로 압축을 푼다.
-3. `src/main/resources/db/migration`에 `V1__init.sql` ~ `V8__video_version_plan_and_dialogue.sql` (`V8`에 `request_scenes` 뷰 · `plan_snapshot_json` · 화자별 `cues_json` 포함) 파일 8개가 모두 있는지 확인한다. 빈 DB에 테이블은 Flyway가 자동 생성하므로 SQL을 따로 실행하지 않는다. *(이 DB로 사이트 로그인까지 해야 한다면 첫 실행 때만 `APP_SEED_ENABLED=true`와 `APP_SEED_PASSWORD=<새 비밀번호>` (`cnsu2027!` 금지)를 함께 지정한다.)*
+3. `src/main/resources/db/migration`에 `V1__init.sql` ~ `V10__duration_5sec_steps_and_preset_defaults.sql` (`V8` `request_scenes` 뷰 · `plan_snapshot_json` · 화자별 `cues_json`, `V9` `scenario_presets`, `V10` 5초 단위 길이 확장·프리셋 사진 분리 포함) 파일 10개가 모두 있는지 확인한다. 빈 DB에 테이블은 Flyway가 자동 생성하므로 SQL을 따로 실행하지 않는다. *(이 DB로 사이트 로그인까지 해야 한다면 첫 실행 때만 `APP_SEED_ENABLED=true`와 `APP_SEED_PASSWORD=<새 비밀번호>` (`cnsu2027!` 금지)를 함께 지정한다.)*
 4. gradlew.bat과 build.gradle이 있는 폴더를 연다. 파일 탐색기 주소창에 powershell을 입력하고 Enter를 눌러 창 B를 연다.
 5. 아래 블록을 실행한다. 비밀번호 입력란에는 shorts_app의 DB 비밀번호를 입력한다.
 & {
@@ -143,7 +143,7 @@ sudo -u postgres psql -X -v ON_ERROR_STOP=1 -p 5432 -d shortsapi <<'SQL'
 GRANT SELECT ON TABLE public.request_scenes, public.video_versions, public.job_cut_tasks TO shorts_read;
 SELECT version, success FROM public.flyway_schema_history ORDER BY installed_rank;
 SQL
-버전 1~8의 success가 모두 t이면 팀원에게 접속 준비가 끝났다고 알린다.
+버전 1~10의 success가 모두 t이면 팀원에게 접속 준비가 끝났다고 알린다.
 8. DBeaver로 공용 DB 열기 · 전원
 1. DBeaver → Database → New Database Connection → PostgreSQL → Next를 누른다.
 2. Main 탭에 아래 값을 입력한다.

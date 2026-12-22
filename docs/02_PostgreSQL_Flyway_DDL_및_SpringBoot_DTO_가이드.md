@@ -1,15 +1,15 @@
 # PostgreSQL Flyway DDL(`V1__init.sql`) 및 Spring Boot 4.2 Java 21 DTO 가이드
 
-- **최종 개정일**: 2026-12-21 *(v2.31 — PostgreSQL `16.16` Flyway `V1__init.sql` 17테이블 원형 무변경 유지 + 증분 마이그레이션 `V2`~`V9` · `V8` 버전별 시나리오 스냅샷(`VideoVersionPlanSnapshotDto`)·화자(`SubtitleCueDto.speaker`) 연동 · `V9` 시나리오 프리셋(`ScenarioPresetDto`) CRUD · 57종 DTO · 백엔드 테스트 **168/168 통과** 반영)*
+- **최종 개정일**: 2026-12-22 *(백엔드 `v2.33` · 프론트엔드 `v2.38` — PostgreSQL `16.16` Flyway `V1__init.sql` 17테이블 원형 무변경 유지 + 증분 마이그레이션 `V2`~`V10` · 앱 20테이블 + `V8` 뷰 1개 · `V8` 버전별 시나리오 스냅샷(`VideoVersionPlanSnapshotDto`)·화자(`SubtitleCueDto.speaker`) · `V9` 시나리오 프리셋(`ScenarioPresetDto`) CRUD · `V10` 5초 간격 길이 `10·15·20·25·30초` · 57종 DTO · 백엔드 테스트 **170/170 통과** 반영)*
 - **전달 대상**: 백엔드 개발 담당 (`https://github.com/Junyeong0721/AI-video-production-backend`, `kr.cnsu.shortsapi`)
-- **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway (`V1`~`V9`) · Jackson 3 / Spring WebMVC
-- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` · 체크섬 `88FD3F0FF71878AACC1FD7B376A23D759FD2E95736B4E92604CAB6D04E4B9AB1` 100% 보존)* + 증분 [`V2`](./sql/V2__system_policy_role_permissions.sql) · [`V3`](./sql/V3__users_locked_until.sql) · [`V4`](./sql/V4__users_token_cutoff.sql) · [`V5`](./sql/V5__request_assets_scene_meta.sql) · [`V6`](./sql/V6__security_and_cost_hardening.sql) · [`V7`](./sql/V7__continuous_video_source_columns.sql) · [`V8`](./sql/V8__video_version_plan_and_dialogue.sql) · [`V9`](./sql/V9__scenario_presets.sql) *(PostgreSQL 통합·단위 테스트 **168/168 통과**)*
+- **기준 버전**: Java 21 · Spring Boot 4.2.0 · **PostgreSQL `16.16`** (팀 버전 통일) · Flyway (`V1`~`V10`) · Jackson 3 / Spring WebMVC
+- **실행용 SQL 원본 파일**: [`docs/sql/V1__init.sql`](./sql/V1__init.sql) *(백엔드 저장소 `src/main/resources/db/migration/V1__init.sql` · 체크섬 `88FD3F0FF71878AACC1FD7B376A23D759FD2E95736B4E92604CAB6D04E4B9AB1` 100% 보존)* + 증분 [`V2`](./sql/V2__system_policy_role_permissions.sql) · [`V3`](./sql/V3__users_locked_until.sql) · [`V4`](./sql/V4__users_token_cutoff.sql) · [`V5`](./sql/V5__request_assets_scene_meta.sql) · [`V6`](./sql/V6__security_and_cost_hardening.sql) · [`V7`](./sql/V7__continuous_video_source_columns.sql) · [`V8`](./sql/V8__video_version_plan_and_dialogue.sql) · [`V9`](./sql/V9__scenario_presets.sql) · [`V10`](./sql/V10__duration_5sec_steps_and_preset_defaults.sql) *(PostgreSQL 통합·단위 테스트 **170/170 통과**)*
 - **연계 문서**:
   - [00. 문서 변경 이력 (패치노트)](./00_문서_변경이력_패치노트.md)
   - [01. Spring Boot 4.2.0 백엔드 연동 요청서](./01_SpringBoot_백엔드_연동_요청서.md)
   - [03. AI 영상생성 모델 비교 및 파이프라인 가이드](./03_AI_영상생성_모델비교_및_파이프라인_가이드.md)
 
-> **프론트엔드 1:1 정합성 보장**: 아래 모든 `enum` 코드값과 Java `record` 필드명은 프론트엔드 [`src/types/domain.ts`](../src/types/domain.ts) 및 [`src/lib/api/types.ts`](../src/lib/api/types.ts)와 **단 한 글자도 틀리지 않게 대조 완료**되었습니다.
+> **프론트엔드 1:1 정합성 보장**: 아래 모든 `enum` 코드값과 Java `record` 필드명은 프론트엔드 저장소의 `src/types/domain.ts`([GitHub](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/types/domain.ts)) 및 `src/lib/api/types.ts`([GitHub](https://github.com/tjgksmf1012/AI-video-production-frontend/blob/main/src/lib/api/types.ts))와 **단 한 글자도 틀리지 않게 대조 완료**되었습니다.
 
 ---
 
@@ -19,7 +19,7 @@
 로컬 환경은 **PostgreSQL `16.16`**으로 버전을 통일하며, 공용 개발 DB가 필요할 경우 아래 구성을 사용할 수 있습니다.
 1. 로컬 PostgreSQL `16.16`에서 `CREATE DATABASE shortsapi;` 생성 *(또는 `Neon` / `Supabase` 무료 PostgreSQL 인스턴스 공유)*
 2. 프로젝트 폴더에 `.env.example`을 복사해 `.env` 파일 작성 (`DB_PASSWORD`, `JWT_SECRET` 등 — `spring.config.import`로 자동 로드, Git 커밋 금지)
-3. 백엔드 레포에 이미 추가된 **`flyway-database-postgresql`** 이 앱 시작 시 `src/main/resources/db/migration/V1__init.sql`을 자동 실행하므로 **모든 팀원·배포 환경에 17개 테이블이 똑같이 생성**됩니다.
+3. 백엔드 레포에 이미 추가된 **`flyway-database-postgresql`** 이 앱 시작 시 `src/main/resources/db/migration/V1`~`V10` SQL을 자동 실행하므로 **모든 팀원·배포 환경에 앱 20개 테이블(`V1` 17 + `V6` 2 + `V9` 1) + `V8` 뷰 1개(`request_scenes`)가 똑같이 생성**됩니다.
 
 ### 1.2 영상·사진·자막 파일 저장소 원칙 (DB 용량 보호 · 12/9 최종 확정)
 - 생성된 MP4 영상, 썸네일, 참조 사진, 참고 문서(PDF/DOCX/HWPX/TXT), 자막(`.srt`)은 **PostgreSQL(`BYTEA`)에 직접 저장하지 않습니다.**
@@ -77,7 +77,7 @@ app:
 | 6 | `request_documents` | 첨부 참고 문서 | `facts_json(JSONB)` + 오브젝트 스토리지 `storage_key` |
 | 7 | `request_assets` | 첨부 캠퍼스 사진 (최대 6장) | `sort_order`, `role(I2V_REF\|ENDING_CARD)` |
 | 8 | `request_proposals` | AI 3안 시안 (A/B/C) | `(request_id, code)` 유니크 |
-| 9 | `proposal_scenes` | 5초 단위 컷 (3·4·6컷) | 한글 `narration_ko` + 영문 `visual_prompt_en` 분리 |
+| 9 | `proposal_scenes` | 5초 단위 컷 (2·3·4·5·6컷, `V10`) | 한글 `narration_ko` + 영문 `visual_prompt_en` 분리 |
 | 10 | `pipeline_jobs` | 비동기 렌더링 잡 큐 | `SELECT ... FOR UPDATE SKIP LOCKED` 폴링 대상 |
 | 11 | `job_steps` | 5단계 파이프라인 상태 | `SCRIPT·TTS·CLIPS·SUBTITLE·COMPOSE` 진행/비용 |
 | 12 | `job_cut_tasks` | **AI 영상 컷·작업 추적** | **외부 작업 ID(`interaction_id` / `task_id`) 영속화 + 특정 컷 부분 재생성 재사용** |
@@ -87,7 +87,7 @@ app:
 | 16 | `notifications` | 포털 알림 | `target_user_id` 및 `audience_roles_json` 스코핑 |
 | 17 | `audit_logs` | 관리자 감사 로그 | 주요 보안·운영 이력 기록 (`AuditLogService` 구현 완료) |
 
-### 2.1 증분 Flyway 마이그레이션 (`V2` ~ `V7`, `V1__init.sql` 원형 100% 보존)
+### 2.1 증분 Flyway 마이그레이션 (`V2` ~ `V10`, `V1__init.sql` 원형 100% 보존)
 - **`V2__system_policy_role_permissions.sql`**: `system_policies.role_permissions_json` 추가 (S08 실시간 역할별 권한 매트릭스 · MP4 다운로드 기본 `ADMIN` 전용 통제).
 - **`V3__users_locked_until.sql`**: `users.locked_until` 추가 (5회 로그인 실패 시 15분 후 자동 잠금 해제).
 - **`V4__users_token_cutoff.sql`**: `users.tokens_revoked_before_ms` · `token_exempt_digest` 추가 (서버 재시작 후에도 비밀번호 변경·초기화·로그아웃 이전 JWT 무효화 영속 유지).
@@ -97,6 +97,12 @@ app:
   - `ai_cost_ledger(id, request_id, year_month, cost_usd, source, created_at)` — 삭제 불가(append-only) 월간 AI 비용 원장(요청 삭제를 통한 당월 예산 리셋 우회 원천 차단).
 - **`V7__continuous_video_source_columns.sql`** *(v2.17 Kling 4.0 연속 멀티샷 원본 영상 추적)*:
   - `pipeline_jobs.source_task_id` · `source_video_key` · `source_duration_sec` 추가 + `ck_pipeline_jobs_source_video` 제약 + `uq_pipeline_jobs_source_per_version` 부분 유니크 인덱스 (`RUNNING`/`DONE` 범위).
+- **`V8__video_version_plan_and_dialogue.sql`** *(팀원 DB 확장 · v2.31 풀스택 연동)*:
+  - `public.request_scenes` 뷰 신설 (`request_proposals` + `proposal_scenes` 조회 통합), `video_versions.plan_snapshot_json`(+ 자동 캡처 트리거 `trg_capture_video_version_plan`), `ck_video_versions_cues`(자막 항목별 선택 `speaker` 화자 검증).
+- **`V9__scenario_presets.sql`** *(v2.31 관리자 시나리오 프리셋 DB 마스터)*:
+  - `scenario_presets` 테이블 생성 + 충남도립대 기본 시나리오 프리셋 7종 시드 (관리자 S08 CRUD 연동).
+- **`V10__duration_5sec_steps_and_preset_defaults.sql`** *(v2.32 5초 간격 길이 확장 및 프리셋/사진 분리)*:
+  - `content_requests`/`auto_triggers`/`scenario_presets` `duration_sec IN (10, 15, 20, 25, 30)` 확장 (2~6컷) 및 기본 7종 프리셋 `auto_official_photos = FALSE` 전환.
 
 > **JPA Enum 매핑 주의사항 (필독 — `be79f9a` 반영 완료)**:  
 > - `V1__init.sql`은 `VARCHAR + CHECK`를 사용합니다.  
@@ -105,7 +111,7 @@ app:
 
 ---
 
-## 3. 실제 백엔드 패키지 구조 (`kr.cnsu.shortsapi` · `v2.30` · 2026-12-16 기준)
+## 3. 실제 백엔드 패키지 구조 (`kr.cnsu.shortsapi` · BE `v2.33` / FE `v2.38` 기준)
 
 ```text
 src/main/java/kr/cnsu/shortsapi/
@@ -117,11 +123,11 @@ src/main/java/kr/cnsu/shortsapi/
 │   ├── http/           # BoundedHttpReader (HTTP 스트리밍 응답 데드라인·용량 방어) ✅
 │   └── exception/      # ApiException, GlobalExceptionHandler (400/403/404/405/409/413/415/429/500) ✅
 ├── auth/               # S01 인증 (AuthController, AuthService, JwtTokenService, TokenRevocationService) ✅
-├── admin/              # S08 관리자 (사용자 · CreatedUserResponseDto · 정책/RolePermissionsDto · 감사 로그 · AdminSystemStatusController · KlingAccountService/KlingQuotaResponseDto) ✅
+├── admin/              # S08 관리자 (사용자 · CreatedUserResponseDto · 시나리오 프리셋 AdminScenarioPresetController/Service · 정책/RolePermissionsDto · 감사 로그 · AdminSystemStatusController · KlingAccountService/KlingQuotaResponseDto) ✅
 ├── schedule/           # 입시 일정 마스터 (AdmissionSchedule, AdmissionScheduleRepository 비관적 락) ✅
 ├── ai/                 # Live/StubScriptPlannerAdapter(Ollama/OpenAI 10항목 코치), PromptChecklistSupport, KlingNativeAudioAdapter($0), Live/StubVideoGeneratorAdapter(Kling 연속 멀티샷 · SSRF 방어), BgmAssetResolver, SubtitleSrtService, SubtitleTimingAlignerService(whisper-gpu/silencedetect), FfmpegVideoComposerService(엔딩카드 · 꼬리 링 버퍼), PipelineJobWorker ✅
 ├── notification/       # S02 알림 API (DB 실시간 역할 기준 필터링) ✅
-├── trigger/            # S04 자동 생성 규칙 API(비관적 락) + AutoTriggerScheduler ✅
+├── trigger/            # S08 입시 일정 · 예약 탭 연계 자동 생성 규칙 API(비관적 락) + AutoTriggerScheduler ✅
 ├── user/               # User 엔티티, UserRepository(행 락), DevSeedUsersInitializer(보안 일회성 패스워드) ✅
 ├── audit/              # AuditLogService (감사 로그 기록/조회) ✅
 ├── storage/            # MediaStorageService, LocalFileStorageService(PDF/DOCX/HWPX/MS949·UTF-16LE · 업로드 토큰 단조 시계 폐기), MediaUrlSigner(HMAC Fail-Closed), ImageMetadataStripper(무손실 EXIF 제거), UploadController(Range 206·HEAD·미서명 403) ✅
@@ -129,7 +135,7 @@ src/main/java/kr/cnsu/shortsapi/
 └── publication/        # S07 배포 관리 API + PublicationScheduler + PublicPublicationController(비인증 목록/단건 PublicPublicationResponseDto) ✅
 ```
 
-> **DTO 클래스 명명 규칙 (`v2.30` 총 54종 `*Dto.java`)**: 백엔드 저장소의 모든 DTO 클래스는 끝에 `Dto`를 붙이는 규칙(`LoginRequestDto`, `UserSummaryResponseDto`, `CreatedUserResponseDto`, `PublicPublicationResponseDto`, `KlingQuotaResponseDto`, `RolePermissionsDto`, `ErrorResponseDto` 등 **54종**)으로 통일되어 있습니다. 아래 스니펫의 JSON 필드명·타입은 백엔드 `*Dto` 레코드와 1:1 일치합니다.
+> **DTO 클래스 명명 규칙 (`v2.33` 총 57종 `*Dto.java`)**: 백엔드 저장소의 모든 DTO 클래스는 끝에 `Dto`를 붙이는 규칙(`LoginRequestDto`, `UserSummaryResponseDto`, `CreatedUserResponseDto`, `PublicPublicationResponseDto`, `KlingQuotaResponseDto`, `RolePermissionsDto`, `ScenarioPresetDto`, `ScenarioPresetRequestDto`, `VideoVersionPlanSnapshotDto`, `ErrorResponseDto` 등 **57종**)으로 통일되어 있습니다. 아래 스니펫의 JSON 필드명·타입은 백엔드 `*Dto` 레코드와 1:1 일치합니다.
 
 ---
 
@@ -390,7 +396,8 @@ public record SubtitleCueDto(
         double startSec,          // v2.18: 0.1초 단위 소수 초 지원
         double endSec,
         String sceneLabel,
-        String text
+        String text,
+        @Size(max = 30) String speaker  // V8: 선택 화자명 (예: "수험생", "선배"; 공백은 null 정규화)
 ) {}
 
 public record VideoVersionDto(
@@ -400,7 +407,8 @@ public record VideoVersionDto(
         String thumbnailUrl,      // nullable (대표 썸네일 서명 URL)
         VideoResolution resolution,
         List<SubtitleCueDto> cues,
-        String note
+        String note,
+        VideoVersionPlanSnapshotDto planSnapshot // V8: 해당 버전 생성 시점의 대본·장면 구성 스냅샷
 ) {}
 
 public record ReviewEntryDto(
@@ -436,7 +444,7 @@ public record ContentRequestResponse(
         String requesterName,
         Long requesterId,
         String purpose,
-        int durationSec,                 // 15 | 20 | 30
+        int durationSec,                 // 10 | 15 | 20 | 25 | 30 (V10)
         VideoResolution resolution,      // "720p" | "1080p"
         AspectRatioCode aspectRatio,     // "16:9" | "9:16"
         BgmPresetCode bgmPreset,         // "campus_bright" | ...
@@ -470,7 +478,7 @@ public record RequestUpsertRequest(
         @NotBlank @Size(max = 160) String title,
         @NotBlank @Size(max = 80) String dept,
         String purpose,
-        @NotNull Integer durationSec,           // 15, 20, 30 검증
+        @NotNull Integer durationSec,           // 10, 15, 20, 25, 30 검증 (V10)
         VideoResolution resolution,             // null이면 기본 720p
         AspectRatioCode aspectRatio,            // null이면 기본 16:9
         BgmPresetCode bgmPreset,                // null이면 기본 campus_bright
@@ -653,14 +661,14 @@ public record DownloadUrlResponse(
 ) {}
 ```
 
-#### ⑤ 자동 생성 규칙 (S04 Tab 2)
+#### ⑤ 자동 생성 규칙 (S08 `입시 일정 · 예약` 탭)
 ```java
 // POST /api/v1/triggers, PUT /api/v1/triggers/{id}
 public record AutoTriggerRequest(
         @NotBlank @Size(max = 120) String name,
         @NotNull Long scheduleId,
         @Min(0) @Max(90) int offsetDays,
-        @NotNull Integer durationSec,       // 15 | 20 | 30
+        @NotNull Integer durationSec,       // 10 | 15 | 20 | 25 | 30 (V10)
         @NotBlank String ttsVoice,
         boolean active
 ) {}
@@ -780,7 +788,9 @@ public record SystemPolicyDto(
 
 // 이 외 추가 실구현 DTO: PublicPublicationResponseDto(비인증 공개 목록/뷰어),
 // SystemStatusResponseDto(런타임 진단), KlingQuotaResponseDto(잔여 유닛),
-// RolePermissionsDto(역할 권한 매트릭스), PromptInterviewTurnDto / PromptSlotStatusDto(코치)
+// RolePermissionsDto(역할 권한 매트릭스), PromptInterviewTurnDto / PromptSlotStatusDto(코치),
+// ScenarioPresetDto / ScenarioPresetRequestDto(V9 시나리오 프리셋 CRUD),
+// VideoVersionPlanSnapshotDto(V8 버전별 시나리오 스냅샷)
 
 // GET /api/v1/admin/audit-logs
 public record AuditLogResponse(
