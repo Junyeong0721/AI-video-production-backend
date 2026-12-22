@@ -194,12 +194,12 @@ public class SubtitleSrtService {
      * 줄바꿈은 문자열 정중앙에 가장 가까운 공백 위치를 찾아 어절이 끊기지 않게 나누며, 공백이 없는 긴 문자열만 중앙 분할합니다.</p>
      */
     static String wrapTwoLines(String text) {
-        // libass/SRT 오버라이드 태그({...}, <...>, \) 제거로 자막 렌더링 인젝션 차단
+        // libass/SRT 오버라이드 태그({...}, <...>) 및 중첩 태그 잔여 구분자(<, >, {, }, \)까지 완전 제거해 ASS 스타일 인젝션 차단
         String sanitized = text
                 .replaceAll("\\{[^}]*\\}", "")
                 .replaceAll("<[^>]*>", "")
-                .replace("\\", "");
-        String normalized = sanitized.replaceAll("\\s+", " ").trim();
+                .replaceAll("[<>{}\\\\]", "");
+        String normalized = sanitized.replaceAll("[\\s\\u3000\\u00A0]+", " ").strip();
         if (normalized.length() <= MAX_LINE_CHARS) {
             return normalized;
         }

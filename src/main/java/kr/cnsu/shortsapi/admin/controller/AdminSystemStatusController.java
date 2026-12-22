@@ -57,7 +57,7 @@ public class AdminSystemStatusController {
     // 1. 상수 및 의존성
     // ==========================================================================
 
-    private static final String APP_VERSION = "v2.34";
+    private static final String APP_VERSION = "v2.35";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
     /**

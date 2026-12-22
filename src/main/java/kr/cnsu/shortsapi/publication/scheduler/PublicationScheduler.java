@@ -110,7 +110,9 @@ public class PublicationScheduler {
             return 0;
         }
 
-        String normalizedBase = publicationBaseUrl.replaceAll("/+$", "");
+        String normalizedBase = (publicationBaseUrl == null || publicationBaseUrl.isBlank())
+                ? "https://ipsi.cnsu.ac.kr/shorts"
+                : publicationBaseUrl.trim().replaceAll("/+$", "");
         int count = 0;
         for (DuePublication item : candidates) {
             try {

@@ -98,6 +98,8 @@ public class AdminScenarioPresetService {
         User actor = adminGuard.requireActiveAdmin(actorId);
         ValidatedPreset v = validate(req);
 
+        // 동시 등록 경합으로 MAX_PRESETS 상한을 넘기지 않도록 트랜잭션 범위 어드바이저리 락 획득
+        jdbcTemplate.execute("SELECT pg_advisory_xact_lock(hashtext('scenario_presets_create'))");
         Integer count = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM scenario_presets", Integer.class);
         if (count != null && count >= MAX_PRESETS) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "PRESET_LIMIT_EXCEEDED",
@@ -141,9 +143,21 @@ public class AdminScenarioPresetService {
     @Transactional
     public ScenarioPresetDto update(Long actorId, Long id, ScenarioPresetRequestDto req) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        ValidatedPreset v = validate(req);
+        // 기존 행을 FOR UPDATE로 잠그고 선택 필드(active/sortOrder/autoOfficialPhotos)가 생략(null)되면 기존 값을 보존
+        List<ScenarioPresetDto> rows = jdbcTemplate.query(
+                "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
+                        + "voice_preset, char_preset, auto_official_photos, sort_order, active, updated_at "
+                        + "FROM scenario_presets WHERE id = ? FOR UPDATE",
+                (rs, rowNum) -> mapRow(rs),
+                id);
+        if (rows.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "PRESET_NOT_FOUND",
+                    "시나리오 프리셋을 찾을 수 없습니다.");
+        }
+        ScenarioPresetDto existing = rows.get(0);
+        ValidatedPreset v = validate(req, existing);
 
-        int updated = jdbcTemplate.update(
+        jdbcTemplate.update(
                 "UPDATE scenario_presets SET label = ?, category = ?, dept = ?, title = ?, purpose = ?, "
                         + "duration_sec = ?, script_text = ?, voice_preset = ?, char_preset = ?, "
                         + "auto_official_photos = ?, sort_order = ?, active = ?, updated_by = ?, updated_at = NOW() "
@@ -151,25 +165,27 @@ public class AdminScenarioPresetService {
                 v.label(), v.category(), v.dept(), v.title(), v.purpose(),
                 v.durationSec(), v.scriptText(), v.voicePreset(), v.charPreset(),
                 v.autoOfficialPhotos(), v.sortOrder(), v.active(), actor.getId(), id);
-        if (updated == 0) {
-            throw new ApiException(HttpStatus.NOT_FOUND, "PRESET_NOT_FOUND",
-                    "시나리오 프리셋을 찾을 수 없습니다.");
-        }
         auditLogService.record(actor.getId(), actor.getName(), "시나리오 프리셋 수정",
                 v.label() + " (" + v.dept() + " · " + v.durationSec() + "초 · " + (v.active() ? "활성" : "숨김") + ")");
         return loadById(id);
     }
 
     /**
-     * 지정된 시나리오 프리셋을 삭제하고, 삭제 전 이름·부서 스냅샷을 감사 로그에 남깁니다. (관리자 전용)
+     * 지정된 시나리오 프리셋을 원자적으로 삭제하고, 실제 삭제된 행의 이름·부서 스냅샷만 감사 로그에 남깁니다. (관리자 전용)
      */
     @Transactional
     public void delete(Long actorId, Long id) {
         User actor = adminGuard.requireActiveAdmin(actorId);
-        ScenarioPresetDto existing = loadById(id);
-        jdbcTemplate.update("DELETE FROM scenario_presets WHERE id = ?", id);
+        List<String[]> deleted = jdbcTemplate.query(
+                "DELETE FROM scenario_presets WHERE id = ? RETURNING label, dept",
+                (rs, rowNum) -> new String[]{rs.getString("label"), rs.getString("dept")},
+                id);
+        if (deleted.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "PRESET_NOT_FOUND",
+                    "시나리오 프리셋을 찾을 수 없습니다.");
+        }
         auditLogService.record(actor.getId(), actor.getName(), "시나리오 프리셋 삭제",
-                existing.label() + " (" + existing.dept() + ")");
+                deleted.get(0)[0] + " (" + deleted.get(0)[1] + ")");
     }
 
     // ==========================================================================
@@ -221,6 +237,10 @@ public class AdminScenarioPresetService {
      * 요청 DTO의 모든 문자열·카테고리·영상 길이·정렬 순서를 정규화하고 도메인 규칙을 검증합니다.
      */
     private static ValidatedPreset validate(ScenarioPresetRequestDto req) {
+        return validate(req, null);
+    }
+
+    private static ValidatedPreset validate(ScenarioPresetRequestDto req, ScenarioPresetDto existing) {
         String label = cleanSingleLine(req.label(), "프리셋 이름", 60, true);
         String dept = cleanSingleLine(req.dept(), "학과·부서", 80, true);
         String title = cleanSingleLine(req.title(), "영상 제목", 120, true);
@@ -230,20 +250,28 @@ public class AdminScenarioPresetService {
         String charPreset = cleanSingleLine(req.charPreset(), "등장인물·복장 안내", 160, false);
 
         String category = req.category() == null || req.category().isBlank()
-                ? "CUSTOM"
+                ? (existing != null ? existing.category() : "CUSTOM")
                 : req.category().trim().toUpperCase(Locale.ROOT);
         if (!VALID_CATEGORIES.contains(category)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CATEGORY",
                     "분류는 STORY, DEPT, ADMISSION, CUSTOM 중 하나여야 합니다.");
         }
-        int durationSec = req.durationSec() == null ? 30 : req.durationSec();
+        int durationSec = req.durationSec() == null
+                ? (existing != null ? existing.durationSec() : 30)
+                : req.durationSec();
         if (!VALID_DURATIONS.contains(durationSec)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_DURATION",
                     "영상 길이는 10, 15, 20, 25, 30초 중 하나를 선택해 주세요.");
         }
-        boolean autoOfficialPhotos = Boolean.TRUE.equals(req.autoOfficialPhotos());
-        int sortOrder = req.sortOrder() == null ? 100 : Math.max(0, Math.min(9999, req.sortOrder()));
-        boolean active = req.active() == null || req.active();
+        boolean autoOfficialPhotos = req.autoOfficialPhotos() != null
+                ? req.autoOfficialPhotos()
+                : (existing != null && existing.autoOfficialPhotos());
+        int sortOrder = req.sortOrder() != null
+                ? Math.max(0, Math.min(9999, req.sortOrder()))
+                : (existing != null ? existing.sortOrder() : 100);
+        boolean active = req.active() != null
+                ? req.active()
+                : (existing == null || existing.active());
 
         return new ValidatedPreset(
                 label, category, dept, title, purpose, durationSec,
@@ -306,7 +334,10 @@ public class AdminScenarioPresetService {
             if (allowNewline && (c == '\n' || c == '\t')) {
                 continue;
             }
-            if ((c < 0x20) || c == 0x7F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) {
+            if (Character.isISOControl(c)
+                    || c == '\u2028' || c == '\u2029'
+                    || c == '\u200E' || c == '\u200F' || c == '\u061C'
+                    || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)) {
                 return true;
             }
         }

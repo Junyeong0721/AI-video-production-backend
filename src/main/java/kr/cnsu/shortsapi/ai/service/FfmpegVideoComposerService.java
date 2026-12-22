@@ -1070,13 +1070,13 @@ public class FfmpegVideoComposerService {
                 String.format(java.util.Locale.US, "%.2f", seekSec));
     }
 
-    /** 대표 프레임 스마트 썸네일 추출 명령 (초반 흑화면 페이드인을 건너뛰고 75프레임 중 대표 밝기·선명 프레임 선택) */
+    /** 대표 프레임 스마트 썸네일 추출 명령 (10fps·720p 축소 후 25프레임[2.5초] 중 대표 밝기 프레임 선택 — ~29MB 저메모리) */
     public List<String> buildSmartThumbnailCommand(Path videoPath, Path outputThumbPath) {
         return List.of(
                 ffmpegBinary(), "-y",
                 "-ss", "00:00:00.5",
                 "-i", videoPath.toString(),
-                "-vf", "thumbnail=n=75",
+                "-vf", "fps=10,scale='min(720,iw)':-2,thumbnail=n=25",
                 "-frames:v", "1",
                 "-q:v", "4",
                 outputThumbPath.toString()
@@ -1127,12 +1127,12 @@ public class FfmpegVideoComposerService {
             }
             Path thumbPath = storageService.resolveManagedPath(thumbKey);
             Files.createDirectories(thumbPath.getParent());
-            boolean ok = executeFfmpeg(buildSmartThumbnailCommand(videoPath, thumbPath));
+            boolean ok = executeFfmpeg(buildSmartThumbnailCommand(videoPath, thumbPath), 15L);
             if (!ok || !Files.isRegularFile(thumbPath) || Files.size(thumbPath) == 0) {
-                ok = executeFfmpeg(buildThumbnailCommand(videoPath, thumbPath, "00:00:01"));
+                ok = executeFfmpeg(buildThumbnailCommand(videoPath, thumbPath, "00:00:01"), 15L);
             }
             if (!ok || !Files.isRegularFile(thumbPath) || Files.size(thumbPath) == 0) {
-                ok = executeFfmpeg(buildThumbnailCommand(videoPath, thumbPath, "00:00:00"));
+                ok = executeFfmpeg(buildThumbnailCommand(videoPath, thumbPath, "00:00:00"), 15L);
             }
             if (ok && Files.isRegularFile(thumbPath) && Files.size(thumbPath) > 0) {
                 return "/api/v1/files/" + thumbKey;
@@ -1328,8 +1328,11 @@ public class FfmpegVideoComposerService {
             }
             return new ProcessResult(true, p.exitValue(), new String(tailBytes, StandardCharsets.UTF_8));
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            destroyProcessTreeQuietly(p, drainer);
+            try {
+                destroyProcessTreeQuietly(p, drainer);
+            } finally {
+                Thread.currentThread().interrupt();
+            }
             return new ProcessResult(false, -1, "");
         } catch (Exception e) {
             destroyProcessTreeQuietly(p, drainer);
@@ -1372,16 +1375,21 @@ public class FfmpegVideoComposerService {
 
     /** FFmpeg 합성 명령을 최대 180초 제한으로 실행하고, 비정상 종료 시 로그 끝 1,200자를 경고 출력합니다. */
     private boolean executeFfmpeg(List<String> command) {
+        return executeFfmpeg(command, FFMPEG_TIMEOUT_SECONDS);
+    }
+
+    /** FFmpeg 명령을 지정된 타임아웃(초) 제한으로 실행합니다 (썸네일 15초, 본합성 180초). */
+    private boolean executeFfmpeg(List<String> command, long timeoutSeconds) {
         // 비동기 바운드 드레인(64KB)으로 파이프 데드락을 방지하면서도 실패 시 FFmpeg 오류 원인을 로그로 보존
-        ProcessResult res = runProcessCapture(command, FFMPEG_TIMEOUT_SECONDS, 65_536);
+        ProcessResult res = runProcessCapture(command, timeoutSeconds, 65_536);
         if (!res.completed()) {
-            log.warn("FFmpeg compose timed out after {}s", FFMPEG_TIMEOUT_SECONDS);
+            log.warn("FFmpeg command timed out after {}s", timeoutSeconds);
             return false;
         }
         if (res.exitCode() != 0) {
             String out = res.output() == null ? "" : res.output().trim();
             String tail = out.length() > 1200 ? out.substring(out.length() - 1200) : out;
-            log.warn("FFmpeg compose failed (exit={}): {}", res.exitCode(), tail);
+            log.warn("FFmpeg command failed (exit={}): {}", res.exitCode(), tail);
             return false;
         }
         return true;
@@ -1415,9 +1423,9 @@ public class FfmpegVideoComposerService {
                 : "Noto Sans CJK KR";
         return switch (safe) {
             case HIGHLIGHT_YELLOW ->
-                    "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00271811,BackColour=&H0015CCFA,BorderStyle=4,Outline=0,Bold=1,Alignment=2,MarginV=36";
+                    "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00271811,BackColour=&H0015CCFA,BorderStyle=4,Outline=0,Shadow=2,Bold=1,Alignment=2,MarginV=36";
             case NAVY_BAR ->
-                    "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00FFFFFF,BackColour=&HBF753D0F,BorderStyle=4,Outline=0,Alignment=2,MarginV=36";
+                    "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00FFFFFF,BackColour=&H40753D0F,BorderStyle=4,Outline=0,Shadow=2,Alignment=2,MarginV=36";
             case CLEAN_WHITE, NONE ->
                     "FontName=" + fontName + ",FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=36";
         };

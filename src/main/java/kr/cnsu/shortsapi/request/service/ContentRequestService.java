@@ -858,6 +858,16 @@ public class ContentRequestService {
             candidateFiles.addAll(jdbcTemplate.queryForList(
                     "SELECT source_video_key FROM pipeline_jobs WHERE request_id = ? AND source_video_key IS NOT NULL",
                     String.class, id));
+            // 버전 덮어쓰기 등으로 분리된 content_requests.thumb_image_url(videos/*.jpg)도 일괄 삭제 대상에 포함
+            List<String> reqThumbs = jdbcTemplate.queryForList(
+                    "SELECT thumb_image_url FROM content_requests WHERE id = ? AND thumb_image_url LIKE '/api/v1/files/videos/%'",
+                    String.class, id);
+            for (String thumbUrl : reqThumbs) {
+                String cleanUrl = MediaUrlSigner.stripSignatureQuery(thumbUrl);
+                if (cleanUrl != null && cleanUrl.startsWith("/api/v1/files/")) {
+                    candidateFiles.add(cleanUrl.substring("/api/v1/files/".length()));
+                }
+            }
             Set<Integer> versionsToClean = new LinkedHashSet<>(jdbcTemplate.queryForList(
                     "SELECT version FROM video_versions WHERE request_id = ?", Integer.class, id));
             versionsToClean.addAll(jdbcTemplate.queryForList(
@@ -1821,17 +1831,26 @@ public class ContentRequestService {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
                             (i + 1) + "컷 자막에 허용되지 않는 제어 문자가 포함되어 있습니다.");
                 }
-                // V8 화자명(speaker) 정규화(제어문자·공백 정리) 및 ASS/HTML 서식 태그 인젝션·빈 텍스트 방지
+                // V8 화자명(speaker) 정규화(유니코드 공백·제어문자·ASS/HTML 태그 정리) 및 빈 텍스트 방지
                 String speaker = SubtitleCueDto.normalizeSpeaker(rawSpeaker);
-                if (rawSpeaker.trim().length() > 30) {
-                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
-                            (i + 1) + "컷 화자 이름은 30자 이내로 입력해 주세요.");
-                }
-                String text = rawText.trim();
-                String visibleText = text.replaceAll("\\{[^}]*\\}|<[^>]*>", "").replace("\\", "").trim();
+                String text = rawText.replaceAll("[\\u3000\\u00A0]+", " ").strip();
+                String visibleText = text
+                        .replaceAll("\\{[^}]*\\}", "")
+                        .replaceAll("<[^>]*>", "")
+                        .replaceAll("[<>{}\\\\]", "")
+                        .strip();
                 if (text.isEmpty() || text.length() > 60 || visibleText.isEmpty()) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
                             (i + 1) + "컷 자막은 서식 태그 제외 1~60자 사이로 입력해 주세요.");
+                }
+                String cleanSceneLabel = rawLabel
+                        .replaceAll("[\\r\\n\\t]+", " ")
+                        .replaceAll("[\\s\\u3000\\u00A0]+", " ")
+                        .strip();
+                if (cleanSceneLabel.isEmpty()) {
+                    cleanSceneLabel = (i + 1) + "컷";
+                } else if (cleanSceneLabel.length() > 60) {
+                    cleanSceneLabel = cleanSceneLabel.substring(0, 60).strip();
                 }
                 // 타임코드는 0.1초 단위 반올림 후 컷 간 겹침과 전체 길이(+0.6초 여유) 초과 여부를 검증
                 double roundedStart = Math.round(cue.startSec() * 10.0) / 10.0;
@@ -1853,7 +1872,7 @@ public class ContentRequestService {
                         i + 1,
                         roundedStart,
                         roundedEnd,
-                        cue.sceneLabel() == null || cue.sceneLabel().isBlank() ? (i + 1) + "컷" : cue.sceneLabel(),
+                        cleanSceneLabel,
                         text,
                         speaker
                 ));
@@ -4315,13 +4334,33 @@ public class ContentRequestService {
         }
     }
 
-    /** {@code video_versions.cues_json}을 {@link SubtitleCueDto} 리스트(V8 {@code speaker} 필드 포함)로 파싱합니다. */
+    /** {@code video_versions.cues_json}을 {@link SubtitleCueDto} 리스트(V8 {@code speaker}·구버전 index 보정 포함)로 파싱합니다. */
     private List<SubtitleCueDto> parseCueList(String json) {
         if (json == null || json.isBlank()) {
             return List.of();
         }
         try {
-            return objectMapper.readValue(json, new TypeReference<List<SubtitleCueDto>>() {});
+            List<SubtitleCueDto> raw = objectMapper.readValue(json, new TypeReference<List<SubtitleCueDto>>() {});
+            if (raw == null || raw.isEmpty()) {
+                return List.of();
+            }
+            List<SubtitleCueDto> out = new ArrayList<>(raw.size());
+            for (int i = 0; i < raw.size(); i++) {
+                SubtitleCueDto c = raw.get(i);
+                if (c == null) {
+                    continue;
+                }
+                int idx = c.index() >= 1 ? c.index() : (i + 1);
+                out.add(new SubtitleCueDto(
+                        idx,
+                        c.startSec(),
+                        c.endSec(),
+                        c.sceneLabel() == null || c.sceneLabel().isBlank() ? (idx + "컷") : c.sceneLabel().strip(),
+                        c.text() == null ? "" : c.text().strip(),
+                        SubtitleCueDto.normalizeSpeaker(c.speaker())
+                ));
+            }
+            return out;
         } catch (Exception e) {
             return List.of();
         }

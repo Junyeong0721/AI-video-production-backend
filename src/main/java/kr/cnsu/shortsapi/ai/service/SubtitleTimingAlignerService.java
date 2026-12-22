@@ -2,10 +2,12 @@ package kr.cnsu.shortsapi.ai.service;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +19,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import kr.cnsu.shortsapi.ai.adapter.BoundedHttpReader;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
 import org.slf4j.Logger;
@@ -87,12 +90,22 @@ public class SubtitleTimingAlignerService {
             .connectTimeout(Duration.ofMillis(900))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
-    /** Whisper HTTP 헬스 프로브 결과 캐시 유지 시간 (15초) */
-    private static final long WHISPER_PROBE_CACHE_MS = 15_000L;
+    /** Whisper HTTP 헬스 프로브 결과 캐시 유지 시간 (15초, 단조 시계 나노초 기준) */
+    private static final long WHISPER_PROBE_CACHE_NANOS = TimeUnit.SECONDS.toNanos(15L);
+    /** Whisper HTTP /inference 응답 JSON 최대 허용 크기 (5MB) — 힙 OOM 방어 */
+    private static final long MAX_WHISPER_RESPONSE_BYTES = 5L * 1024 * 1024;
+    /** Whisper HTTP 헬스 프로브 응답 최대 허용 크기 (64KB) */
+    private static final long MAX_WHISPER_PROBE_BYTES = 64L * 1024;
+    /** Whisper HTTP 업로드 WAV 최대 허용 크기 (25MB) */
+    private static final long MAX_WHISPER_WAV_BYTES = 25L * 1024 * 1024;
+    /** 엄격한 IPv4 리터럴 정규식 (4개 옥텟 0~255만 허용 — 10.attacker.example 및 10진/8진/16진 IP 우회 차단) */
+    private static final Pattern STRICT_IPV4_RE = Pattern.compile(
+            "^(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}$");
 
-    private volatile String lastWhisperProbeUrl = "";
-    private volatile long lastWhisperProbeMs = 0L;
-    private volatile boolean lastWhisperProbeOk = false;
+    private record ProbeCache(String url, long checkedAtNanos, boolean ok) {}
+
+    private final Object probeLock = new Object();
+    private volatile ProbeCache whisperProbeCache = null;
 
     private final AiPipelineProperties aiProperties;
     private final FfmpegVideoComposerService composerService;
@@ -157,7 +170,7 @@ public class SubtitleTimingAlignerService {
 
     /**
      * 설정된 {@code APP_WHISPER_API_URL}이 내부 신뢰 호스트(루프백·Docker 서비스명·사설망)이며
-     * 실제 HTTP 헬스 체크({@code /health} 또는 {@code /})에 응답하는지 15초 캐시로 확인합니다.
+     * 실제 HTTP 헬스 체크({@code /health} 또는 {@code /})에 응답하는지 단조 시계 15초 원자 캐시로 확인합니다.
      */
     public boolean isWhisperApiReady() {
         URI apiUri = resolveSafeWhisperApiUri();
@@ -165,18 +178,28 @@ public class SubtitleTimingAlignerService {
             return false;
         }
         String key = apiUri.toString();
-        long now = System.currentTimeMillis();
-        if (key.equals(lastWhisperProbeUrl) && (now - lastWhisperProbeMs) < WHISPER_PROBE_CACHE_MS) {
-            return lastWhisperProbeOk;
+        long nowNanos = System.nanoTime();
+        ProbeCache cached = whisperProbeCache;
+        if (cached != null && key.equals(cached.url()) && (nowNanos - cached.checkedAtNanos()) < WHISPER_PROBE_CACHE_NANOS) {
+            return cached.ok();
         }
-        boolean ok = probeWhisperServer(apiUri);
-        lastWhisperProbeUrl = key;
-        lastWhisperProbeMs = now;
-        lastWhisperProbeOk = ok;
-        return ok;
+        synchronized (probeLock) {
+            cached = whisperProbeCache;
+            nowNanos = System.nanoTime();
+            if (cached != null && key.equals(cached.url()) && (nowNanos - cached.checkedAtNanos()) < WHISPER_PROBE_CACHE_NANOS) {
+                return cached.ok();
+            }
+            boolean ok = probeWhisperServer(apiUri);
+            whisperProbeCache = new ProbeCache(key, System.nanoTime(), ok);
+            return ok;
+        }
     }
 
-    /** SSRF 방어: Whisper HTTP 엔드포인트는 루프백·단일 라벨 Docker 서비스명·사설망(RFC1918)만 허용합니다. */
+    /**
+     * SSRF 방어: Whisper HTTP 엔드포인트는 userinfo/fragment 없는 루프백·단일 라벨 Docker 서비스명·
+     * 엄격 RFC1918 사설 IPv4·{@code host.docker.internal}만 허용하고, 실제 DNS 해석 IP 전원이
+     * 루프백 또는 사설망(RFC1918/IPv6 ULA)인지 검증해 링크로컬(169.254.169.254)·공인망 SSRF를 차단합니다.
+     */
     private URI resolveSafeWhisperApiUri() {
         String raw = aiProperties.getFfmpeg() == null ? null : aiProperties.getFfmpeg().getWhisperApiUrl();
         if (raw == null || raw.isBlank()) {
@@ -184,6 +207,10 @@ public class SubtitleTimingAlignerService {
         }
         try {
             URI uri = URI.create(raw.trim());
+            if (uri.getRawUserInfo() != null || uri.getRawFragment() != null) {
+                log.warn("Rejected APP_WHISPER_API_URL containing userinfo or fragment");
+                return null;
+            }
             String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
             if (!"http".equals(scheme) && !"https".equals(scheme)) {
                 return null;
@@ -192,28 +219,99 @@ public class SubtitleTimingAlignerService {
             if (host.isBlank()) {
                 return null;
             }
-            if (isAllowedInternalWhisperHost(host)) {
-                return uri;
+            if (!isAllowedInternalWhisperHostSyntax(host)) {
+                log.warn("Rejected non-internal APP_WHISPER_API_URL host syntax: {}", host);
+                return null;
             }
-            log.warn("Rejected non-internal APP_WHISPER_API_URL host: {}", host);
-            return null;
+            if (!allResolvedAddressesInternal(host)) {
+                log.warn("Rejected APP_WHISPER_API_URL resolving to non-internal IP: {}", host);
+                return null;
+            }
+            return uri;
         } catch (Exception ignored) {
             return null;
         }
     }
 
-    private static boolean isAllowedInternalWhisperHost(String host) {
-        if ("127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host) || "[::1]".equals(host)) {
+    private static boolean isAllowedInternalWhisperHostSyntax(String host) {
+        String bare = (host.startsWith("[") && host.endsWith("]")) ? host.substring(1, host.length() - 1) : host;
+        if ("127.0.0.1".equals(bare) || "localhost".equals(bare) || "::1".equals(bare)
+                || "host.docker.internal".equals(bare)) {
             return true;
         }
-        // Docker Compose 내부 서비스명 (점 없는 단일 라벨 예: whisper, cnsu-shorts-whisper)
-        if (!host.contains(".") && host.matches("^[a-z0-9][a-z0-9-]{0,62}$")) {
+        // Docker Compose 내부 서비스명: 영문자로 시작하는 점 없는 단일 라벨만 허용 (10진/8진/16진 숫자 IP 리터럴 원천 차단)
+        if (!bare.contains(".") && !bare.contains(":") && bare.matches("^[a-z][a-z0-9-]{0,62}$")) {
             return true;
         }
-        // 사설망 IPv4 대역 (10.x, 192.168.x, 172.16~31.x)
-        return host.startsWith("10.")
-                || host.startsWith("192.168.")
-                || host.matches("^172\\.(?:1[6-9]|2[0-9]|3[0-1])\\.[0-9]{1,3}\\.[0-9]{1,3}$");
+        // 엄격한 4-옥텟 RFC1918 IPv4 리터럴만 허용 (10.attacker.example, 172.16.999.999 등 차단)
+        if (STRICT_IPV4_RE.matcher(bare).matches()) {
+            String[] parts = bare.split("\\.");
+            int a = Integer.parseInt(parts[0]);
+            int b = Integer.parseInt(parts[1]);
+            return a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31);
+        }
+        return false;
+    }
+
+    private static boolean allResolvedAddressesInternal(String host) {
+        String bare = (host.startsWith("[") && host.endsWith("]")) ? host.substring(1, host.length() - 1) : host;
+        try {
+            InetAddress[] addrs = InetAddress.getAllByName(bare);
+            if (addrs == null || addrs.length == 0) {
+                return false;
+            }
+            for (InetAddress addr : addrs) {
+                if (!isStrictlyPrivateOrLoopback(addr)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 루프백·RFC1918·IPv6 ULA만 허용하고 링크로컬(169.254.x.x/fe80::)·0.0.0.0·멀티캐스트·CGNAT·공인 IP를 모두 차단합니다. */
+    private static boolean isStrictlyPrivateOrLoopback(InetAddress addr) {
+        if (addr == null || addr.isAnyLocalAddress() || addr.isLinkLocalAddress() || addr.isMulticastAddress()) {
+            return false;
+        }
+        if (addr.isLoopbackAddress()) {
+            return true;
+        }
+        byte[] bytes = addr.getAddress();
+        if (addr instanceof Inet6Address && bytes.length == 16) {
+            // IPv4-mapped IPv6 (::ffff:a.b.c.d) 언래핑 검증
+            boolean v4Mapped = true;
+            for (int i = 0; i < 10; i++) {
+                if (bytes[i] != 0) {
+                    v4Mapped = false;
+                    break;
+                }
+            }
+            if (v4Mapped && bytes[10] == (byte) 0xFF && bytes[11] == (byte) 0xFF) {
+                return isPrivateOrLoopbackV4(bytes[12] & 0xFF, bytes[13] & 0xFF);
+            }
+            // IPv6 ULA (fc00::/7)
+            return (bytes[0] & 0xFE) == 0xFC;
+        }
+        if (addr instanceof Inet4Address && bytes.length == 4) {
+            return isPrivateOrLoopbackV4(bytes[0] & 0xFF, bytes[1] & 0xFF);
+        }
+        return false;
+    }
+
+    private static boolean isPrivateOrLoopbackV4(int a, int b) {
+        if (a == 127) {
+            return true;
+        }
+        if (a == 10) {
+            return true;
+        }
+        if (a == 192 && b == 168) {
+            return true;
+        }
+        return a == 172 && b >= 16 && b <= 31;
     }
 
     private static boolean probeWhisperServer(URI apiUri) {
@@ -224,7 +322,8 @@ public class SubtitleTimingAlignerService {
                         .timeout(Duration.ofMillis(900))
                         .GET()
                         .build();
-                HttpResponse<Void> resp = WHISPER_PROBE_CLIENT.send(req, HttpResponse.BodyHandlers.discarding());
+                BoundedHttpReader.BoundedResponse resp =
+                        BoundedHttpReader.sendBytes(WHISPER_PROBE_CLIENT, req, MAX_WHISPER_PROBE_BYTES);
                 int status = resp.statusCode();
                 if (status >= 200 && status < 300) {
                     return true;
@@ -444,9 +543,14 @@ public class SubtitleTimingAlignerService {
                 wavToSend = tempWav;
             }
 
+            long wavSize = Files.size(wavToSend);
+            if (wavSize <= 44L || wavSize > MAX_WHISPER_WAV_BYTES) {
+                log.warn("Whisper input WAV size out of bounds ({}B), falling back", wavSize);
+                return List.of();
+            }
             byte[] wavBytes = Files.readAllBytes(wavToSend);
             String boundary = "----CnsuWhisper" + UUID.randomUUID().toString().replace("-", "");
-            ByteArrayOutputStream body = new ByteArrayOutputStream(wavBytes.length + 2048);
+            ByteArrayOutputStream body = new ByteArrayOutputStream(wavBytes.length + 1024);
             appendMultipartText(body, boundary, "response_format", "verbose_json");
             appendMultipartText(body, boundary, "language", "ko");
             appendMultipartText(body, boundary, "temperature", "0.0");
@@ -462,12 +566,14 @@ public class SubtitleTimingAlignerService {
                     .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                     .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
                     .build();
-            HttpResponse<String> resp = WHISPER_HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || resp.body() == null || resp.body().isBlank()) {
+            BoundedHttpReader.BoundedResponse resp =
+                    BoundedHttpReader.sendBytes(WHISPER_HTTP_CLIENT, req, MAX_WHISPER_RESPONSE_BYTES);
+            String respBody = resp.bodyAsString();
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || respBody.isBlank()) {
                 log.warn("Whisper HTTP API returned status={}, falling back to next tier", resp.statusCode());
                 return List.of();
             }
-            return parseWhisperJsonSegments(resp.body());
+            return parseWhisperJsonSegments(respBody);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return List.of();
@@ -1288,34 +1394,45 @@ public class SubtitleTimingAlignerService {
             });
             boolean finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS);
             if (!finished) {
-                proc.destroyForcibly();
-                proc.waitFor(2, TimeUnit.SECONDS);
-                reader.join(1000);
+                destroyProcessTreeQuietly(proc, reader);
                 return new ProcessRunResult(-1, "");
             }
             reader.join(1500);
             return new ProcessRunResult(proc.exitValue(), buf.toString(StandardCharsets.UTF_8));
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            if (proc != null) {
-                proc.destroyForcibly();
-                try {
-                    proc.waitFor(2, TimeUnit.SECONDS);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
+            try {
+                destroyProcessTreeQuietly(proc, null);
+            } finally {
+                Thread.currentThread().interrupt();
             }
             return new ProcessRunResult(-1, "");
         } catch (Exception e) {
-            if (proc != null) {
-                proc.destroyForcibly();
-                try {
-                    proc.waitFor(2, TimeUnit.SECONDS);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
-            }
+            destroyProcessTreeQuietly(proc, null);
             return new ProcessRunResult(-1, "");
+        }
+    }
+
+    /** 타임아웃·인터럽트 시 하위 자식 프로세스까지 회수해 파일 잠금·임시 파일 누수를 차단합니다. */
+    private static void destroyProcessTreeQuietly(Process p, Thread reader) {
+        if (p != null) {
+            try {
+                p.descendants().forEach(ProcessHandle::destroyForcibly);
+            } catch (Exception ignored) {
+            }
+            p.destroyForcibly();
+            try {
+                p.waitFor(2, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ignored) {
+            }
+        }
+        if (reader != null) {
+            try {
+                reader.join(500);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }

@@ -87,11 +87,14 @@ public class MediaUrlSigner {
             return;
         }
         String normalized = storageKey.trim().replaceFirst("^/+", "");
+        // 콜드스타트 직후 철회 호출 시에도 기존 DB 철회 이력을 먼저 적재해 세대 역행 방지
+        ensureUnpublishedKeysHydrated();
         long now = System.currentTimeMillis();
         int persisted = loadPersistedUnpublishCount(normalized);
         keyGenerations.compute(normalized, (k, prev) -> {
             int prevGen = prev == null ? 0 : prev.generation();
-            int nextGen = persisted > 0 ? Math.max(prevGen, persisted) : prevGen + 1;
+            // 재배포 → 2차 철회 시에도 반드시 세대가 최소 +1 단조 증가해 직전 2시간 서명 URL을 즉시 무효화
+            int nextGen = Math.max(prevGen + 1, persisted);
             return new CachedGen(nextGen, now);
         });
     }
@@ -143,6 +146,10 @@ public class MediaUrlSigner {
         if (fileName.contains("/") || fileName.contains("..")
                 || !SAFE_FILENAME_PATTERN.matcher(fileName).matches()
                 || isBlockedInternalFile(fileName)) {
+            return clean;
+        }
+        // Fail-closed: 일시 DB 장애로 videos/ 철회 세대 적재에 실패한 상태에서 세대 0 URL을 오발급하지 않음
+        if ("videos".equals(category) && !ensureUnpublishedKeysHydrated()) {
             return clean;
         }
         long exp = Instant.now().getEpochSecond() + Math.max(30L, ttlSeconds);

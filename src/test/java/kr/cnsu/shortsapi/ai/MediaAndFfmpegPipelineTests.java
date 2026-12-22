@@ -93,7 +93,22 @@ class MediaAndFfmpegPipelineTests {
 
         List<String> smartThumbCmd = composer.buildSmartThumbnailCommand(
                 tempDir.resolve("in.mp4"), tempDir.resolve("out.jpg"));
-        assertThat(smartThumbCmd).contains("-ss", "00:00:00.5", "-vf", "thumbnail=n=75", "-frames:v", "1", "-q:v", "4");
+        assertThat(smartThumbCmd).contains(
+                "-ss", "00:00:00.5", "-vf", "fps=10,scale='min(720,iw)':-2,thumbnail=n=25", "-frames:v", "1", "-q:v", "4");
+
+        // 중첩 HTML/ASS 태그 우회(<<>font size="999">) 및 유니코드 전각 공백 화자명 정규화 검증 (v2.35)
+        String srt = srtService.renderSrt(List.of(
+                new SubtitleCueDto(1, 0.0, 4.0, "1컷", "<<>font size=\"999\">{\\fs80}충남도립대 안내", "\u3000")));
+        String cueBody = srt.lines().skip(2).reduce("", (a, b) -> a + " " + b);
+        assertThat(cueBody)
+                .doesNotContain("<")
+                .doesNotContain(">")
+                .doesNotContain("{")
+                .doesNotContain("}")
+                .doesNotContain("\\")
+                .contains("충남도립대 안내");
+        assertThat(SubtitleCueDto.normalizeSpeaker("\u3000\u00A0")).isNull();
+        assertThat(SubtitleCueDto.normalizeSpeaker("{\\fs99}선배\n학생")).isEqualTo("선배 학생");
 
         List<String> thumbCmd = composer.buildThumbnailCommand(
                 tempDir.resolve("in.mp4"), tempDir.resolve("out.jpg"), "00:00:01");
@@ -269,9 +284,18 @@ class MediaAndFfmpegPipelineTests {
             assertThat(result.cues().get(1).speaker()).isEqualTo("수험생");
             assertThat(result.speechQaNote()).contains("교명 발음 정상");
 
-            // 외부 공개 도메인은 SSRF 방어로 거부되어야 함
-            props.getFfmpeg().setWhisperApiUrl("https://evil.example.com/inference");
-            assertThat(aligner.isWhisperApiReady()).isFalse();
+            // 외부 공개 도메인 · 10.attacker.example · 10진/16진 IPv4 · userinfo · 링크로컬(169.254.169.254) SSRF 전면 차단 검증
+            for (String blocked : List.of(
+                    "https://evil.example.com/inference",
+                    "http://10.attacker.example/inference",
+                    "http://192.168.attacker.example/inference",
+                    "http://2852039166/inference",
+                    "http://0xa9fea9fe/inference",
+                    "http://user@127.0.0.1:" + port + "/inference",
+                    "http://169.254.169.254/latest/meta-data")) {
+                props.getFfmpeg().setWhisperApiUrl(blocked);
+                assertThat(aligner.isWhisperApiReady()).as("SSRF blocked: " + blocked).isFalse();
+            }
         } finally {
             server.stop(0);
         }

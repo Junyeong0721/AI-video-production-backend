@@ -179,12 +179,13 @@ public class PublicPublicationController {
      * 조회된 DB 행에 공개용 서명 URL(영상·썸네일), 자막 큐 목록, 전역 AI 워터마크 강제 정책을 결합해 최종 DTO를 조립합니다.
      */
     private PublicPublicationResponseDto toPublicResponse(PublicRow row, SystemPolicyDto policy) {
-        // 공개 뷰어 재생용 HMAC 서명 URL 발급 (유효기간: MediaUrlSigner.PUBLIC_TTL_SECONDS)
-        String videoUrl = row.verUrl() == null ? null : mediaUrlSigner.signUrl(row.verUrl(), MediaUrlSigner.PUBLIC_TTL_SECONDS);
+        // 공개 뷰어 재생용 HMAC 서명 URL 발급 (videos 카테고리 고정으로 서명 오라클 차단 · 유효기간 PUBLIC_TTL_SECONDS)
+        String videoUrl = row.verUrl() == null ? null
+                : mediaUrlSigner.signUrl(row.verUrl(), "videos", MediaUrlSigner.PUBLIC_TTL_SECONDS);
         String thumbKey = row.verKey() == null ? null : FfmpegVideoComposerService.extractThumbnailKey(row.verKey());
         // 스토리지에 실제 썸네일 파일이 존재하는 경우에만 서명 URL 노출 (깨진 이미지 링크 방지)
         String thumbUrl = (thumbKey != null && storageService.exists(thumbKey))
-                ? mediaUrlSigner.signUrl("/api/v1/files/" + thumbKey, MediaUrlSigner.PUBLIC_TTL_SECONDS) : null;
+                ? mediaUrlSigner.signUrl("/api/v1/files/" + thumbKey, "videos", MediaUrlSigner.PUBLIC_TTL_SECONDS) : null;
         List<SubtitleCueDto> cues = row.verCues() == null ? List.of() : parseCues(row.verCues());
 
         // 전역 정책이 AI 워터마크를 강제하거나 개별 요청에 켜져 있으면 공개 플레이어에 워터마크 표시

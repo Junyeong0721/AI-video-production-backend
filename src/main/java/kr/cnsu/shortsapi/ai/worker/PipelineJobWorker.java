@@ -704,11 +704,12 @@ public class PipelineJobWorker {
         List<SubtitleCueDto> carriedCues = shouldCarryPrevCues
                 ? txTemplate.execute(s -> loadLatestPreviousCues(job.requestId(), job.targetVersion()))
                 : List.of();
-        // 승계 자막이라도 개수가 비정상적이거나 전체 영상 길이를 크게 벗어나면 대본 기반 재생성으로 안전 폴백
+        // 승계 자막이라도 개수가 비정상적이거나 빈 텍스트·길이 초과가 있으면 대본 기반 재생성으로 안전 폴백
         boolean validCarriedCues = carriedCues != null && !carriedCues.isEmpty()
                 && carriedCues.size() <= Math.max(12, scenes.size() * 2)
                 && carriedCues.stream().allMatch(c ->
-                        c != null && c.startSec() >= 0.0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec() + 1.0);
+                        c != null && c.index() >= 1 && c.text() != null && !c.text().isBlank()
+                                && c.startSec() >= 0.0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec() + 1.0);
         cues = validCarriedCues
                 ? subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, carriedCues, ctx.durationSec())
                 : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec(), ctx.twoPersonDialogue());
@@ -783,12 +784,19 @@ public class PipelineJobWorker {
 
         // 단일 완료 TX: content_requests -> pipeline_jobs 순으로 잠그고 RUNNING 상태일 때만 원자적 커밋 + 고아/교체 파일 완전 정리 (QA10 P1-8)
         String[] replacedVideoKeyHolder = { null };
+        String[] replacedThumbKeyHolder = { null };
         boolean committed = false;
         try {
             committed = Boolean.TRUE.equals(txTemplate.execute(s -> {
-                jdbcTemplate.queryForList(
-                        "SELECT id FROM content_requests WHERE id = ? FOR UPDATE",
-                        job.requestId());
+                List<String> prevThumbs = jdbcTemplate.queryForList(
+                        "SELECT thumb_image_url FROM content_requests WHERE id = ? FOR UPDATE",
+                        String.class, job.requestId());
+                if (!prevThumbs.isEmpty() && prevThumbs.get(0) != null
+                        && prevThumbs.get(0).startsWith("/api/v1/files/videos/")
+                        && composed.thumbnailPublicUrl() != null
+                        && !prevThumbs.get(0).equals(composed.thumbnailPublicUrl())) {
+                    replacedThumbKeyHolder[0] = prevThumbs.get(0).substring("/api/v1/files/".length());
+                }
                 int updatedJob = jdbcTemplate.update(
                         "UPDATE pipeline_jobs SET status = 'DONE', finished_at = NOW(), updated_at = NOW() "
                                 + "WHERE id = ? AND status = 'RUNNING'",
@@ -856,11 +864,16 @@ public class PipelineJobWorker {
             storageService.deleteQuietly(composed.videoStorageKey());
             storageService.deleteQuietly(composed.thumbnailStorageKey());
             storageService.deleteQuietly(composed.rawMasterStorageKey());
-        } else if (replacedVideoKeyHolder[0] != null) {
-            // 같은 버전을 덮어쓴 경우(예: SUBTITLE_ONLY 재합성) 이전 MP4와 파생 썸네일·무자막 마스터를 커밋 이후 안전하게 정리
-            storageService.deleteQuietly(replacedVideoKeyHolder[0]);
-            storageService.deleteQuietly(FfmpegVideoComposerService.extractThumbnailKey(replacedVideoKeyHolder[0]));
-            storageService.deleteQuietly(FfmpegVideoComposerService.extractRawMasterKey(replacedVideoKeyHolder[0]));
+        } else {
+            if (replacedVideoKeyHolder[0] != null) {
+                // 같은 버전을 덮어쓴 경우 참조가 남은 썸네일/원본을 지워 404가 나지 않도록 미참조 검증 후 안전 삭제
+                deleteStorageKeyIfUnreferenced(replacedVideoKeyHolder[0]);
+                deleteStorageKeyIfUnreferenced(FfmpegVideoComposerService.extractThumbnailKey(replacedVideoKeyHolder[0]));
+                deleteStorageKeyIfUnreferenced(FfmpegVideoComposerService.extractRawMasterKey(replacedVideoKeyHolder[0]));
+            }
+            if (replacedThumbKeyHolder[0] != null) {
+                deleteStorageKeyIfUnreferenced(replacedThumbKeyHolder[0]);
+            }
         }
     }
 
@@ -1323,12 +1336,14 @@ public class PipelineJobWorker {
         if (segments.size() == 1) {
             previewText = ctx.durationSec() + "초 연속 멀티샷 1편 생성 완료 (" + job.resolution().getCode() + " · 5초 끊김 없음)";
         } else {
-            int firstDur = segments.get(0).stream()
-                    .mapToInt(sc -> (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5)
-                    .sum();
+            String segBreakdown = segments.stream()
+                    .map(seg -> seg.stream()
+                            .mapToInt(sc -> (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5)
+                            .sum() + "초")
+                    .collect(java.util.stream.Collectors.joining("+"));
             previewText = reusedSegments > 0
-                    ? firstDur + "초 × " + segments.size() + "막 연속 멀티샷 완료 (" + reusedSegments + "막 재사용 · " + job.resolution().getCode() + ")"
-                    : firstDur + "초 × " + segments.size() + "막 연속 멀티샷 생성 완료 (" + job.resolution().getCode() + ")";
+                    ? ctx.durationSec() + "초 (" + segBreakdown + " · " + segments.size() + "막) 연속 멀티샷 완료 (" + reusedSegments + "막 재사용 · " + job.resolution().getCode() + ")"
+                    : ctx.durationSec() + "초 (" + segBreakdown + " · " + segments.size() + "막) 연속 멀티샷 생성 완료 (" + job.resolution().getCode() + ")";
         }
         return new ContinuousBatchOutcome(clipInputs, totalCost, previewText, List.copyOf(ephemeralSegmentKeys));
     }
@@ -1488,7 +1503,35 @@ public class PipelineJobWorker {
             Integer verRefs = jdbcTemplate.queryForObject(
                     "SELECT COUNT(*) FROM video_versions WHERE video_s3_key = ?",
                     Integer.class, storageKey);
-            return verRefs != null && verRefs > 0;
+            if (verRefs != null && verRefs > 0) {
+                return true;
+            }
+            // content_requests.thumb_image_url 참조 확인 (404 썸네일 방지)
+            Integer reqThumbRefs = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM content_requests WHERE thumb_image_url = ?",
+                    Integer.class, "/api/v1/files/" + storageKey);
+            if (reqThumbRefs != null && reqThumbRefs > 0) {
+                return true;
+            }
+            // 파생 썸네일(.jpg) 또는 클린 마스터(-raw.mp4)는 형제 video_versions(.mp4/.webm)가 남아 있으면 삭제 보류
+            if (storageKey.endsWith(".jpg")) {
+                String stem = storageKey.substring(0, storageKey.length() - 4);
+                Integer siblingRefs = jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM video_versions WHERE video_s3_key IN (?, ?)",
+                        Integer.class, stem + ".mp4", stem + ".webm");
+                if (siblingRefs != null && siblingRefs > 0) {
+                    return true;
+                }
+            } else if (storageKey.endsWith("-raw.mp4")) {
+                String stem = storageKey.substring(0, storageKey.length() - 8);
+                Integer siblingRefs = jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM video_versions WHERE video_s3_key IN (?, ?)",
+                        Integer.class, stem + ".mp4", stem + ".webm");
+                if (siblingRefs != null && siblingRefs > 0) {
+                    return true;
+                }
+            }
+            return false;
         });
         if (!Boolean.TRUE.equals(stillReferenced)) {
             storageService.deleteQuietly(storageKey);
@@ -2356,7 +2399,7 @@ public class PipelineJobWorker {
         return count != null && count > 0;
     }
 
-    /** 직전 최신 완성 버전({@code version < targetVersion})에 저장된 수정 자막({@code cues_json})을 역직렬화해 반환합니다. */
+    /** 직전 최신 완성 버전({@code version < targetVersion})에 저장된 수정 자막({@code cues_json})을 V8 제약에 맞게 정규화해 반환합니다. */
     private List<SubtitleCueDto> loadLatestPreviousCues(Long requestId, int targetVersion) {
         List<String> rows = jdbcTemplate.queryForList(
                 "SELECT cues_json::text FROM video_versions WHERE request_id = ? AND version < ? "
@@ -2366,7 +2409,32 @@ public class PipelineJobWorker {
             return List.of();
         }
         try {
-            return objectMapper.readValue(rows.get(0), new TypeReference<List<SubtitleCueDto>>() {});
+            List<SubtitleCueDto> raw = objectMapper.readValue(rows.get(0), new TypeReference<List<SubtitleCueDto>>() {});
+            if (raw == null || raw.isEmpty()) {
+                return List.of();
+            }
+            List<SubtitleCueDto> normalized = new ArrayList<>(raw.size());
+            for (int i = 0; i < raw.size(); i++) {
+                SubtitleCueDto c = raw.get(i);
+                if (c == null || c.text() == null) {
+                    return List.of();
+                }
+                String cleanText = c.text().strip();
+                if (cleanText.isEmpty()) {
+                    return List.of();
+                }
+                int idx = c.index() >= 1 ? c.index() : (i + 1);
+                String label = (c.sceneLabel() == null || c.sceneLabel().isBlank()) ? (idx + "컷") : c.sceneLabel().strip();
+                normalized.add(new SubtitleCueDto(
+                        idx,
+                        c.startSec(),
+                        c.endSec(),
+                        label,
+                        cleanText,
+                        SubtitleCueDto.normalizeSpeaker(c.speaker())
+                ));
+            }
+            return normalized;
         } catch (Exception e) {
             return List.of();
         }

@@ -38,17 +38,24 @@ public record SubtitleCueDto(
     }
 
     /**
-     * 화자명 입력을 앞뒤 공백 제거 및 30자 절단 처리하며, 빈 문자열은 {@code null}로 정규화합니다.
+     * 화자명 입력에서 ASS/HTML 서식 태그·제어문자·유니코드 공백({@code \u3000}, {@code \u00A0})을 정리하고
+     * 30자 이내로 절단하며, 빈 문자열은 {@code null}로 정규화합니다.
      * V8 {@code ck_video_versions_cues} DB 체크 제약 위반을 방지하기 위해 저장 전 항상 호출됩니다.
      */
     public static String normalizeSpeaker(String raw) {
         if (raw == null) {
             return null;
         }
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty()) {
+        String cleaned = raw
+                .replaceAll("\\{[^}]*\\}", "")
+                .replaceAll("<[^>]*>", "")
+                .replaceAll("[<>{}\\\\]", "")
+                .replaceAll("[\\p{Cntrl}\\u202A-\\u202E\\u2066-\\u2069\\u200E\\u200F\\u061C\\u2028\\u2029]+", " ")
+                .replaceAll("[\\s\\u3000\\u00A0]+", " ")
+                .strip();
+        if (cleaned.isEmpty()) {
             return null;
         }
-        return trimmed.length() > 30 ? trimmed.substring(0, 30) : trimmed;
+        return cleaned.length() > 30 ? cleaned.substring(0, 30).strip() : cleaned;
     }
 }

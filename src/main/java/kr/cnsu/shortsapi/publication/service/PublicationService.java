@@ -205,7 +205,10 @@ public class PublicationService {
             publishedAt = now;
             pubStatus = PublicationStatus.PUBLISHED;
             nextReqStatus = RequestStatus.PUBLISHED;
-            externalUrl = publicationBaseUrl.replaceAll("/+$", "") + "/" + target.id();
+            String safeBase = (publicationBaseUrl == null || publicationBaseUrl.isBlank())
+                    ? "https://ipsi.cnsu.ac.kr/shorts"
+                    : publicationBaseUrl.trim().replaceAll("/+$", "");
+            externalUrl = safeBase + "/" + target.id();
         }
 
         final Timestamp scheduledTs = scheduledAt == null ? null : Timestamp.from(scheduledAt);
