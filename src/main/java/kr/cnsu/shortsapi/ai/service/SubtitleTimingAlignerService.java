@@ -2,12 +2,18 @@ package kr.cnsu.shortsapi.ai.service;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -68,6 +74,25 @@ public class SubtitleTimingAlignerService {
     private static final Pattern SILENCE_START_RE = Pattern.compile("silence_start:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)");
     /** FFmpeg silencedetect 로그에서 침묵 종료 시각을 추출하는 정규식 */
     private static final Pattern SILENCE_END_RE = Pattern.compile("silence_end:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)");
+    /** 대학 고유명사 오인식을 억제하기 위한 한국어 Whisper 초기 프롬프트 힌트 */
+    private static final String WHISPER_INITIAL_PROMPT =
+            "충남도립대학교, 수시 1차, 정시 모집, 전액장학금, 자치행정학과, 컴퓨터공학과";
+    /** 로컬/Docker GPU Whisper HTTP 추론 요청 클라이언트 (리다이렉트 차단 · SSRF 방어) */
+    private static final HttpClient WHISPER_HTTP_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(3))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
+    /** S08 진단용 경량 Whisper 서버 헬스 프로브 클라이언트 (900ms 타임아웃) */
+    private static final HttpClient WHISPER_PROBE_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofMillis(900))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
+    /** Whisper HTTP 헬스 프로브 결과 캐시 유지 시간 (15초) */
+    private static final long WHISPER_PROBE_CACHE_MS = 15_000L;
+
+    private volatile String lastWhisperProbeUrl = "";
+    private volatile long lastWhisperProbeMs = 0L;
+    private volatile boolean lastWhisperProbeOk = false;
 
     private final AiPipelineProperties aiProperties;
     private final FfmpegVideoComposerService composerService;
@@ -111,8 +136,13 @@ public class SubtitleTimingAlignerService {
     // 2. 로컬 Whisper 모델 준비 확인 및 활성 정렬 모드 진단
     // ==========================================================================
 
-    /** 설정된 {@code APP_FFMPEG_WHISPER_MODEL} 경로에 1KB 초과의 실제 ggml 모델 파일이 존재하는지 확인합니다. */
+    /** 로컬/Docker GPU Whisper HTTP 서버 또는 로컬 ggml 모델 파일 중 하나 이상이 준비되었는지 확인합니다. */
     public boolean isWhisperModelReady() {
+        return isWhisperApiReady() || isLocalWhisperModelFileReady();
+    }
+
+    /** 설정된 {@code APP_FFMPEG_WHISPER_MODEL} 경로에 1KB 초과의 실제 ggml 모델 파일이 존재하는지 확인합니다. */
+    private boolean isLocalWhisperModelFileReady() {
         String p = aiProperties.getFfmpeg() == null ? null : aiProperties.getFfmpeg().getWhisperModelPath();
         if (p == null || p.isBlank()) {
             return false;
@@ -120,6 +150,90 @@ public class SubtitleTimingAlignerService {
         try {
             Path path = Path.of(p.trim());
             return Files.isRegularFile(path) && Files.size(path) > 1024L;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 설정된 {@code APP_WHISPER_API_URL}이 내부 신뢰 호스트(루프백·Docker 서비스명·사설망)이며
+     * 실제 HTTP 헬스 체크({@code /health} 또는 {@code /})에 응답하는지 15초 캐시로 확인합니다.
+     */
+    public boolean isWhisperApiReady() {
+        URI apiUri = resolveSafeWhisperApiUri();
+        if (apiUri == null) {
+            return false;
+        }
+        String key = apiUri.toString();
+        long now = System.currentTimeMillis();
+        if (key.equals(lastWhisperProbeUrl) && (now - lastWhisperProbeMs) < WHISPER_PROBE_CACHE_MS) {
+            return lastWhisperProbeOk;
+        }
+        boolean ok = probeWhisperServer(apiUri);
+        lastWhisperProbeUrl = key;
+        lastWhisperProbeMs = now;
+        lastWhisperProbeOk = ok;
+        return ok;
+    }
+
+    /** SSRF 방어: Whisper HTTP 엔드포인트는 루프백·단일 라벨 Docker 서비스명·사설망(RFC1918)만 허용합니다. */
+    private URI resolveSafeWhisperApiUri() {
+        String raw = aiProperties.getFfmpeg() == null ? null : aiProperties.getFfmpeg().getWhisperApiUrl();
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            URI uri = URI.create(raw.trim());
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if (!"http".equals(scheme) && !"https".equals(scheme)) {
+                return null;
+            }
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            if (host.isBlank()) {
+                return null;
+            }
+            if (isAllowedInternalWhisperHost(host)) {
+                return uri;
+            }
+            log.warn("Rejected non-internal APP_WHISPER_API_URL host: {}", host);
+            return null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isAllowedInternalWhisperHost(String host) {
+        if ("127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host) || "[::1]".equals(host)) {
+            return true;
+        }
+        // Docker Compose 내부 서비스명 (점 없는 단일 라벨 예: whisper, cnsu-shorts-whisper)
+        if (!host.contains(".") && host.matches("^[a-z0-9][a-z0-9-]{0,62}$")) {
+            return true;
+        }
+        // 사설망 IPv4 대역 (10.x, 192.168.x, 172.16~31.x)
+        return host.startsWith("10.")
+                || host.startsWith("192.168.")
+                || host.matches("^172\\.(?:1[6-9]|2[0-9]|3[0-1])\\.[0-9]{1,3}\\.[0-9]{1,3}$");
+    }
+
+    private static boolean probeWhisperServer(URI apiUri) {
+        try {
+            URI origin = new URI(apiUri.getScheme(), null, apiUri.getHost(), apiUri.getPort(), null, null, null);
+            for (String path : List.of("/health", "/")) {
+                HttpRequest req = HttpRequest.newBuilder(origin.resolve(path))
+                        .timeout(Duration.ofMillis(900))
+                        .GET()
+                        .build();
+                HttpResponse<Void> resp = WHISPER_PROBE_CLIENT.send(req, HttpResponse.BodyHandlers.discarding());
+                int status = resp.statusCode();
+                if (status >= 200 && status < 300) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         } catch (Exception ignored) {
             return false;
         }
@@ -257,8 +371,20 @@ public class SubtitleTimingAlignerService {
             List<SubtitleCueDto> plannedCues,
             double totalActualSec
     ) {
-        // Tier 1: 로컬 GPU/CPU FFmpeg 9.1 내장 whisper.cpp 필터 (모델 파일 존재 시)
-        if (isWhisperModelReady()) {
+        // Tier 1a: 로컬/Docker GPU whisper-server HTTP API (APP_WHISPER_API_URL 설정·응답 시, Linux Docker 4090 권장)
+        if (isWhisperApiReady()) {
+            List<SpeechSegment> apiSegments = runWhisperHttpApi(audioSource);
+            if (!apiSegments.isEmpty()) {
+                WhisperAlignOutcome outcome = alignCuesWithWhisperText(plannedCues, apiSegments, totalActualSec);
+                String mode = aiProperties.getFfmpeg().isWhisperUseGpu() ? "whisper-gpu" : "whisper-cpu";
+                log.info("Aligned {} subtitle cues via Whisper HTTP API {} ({} segments, actual={}s, qa={})",
+                        outcome.cues().size(), mode, apiSegments.size(), round1(totalActualSec), outcome.qaNote());
+                return new AlignmentResult(outcome.cues(), mode, totalActualSec, apiSegments.size(), outcome.qaNote());
+            }
+        }
+
+        // Tier 1b: 로컬 GPU/CPU FFmpeg 9.1 내장 whisper.cpp 필터 (로컬 ggml 모델 파일 존재 시)
+        if (isLocalWhisperModelFileReady()) {
             List<SpeechSegment> whisperSegments = runFfmpegWhisperFilter(audioSource);
             if (!whisperSegments.isEmpty()) {
                 WhisperAlignOutcome outcome = alignCuesWithWhisperText(plannedCues, whisperSegments, totalActualSec);
@@ -287,7 +413,87 @@ public class SubtitleTimingAlignerService {
     // ==========================================================================
 
     /**
-     * Tier 1: FFmpeg 9.1 내장 {@code whisper} 오디오 필터(whisper.cpp 백엔드)를 실행해 한국어 발화 세그먼트 JSON을 추출합니다.
+     * Tier 1a: 로컬/Docker GPU {@code whisper-server}(또는 OpenAI 호환 {@code /v1/audio/transcriptions})에
+     * 16kHz 모노 PCM WAV를 multipart 업로드하여 한국어 발화 세그먼트 JSON을 추출합니다.
+     *
+     * <p>FFmpeg 버전(4.4.2 포함)과 무관하게 동작하며, 학교 서버 RTX 4090 GPU 컨테이너에서 30초 오디오를
+     * 약 1초 내외($0)로 정밀 분석합니다. 실패 시 빈 리스트를 반환해 Tier 1b/Tier 2로 자동 폴백합니다.</p>
+     */
+    private List<SpeechSegment> runWhisperHttpApi(Path audioSource) {
+        URI apiUri = resolveSafeWhisperApiUri();
+        if (apiUri == null || audioSource == null || !Files.isRegularFile(audioSource)) {
+            return List.of();
+        }
+        Path tempWav = null;
+        try {
+            Path wavToSend = audioSource;
+            String fileName = audioSource.getFileName() == null ? "" : audioSource.getFileName().toString().toLowerCase(Locale.ROOT);
+            if (!fileName.endsWith(".wav")) {
+                tempWav = Files.createTempFile("cnsu-whisper-in-", ".wav");
+                List<String> wavCmd = List.of(
+                        ffmpegBinary(), "-nostdin", "-hide_banner", "-y",
+                        "-i", audioSource.toString(),
+                        "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                        tempWav.toString()
+                );
+                ProcessRunResult res = runProcessCapture(wavCmd, 25);
+                if (res.exitCode() != 0 || !Files.isRegularFile(tempWav) || Files.size(tempWav) <= 44L) {
+                    log.debug("Failed to extract 16kHz WAV for Whisper HTTP API (exit={})", res.exitCode());
+                    return List.of();
+                }
+                wavToSend = tempWav;
+            }
+
+            byte[] wavBytes = Files.readAllBytes(wavToSend);
+            String boundary = "----CnsuWhisper" + UUID.randomUUID().toString().replace("-", "");
+            ByteArrayOutputStream body = new ByteArrayOutputStream(wavBytes.length + 2048);
+            appendMultipartText(body, boundary, "response_format", "verbose_json");
+            appendMultipartText(body, boundary, "language", "ko");
+            appendMultipartText(body, boundary, "temperature", "0.0");
+            appendMultipartText(body, boundary, "prompt", WHISPER_INITIAL_PROMPT);
+            body.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+            body.write("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".getBytes(StandardCharsets.UTF_8));
+            body.write("Content-Type: audio/wav\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            body.write(wavBytes);
+            body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+
+            HttpRequest req = HttpRequest.newBuilder(apiUri)
+                    .timeout(Duration.ofSeconds(45))
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
+                    .build();
+            HttpResponse<String> resp = WHISPER_HTTP_CLIENT.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || resp.body() == null || resp.body().isBlank()) {
+                log.warn("Whisper HTTP API returned status={}, falling back to next tier", resp.statusCode());
+                return List.of();
+            }
+            return parseWhisperJsonSegments(resp.body());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return List.of();
+        } catch (Exception e) {
+            log.warn("Whisper HTTP API failed, falling back to next tier: {}", e.getMessage());
+            return List.of();
+        } finally {
+            if (tempWav != null) {
+                try {
+                    Files.deleteIfExists(tempWav);
+                } catch (Exception ignored) {
+                    // ignore temp cleanup failure
+                }
+            }
+        }
+    }
+
+    private static void appendMultipartText(ByteArrayOutputStream out, String boundary, String name, String value)
+            throws java.io.IOException {
+        out.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+        out.write(("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        out.write((value + "\r\n").getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Tier 1b: FFmpeg 9.1 내장 {@code whisper} 오디오 필터(whisper.cpp 백엔드)를 실행해 한국어 발화 세그먼트 JSON을 추출합니다.
      *
      * <p>{@code queue=10}(10초 버퍼링) 옵션을 지정해 기본 3초 청크에서 잦은 무음 구간 환각("[구독/좋아요]")을 억제하고
      * GPU/CPU 추론 효율을 높였습니다. 실패하거나 출력이 비면 빈 리스트를 반환해 자연스럽게 Tier 2로 폴백합니다.</p>

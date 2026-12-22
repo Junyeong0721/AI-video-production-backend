@@ -826,7 +826,8 @@ public class PipelineJobWorker {
 
                 jdbcTemplate.update(
                         "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, "
-                                + "thumb_image_url = COALESCE(thumb_image_url, ?), updated_at = NOW() "
+                                + "thumb_image_url = COALESCE(?, thumb_image_url), "
+                                + "updated_at = NOW() "
                                 + "WHERE id = ? AND status = 'GENERATING'",
                         job.targetVersion(), composed.thumbnailPublicUrl(), job.requestId());
 

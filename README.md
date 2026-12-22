@@ -1,6 +1,6 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 백엔드 API **`v2.33`** · 프론트엔드 **`v2.38`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 백엔드 API **`v2.34`** · 프론트엔드 **`v2.39`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
 > **처음 내려받는 팀원·개발자라면?**
 > GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
@@ -11,17 +11,18 @@
 
 | 영역 | 저장소 / URL | 기술 스택 |
 | --- | --- | --- |
-| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V10`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), `Kling 4.0 / 4.0 Flash` (연속 멀티샷 10~30초 · 네이티브 한국어 음성), `FFmpeg` |
-| **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`45/45` 통과) |
+| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V10`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), GPU `whisper.cpp` CUDA(`0.27s`), `Kling 4.0 / 4.0 Flash` (연속 멀티샷 10~30초 · 네이티브 한국어 음성), `FFmpeg` (`171/171` 통과) |
+| **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`46/46` 통과) |
 | **Frontend 미리보기** | https://admission-shorts-studio.vercel.app | Vercel 자동 배포 |
 
 ---
 
-## 최근 주요 변경 사항 (백엔드 `v2.33` · 프론트엔드 `v2.38` 기준)
+## 최근 주요 변경 사항 (백엔드 `v2.34` · 프론트엔드 `v2.39` 기준)
 
 | 날짜 | 버전 / PR | 핵심 내용 |
 | --- | --- | --- |
-| 2026-12-22 | **`v2.34` ~ `v2.38` (FE 중심 · 문서/주석 동기화)** | **백엔드 전 파일(189개) 한글 구조 주석 완비(`0659016`) + 프론트엔드 5차 연속 심층 QA·성능/접근성 대수술(`v2.34`~`v2.38`, Vitest **45/45**) 및 양 저장소 문서 31종 전수 최신화** — 백엔드 REST API·DB 스키마(`V1`~`V10`, 62 APIs, **170/170 JUnit 통과**) 무변경 유지 · 프론트엔드 6슬라이스 컨텍스트 분리 + 불변 액션 프록시 + `NotificationBell` 분리 · S08 5탭(`진단 · 이력`) · `LOCKED` 계정 즉시 비활성화 수정 · 검수실 경량 Sticky 플레이어 + 하단 2열 참조 영역 · `/shorts/[id]?embed=1` 임베드 플레이어 · `rem` 폰트 전면 정규화 |
+| 2026-12-22 | **`BE v2.34 / FE v2.39`** | **학교 서버 RTX 4090 GPU `whisper-server`(`0.27초/$0`) 연동 · 스마트 썸네일 추출 · 매일 자동 백업 · 12/24 공식 산출물 4종(`v2.39`) 완성** — `SubtitleTimingAlignerService` Tier 1a 로컬/Docker GPU Whisper HTTP API(`APP_WHISPER_API_URL` + SSRF 방어 + 15초 헬스 캐시) 추가(RTX 4090 실측 `271ms`) · `FfmpegVideoComposerService` `thumbnail=n=75` 스마트 대표 프레임 추출 및 `PipelineJobWorker` 최신 버전 썸네일 DB 반영(`COALESCE(?, thumb_image_url)`) · 학교 서버 매일 `03:15 KST` DB+미디어 자동 백업 구축 · 12/24 제출용 보고서(DOCX/PDF)·기능명세서(XLSX)·발표자료(PPTX) 4종 신규 제작 (**171/171 JUnit + 46/46 Vitest = 217건 PASS**) |
+| 2026-12-22 | `v2.34` ~ `v2.38` (FE 중심 · 문서/주석 동기화) | **백엔드 전 파일(189개) 한글 구조 주석 완비(`0659016`) + 프론트엔드 5차 연속 심층 QA·성능/접근성 대수술(`v2.34`~`v2.38`, Vitest **45/45**) 및 양 저장소 문서 전수 최신화** — 백엔드 REST API·DB 스키마(`V1`~`V10`, 62 APIs, **170/170 JUnit 통과**) 무변경 유지 · 프론트엔드 6슬라이스 컨텍스트 분리 + 불변 액션 프록시 + `NotificationBell` 분리 · S08 5탭(`진단 · 이력`) · `LOCKED` 계정 즉시 비활성화 수정 · 검수실 경량 Sticky 플레이어 + 하단 2열 참조 영역 · `/shorts/[id]?embed=1` 임베드 플레이어 · `rem` 폰트 전면 정규화 |
 | 2026-12-21 | `v2.33` | **전 화면 IA·논리 일관화 및 `highlight_yellow` 4계층 통일 대정비** — GNB `검수실`을 `제작 현황`(검수 대기 배지+6단계 1줄 칩)으로 통합 · `일정 알림·초안 예약`을 S08 `입시 일정 · 예약` 탭으로 이관 · `highlight_yellow`를 스튜디오·검수실·공개뷰어·FFmpeg MP4 전부 노란 박스(`#FACC15`+`#111827`)로 통일 · `10초(2컷)` 프롬프트 핵심포인트 보존 · `REQUESTER.reviewVideo` 자체승인 잠금 · 로그 정제 (`V1`~`V10` 100% 무변경 · **170/170 JUnit 통과**) |
 | 2026-12-21 | `v2.32` | **`V10` 5초 간격 길이(`10·15·20·25·30초`) 확장 및 스튜디오 UX 대정비** — `V10__duration_5sec_steps_and_preset_defaults.sql`로 `10·15·20·25·30초`(2~6컷) 지원 및 기본 프리셋 `auto_official_photos = FALSE` 전환(스토리/사진 역할 분리) · 스튜디오 가로 슬라이더·자막 색상 미리보기 드롭다운·`표준 (720p)` 표기·우측 패널 다이어트 (`V1`~`V9` 100% 무변경) |
 | 2026-12-21 | `v2.31` | **`V8` 버전별 시나리오 스냅샷(`planSnapshot`)·화자(`speaker`) 풀스택 연동 + `V9` 관리자 시나리오 프리셋 DB CRUD** — `V9__scenario_presets.sql` (`scenario_presets` 테이블 + 기본 7종 시드) 및 `/api/v1/admin/scenario-presets` CRUD · 2인 대화 시 `"수험생"`/`"선배"` 화자 자동 배정 및 자막 수정 시 공백→`null` 정규화(`V8` 체크 제약 준수) · S06 버전별 시나리오 스냅샷 비교 (`V1`~`V8` 100% 무변경) |
@@ -37,7 +38,7 @@
 | 2026-12-09 | `v2.13` ~ `v2.14` | Google TTS 영구 제거(`Kling` 네이티브 음성 단일화) · 10항목 다중 턴 AI 프롬프트 코치 · HMAC 서명 미디어 URL · 무손실 EXIF/GPS 자동 제거 · MP4 관리자 전용 통제 & `V2` 역할별 체크박스 권한 매트릭스 · S06 컷별 수정 프롬프트(`cutPrompts`) |
 | 2026-12-04 ~ 12-07 | `v2.0` ~ `v2.12` | S01~S08 전체 REST API 100% 완성 · `PipelineJobWorker` 비동기 워커 · D-n 자동 트리거/예약 배포 스케줄러 · PDF/DOCX/HWPX 텍스트 추출 · FFmpeg 클린 마스터(`-raw.mp4`) `$0` 자막 재합성 · Docker Compose 배포 패키지 |
 
-- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **170/170 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
+- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **171/171 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
 
 ---
 
@@ -360,12 +361,17 @@ kr.cnsu.shortsapi
 
 ---
 
-## 문서 목록 (총 31종 · 양쪽 저장소 동기화)
+## 문서 목록 (총 35종 · 양쪽 저장소 동기화)
 
 ### 문서 변경 이력 (패치노트)
-- [00. 문서 변경 이력 · 패치노트 (`v1.0` ~ `v2.38`)](./docs/00_문서_변경이력_패치노트.md)
+- [00. 문서 변경 이력 · 패치노트 (`v1.0` ~ `v2.39`)](./docs/00_문서_변경이력_패치노트.md)
 
-### 공식 프로젝트 산출물 (9종 · `v2.13` 기준 마일스톤 산출물 — 최신 `v2.38` 반영 내역은 `docs/00`~`09` 참조)
+### 최신 12/24 공식 제출 산출물 (4종 · `FE v2.39 / BE v2.34` 최신 기준)
+- **[★ 종합 기능명세 및 추진 현황 보고서 — A4 3장 인쇄 최적화 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.39.docx)** · **[PDF](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.39.pdf)**
+- **[★ 전체 기능명세서 Excel — 62개 기능 100% · API/Flyway V1~V10 3시트 (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세서_v2.39.xlsx)**
+- **[★ 중간시연 및 1차 결과발표 프레젠테이션 — 12슬라이드 · 실영상 비교 증빙 수록 (PPTX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_중간시연_및_결과발표_v2.39.pptx)**
+
+### 아카이브 프로젝트 산출물 (9종 · `v2.13` / `2026-12-09` 마일스톤 보존본)
 - **[인쇄용 기능명세 및 추진 현황 보고서 — A4 5장 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.docx)** · **[PDF](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세_및_추진보고서_v2.13.pdf)**
 - **[기능명세서 Excel — 48개 기능 · 10항목 코치 · 보안 매트릭스 (XLSX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_기능명세서_v2.13.xlsx)**
 - [3주 개발계획서 (DOCX)](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템_시스템_3주_개발계획서.docx) · [PDF](./docs/AI기반%20입시홍보영상_자동%20생성%20시스템__3주_개발계획서.pdf)

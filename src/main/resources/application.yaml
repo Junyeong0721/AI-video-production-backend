@@ -142,6 +142,8 @@ app:
       font-path: ${APP_FFMPEG_FONT_PATH:}
       # 선택: FFmpeg 9.1 내장 whisper.cpp 로컬 ggml 모델 경로 ($0 무료, 미지정 시 FFmpeg 음성감지 자동 정렬 사용)
       whisper-model-path: ${APP_FFMPEG_WHISPER_MODEL:}
+      # 선택: 로컬/Docker GPU whisper-server HTTP 엔드포인트 (예: http://whisper:8000/inference · Linux Docker 권장, $0 무료)
+      whisper-api-url: ${APP_WHISPER_API_URL:}
       # 로컬 Whisper 모델 실행 시 GPU 가속 사용 여부
       whisper-use-gpu: ${APP_WHISPER_USE_GPU:true}
       # 오디오 발화 구간에 맞춰 자막 싱크를 자동 정렬할지 여부

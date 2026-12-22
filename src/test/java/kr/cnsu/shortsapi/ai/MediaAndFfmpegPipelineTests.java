@@ -11,6 +11,7 @@ import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.ai.service.BgmAssetResolver;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
+import kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
 import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
 import kr.cnsu.shortsapi.common.exception.ApiException;
@@ -89,6 +90,10 @@ class MediaAndFfmpegPipelineTests {
                 .isEqualTo("videos/abc123-raw.mp4");
         assertThat(FfmpegVideoComposerService.extractRawMasterKey("videos/abc123-raw.mp4"))
                 .isEqualTo("videos/abc123-raw.mp4");
+
+        List<String> smartThumbCmd = composer.buildSmartThumbnailCommand(
+                tempDir.resolve("in.mp4"), tempDir.resolve("out.jpg"));
+        assertThat(smartThumbCmd).contains("-ss", "00:00:00.5", "-vf", "thumbnail=n=75", "-frames:v", "1", "-q:v", "4");
 
         List<String> thumbCmd = composer.buildThumbnailCommand(
                 tempDir.resolve("in.mp4"), tempDir.resolve("out.jpg"), "00:00:01");
@@ -182,5 +187,93 @@ class MediaAndFfmpegPipelineTests {
         var usage = storage.inspectUsage();
         assertThat(usage.backend()).isEqualTo("local");
         assertThat(usage.uploadsBytes()).isGreaterThan(0L);
+    }
+
+    /**
+     * v2.34 Tier 1a 로컬/Docker GPU Whisper HTTP 서버({@code APP_WHISPER_API_URL}) 연동을 검증한다.
+     * - 루프백 모의 HTTP 서버의 {@code /health} 프로브 통과 및 {@code whisper-gpu} 모드 판정
+     * - {@code /inference} 멀티파트 업로드 → {@code verbose_json} 세그먼트 정렬·환각 필터링·화자 보존
+     * - 외부 공개 도메인({@code https://evil.example.com/inference})에 대한 SSRF 차단
+     */
+    @Test
+    void whisperHttpApiAlignsSubtitlesAndRejectsExternalSsrfHosts(@TempDir Path tempDir) throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/health", exchange -> {
+                byte[] ok = "{\"status\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, ok.length);
+                try (var os = exchange.getResponseBody()) {
+                    os.write(ok);
+                }
+            });
+            server.createContext("/inference", exchange -> {
+                String json = """
+                        {
+                          "language": "korean",
+                          "segments": [
+                            {"id": 0, "start": 1.2, "end": 4.6, "text": "충남도립대학교 등록금 0원 혜택"},
+                            {"id": 1, "start": 4.8, "end": 5.2, "text": "[구독 좋아요]"},
+                            {"id": 2, "start": 5.4, "end": 9.1, "text": "컴퓨터공학과에서 미래를 코딩하세요"}
+                          ]
+                        }
+                        """;
+                byte[] body = json.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json; charset=utf-8");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var os = exchange.getResponseBody()) {
+                    os.write(body);
+                }
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            AiPipelineProperties props = new AiPipelineProperties();
+            props.getFfmpeg().setAutoAlignSubtitles(true);
+            props.getFfmpeg().setWhisperUseGpu(true);
+            props.getFfmpeg().setWhisperApiUrl("http://127.0.0.1:" + port + "/inference");
+
+            MediaStorageService storage = new LocalFileStorageService(tempDir.toString());
+            FfmpegVideoComposerService stubComposer = new FfmpegVideoComposerService(props, new SubtitleSrtService(), storage) {
+                @Override
+                public boolean isFfmpegAvailable() {
+                    return true;
+                }
+
+                @Override
+                public double probeClipDurationSec(Path clipPath, int fallbackSec) {
+                    return 10.0;
+                }
+            };
+
+            SubtitleTimingAlignerService aligner = new SubtitleTimingAlignerService(
+                    props, stubComposer, new tools.jackson.databind.ObjectMapper());
+
+            assertThat(aligner.isWhisperApiReady()).isTrue();
+            assertThat(aligner.isWhisperModelReady()).isTrue();
+            assertThat(aligner.describeActiveMode()).isEqualTo("whisper-gpu");
+
+            Path wav = tempDir.resolve("sample.wav");
+            Files.write(wav, new byte[1024]);
+            List<SubtitleCueDto> planned = List.of(
+                    new SubtitleCueDto(1, 0.0, 5.0, "1컷", "충남도립대학교 등록금 0원 혜택", "선배"),
+                    new SubtitleCueDto(2, 5.0, 10.0, "2컷", "컴퓨터공학과에서 미래를 코딩하세요", "수험생")
+            );
+
+            var result = aligner.alignCuesToSingleMedia(wav, planned, 10);
+            assertThat(result.method()).isEqualTo("whisper-gpu");
+            assertThat(result.detectedSegments()).isEqualTo(2); // 환각 세그먼트([구독 좋아요]) 제외 확인
+            assertThat(result.cues()).hasSize(2);
+            assertThat(result.cues().get(0).startSec()).isCloseTo(1.2, org.assertj.core.data.Offset.offset(0.15));
+            assertThat(result.cues().get(0).speaker()).isEqualTo("선배");
+            assertThat(result.cues().get(1).speaker()).isEqualTo("수험생");
+            assertThat(result.speechQaNote()).contains("교명 발음 정상");
+
+            // 외부 공개 도메인은 SSRF 방어로 거부되어야 함
+            props.getFfmpeg().setWhisperApiUrl("https://evil.example.com/inference");
+            assertThat(aligner.isWhisperApiReady()).isFalse();
+        } finally {
+            server.stop(0);
+        }
     }
 }

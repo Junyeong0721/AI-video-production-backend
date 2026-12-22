@@ -1070,6 +1070,19 @@ public class FfmpegVideoComposerService {
                 String.format(java.util.Locale.US, "%.2f", seekSec));
     }
 
+    /** 대표 프레임 스마트 썸네일 추출 명령 (초반 흑화면 페이드인을 건너뛰고 75프레임 중 대표 밝기·선명 프레임 선택) */
+    public List<String> buildSmartThumbnailCommand(Path videoPath, Path outputThumbPath) {
+        return List.of(
+                ffmpegBinary(), "-y",
+                "-ss", "00:00:00.5",
+                "-i", videoPath.toString(),
+                "-vf", "thumbnail=n=75",
+                "-frames:v", "1",
+                "-q:v", "4",
+                outputThumbPath.toString()
+        );
+    }
+
     /** 대표 프레임 썸네일 추출 명령 (1초 지점 우선, 1초 미만 영상은 0초 폴백) */
     public List<String> buildThumbnailCommand(Path videoPath, Path outputThumbPath, String seekTimestamp) {
         return List.of(
@@ -1103,7 +1116,7 @@ public class FfmpegVideoComposerService {
         return replaced.equals(videoStorageKey) ? null : replaced;
     }
 
-    /** 실영상에서 1초(실패 시 0초) 대표 썸네일 JPG를 추출하고 공개 URL을 반환합니다. 실패 시 조용히 {@code null} 반환. */
+    /** 실영상에서 스마트 대표 프레임(thumbnail=n=75 → 실패 시 1초 → 0초 폴백) 썸네일 JPG를 추출하고 공개 URL을 반환합니다. 실패 시 조용히 {@code null} 반환. */
     private String extractThumbnailIfPossible(Path videoPath, String thumbKey) {
         if (thumbKey == null || videoPath == null || !Files.isRegularFile(videoPath)) {
             return null;
@@ -1114,7 +1127,10 @@ public class FfmpegVideoComposerService {
             }
             Path thumbPath = storageService.resolveManagedPath(thumbKey);
             Files.createDirectories(thumbPath.getParent());
-            boolean ok = executeFfmpeg(buildThumbnailCommand(videoPath, thumbPath, "00:00:01"));
+            boolean ok = executeFfmpeg(buildSmartThumbnailCommand(videoPath, thumbPath));
+            if (!ok || !Files.isRegularFile(thumbPath) || Files.size(thumbPath) == 0) {
+                ok = executeFfmpeg(buildThumbnailCommand(videoPath, thumbPath, "00:00:01"));
+            }
             if (!ok || !Files.isRegularFile(thumbPath) || Files.size(thumbPath) == 0) {
                 ok = executeFfmpeg(buildThumbnailCommand(videoPath, thumbPath, "00:00:00"));
             }
