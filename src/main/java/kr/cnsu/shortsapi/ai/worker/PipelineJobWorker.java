@@ -747,7 +747,20 @@ public class PipelineJobWorker {
                 job.requestId(), job.id(), PipelineStep.COMPOSE, "클립·BGM·자막·AI 표기를 합성 중입니다."));
         // 관리자 시스템 정책(enforceAiWatermark)이 켜져 있으면 개별 요청 설정과 무관하게 AI 워터마크 강제 표시
         boolean showWatermark = policy.enforceAiWatermark() || ctx.showAiWatermark();
-        Path bgmPath = bgmAssetResolver.resolve(ctx.bgmPreset());
+        List<String> narrationSnippets = cues.stream()
+                .map(SubtitleCueDto::text)
+                .filter(t -> t != null && !t.isBlank())
+                .toList();
+        Path bgmPath = bgmAssetResolver.resolveForRequest(new BgmAssetResolver.BgmCompositionRequest(
+                job.requestId(),
+                job.targetVersion(),
+                ctx.bgmPreset(),
+                ctx.title(),
+                ctx.dept(),
+                ctx.purpose(),
+                ctx.durationSec(),
+                narrationSnippets
+        ));
         // Kling 네이티브 립싱크 말하는 영상은 클립 자체 오디오 트랙에 대사가 이미 들어 있으므로 별도 TTS 트랙을 겹치지 않음
         boolean attachTtsTrack = (!ctx.talkingVideo()
                 || !"kling-native".equalsIgnoreCase(aiProperties.getLipsyncMode()))

@@ -57,7 +57,7 @@ public class AdminSystemStatusController {
     // 1. 상수 및 의존성
     // ==========================================================================
 
-    private static final String APP_VERSION = "v2.35";
+    private static final String APP_VERSION = "v2.36";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
     /**
@@ -168,7 +168,7 @@ public class AdminSystemStatusController {
                 subtitleTimingAlignerService.isWhisperModelReady()
         );
 
-        // [4] 미디어 스토리지 디스크 사용량 및 내장/외부 BGM 프리셋 개수 점검
+        // [4] 미디어 스토리지 디스크 사용량 및 BGM 프리셋·AI 맞춤 작곡 상태 점검
         var usage = storageService.inspectUsage();
         var storageStatus = new SystemStatusResponseDto.StorageStatus(
                 usage.backend(),
@@ -176,7 +176,9 @@ public class AdminSystemStatusController {
                 usage.totalBytes(),
                 usage.usableBytes(),
                 usage.uploadsBytes(),
-                bgmAssetResolver.countReadyPresets()
+                bgmAssetResolver.countReadyPresets(),
+                bgmAssetResolver.describeActiveMode(),
+                bgmAssetResolver.isMusicGenReady()
         );
 
         // [5] 파이프라인 작업 큐 현황 집계 (pipeline_jobs 상태별 카운트)

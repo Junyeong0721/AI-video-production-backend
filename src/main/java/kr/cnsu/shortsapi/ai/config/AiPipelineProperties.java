@@ -217,12 +217,16 @@ public class AiPipelineProperties {
     }
 
     /**
-     * 배경음악(BGM) 오디오 파일 저장 위치 설정 (`app.ai.bgm.*`).
+     * 배경음악(BGM) 오디오 파일 저장 위치 및 로컬 GPU AI 작곡(MusicGen) 설정 (`app.ai.bgm.*`).
      */
     @Getter
     @Setter
     public static class BgmProperties {
         /** 선택: 외부 MP3/WAV BGM 디렉터리(campus_bright.mp3 등). 미지정 시 uploads/bgm 자동 생성 루프 사용 */
         private String dir = "";
+        /** 선택(Linux Docker GPU 서버 권장): 로컬/사내 GPU MusicGen HTTP 엔드포인트 (예: http://musicgen:8001/generate, $0 무료) */
+        private String apiUrl = "";
+        /** MusicGen HTTP 작곡 요청 타임아웃(초, 기본 90초) */
+        private int timeoutSeconds = 90;
     }
 }

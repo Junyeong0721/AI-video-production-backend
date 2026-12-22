@@ -1,14 +1,14 @@
 # PostgreSQL DB 구축 및 SQL 마이그레이션 가이드 (학교 리눅스 SSH 서버 · 로컬 공용)
 
-- **작성일**: 2026-12-14 *(최종 최신화: `2026-12-22` · `Admission Shorts Studio FE v2.38 · BE v2.33` · `V1`~`V10` 및 공용 SSH 터널 DB 반영)*
+- **작성일**: 2026-12-14 *(최종 최신화: `2026-12-22` · `Admission Shorts Studio FE v2.42 · BE v2.36` · `V1`~`V11` 및 공용 SSH 터널 DB 반영)*
 - **작성 목적**:
   1. **학교 리눅스(Ubuntu) SSH 통합 서버 · 공용 DB(`shorts-db`)**에 PostgreSQL 16과 `shortsapi` 데이터베이스를 처음부터 설치·초기화하기 위한 실행 가이드 *(최소 권한 계정 `shorts_app`/`shorts_read` + SSH 터널 127.0.0.1:15432 접속 절차는 [`DB_SSH_QUICKSTART.md`](./DB_SSH_QUICKSTART.md) 참고)*
-  2. **기관 평가 및 프로젝트 결과물 공유** 시 누구나 동일한 DB 구조(`V1`~`V10`)를 5분 안에 재현할 수 있도록 절차 문서화
-  3. 팀원 간 스키마 수정(`V11__*.sql` 등) 시 기존 테이블·체크섬 충돌 없이 안전하게 협업하기 위한 규칙 정리
+  2. **기관 평가 및 프로젝트 결과물 공유** 시 누구나 동일한 DB 구조(`V1`~`V11`)를 5분 안에 재현할 수 있도록 절차 문서화
+  3. 팀원 간 스키마 수정(`V12__*.sql` 등) 시 기존 테이블·체크섬 충돌 없이 안전하게 협업하기 위한 규칙 정리
 
 ---
 
-## 1. SQL 파일 구성 (`V1` ~ `V10`, 총 10개)
+## 1. SQL 파일 구성 (`V1` ~ `V11`, 총 11개)
 
 백엔드 서버(`Spring Boot`)는 **Flyway**를 사용하므로, 빈 데이터베이스(`shortsapi`)만 만들어 두고 서버를 실행하면 아래 SQL 파일이 번호 순서대로 **자동 실행**됩니다. *(필요 시 `psql`로 수동 적용도 가능)*
 
@@ -24,6 +24,7 @@
 | **`V8`** | [`V8__video_version_plan_and_dialogue.sql`](./V8__video_version_plan_and_dialogue.sql) | `request_scenes` 뷰 · `video_versions.plan_snapshot_json`(자동 스냅샷 트리거) · 화자별 `cues_json` 제약 | 증분 (`2026-12-17` 반영 완료) |
 | **`V9`** | [`V9__scenario_presets.sql`](./V9__scenario_presets.sql) | `scenario_presets` 테이블 + 충남도립대 기본 시나리오 프리셋 7종 시드 | 증분 (`2026-12-21` `v2.31` 반영) |
 | **`V10`** | [`V10__duration_5sec_steps_and_preset_defaults.sql`](./V10__duration_5sec_steps_and_preset_defaults.sql) | 5초 단위 영상 길이(`10·15·20·25·30초`) 제약 확장 및 기본 프리셋 `auto_official_photos = FALSE` 전환 | 증분 (`2026-12-21` `v2.32` 반영) |
+| **`V11`** | [`V11__scenario_preset_photos.sql`](./V11__scenario_preset_photos.sql) | `scenario_presets.preset_photos_json`(프리셋별 맞춤 사진 최대 6장) 추가 및 학과·전형별 사진 분리 시드 | 증분 (`2026-12-22` `v2.36` 반영) |
 
 > **중요**: 백엔드 실제 실행 경로는 `AI-video-production-backend/src/main/resources/db/migration/`이며, 본 `docs/sql/` 폴더는 문서 공유·수동 설치용 동일 사본입니다.
 
@@ -80,7 +81,7 @@ PGPASSWORD='<강력한_DB_비밀번호>' psql -h 127.0.0.1 -U postgres -d shorts
 #### 4단계: SQL 스키마 적용 (자동 vs 수동 택 1)
 
 - **① 자동 적용 (⭐ 가장 권장 — 백엔드 실행 시 Flyway 자동 반영)**
-  - 백엔드 `.env`에 아래 3줄을 넣고 서버를 실행하면 `V1`~`V10`이 자동 적용되고 `flyway_schema_history` 테이블로 버전이 관리됩니다.
+  - 백엔드 `.env`에 아래 3줄을 넣고 서버를 실행하면 `V1`~`V11`이 자동 적용되고 `flyway_schema_history` 테이블로 버전이 관리됩니다.
     ```env
     DB_URL=jdbc:postgresql://127.0.0.1:5432/shortsapi
     DB_USERNAME=postgres

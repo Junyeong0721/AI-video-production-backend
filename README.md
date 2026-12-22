@@ -1,6 +1,6 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 백엔드 API **`v2.35`** · 프론트엔드 **`v2.41`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 백엔드 API **`v2.36`** · 프론트엔드 **`v2.42`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
 > **처음 내려받는 팀원·개발자라면?**
 > GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
@@ -11,17 +11,18 @@
 
 | 영역 | 저장소 / URL | 기술 스택 |
 | --- | --- | --- |
-| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V10`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), GPU `whisper.cpp` CUDA(`0.27s`), `Kling 4.0 / 4.0 Flash` (연속 멀티샷 10~30초 · 네이티브 한국어 음성), `FFmpeg` (`171/171` 통과) |
-| **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`49/49` 통과) |
+| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V11`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), GPU `whisper.cpp` CUDA(`0.27s`), GPU `MusicGen` CUDA(`4.2~7.9s`), `Kling 4.0 / 4.0 Flash` (연속 멀티샷 10~30초 · 네이티브 한국어 음성), `FFmpeg` (`171/171` 통과) |
+| **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`50/50` 통과) |
 | **Frontend 미리보기** | https://admission-shorts-studio.vercel.app | Vercel 자동 배포 |
 
 ---
 
-## 최근 주요 변경 사항 (백엔드 `v2.35` · 프론트엔드 `v2.41` 기준)
+## 최근 주요 변경 사항 (백엔드 `v2.36` · 프론트엔드 `v2.42` 기준)
 
 | 날짜 | 버전 / PR | 핵심 내용 |
 | --- | --- | --- |
-| 2026-12-22 | **`BE v2.35 / FE v2.41`** | **실무 중심 `S07 영상 보관 · 배포` 재정비 + 심층 보안·동시성·메모리 감사 완료 (`V1`~`V10` 무변경)** — 프론트엔드 `v2.41`에서 유튜브·SNS·공식 홈페이지 업로드용 MP4 · 자막(`.srt`) · AI 고지 포함 업로드 문구 보관함을 전면화하고 홈페이지 직접 삽입 링크/`<iframe>`는 선택 기능으로 분리 · 백엔드 `v2.35`(Whisper SSRF/BoundedHttpReader · 저메모리 스마트 썸네일 · 재비공개 서명 세대 · 유니코드 자막/화자 · 프리셋 원자 처리) 연동 유지 (**171/171 JUnit + 49/49 Vitest = 220건 PASS**) |
+| 2026-12-22 | **`BE v2.36 / FE v2.42`** | **프롬프트 맞춤 AI 배경음악(`MusicGen` GPU `$0` 작곡 · 3단계 폴백) + `V11` 프리셋별 맞춤 사진(최대 6장) 관리 구축 (`V1`~`V10` 무변경)** — 학교 RTX 4090 `cnsu-shorts-musicgen`(`docker/musicgen/`, `facebook/musicgen-small` FP16 · 15초 4.2초 / 30초 7.9초) 연동 + `BgmAssetResolver` 3단계 파이프라인(선택 분위기 유지 + `Ollama` 음악 디렉터 + `MusicGen` 고유 작곡 · SSRF/25MB 제한 · 18종 변주 폴백) · `V11__scenario_preset_photos.sql`(`preset_photos_json`) 및 `AdminScenarioPresetService` 프리셋별 사진 CRUD(공식 사진함+PC 업로드 · 고아 정리/삭제 보호) · 프론트 S08 사진 편집기·S03 프리셋 사진 분리 적용·진단 표시 (**171/171 JUnit + 50/50 Vitest = 221건 PASS**) |
+| 2026-12-22 | `BE v2.35 / FE v2.41` | **실무 중심 `S07 영상 보관 · 배포` 재정비 + 심층 보안·동시성·메모리 감사 완료 (`V1`~`V10` 무변경)** — 프론트엔드 `v2.41`에서 유튜브·SNS·공식 홈페이지 업로드용 MP4 · 자막(`.srt`) · AI 고지 포함 업로드 문구 보관함을 전면화하고 홈페이지 직접 삽입 링크/`<iframe>`는 선택 기능으로 분리 · 백엔드 `v2.35`(Whisper SSRF/BoundedHttpReader · 저메모리 스마트 썸네일 · 재비공개 서명 세대 · 유니코드 자막/화자 · 프리셋 원자 처리) 연동 유지 (**171/171 JUnit + 49/49 Vitest = 220건 PASS**) |
 | 2026-12-22 | `BE v2.34 / FE v2.39` | **학교 서버 RTX 4090 GPU `whisper-server`(`0.27초/$0`) 연동 · 스마트 썸네일 추출 · 매일 자동 백업 · 12/24 공식 산출물 4종(`v2.39`) 완성** — `SubtitleTimingAlignerService` Tier 1a 로컬/Docker GPU Whisper HTTP API(`APP_WHISPER_API_URL` + SSRF 방어 + 15초 헬스 캐시) 추가(RTX 4090 실측 `271ms`) · `FfmpegVideoComposerService` `thumbnail=n=75` 스마트 대표 프레임 추출 및 `PipelineJobWorker` 최신 버전 썸네일 DB 반영(`COALESCE(?, thumb_image_url)`) · 학교 서버 매일 `03:15 KST` DB+미디어 자동 백업 구축 · 12/24 제출용 보고서(DOCX/PDF)·기능명세서(XLSX)·발표자료(PPTX) 4종 신규 제작 (**171/171 JUnit + 46/46 Vitest = 217건 PASS**) |
 | 2026-12-22 | `v2.34` ~ `v2.38` (FE 중심 · 문서/주석 동기화) | **백엔드 전 파일(189개) 한글 구조 주석 완비(`0659016`) + 프론트엔드 5차 연속 심층 QA·성능/접근성 대수술(`v2.34`~`v2.38`, Vitest **45/45**) 및 양 저장소 문서 전수 최신화** — 백엔드 REST API·DB 스키마(`V1`~`V10`, 62 APIs, **170/170 JUnit 통과**) 무변경 유지 · 프론트엔드 6슬라이스 컨텍스트 분리 + 불변 액션 프록시 + `NotificationBell` 분리 · S08 5탭(`진단 · 이력`) · `LOCKED` 계정 즉시 비활성화 수정 · 검수실 경량 Sticky 플레이어 + 하단 2열 참조 영역 · `/shorts/[id]?embed=1` 임베드 플레이어 · `rem` 폰트 전면 정규화 |
 | 2026-12-21 | `v2.33` | **전 화면 IA·논리 일관화 및 `highlight_yellow` 4계층 통일 대정비** — GNB `검수실`을 `제작 현황`(검수 대기 배지+6단계 1줄 칩)으로 통합 · `일정 알림·초안 예약`을 S08 `입시 일정 · 예약` 탭으로 이관 · `highlight_yellow`를 스튜디오·검수실·공개뷰어·FFmpeg MP4 전부 노란 박스(`#FACC15`+`#111827`)로 통일 · `10초(2컷)` 프롬프트 핵심포인트 보존 · `REQUESTER.reviewVideo` 자체승인 잠금 · 로그 정제 (`V1`~`V10` 100% 무변경 · **170/170 JUnit 통과**) |

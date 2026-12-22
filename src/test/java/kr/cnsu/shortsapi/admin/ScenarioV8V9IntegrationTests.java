@@ -70,10 +70,20 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
         assertThat(initialPresets.isArray()).isTrue();
         assertThat(initialPresets.size()).isGreaterThanOrEqualTo(7);
         for (JsonNode p : initialPresets) {
-            if (p.path("code").asText().startsWith("admission-")
-                    || p.path("code").asText().startsWith("dept-")
-                    || p.path("code").asText().startsWith("story-")) {
+            String code = p.path("code").asText();
+            if (code.startsWith("admission-")
+                    || code.startsWith("dept-")
+                    || code.startsWith("story-")) {
                 assertThat(p.path("autoOfficialPhotos").asBoolean()).isFalse();
+            }
+            // V11: 비컴퓨터학과 프리셋에는 컴공 실습실 사진이 절대 섞여 있지 않아야 함
+            if ("admission-early-scholarship".equals(code) || "dept-public-police-admin".equals(code)) {
+                assertThat(p.path("photos").size()).isEqualTo(2);
+                assertThat(p.path("photos").toString()).doesNotContain("cnsu-game-lab").doesNotContain("cnsu-iot-lab");
+            }
+            if ("dept-computer-engineering".equals(code)) {
+                assertThat(p.path("photos").size()).isEqualTo(3);
+                assertThat(p.path("photos").toString()).contains("cnsu-iot-lab");
             }
         }
 
@@ -152,6 +162,13 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
         valid25.put("label", "25초 5컷 테스트 프리셋");
         valid25.put("durationSec", 25);
         valid25.put("autoOfficialPhotos", false);
+        valid25.put("photos", List.of(Map.of(
+                "name", "충남도립대 본관 (여름 항공).jpg",
+                "imageUrl", "/samples/campus/cnsu-campus-summer.jpg",
+                "sceneTag", "CAMPUS_AERIAL",
+                "description", "여름 본관 항공 전경",
+                "color", "#1B365D"
+        )));
         MvcResult created25 = mockMvc.perform(post("/api/v1/admin/scenario-presets")
                         .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -159,8 +176,25 @@ class ScenarioV8V9IntegrationTests extends ApiTestSupport {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.durationSec").value(25))
                 .andExpect(jsonPath("$.autoOfficialPhotos").value(false))
+                .andExpect(jsonPath("$.photos.length()").value(1))
+                .andExpect(jsonPath("$.photos[0].imageUrl").value("/samples/campus/cnsu-campus-summer.jpg"))
                 .andReturn();
         long preset25Id = objectMapper.readTree(created25.getResponse().getContentAsString()).path("id").asLong();
+
+        // V11 보안 검증: 외부 URL·경로 순회는 프리셋 사진으로 등록 차단 (400 INVALID_PRESET_PHOTO_URL)
+        Map<String, Object> badPhotoPreset = new HashMap<>(createPayload);
+        badPhotoPreset.put("photos", List.of(Map.of(
+                "name", "evil.jpg",
+                "imageUrl", "https://evil.example.com/p.jpg",
+                "sceneTag", "CAMPUS_AERIAL"
+        )));
+        mockMvc.perform(post("/api/v1/admin/scenario-presets")
+                        .header("Authorization", adminAuth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(badPhotoPreset)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_PRESET_PHOTO_URL"));
+
         mockMvc.perform(delete("/api/v1/admin/scenario-presets/" + preset25Id)
                         .header("Authorization", adminAuth))
                 .andExpect(status().isNoContent());

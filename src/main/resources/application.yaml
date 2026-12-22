@@ -149,9 +149,12 @@ app:
       # 오디오 발화 구간에 맞춰 자막 싱크를 자동 정렬할지 여부
       auto-align-subtitles: ${APP_SUBTITLE_AUTO_ALIGN:true}
 
-    # [BGM] 배경음악 프리셋 디렉터리 (비우면 내장/기본 경로에서 탐색)
+    # [BGM] 배경음악 프리셋 디렉터리 및 로컬 GPU AI 맞춤 작곡(MusicGen) 설정
     bgm:
       dir: ${APP_BGM_DIR:}
+      # 선택: 로컬/Docker GPU MusicGen HTTP 엔드포인트 (예: http://musicgen:8001/generate · $0 무료)
+      api-url: ${APP_BGM_API_URL:}
+      timeout-seconds: ${APP_BGM_TIMEOUT_SECONDS:90}
 
   # ----------------------------------------------------------------------------
   # 3-3. API 요청 속도 제한(Rate Limit) — 분당 클라이언트 IP별 허용 횟수

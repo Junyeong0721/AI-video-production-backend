@@ -363,12 +363,13 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.35 및 subtitleAlignMode 노출 검증
+        // 5) 시스템 상태 API v2.36 및 subtitleAlignMode / bgmGenerationMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.35"))
-                .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString());
+                .andExpect(jsonPath("$.appVersion").value("v2.36"))
+                .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString())
+                .andExpect(jsonPath("$.storage.bgmGenerationMode").isString());
     }
 
     // ==========================================================================
@@ -1527,7 +1528,8 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         // 8) BE L-4: BgmAssetResolver survives invalid custom directory path without crashing
         AiPipelineProperties badBgmProps = new AiPipelineProperties();
         badBgmProps.getBgm().setDir("bad|invalid\"path<>dir");
-        var badDirResolver = new kr.cnsu.shortsapi.ai.service.BgmAssetResolver(badBgmProps, localFileStorageService);
+        var badDirResolver = new kr.cnsu.shortsapi.ai.service.BgmAssetResolver(
+                badBgmProps, localFileStorageService, json);
         assertThat(badDirResolver.countReadyPresets()).isGreaterThanOrEqualTo(0);
     }
 

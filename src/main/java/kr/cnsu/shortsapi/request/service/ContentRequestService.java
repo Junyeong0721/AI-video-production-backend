@@ -875,6 +875,7 @@ public class ContentRequestService {
             for (Integer ver : versionsToClean) {
                 candidateFiles.add("videos/req-" + id + "-v" + ver + ".srt");
                 candidateFiles.add("videos/req-" + id + "-v" + ver + "-tts.mp3");
+                candidateFiles.add("bgm/req-" + id + "-v" + ver + ".wav");
             }
             List<String> audioUrls = jdbcTemplate.queryForList(
                     "SELECT audio_preview_url FROM job_steps WHERE request_id = ? AND audio_preview_url IS NOT NULL",
@@ -3291,6 +3292,15 @@ public class ContentRequestService {
         if (ownedAsset != null && ownedAsset > 0) {
             return;
         }
+        // 관리자가 활성 시나리오 프리셋(V11)에 등록해 둔 공용 프리셋 사진은 모든 로그인 사용자 첨부 허용
+        Integer presetSharedPhoto = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM scenario_presets sp WHERE sp.active = TRUE AND EXISTS ("
+                        + "SELECT 1 FROM jsonb_array_elements(sp.preset_photos_json) elem "
+                        + "WHERE elem->>'imageUrl' = ?)",
+                Integer.class, "/api/v1/files/" + normalizedKey);
+        if (presetSharedPhoto != null && presetSharedPhoto > 0) {
+            return;
+        }
         throw new ApiException(HttpStatus.FORBIDDEN, "PHOTO_ACCESS_DENIED",
                 "본인이 업로드했거나 권한이 있는 사진만 첨부할 수 있습니다.");
     }
@@ -3515,8 +3525,11 @@ public class ContentRequestService {
                             + "(SELECT COUNT(*) FROM job_cut_tasks WHERE clip_s3_key = ?) + "
                             + "(SELECT COUNT(*) FROM pipeline_jobs WHERE source_video_key = ?) + "
                             + "(SELECT COUNT(*) FROM content_requests WHERE thumb_image_url = ?) + "
-                            + "(SELECT COUNT(*) FROM proposal_scenes WHERE image_url = ?)",
-                    Integer.class, key, key, key, key, key, publicThumbRef, publicThumbRef);
+                            + "(SELECT COUNT(*) FROM proposal_scenes WHERE image_url = ?) + "
+                            + "(SELECT COUNT(*) FROM scenario_presets sp WHERE EXISTS ("
+                            + "SELECT 1 FROM jsonb_array_elements(sp.preset_photos_json) elem "
+                            + "WHERE elem->>'imageUrl' = ?))",
+                    Integer.class, key, key, key, key, key, publicThumbRef, publicThumbRef, publicThumbRef);
             if (refs == null || refs == 0) {
                 unreferenced.add(key);
             }

@@ -7,25 +7,34 @@ import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.admin.dto.ScenarioPresetDto;
+import kr.cnsu.shortsapi.admin.dto.ScenarioPresetPhotoDto;
 import kr.cnsu.shortsapi.admin.dto.ScenarioPresetRequestDto;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.common.exception.ApiException;
+import kr.cnsu.shortsapi.storage.service.MediaUrlSigner;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * S03 스튜디오 · S08 관리자 시나리오 프리셋 CRUD 서비스 (v2.31, V9 {@code scenario_presets}).
@@ -50,8 +59,13 @@ public class AdminScenarioPresetService {
     // 1. 정책 상수 및 의존성
     // ==========================================================================
 
+    private static final Logger log = LoggerFactory.getLogger(AdminScenarioPresetService.class);
     private static final Set<String> VALID_CATEGORIES = Set.of("STORY", "DEPT", "ADMISSION", "CUSTOM");
     private static final Set<Integer> VALID_DURATIONS = Set.of(10, 15, 20, 25, 30);
+    private static final Set<String> VALID_SCENE_TAGS = Set.of(
+            "CAMPUS_AERIAL", "CLASSROOM_LAB", "FACILITY", "CHARACTER", "EVENT");
+    private static final Pattern HEX_COLOR_PATTERN = Pattern.compile("^#[0-9a-fA-F]{6}$");
+    private static final int MAX_PRESET_PHOTOS = 6;
     /** S03 프리셋 선택 UI 가독성과 DB 과부하를 지키기 위한 전체 등록 상한 */
     private static final int MAX_PRESETS = 50;
     private static final DateTimeFormatter KST_FMT =
@@ -61,6 +75,8 @@ public class AdminScenarioPresetService {
     private final AdminGuard adminGuard;
     private final AuditLogService auditLogService;
     private final UserRepository userRepository;
+    private final ObjectMapper objectMapper;
+    private final MediaUrlSigner mediaUrlSigner;
 
     // ==========================================================================
     // 2. 시나리오 프리셋 조회 · 등록 · 수정 · 삭제
@@ -80,10 +96,10 @@ public class AdminScenarioPresetService {
         boolean activeOnly = activeOnlyParam || actor.getRole() != UserRole.ADMIN;
         String sql = activeOnly
                 ? "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
-                        + "voice_preset, char_preset, auto_official_photos, sort_order, active, updated_at "
+                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at "
                         + "FROM scenario_presets WHERE active = TRUE ORDER BY sort_order ASC, id ASC"
                 : "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
-                        + "voice_preset, char_preset, auto_official_photos, sort_order, active, updated_at "
+                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at "
                         + "FROM scenario_presets ORDER BY sort_order ASC, id ASC";
         return jdbcTemplate.query(sql, (rs, rowNum) -> mapRow(rs));
     }
@@ -107,12 +123,14 @@ public class AdminScenarioPresetService {
         }
 
         String code = "custom-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        String photosJson = serializePhotosJson(v.photos());
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(con -> {
             PreparedStatement ps = con.prepareStatement(
                     "INSERT INTO scenario_presets (code, label, category, dept, title, purpose, duration_sec, "
-                            + "script_text, voice_preset, char_preset, auto_official_photos, sort_order, active, updated_by) "
-                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            + "script_text, voice_preset, char_preset, auto_official_photos, preset_photos_json, "
+                            + "sort_order, active, updated_by) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, code);
             ps.setString(2, v.label());
@@ -125,9 +143,10 @@ public class AdminScenarioPresetService {
             ps.setString(9, v.voicePreset());
             ps.setString(10, v.charPreset());
             ps.setBoolean(11, v.autoOfficialPhotos());
-            ps.setInt(12, v.sortOrder());
-            ps.setBoolean(13, v.active());
-            ps.setLong(14, actor.getId());
+            ps.setString(12, photosJson);
+            ps.setInt(13, v.sortOrder());
+            ps.setBoolean(14, v.active());
+            ps.setLong(15, actor.getId());
             return ps;
         }, keyHolder);
 
@@ -146,7 +165,7 @@ public class AdminScenarioPresetService {
         // 기존 행을 FOR UPDATE로 잠그고 선택 필드(active/sortOrder/autoOfficialPhotos)가 생략(null)되면 기존 값을 보존
         List<ScenarioPresetDto> rows = jdbcTemplate.query(
                 "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
-                        + "voice_preset, char_preset, auto_official_photos, sort_order, active, updated_at "
+                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at "
                         + "FROM scenario_presets WHERE id = ? FOR UPDATE",
                 (rs, rowNum) -> mapRow(rs),
                 id);
@@ -156,15 +175,17 @@ public class AdminScenarioPresetService {
         }
         ScenarioPresetDto existing = rows.get(0);
         ValidatedPreset v = validate(req, existing);
+        String photosJson = serializePhotosJson(v.photos());
 
         jdbcTemplate.update(
                 "UPDATE scenario_presets SET label = ?, category = ?, dept = ?, title = ?, purpose = ?, "
                         + "duration_sec = ?, script_text = ?, voice_preset = ?, char_preset = ?, "
-                        + "auto_official_photos = ?, sort_order = ?, active = ?, updated_by = ?, updated_at = NOW() "
+                        + "auto_official_photos = ?, preset_photos_json = ?::jsonb, sort_order = ?, active = ?, "
+                        + "updated_by = ?, updated_at = NOW() "
                         + "WHERE id = ?",
                 v.label(), v.category(), v.dept(), v.title(), v.purpose(),
                 v.durationSec(), v.scriptText(), v.voicePreset(), v.charPreset(),
-                v.autoOfficialPhotos(), v.sortOrder(), v.active(), actor.getId(), id);
+                v.autoOfficialPhotos(), photosJson, v.sortOrder(), v.active(), actor.getId(), id);
         auditLogService.record(actor.getId(), actor.getName(), "시나리오 프리셋 수정",
                 v.label() + " (" + v.dept() + " · " + v.durationSec() + "초 · " + (v.active() ? "활성" : "숨김") + ")");
         return loadById(id);
@@ -196,7 +217,7 @@ public class AdminScenarioPresetService {
     private ScenarioPresetDto loadById(Long id) {
         List<ScenarioPresetDto> rows = jdbcTemplate.query(
                 "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
-                        + "voice_preset, char_preset, auto_official_photos, sort_order, active, updated_at "
+                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at "
                         + "FROM scenario_presets WHERE id = ?",
                 (rs, rowNum) -> mapRow(rs),
                 id);
@@ -207,9 +228,10 @@ public class AdminScenarioPresetService {
         return rows.get(0);
     }
 
-    /** JDBC {@link ResultSet} 한 행을 KST 포맷이 적용된 {@link ScenarioPresetDto}로 변환합니다. */
-    private static ScenarioPresetDto mapRow(ResultSet rs) throws SQLException {
+    /** JDBC {@link ResultSet} 한 행을 KST 포맷과 서명 사진 URL이 적용된 {@link ScenarioPresetDto}로 변환합니다. */
+    private ScenarioPresetDto mapRow(ResultSet rs) throws SQLException {
         Timestamp updatedAt = rs.getTimestamp("updated_at");
+        List<ScenarioPresetPhotoDto> photos = parseAndSignPhotos(rs.getString("preset_photos_json"));
         return new ScenarioPresetDto(
                 rs.getLong("id"),
                 rs.getString("code"),
@@ -223,10 +245,57 @@ public class AdminScenarioPresetService {
                 rs.getString("voice_preset"),
                 rs.getString("char_preset"),
                 rs.getBoolean("auto_official_photos"),
+                photos,
                 rs.getInt("sort_order"),
                 rs.getBoolean("active"),
                 updatedAt == null ? "" : KST_FMT.format(updatedAt.toInstant())
         );
+    }
+
+    private List<ScenarioPresetPhotoDto> parseAndSignPhotos(String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            List<ScenarioPresetPhotoDto> parsed = objectMapper.readValue(
+                    rawJson, new TypeReference<List<ScenarioPresetPhotoDto>>() {});
+            if (parsed == null || parsed.isEmpty()) {
+                return List.of();
+            }
+            List<ScenarioPresetPhotoDto> signed = new ArrayList<>(parsed.size());
+            for (ScenarioPresetPhotoDto item : parsed) {
+                if (item == null || item.imageUrl() == null || item.imageUrl().isBlank()) {
+                    continue;
+                }
+                String cleanUrl = MediaUrlSigner.stripSignatureQuery(item.imageUrl().trim());
+                String outUrl = cleanUrl.startsWith("/api/v1/files/")
+                        ? mediaUrlSigner.signUrl(cleanUrl, "photos", 7200L)
+                        : cleanUrl;
+                signed.add(new ScenarioPresetPhotoDto(
+                        item.name(),
+                        outUrl,
+                        item.sceneTag() == null || item.sceneTag().isBlank() ? "CAMPUS_AERIAL" : item.sceneTag(),
+                        item.description() == null ? "" : item.description(),
+                        item.color() == null || item.color().isBlank() ? "#1B365D" : item.color()
+                ));
+            }
+            return List.copyOf(signed);
+        } catch (Exception e) {
+            log.warn("Failed to parse scenario_presets.preset_photos_json: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    private String serializePhotosJson(List<ScenarioPresetPhotoDto> photos) {
+        if (photos == null || photos.isEmpty()) {
+            return "[]";
+        }
+        try {
+            return objectMapper.writeValueAsString(photos);
+        } catch (Exception e) {
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "PRESET_PHOTO_SERIALIZE_ERROR",
+                    "프리셋 사진 정보를 저장할 수 없습니다.");
+        }
     }
 
     // ==========================================================================
@@ -272,11 +341,74 @@ public class AdminScenarioPresetService {
         boolean active = req.active() != null
                 ? req.active()
                 : (existing == null || existing.active());
+        List<ScenarioPresetPhotoDto> photos = req.photos() != null
+                ? sanitizePresetPhotos(req.photos())
+                : (existing != null ? sanitizePresetPhotos(existing.photos()) : List.of());
 
         return new ValidatedPreset(
                 label, category, dept, title, purpose, durationSec,
                 scriptText == null ? "" : scriptText,
-                voicePreset, charPreset, autoOfficialPhotos, sortOrder, active);
+                voicePreset, charPreset, autoOfficialPhotos, photos, sortOrder, active);
+    }
+
+    /**
+     * 프리셋별 맞춤 사진 목록(최대 6장)을 검증·정규화합니다.
+     * - 교내 공식 샘플({@code /samples/campus/...}) 및 관리자 업로드 로컬 사진({@code /api/v1/files/photos/...})만 허용하며,
+     *   서명 쿼리(?exp=...&sig=...)를 제거한 정규 경로만 DB에 저장합니다.
+     */
+    private static List<ScenarioPresetPhotoDto> sanitizePresetPhotos(List<ScenarioPresetPhotoDto> rawPhotos) {
+        if (rawPhotos == null || rawPhotos.isEmpty()) {
+            return List.of();
+        }
+        if (rawPhotos.size() > MAX_PRESET_PHOTOS) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "TOO_MANY_PRESET_PHOTOS",
+                    "프리셋 사진은 최대 " + MAX_PRESET_PHOTOS + "장까지 등록할 수 있습니다.");
+        }
+        List<ScenarioPresetPhotoDto> cleaned = new ArrayList<>(rawPhotos.size());
+        Set<String> seenUrls = new LinkedHashSet<>();
+        for (ScenarioPresetPhotoDto item : rawPhotos) {
+            if (item == null || item.imageUrl() == null || item.imageUrl().isBlank()) {
+                continue;
+            }
+            String stripped = MediaUrlSigner.stripSignatureQuery(item.imageUrl().trim());
+            if (!isAllowedPresetPhotoUrl(stripped)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_PRESET_PHOTO_URL",
+                        "프리셋 사진은 교내 공식 사진 또는 업로드된 로컬 사진만 등록할 수 있습니다.");
+            }
+            if (!seenUrls.add(stripped)) {
+                continue;
+            }
+            String name = cleanSingleLine(
+                    item.name() == null || item.name().isBlank() ? derivePhotoName(stripped) : item.name(),
+                    "사진 이름", 120, true);
+            String rawTag = item.sceneTag() == null ? "" : item.sceneTag().trim().toUpperCase(Locale.ROOT);
+            String sceneTag = VALID_SCENE_TAGS.contains(rawTag) ? rawTag : "CAMPUS_AERIAL";
+            String desc = cleanSingleLine(item.description(), "사진 설명", 240, false);
+            String rawColor = item.color() == null ? "" : item.color().trim();
+            String color = HEX_COLOR_PATTERN.matcher(rawColor).matches() ? rawColor : "#1B365D";
+            cleaned.add(new ScenarioPresetPhotoDto(name, stripped, sceneTag, desc == null ? "" : desc, color));
+        }
+        return List.copyOf(cleaned);
+    }
+
+    private static boolean isAllowedPresetPhotoUrl(String url) {
+        if (url == null || url.isBlank() || url.length() > 400
+                || url.contains("..") || url.contains("\\") || hasControlChars(url, false)) {
+            return false;
+        }
+        if (url.startsWith("/samples/campus/") && !url.contains("?") && !url.contains("#")) {
+            return url.length() > "/samples/campus/".length();
+        }
+        if (url.startsWith("/api/v1/files/photos/") && !url.contains("?") && !url.contains("#")) {
+            String key = url.substring("/api/v1/files/".length());
+            return !key.startsWith("photos/autoref_") && key.length() > "photos/".length();
+        }
+        return false;
+    }
+
+    private static String derivePhotoName(String url) {
+        int slash = url.lastIndexOf('/');
+        return slash >= 0 && slash + 1 < url.length() ? url.substring(slash + 1) : "campus-photo.jpg";
     }
 
     /** 단일 행 필드(이름·부서·제목 등)의 공백·길이·제어 문자(줄바꿈 포함 금지)를 검증합니다. */
@@ -375,6 +507,7 @@ public class AdminScenarioPresetService {
             String voicePreset,
             String charPreset,
             boolean autoOfficialPhotos,
+            List<ScenarioPresetPhotoDto> photos,
             int sortOrder,
             boolean active
     ) {}

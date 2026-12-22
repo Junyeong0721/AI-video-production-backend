@@ -1069,8 +1069,11 @@ public class LocalFileStorageService implements MediaStorageService {
                 "SELECT "
                         + "(SELECT COUNT(*) FROM request_assets WHERE storage_key = ?) + "
                         + "(SELECT COUNT(*) FROM content_requests WHERE thumb_image_url = '/api/v1/files/' || ?) + "
-                        + "(SELECT COUNT(*) FROM proposal_scenes WHERE image_url = '/api/v1/files/' || ?)",
-                Integer.class, key, key, key);
+                        + "(SELECT COUNT(*) FROM proposal_scenes WHERE image_url = '/api/v1/files/' || ?) + "
+                        + "(SELECT COUNT(*) FROM scenario_presets sp WHERE EXISTS ("
+                        + "SELECT 1 FROM jsonb_array_elements(sp.preset_photos_json) elem "
+                        + "WHERE elem->>'imageUrl' = '/api/v1/files/' || ?))",
+                Integer.class, key, key, key, key);
         if (refCount != null && refCount > 0) {
             return false;
         }

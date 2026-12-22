@@ -94,8 +94,18 @@ public record SystemStatusResponseDto(
             long totalBytes,
             long usableBytes,
             long uploadsBytes,
-            int bgmReadyCount
-    ) {}
+            int bgmReadyCount,
+            String bgmGenerationMode,
+            boolean bgmAiReady
+    ) {
+        /** 기존 6-인자 호환 생성자. */
+        public StorageStatus(
+                String backend, String location, long totalBytes,
+                long usableBytes, long uploadsBytes, int bgmReadyCount
+        ) {
+            this(backend, location, totalBytes, usableBytes, uploadsBytes, bgmReadyCount, "procedural", false);
+        }
+    }
 
     /**
      * 비동기 파이프라인 워커 스케줄러 및 {@code pipeline_jobs} 큐 현황.

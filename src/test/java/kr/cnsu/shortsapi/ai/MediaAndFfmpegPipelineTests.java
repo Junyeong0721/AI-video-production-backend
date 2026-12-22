@@ -45,7 +45,7 @@ class MediaAndFfmpegPipelineTests {
     void bgmAssetResolverGeneratesValidLoopWavForAllActivePresets(@TempDir Path tempDir) throws Exception {
         AiPipelineProperties props = new AiPipelineProperties();
         MediaStorageService storage = new LocalFileStorageService(tempDir.toString());
-        BgmAssetResolver resolver = new BgmAssetResolver(props, storage);
+        BgmAssetResolver resolver = new BgmAssetResolver(props, storage, new tools.jackson.databind.ObjectMapper());
 
         assertThat(resolver.resolve(BgmPresetCode.NONE)).isNull();
         assertThat(resolver.countReadyPresets()).isEqualTo(3);
@@ -60,6 +60,31 @@ class MediaAndFfmpegPipelineTests {
             assertThat(new String(header, 0, 4, StandardCharsets.US_ASCII)).isEqualTo("RIFF");
             assertThat(new String(header, 8, 4, StandardCharsets.US_ASCII)).isEqualTo("WAVE");
         }
+
+        // v2.36: 같은 '밝은 캠퍼스' 분위기여도 서로 다른 시나리오/프롬프트면 서로 다른 음악 프롬프트·WAV가 생성되어야 함
+        var techReq = new BgmAssetResolver.BgmCompositionRequest(
+                901L, 1, BgmPresetCode.CAMPUS_BRIGHT,
+                "컴퓨터공학과 AI 코딩 실습실 투어", "컴퓨터공학과", "AI·IoT 실무 프로젝트 소개", 30, List.of());
+        var twistReq = new BgmAssetResolver.BgmCompositionRequest(
+                902L, 1, BgmPresetCode.CAMPUS_BRIGHT,
+                "여기선 등록금이 0원? — 반전 스토리", "입학홍보처", "등록금 고민에서 전액장학금 반전", 30, List.of());
+        String techPrompt = BgmAssetResolver.composeMusicPrompt(techReq);
+        String twistPrompt = BgmAssetResolver.composeMusicPrompt(twistReq);
+        assertThat(techPrompt).contains("no vocals").contains("tech synth");
+        assertThat(twistPrompt).contains("no vocals").contains("hopeful reveal");
+        assertThat(techPrompt).isNotEqualTo(twistPrompt);
+
+        Path techWav = resolver.resolveForRequest(techReq);
+        Path twistWav = resolver.resolveForRequest(twistReq);
+        assertThat(techWav).isNotNull();
+        assertThat(twistWav).isNotNull();
+        assertThat(Files.readAllBytes(techWav)).isNotEqualTo(Files.readAllBytes(twistWav));
+
+        // v2.36: MusicGen SSRF 가드 검증 (루프백 허용, 메타데이터·외부 호스트·userinfo 차단)
+        assertThat(BgmAssetResolver.isAllowedInternalBgmApiUri(java.net.URI.create("http://127.0.0.1:8001/generate"))).isTrue();
+        assertThat(BgmAssetResolver.isAllowedInternalBgmApiUri(java.net.URI.create("http://169.254.169.254/latest/meta-data"))).isFalse();
+        assertThat(BgmAssetResolver.isAllowedInternalBgmApiUri(java.net.URI.create("http://user@127.0.0.1:8001/generate"))).isFalse();
+        assertThat(BgmAssetResolver.isAllowedInternalBgmApiUri(java.net.URI.create("https://evil.example.com/generate"))).isFalse();
     }
 
     /**

@@ -1,6 +1,7 @@
 package kr.cnsu.shortsapi.admin.dto;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.List;
 
 /**
  * S03 스튜디오 · S08 관리자 시나리오 프리셋 응답 DTO (v2.31, V9 {@code scenario_presets}).
@@ -41,7 +42,19 @@ public record ScenarioPresetDto(
         String voicePreset,
         String charPreset,
         boolean autoOfficialPhotos,
+        List<ScenarioPresetPhotoDto> photos,
         int sortOrder,
         boolean active,
         String updatedAt
-) {}
+) {
+    /** 기존 15-인자 호환 생성자 (테스트·기존 호출부 호환 유지). */
+    public ScenarioPresetDto(
+            Long id, String code, String label, String category, String dept,
+            String title, String purpose, int durationSec, String scriptText,
+            String voicePreset, String charPreset, boolean autoOfficialPhotos,
+            int sortOrder, boolean active, String updatedAt
+    ) {
+        this(id, code, label, category, dept, title, purpose, durationSec, scriptText,
+                voicePreset, charPreset, autoOfficialPhotos, List.of(), sortOrder, active, updatedAt);
+    }
+}

@@ -1,10 +1,12 @@
 package kr.cnsu.shortsapi.admin.dto;
 
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
+import java.util.List;
 
 /**
  * S08 관리자 시나리오 프리셋 등록·수정 요청 DTO (v2.31).
@@ -70,9 +72,22 @@ public record ScenarioPresetRequestDto(
 
         Boolean autoOfficialPhotos,
 
+        @Size(max = 6, message = "프리셋 사진은 최대 6장까지 등록할 수 있습니다.")
+        List<@Valid ScenarioPresetPhotoDto> photos,
+
         @Min(value = 0, message = "정렬 순서는 0 이상이어야 합니다.")
         @Max(value = 9999, message = "정렬 순서는 9999 이하로 입력해 주세요.")
         Integer sortOrder,
 
         Boolean active
-) {}
+) {
+    /** 기존 12-인자 호환 생성자 (기존 테스트·호출부 호환 유지). */
+    public ScenarioPresetRequestDto(
+            String label, String category, String dept, String title, String purpose,
+            Integer durationSec, String scriptText, String voicePreset, String charPreset,
+            Boolean autoOfficialPhotos, Integer sortOrder, Boolean active
+    ) {
+        this(label, category, dept, title, purpose, durationSec, scriptText, voicePreset,
+                charPreset, autoOfficialPhotos, null, sortOrder, active);
+    }
+}
