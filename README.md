@@ -11,7 +11,7 @@
 
 | 영역 | 저장소 / URL | 기술 스택 |
 | --- | --- | --- |
-| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V11`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), GPU `whisper.cpp` CUDA(`0.27s`), GPU `MusicGen` CUDA(`4.2~7.9s`), `Kling 4.0 / 4.0 Flash` (연속 멀티샷 10~30초 · 네이티브 한국어 음성), `FFmpeg` (`171/171` 통과) |
+| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V12`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), GPU `whisper.cpp` CUDA(`0.27s`), GPU `MusicGen` CUDA(`4.2~7.9s`), `Kling 4.0 / 4.0 Flash` (연속 멀티샷 10~30초 · 네이티브 한국어 음성), `FFmpeg` (`171/171` 통과) |
 | **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`50/50` 통과) |
 | **Frontend 미리보기** | https://admission-shorts-studio.vercel.app | Vercel 자동 배포 |
 
