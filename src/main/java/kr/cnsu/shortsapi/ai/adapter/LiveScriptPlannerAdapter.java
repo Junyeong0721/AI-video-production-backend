@@ -495,15 +495,15 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         String exampleScene2Visual = isTalking
                 ? "Medium gimbal tracking shot in a bright modern culinary kitchen lab with clean blank walls and shallow depth of field, a smiling young Korean university student in a white chef coat looks at the camera and speaks clearly in Korean ("
                         + voiceProfile + "): \\\"특급호텔급 주방에서 실무 마스터!\\\", warm lighting, "
-                        + ratioDesc + ", no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark"
+                        + ratioDesc
                 : "Medium gimbal tracking shot in a bright modern culinary kitchen lab with clean blank walls and shallow depth of field, a smiling young Korean university student in a white chef coat plates a dish with focus without speaking, warm lighting, "
-                        + ratioDesc + ", no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark";
+                        + ratioDesc;
         String exampleScene3Visual = isTalking
                 ? "Smooth slow zoom-out on a sunny green campus lawn, the same smiling student waves warmly and speaks clearly in Korean ("
                         + voiceProfile + "): \\\"2027 수시, 지금 바로 지원하세요!\\\", golden-hour light, "
-                        + ratioDesc + ", no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark"
+                        + ratioDesc
                 : "Smooth slow zoom-out on a sunny green campus lawn, the same smiling student smiles and waves warmly toward the camera without speaking, golden-hour light, "
-                        + ratioDesc + ", no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark";
+                        + ratioDesc;
 
         String systemInstruction = """
                 당신은 충남도립대학교 입시홍보영상 전문 PD 겸 Kling 4.0 네이티브 한국어 음성 프롬프트 디렉터입니다.
@@ -525,7 +525,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 4) visualPromptEn은 22~35 단어의 간결하고 구체적인 영문 Kling 디렉팅 프롬프트로 작성하세요(3안×6컷 전체 JSON이 잘리지 않도록 장황한 중복 수식어 금지):
                    - 화면비율(%s), 카메라 구도·움직임, 조명·색감, 해당 학과에 맞는 실제 대학 캠퍼스/실습실 배경과 동작 포함
                    - <user_request>에 [첨부된 실제 캠퍼스·강의실 사진]이 있으면 가장 어울리는 사진 id를 scenes[].photoId에 지정하고, 강의실·실습실 컷에는 push-in zoom과 shallow depth of field를 포함하세요.
-                   - 대학생 사복/과잠(비실험 학과 lab coat 금지), 화면에 글자·자막·텍스트 오버레이·현수막·플랜카드·간판·포스터·화이트보드 글자(예: text overlay '...', displayed '...', banner, placard, sign) 절대 금지! 한글 자막과 대학 공식 로고·엔딩카드는 영상 생성 후 FFmpeg에서 선명하게 합성하므로, Kling 영상은 순수 무텍스트 클린 배경(clean blank walls, no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark)으로만 작성하세요.
+                   - 대학생 사복/과잠(비실험 학과 lab coat 금지), 화면에 글자·텍스트 오버레이·현수막·간판(예: text overlay '...', banner, sign)은 절대 쓰지 마세요(자막·로고·금지 태그는 서버가 자동 주입하므로 매 컷마다 길게 반복하지 말고 장면 묘사에 집중하세요).
                    - 1번 컷은 사람 없이 캠퍼스 전경만(no people in the foreground), 2번 컷부터는 말하는 영상이면 인물이 첫 1초부터 말하고 화면 밖 나레이션 전용이면 인물은 입을 열지 않고 자연스럽게 행동(without speaking)하게 작성하세요.
                    - 말하는 영상(%s)이면 2번 컷 이후 대사 씬에 Kling 네이티브 음성(%s speaks clearly in Korean with a %s: "narrationKo")을 포함하세요.
                 5) 특정 모델 ID 문자열을 프롬프트에 하드코딩하지 마세요.
@@ -1132,38 +1132,60 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         String model = (aiProperties.getLlm().getModel() == null || aiProperties.getLlm().getModel().isBlank())
                 ? "exaone3.5:7.8b" : aiProperties.getLlm().getModel().trim();
 
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("model", model);
-        body.put("temperature", temperature);
-        body.put("max_tokens", 2800);
-        body.put("stream", false);
-        body.put("response_format", Map.of("type", "json_object"));
-        body.put("messages", List.of(
-                Map.of("role", "system", "content", systemInstruction),
-                Map.of("role", "user", "content", userPayload)
-        ));
+        // Ollama EXAONE 7.8B 등 경량 모델이 3안×6컷 JSON 생성 중 반복 루프("token repeat limit reached")에
+        // 빠지지 않도록 경미한 frequency/presence 페널티를 기본 적용하고, 반복 중단(HTTP 500) 시 1회 자동 재시도합니다.
+        double[] attemptTemps = { temperature, Math.min(0.85, Math.max(0.65, temperature + 0.25)) };
+        double[] attemptFreqPenalties = { 0.25, 0.50 };
+        double[] attemptPresPenalties = { 0.15, 0.30 };
 
         try {
             URI uri = URI.create(baseUrl + "/chat/completions");
-            String jsonBody = objectMapper.writeValueAsString(body);
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(uri)
-                    .timeout(Duration.ofSeconds(timeoutSeconds))
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
-            if (apiKey != null && !apiKey.isBlank()) {
-                reqBuilder.header("Authorization", "Bearer " + apiKey.trim());
-            }
+            BoundedHttpReader.BoundedResponse resp = null;
+            String respBody = "";
+            for (int attempt = 0; attempt < attemptTemps.length; attempt++) {
+                Map<String, Object> body = new LinkedHashMap<>();
+                body.put("model", model);
+                body.put("temperature", attemptTemps[attempt]);
+                body.put("frequency_penalty", attemptFreqPenalties[attempt]);
+                body.put("presence_penalty", attemptPresPenalties[attempt]);
+                body.put("max_tokens", 2800);
+                body.put("stream", false);
+                body.put("response_format", Map.of("type", "json_object"));
+                body.put("messages", List.of(
+                        Map.of("role", "system", "content", systemInstruction),
+                        Map.of("role", "user", "content", userPayload)
+                ));
+                String jsonBody = objectMapper.writeValueAsString(body);
+                HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(uri)
+                        .timeout(Duration.ofSeconds(timeoutSeconds))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
+                if (apiKey != null && !apiKey.isBlank()) {
+                    reqBuilder.header("Authorization", "Bearer " + apiKey.trim());
+                }
 
-            BoundedHttpReader.BoundedResponse resp = BoundedHttpReader.sendBytes(
-                    httpClient, reqBuilder.build(), MAX_JSON_BYTES);
-            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                resp = BoundedHttpReader.sendBytes(httpClient, reqBuilder.build(), MAX_JSON_BYTES);
+                respBody = resp.bodyAsString();
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
+                    break;
+                }
+                boolean repeatAbort = resp.statusCode() == 500
+                        && respBody != null && respBody.toLowerCase(Locale.ROOT).contains("repeat limit");
+                if (repeatAbort && attempt == 0) {
+                    log.warn("Local LLM hit token repeat limit on attempt 1; retrying with higher penalty/temperature");
+                    continue;
+                }
                 log.warn("Local/OpenAI-compatible LLM failed status={} body={}",
-                        resp.statusCode(), truncate(resp.bodyAsString(), 300));
+                        resp.statusCode(), truncate(respBody, 300));
                 throw new ApiException(HttpStatus.BAD_GATEWAY, "AI_PROVIDER_ERROR",
                         "기획 LLM 호출에 실패했습니다. (HTTP " + resp.statusCode() + ")");
             }
+            if (resp == null || resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                throw new ApiException(HttpStatus.BAD_GATEWAY, "AI_PROVIDER_ERROR",
+                        "기획 LLM 호출에 실패했습니다. (HTTP " + (resp == null ? 500 : resp.statusCode()) + ")");
+            }
 
-            JsonNode root = objectMapper.readTree(resp.bodyAsString());
+            JsonNode root = objectMapper.readTree(respBody);
             if (root == null) {
                 throw new ApiException(HttpStatus.BAD_GATEWAY, "AI_EMPTY_RESPONSE",
                         "기획 LLM이 유효한 응답을 반환하지 않았습니다.");
