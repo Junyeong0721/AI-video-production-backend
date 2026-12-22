@@ -656,10 +656,30 @@ public class SubtitleTimingAlignerService {
                 "-f", "null", "-"
         );
         ProcessRunResult run = runProcessCapture(cmd, 25);
-        if (run.stderr() == null || run.stderr().isBlank()) {
-            return List.of();
+        List<SpeechSegment> islands = (run.stderr() == null || run.stderr().isBlank())
+                ? List.of()
+                : parseSilenceOutputToSpeechIslands(run.stderr(), totalActualSec);
+        // v1.0: Kling 네이티브 BGM이 연속 깔린 오디오에서 -25dB로는 침묵이 검출되지 않거나
+        // 단일 거대 구간(전체 길이의 85% 이상)으로 뭉개질 때 -19dB 음성 대역 적응 2차 패스 수행
+        boolean needsAdaptivePass = islands.isEmpty()
+                || (totalActualSec >= 8.0 && islands.size() == 1
+                        && (islands.get(0).endSec() - islands.get(0).startSec()) >= totalActualSec * 0.85);
+        if (needsAdaptivePass) {
+            List<String> adaptiveCmd = List.of(
+                    ffmpegBinary(), "-nostdin", "-hide_banner",
+                    "-i", audioSource.toString(),
+                    "-af", "highpass=f=260,lowpass=f=3000,afftdn=nf=-20,silencedetect=noise=-19dB:d=0.22",
+                    "-f", "null", "-"
+            );
+            ProcessRunResult adaptiveRun = runProcessCapture(adaptiveCmd, 25);
+            if (adaptiveRun.stderr() != null && !adaptiveRun.stderr().isBlank()) {
+                List<SpeechSegment> adaptiveIslands = parseSilenceOutputToSpeechIslands(adaptiveRun.stderr(), totalActualSec);
+                if (adaptiveIslands.size() > islands.size()) {
+                    return adaptiveIslands;
+                }
+            }
         }
-        return parseSilenceOutputToSpeechIslands(run.stderr(), totalActualSec);
+        return islands;
     }
 
     /**
@@ -913,8 +933,14 @@ public class SubtitleTimingAlignerService {
         if ((t.startsWith("[") && t.endsWith("]")) || (t.startsWith("(") && t.endsWith(")"))) {
             return true;
         }
-        String compact = t.replaceAll("[\\s\\[\\]()/!?.]+", "");
+        // 음표 기호만으로 이루어진 BGM 구간 환각("♪", "♫ ♬", "♪ 음악 ♪") 차단 (v1.0)
+        String compact = t.replaceAll("[\\s\\[\\]()/!?.♪♫♬~]+", "");
+        String lowerCompact = compact.toLowerCase(Locale.ROOT);
         return compact.isEmpty()
+                || lowerCompact.equals("음악")
+                || lowerCompact.equals("배경음악")
+                || lowerCompact.equals("bgm")
+                || lowerCompact.equals("music")
                 || compact.contains("구독좋아요")
                 || compact.contains("구독과좋아요")
                 || compact.contains("MBC뉴스")

@@ -198,6 +198,34 @@ class MediaAndFfmpegPipelineTests {
         assertThat(cleanFilter).doesNotContain("subtitles=");
         assertThat(cleanFilter).doesNotContain("drawtext=");
         assertThat(cleanFilter).contains("amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
+
+        // v1.0: bgmPreset=NONE 다중 클립(5초 부분 재생성) 합성 시 비발화 컷도 Kling 네이티브 오디오를 음소거하지 않고
+        // 0.3초 acrossfade + dynaudnorm으로 컷 경계 음량 편차를 평탄화하는지 검증
+        List<String> partialRegenNativeCmd = composer.buildCleanMasterCommand(
+                new FfmpegVideoComposerService.ComposeRequest(
+                        77L, 2,
+                        kr.cnsu.shortsapi.common.enums.VideoResolution.P720,
+                        kr.cnsu.shortsapi.common.enums.AspectRatioCode.LANDSCAPE_16_9,
+                        BgmPresetCode.NONE,
+                        null,
+                        null,
+                        SubtitleStyleCode.CLEAN_WHITE,
+                        true, "AI 제작 표기",
+                        List.of(
+                                new FfmpegVideoComposerService.ClipInput(tempDir.resolve("c1.mp4"), 5, false),
+                                new FfmpegVideoComposerService.ClipInput(tempDir.resolve("c2.mp4"), 5, true)
+                        ),
+                        List.of(
+                                new SubtitleCueDto(1, 0, 5, "1컷", "충남도립대 오프닝"),
+                                new SubtitleCueDto(2, 5, 10, "2컷", "부분 재생성 테스트")
+                        )
+                ),
+                tempDir.resolve("out-partial-raw.mp4")
+        );
+        String partialFilter = partialRegenNativeCmd.get(partialRegenNativeCmd.indexOf("-filter_complex") + 1);
+        assertThat(partialFilter).contains("acrossfade=d=0.3:c1=tri:c2=tri");
+        assertThat(partialFilter).contains("dynaudnorm=f=150:g=15:m=4:p=0.9[aout]");
+        assertThat(partialFilter).doesNotContain("volume=0.0");
     }
 
     /**

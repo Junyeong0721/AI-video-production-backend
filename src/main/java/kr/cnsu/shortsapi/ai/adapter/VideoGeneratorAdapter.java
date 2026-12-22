@@ -138,8 +138,30 @@ public interface VideoGeneratorAdapter {
             String characterRefId,
             String lipsyncMode,
             boolean anyTalkingScene,
-            boolean storyScenarioMode
-    ) {}
+            boolean storyScenarioMode,
+            boolean allowNativeBgm
+    ) {
+        /** 기존 13-인자 호환 생성자 (기본값: Kling 네이티브 BGM 허용 = true). */
+        public ContinuousGenerationCommand(
+                Long requestId,
+                int version,
+                int segmentIndex,
+                int totalDurationSec,
+                VideoResolution resolution,
+                AspectRatioCode aspectRatio,
+                List<ProposalSceneDto> scenes,
+                List<MultiShotRefImage> refImages,
+                Map<Integer, String> sceneRefIdMap,
+                String characterRefId,
+                String lipsyncMode,
+                boolean anyTalkingScene,
+                boolean storyScenarioMode
+        ) {
+            this(requestId, version, segmentIndex, totalDurationSec, resolution, aspectRatio,
+                    scenes, refImages, sceneRefIdMap, characterRefId, lipsyncMode,
+                    anyTalkingScene, storyScenarioMode, true);
+        }
+    }
 
     // ==========================================================================
     // 3. 이중 과금 방지용 작업 ID 추적기 (CutTaskTracker)
@@ -203,8 +225,32 @@ public interface VideoGeneratorAdapter {
             boolean talkingScene,
             String secondaryRefPhotoStorageKey,
             String refSceneTag,
-            String refPhotoDescription
+            String refPhotoDescription,
+            boolean allowNativeBgm,
+            boolean partialRegenCut
     ) {
+        /** 기존 14-인자 호환 생성자 (기본값: Kling 네이티브 BGM 허용 = true, 부분 재생성 여부 = false). */
+        public CutGenerationCommand(
+                Long requestId,
+                int version,
+                int sceneNo,
+                int durationSec,
+                VideoResolution resolution,
+                AspectRatioCode aspectRatio,
+                String visualPromptEn,
+                String narrationKo,
+                String refPhotoStorageKey,
+                String lipsyncMode,
+                boolean talkingScene,
+                String secondaryRefPhotoStorageKey,
+                String refSceneTag,
+                String refPhotoDescription
+        ) {
+            this(requestId, version, sceneNo, durationSec, resolution, aspectRatio,
+                    visualPromptEn, narrationKo, refPhotoStorageKey, lipsyncMode, talkingScene,
+                    secondaryRefPhotoStorageKey, refSceneTag, refPhotoDescription, true, false);
+        }
+
         /** 기존 11-인자 호환 생성자 (2차 인물 참조·태그·설명 생략 시 null로 초기화). */
         public CutGenerationCommand(
                 Long requestId,
@@ -221,7 +267,7 @@ public interface VideoGeneratorAdapter {
         ) {
             this(requestId, version, sceneNo, durationSec, resolution, aspectRatio,
                     visualPromptEn, narrationKo, refPhotoStorageKey, lipsyncMode, talkingScene,
-                    null, null, null);
+                    null, null, null, true, false);
         }
     }
 

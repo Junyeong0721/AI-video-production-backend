@@ -157,6 +157,39 @@ public final class PromptChecklistSupport {
     }
 
     /**
+     * 사용자가 등장인물의 입 모양(직접 발화) 없이 화면 밖 성우/내레이션(Voice-over)만 원했는지 판별합니다 (v1.0).
+     * - "등장인물은 직접 말하지 않고 화면 밖 나레이션", "입 모양 만들지 않고", "보이스오버", "나레이션만" 등을 탐지해
+     *   Kling에 인물이 카메라를 보고 말하는 대신 {@code [VO:"..."]} 오프스크린 내레이션을 지시하도록 합니다.
+     */
+    public static boolean isOffScreenVoiceoverOnly(String... texts) {
+        if (texts == null) {
+            return false;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String t : texts) {
+            if (t != null && !t.isBlank()) {
+                sb.append(' ').append(t);
+            }
+        }
+        String s = sb.toString().toLowerCase(Locale.ROOT);
+        if (s.isBlank()) {
+            return false;
+        }
+        return s.contains("직접 말하지 않")
+                || s.contains("말하지 않고")
+                || s.contains("입 모양을 만들지")
+                || s.contains("입모양을 만들지")
+                || s.contains("입을 열지 않")
+                || s.contains("화면 밖")
+                || s.contains("화면밖")
+                || s.contains("보이스오버")
+                || s.contains("voice-over only")
+                || s.contains("off-screen narration")
+                || s.contains("나레이션만")
+                || s.contains("내레이션만");
+    }
+
+    /**
      * 2인 대화형(수험생↔선배, 교수+대학생 멘토링 등) 여부 판별 (v2.21 — 1인 선배 브이로그 오판 방지).
      *
      * <p>"친근한 선배 브이로그"나 "1인 독백"에 "선배"·"대화 톤" 같은 단어가 섞여 있어도
@@ -348,7 +381,7 @@ public final class PromptChecklistSupport {
         // 9. 포맷 · 길이 · BGM (Step 1 설정 자동 충족)
         String aspect = nonBlankOr(cmd.aspectRatio(), "16:9");
         String res = nonBlankOr(cmd.resolution(), "720p");
-        String bgm = nonBlankOr(cmd.bgmPreset(), "campus_bright");
+        String bgm = nonBlankOr(cmd.bgmPreset(), "none");
         slots.put(SLOT_FORMAT_BGM, aspect + " · " + cmd.durationSec() + "초(5초×"
                 + Math.max(2, Math.min(6, cmd.durationSec() / 5)) + "컷) · " + res + " · BGM(" + bgm + ")");
 

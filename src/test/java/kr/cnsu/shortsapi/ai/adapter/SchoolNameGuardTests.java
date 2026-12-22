@@ -99,20 +99,23 @@ class SchoolNameGuardTests {
     }
 
     /**
-     * Kling 4.0 최종 프롬프트 조립 시 기존 텍스트 속 "충남대" 오표기를 모두 교정하고,
-     * 캠퍼스 간판·현수막이 정확히 한글로 렌더링되도록 정식 교명 {@code "충남도립대학교"}를 명시하는지 검증한다.
+     * Kling 4.0 최종 프롬프트 조립 시 발화 대사 속 "충남대" 오표기는 정식 명칭 "충남도립대"로 교정하고,
+     * 시각 묘사에 섞인 비대화 한글/텍스트 오버레이/간판 지시는 원천 제거해 깨진 현수막·글자 생성을 차단하는지 검증한다 (v1.0).
      */
     @Test
     void klingPromptSpellsOfficialSchoolNameForSigns() {
         String prompt = LiveVideoGeneratorAdapter.buildKling4Prompt(
-                "Smiling student at the 충남대학교 admissions tent, speaks in Korean: \"충남대에서 만나요!\"",
+                "Smiling student at the 충남대학교 admissions booth with text overlay '지원하세요! 미래를 코딩하다', speaks in Korean: \"충남대에서 만나요!\"",
                 false, false, null, null);
         assertThat(prompt).doesNotContain("충남대");
-        assertThat(prompt).contains("\"충남도립대학교\"");
+        assertThat(prompt).doesNotContain("지원하세요");
+        assertThat(prompt).doesNotContain("text overlay");
         assertThat(prompt).contains("충남도립대에서 만나요!");
+        assertThat(prompt).contains("zero banners").contains("zero placards");
 
         String plain = LiveVideoGeneratorAdapter.buildKling4Prompt("Aerial drone shot of campus", true, false, "CAMPUS_AERIAL", null);
-        assertThat(plain).contains("\"충남도립대학교\"");
+        assertThat(plain).contains("no text on screen").contains("zero banners").contains("zero placards");
+        assertThat(plain).doesNotContain("any sign, banner or tent");
     }
 
     /** 로컬 모의 LLM 서버의 JSON 응답 전송 헬퍼 */

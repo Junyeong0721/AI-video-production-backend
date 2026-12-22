@@ -124,12 +124,12 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
 
         String aspectDesc = ratio == AspectRatioCode.PORTRAIT_9_16 ? "vertical 9:16" : "widescreen 16:9";
         String droneSuffix = "Korean university campus, " + aspectDesc + ", " + lightingDirective
-                + ", cinematic, photorealistic, no high school uniforms, "
-                + "no text on screen, no letters, no numbers on screens or signs, no logos, no watermark.";
+                + ", cinematic, photorealistic, clean blank unprinted surfaces, no high school uniforms, "
+                + "no text on screen, no letters, no banners, no placards, no signs, no logos, no watermark.";
         String characterSuffix = "Korean university campus, " + aspectDesc + ", " + cameraNote
                 + outfitDirective + ", " + lightingDirective
-                + ", cinematic, photorealistic, same character as the reference image, "
-                + "no text on screen, no letters, no numbers on screens or signs, no logos, no watermark.";
+                + ", cinematic, photorealistic, same character as the reference image, clean blank unprinted walls, "
+                + "no text on screen, no letters, no banners, no placards, no signs, no logos, no watermark.";
 
         // 수동 대본(MANUAL) 모드이면 사용자가 작성한 텍스트를 컷 수에 맞춰 균등 분할
         List<String> manualParts = cmd.scriptMode() == ScriptMode.MANUAL
@@ -294,14 +294,14 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
                     String activeVoice = seniorTurn ? secondVoiceProfile : voiceProfile;
                     promptEn = promptEn + " Two Korean university students in natural conversation; " + activeSpeaker
                             + " says in Korean: \"" + safeNarration + "\" / " + activeVoice
-                            + " / when one person is speaking, the other remains silent and listens attentively, precise lip sync, no subtitles, no background music, quiet room tone.";
+                            + " / when one person is speaking, the other remains silent and listens attentively, precise lip sync, no subtitles.";
                 } else {
                     String persona = isHighSchool
                             ? "Korean high school senior (" + (isMale ? "male" : "female") + ")"
                             : "Korean university student (" + (isMale ? "male" : "female") + ")";
                     promptEn = promptEn + " " + pronoun + " (" + persona + ") says in Korean, friendly tone: \""
                             + safeNarration + "\" / " + voiceProfile
-                            + " / clear Korean speech, precise lip sync, one speaker only, no subtitles, no background music, quiet room tone.";
+                            + " / clear Korean speech, precise lip sync, one speaker only, no subtitles.";
                 }
             }
             String range = String.format("00:%02d~00:%02d", i * CUT_SEC, (i + 1) * CUT_SEC);

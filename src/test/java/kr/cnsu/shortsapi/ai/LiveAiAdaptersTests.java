@@ -899,7 +899,7 @@ class LiveAiAdaptersTests {
                     .contains("@ref_1")
                     .contains("@ref_2")
                     .contains("shallow depth of field")
-                    .contains("blur background banners")
+                    .contains("zero hanging banners")
                     .contains("bystanders");
             assertThat(res.providerSummary()).contains("omni-multi-ref").contains("kling-4.0");
         } finally {

@@ -86,21 +86,47 @@ class KlingNoBackgroundMusicPromptTests {
             props.getKling().setAllowPrivateDownloadUrls(true);
             LiveVideoGeneratorAdapter adapter = new LiveVideoGeneratorAdapter(props, storage, objectMapper);
 
-            String talkingPromptWithoutMusicRule =
-                    "Medium shot in a computer lab, a student speaks clearly in Korean: \"RTX 4090 컴퓨터로 직접 실습해요\", no text on screen";
-            // 사진 없는 컷(text-to-video)
+            String talkingPromptWithOldNoMusic =
+                    "Medium shot in a computer lab with text overlay '지원하세요! 미래를 코딩하다', a student speaks clearly in Korean: \"RTX 4090 컴퓨터로 직접 실습해요\", no text on screen, no background music";
+            // 1) 기본값(bgmPreset=NONE -> allowNativeBgm=true): Kling이 직접 배경음악 생성, 기존 'no background music' 충돌 제거
             adapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
                     9L, 1, 2, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
-                    talkingPromptWithoutMusicRule, "RTX 4090 컴퓨터로 직접 실습해요", null, "kling-native", true));
-            // 사진 참조 컷(omni-video)
+                    talkingPromptWithOldNoMusic, "RTX 4090 컴퓨터로 직접 실습해요", null, "kling-native", true,
+                    null, null, null, true, false));
+            // 2) 5초 부분 재생성(allowNativeBgm=true, partialRegenCut=true): 인접 컷과 튀지 않게 부드러운 블렌딩 지시
             adapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
-                    9L, 1, 3, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
-                    talkingPromptWithoutMusicRule, "RTX 4090 컴퓨터로 직접 실습해요", "photos/ref.png", "kling-native", true));
+                    9L, 2, 3, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                    talkingPromptWithOldNoMusic, "RTX 4090 컴퓨터로 직접 실습해요", "photos/ref.png", "kling-native", true,
+                    null, "CLASSROOM_LAB", null, true, true));
+            // 3) 별도 서버 BGM 프리셋 선택 시(allowNativeBgm=false): 이중 믹싱 방지를 위해 Kling 'no background music' 유지
+            adapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
+                    9L, 1, 4, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                    "Medium shot in a computer lab, a student speaks clearly in Korean: \"RTX 4090 컴퓨터로 직접 실습해요\", no text on screen",
+                    "RTX 4090 컴퓨터로 직접 실습해요", "photos/ref.png", "kling-native", true,
+                    null, "CLASSROOM_LAB", null, false, false));
 
-            assertThat(submitBodies).hasSize(2);
-            for (String body : submitBodies) {
-                assertThat(klingPromptOf(body).toLowerCase()).contains("no background music");
-            }
+            assertThat(submitBodies).hasSize(3);
+            String nativeBgmPrompt = klingPromptOf(submitBodies.get(0));
+            assertThat(nativeBgmPrompt.toLowerCase())
+                    .doesNotContain("no background music")
+                    .contains("subtle natural instrumental background music")
+                    .contains("zero banners").contains("zero placards");
+            assertThat(nativeBgmPrompt).doesNotContain("text overlay").doesNotContain("지원하세요")
+                    .contains("RTX 4090 컴퓨터로 직접 실습해요");
+
+            String partialRegenPrompt = klingPromptOf(submitBodies.get(1));
+            assertThat(partialRegenPrompt.toLowerCase())
+                    .doesNotContain("no background music")
+                    .contains("blends smoothly with adjacent cuts");
+
+            String serverBgmPrompt = klingPromptOf(submitBodies.get(2));
+            assertThat(serverBgmPrompt.toLowerCase()).contains("no background music");
+
+            // 화면 밖 나레이션 전용 판별 검증 (v1.0)
+            assertThat(kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isOffScreenVoiceoverOnly(
+                    null, "영상 속 등장인물은 직접 말하지 않고 화면 밖의 여성 나레이션을 통해 소개해 주세요.")).isTrue();
+            assertThat(kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isOffScreenVoiceoverOnly(
+                    "1인 독백 직접 말하기", "캠퍼스 홍보")).isFalse();
         } finally {
             server.stop(0);
         }

@@ -371,7 +371,11 @@ public class FfmpegVideoComposerService {
                         ? String.valueOf((int) clipDurations[i])
                         : String.format(java.util.Locale.US, "%.2f", clipDurations[i]);
                 if (clipHasAudioStream(clip.clipPath())) {
-                    double vol = clip.talkingScene() ? 1.0 : 0.0;
+                    // v1.0: bgmPreset=NONE(Kling 네이티브 BGM 사용)일 때는 비발화 오프닝/전경 컷도
+                    // Kling이 만든 자연스러운 배경음악·환경음을 음소거하지 않고 유지해 컷 경계 급격한 무음 단절을 막습니다.
+                    boolean keepClipAudio = clip.talkingScene()
+                            || (req.bgmPreset() == BgmPresetCode.NONE && ttsInputIndex < 0);
+                    double vol = keepClipAudio ? 1.0 : 0.0;
                     filter.append("[").append(i).append(":a]").append(AUDIO_NORM_FILTER)
                             .append(",volume=").append(String.format(java.util.Locale.US, "%.1f", vol))
                             .append(",apad=whole_dur=").append(durStr)
@@ -409,6 +413,9 @@ public class FfmpegVideoComposerService {
             } else if (bgmInputIndex >= 0) {
                 filter.append(";[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=0.22[abgm];")
                         .append("[avoice][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
+            } else if (clips.size() > 1 && req.bgmPreset() == BgmPresetCode.NONE) {
+                // 5초 부분 재생성 등 다중 클립 연결 시 Kling 네이티브 오디오 음량 편차를 부드럽게 평탄화 (v1.0)
+                filter.append(";[avoice]dynaudnorm=f=150:g=15:m=4:p=0.9[aout]");
             } else {
                 filter.append(";[avoice]anull[aout]");
             }

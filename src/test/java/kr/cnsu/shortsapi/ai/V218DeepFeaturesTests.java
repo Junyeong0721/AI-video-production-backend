@@ -363,11 +363,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v2.36 및 subtitleAlignMode / bgmGenerationMode 노출 검증
+        // 5) 시스템 상태 API v1.0 및 subtitleAlignMode / bgmGenerationMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.36"))
+                .andExpect(jsonPath("$.appVersion").value("v1.0"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString())
                 .andExpect(jsonPath("$.storage.bgmGenerationMode").isString());
     }
@@ -440,7 +440,9 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .contains("25-30s:")
                 .contains("@ref_2")
                 .contains("2027 수시, 충남도립대 봄 캠퍼스에서 만나요!")
-                .contains("\"충남도립대학교\"");
+                .contains("zero banners")
+                .contains("zero placards")
+                .doesNotContain("any campus sign must read");
     }
 
     /**
@@ -1396,7 +1398,7 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         String clampedSingle = (String) buildKling4Prompt.invoke(
                 null, hugeVisual, true, true, "CLASSROOM_LAB", "예지관 2211호 실습실 사진 설명");
         assertThat(clampedSingle.length()).isLessThanOrEqualTo(2400);
-        assertThat(clampedSingle).contains("@ref_1").contains("@ref_2").contains("충남도립대학교");
+        assertThat(clampedSingle).contains("@ref_1").contains("@ref_2").contains("zero banners");
 
         List<ProposalSceneDto> longScenes = new ArrayList<>();
         for (int i = 1; i <= 6; i++) {

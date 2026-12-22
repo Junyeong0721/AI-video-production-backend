@@ -122,9 +122,32 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     /** 문장이 조사·연결어미로 미완성 종료된 경우 탐지 (예: "캠퍼스 전경으로", "실습실에서") */
     private static final Pattern DANGLING_PARTICLE_END_PATTERN = Pattern.compile(
             "(?:으로|에서|에게|하고|하며|해서|인데|지만|로서|로써|까지|부터|[로의와과을를은는이가])$");
-    /** 영문 연출 속 금지된 화면 텍스트 표기("displayed '등록금 0원'", "text '...'") 제거 (대사 따옴표 외부) */
+    /** 영문 연출 속 금지된 화면 텍스트·오버레이·현수막·간판 표기 제거 (대사 따옴표 외부 전용) */
     private static final Pattern FORBIDDEN_ONSCREEN_TEXT_PATTERN = Pattern.compile(
-            "(?i)(?:,\\s*)?(?:with\\s+[^,.;]*?)?(?:prominently\\s+)?(?:displayed|displaying|reading|showing\\s+text|banner\\s+with\\s+text|sign\\s+reading)\\s*['\"][^'\"]{1,40}['\"]");
+            "(?i)(?:,\\s*|\\s+and\\s+)?(?:with\\s+(?:a\\s+|an\\s+|the\\s+)?)?"
+                    + "(?:floating\\s+|bold\\s+|animated\\s+|clean\\s+|large\\s+|bright\\s+|subtle\\s+|korean\\s+|english\\s+)?"
+                    + "(?:text|title|caption|subtitle|slogan|headline|typography|wording|lettering|banner|placard|sign|signboard|billboard|poster|callout|graphic)"
+                    + "\\s+(?:overlay|overlays|card|cards|box|banner|graphics?)"
+                    + "(?:\\s*(?:saying|reading|displaying|showing|with|:))?"
+                    + "(?:\\s*['\"\\u201C][^'\"\\u201D]{1,80}['\"\\u201D])?");
+    /** 영문 연출 속 displayed/reading/banner with text/sign reading + 따옴표 문구 제거 */
+    private static final Pattern FORBIDDEN_QUOTED_SIGN_PATTERN = Pattern.compile(
+            "(?i)(?:,\\s*|\\s+and\\s+)?(?:with\\s+[^,.;]*?)?(?:prominently\\s+|clearly\\s+)?"
+                    + "(?:displayed|displaying|reading|showing\\s+text|banner\\s+(?:with\\s+text|reading|saying)|"
+                    + "placard\\s+(?:with\\s+text|reading|saying)|sign(?:board)?\\s+(?:with\\s+text|reading|saying)|"
+                    + "poster\\s+(?:with\\s+text|reading|saying)|text\\s+(?:reading|saying|showing))"
+                    + "\\s*['\"\\u201C][^'\"\\u201D]{1,80}['\"\\u201D]");
+    /** 영문 연출 속 동사형 텍스트 오버레이 지시("overlaying Korean text ...", "flashing title ...") 제거 */
+    private static final Pattern FORBIDDEN_OVERLAY_VERB_PATTERN = Pattern.compile(
+            "(?i)(?:,\\s*|\\s+and\\s+)?(?:overlay(?:ing|ed)?|superimpos(?:e|ing|ed)|flash(?:ing|ed)?)"
+                    + "\\s+(?:korean\\s+|english\\s+)?(?:text|title|slogan|caption|subtitle|words?|letters?|headline|banner|placard)[^,.;]{0,80}");
+    /** Kling 영문 프롬프트 내 보호해야 할 발화(대화/내레이션) 구문 패턴 (화면 텍스트 제거 시 보존) */
+    private static final Pattern PROTECTED_SPEECH_SEGMENT_PATTERN = Pattern.compile(
+            "(?i)(?:\\[(?:VO|Says|Speaker\\s+[AB]):\"[^\"]*\"\\]|"
+                    + "\\b(?:speaks?|says?)\\s+(?:clearly\\s+)?in\\s+Korean\\b[^\"\\u201C.;]{0,160}[\"\\u201C][^\"\\u201D]*[\"\\u201D])");
+    /** 발화 구문 바깥에 흘러들어간 비대화 한글 문자열(예: '지원하세요! 미래를 코딩하다', 충남대학교 간판 등) 제거 */
+    private static final Pattern STRAY_VISUAL_HANGUL_PATTERN = Pattern.compile(
+            "(?:['\"\\u201C][^'\"\\u201D]*[가-힣][^'\"\\u201D]*['\"\\u201D]|[가-힣]+(?:[\\s·\\-!?,]+[가-힣0-9]+)*)");
     /** 영문 프롬프트 괄호 안 음색 프로필(예: "(... voice ...)")을 탐지해 화자 성별 불일치를 강제 교정 */
     private static final Pattern VOICE_PAREN_PATTERN =
             Pattern.compile("\\(([^()]*\\bvoice\\b[^()]*)\\)", Pattern.CASE_INSENSITIVE);
@@ -437,9 +460,10 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         String moodAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_LIGHTING_MOOD, "q2");
         String cameraAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_CAMERA_WORK);
 
-        // 화자 모드 판별: 인물 없음 / 1인 발화 / 2인 교대 대화(수험생+선배) 및 성별별 음색 프로필 지정
+        // 화자 모드 판별: 인물 없음 / 화면 밖 나레이션 전용 / 1인 발화 / 2인 교대 대화(수험생+선배) 및 성별별 음색 프로필 지정
         boolean isNoCharacter = charAns != null && (charAns.contains("인물 없") || charAns.contains("장비 중심"));
-        boolean isTalking = PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, true);
+        boolean isOffScreenVo = PromptChecklistSupport.isOffScreenVoiceoverOnly(voiceAns, command.purpose(), command.scriptText());
+        boolean isTalking = !isOffScreenVo && PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, true);
         boolean isTwoPerson = isTalking && PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns);
         boolean isMale = isMaleProtagonist(charAns);
         String pronoun = isMale ? "He" : "She";
@@ -469,17 +493,17 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         ? " [2인 대화형 필수]: 2컷부터 수험생(화자 A, 고민·질문)과 선배(화자 B, 밝고 친근한 안내)가 한 컷씩 번갈아 대화하며, 각 컷에서는 반드시 한 사람만 말하고 다른 한 사람은 고개를 끄덕이며 경청(when one person is speaking, the other remains silent)하도록 visualPromptEn에 명시하세요."
                         : "");
         String exampleScene2Visual = isTalking
-                ? "Medium gimbal tracking shot in a bright modern culinary kitchen lab with shallow depth of field, a smiling young Korean university student in a white chef coat looks at the camera and speaks clearly in Korean ("
+                ? "Medium gimbal tracking shot in a bright modern culinary kitchen lab with clean blank walls and shallow depth of field, a smiling young Korean university student in a white chef coat looks at the camera and speaks clearly in Korean ("
                         + voiceProfile + "): \\\"특급호텔급 주방에서 실무 마스터!\\\", warm lighting, "
-                        + ratioDesc + ", no high school uniforms, no text on screen, no logos, no watermark"
-                : "Medium gimbal tracking shot in a bright modern culinary kitchen lab with shallow depth of field, a smiling young Korean university student in a white chef coat plates a dish with focus, warm lighting, "
-                        + ratioDesc + ", no high school uniforms, no text on screen, no logos, no watermark";
+                        + ratioDesc + ", no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark"
+                : "Medium gimbal tracking shot in a bright modern culinary kitchen lab with clean blank walls and shallow depth of field, a smiling young Korean university student in a white chef coat plates a dish with focus without speaking, warm lighting, "
+                        + ratioDesc + ", no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark";
         String exampleScene3Visual = isTalking
                 ? "Smooth slow zoom-out on a sunny green campus lawn, the same smiling student waves warmly and speaks clearly in Korean ("
                         + voiceProfile + "): \\\"2027 수시, 지금 바로 지원하세요!\\\", golden-hour light, "
-                        + ratioDesc + ", no high school uniforms, no text on screen, no logos, no watermark"
-                : "Smooth slow zoom-out on a sunny green campus lawn, the same smiling student smiles and waves warmly toward the camera, golden-hour light, "
-                        + ratioDesc + ", no high school uniforms, no text on screen, no logos, no watermark";
+                        + ratioDesc + ", no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark"
+                : "Smooth slow zoom-out on a sunny green campus lawn, the same smiling student smiles and waves warmly toward the camera without speaking, golden-hour light, "
+                        + ratioDesc + ", no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark";
 
         String systemInstruction = """
                 당신은 충남도립대학교 입시홍보영상 전문 PD 겸 Kling 4.0 네이티브 한국어 음성 프롬프트 디렉터입니다.
@@ -501,8 +525,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 4) visualPromptEn은 22~35 단어의 간결하고 구체적인 영문 Kling 디렉팅 프롬프트로 작성하세요(3안×6컷 전체 JSON이 잘리지 않도록 장황한 중복 수식어 금지):
                    - 화면비율(%s), 카메라 구도·움직임, 조명·색감, 해당 학과에 맞는 실제 대학 캠퍼스/실습실 배경과 동작 포함
                    - <user_request>에 [첨부된 실제 캠퍼스·강의실 사진]이 있으면 가장 어울리는 사진 id를 scenes[].photoId에 지정하고, 강의실·실습실 컷에는 push-in zoom과 shallow depth of field를 포함하세요.
-                   - 대학생 사복/과잠(비실험 학과 lab coat 금지), 화면에 글자·표지판·문구 표시(예: displayed '등록금 0원') 절대 금지, no high school uniforms, no text on screen, no logos, no watermark, no background music
-                   - 1번 컷은 사람 없이 캠퍼스 전경만(no people in the foreground), 2번 컷부터는 인물이 첫 1초부터 말하게 작성하세요.
+                   - 대학생 사복/과잠(비실험 학과 lab coat 금지), 화면에 글자·자막·텍스트 오버레이·현수막·플랜카드·간판·포스터·화이트보드 글자(예: text overlay '...', displayed '...', banner, placard, sign) 절대 금지! 한글 자막과 대학 공식 로고·엔딩카드는 영상 생성 후 FFmpeg에서 선명하게 합성하므로, Kling 영상은 순수 무텍스트 클린 배경(clean blank walls, no high school uniforms, no text on screen, no banners, no placards, no signs, no logos, no watermark)으로만 작성하세요.
+                   - 1번 컷은 사람 없이 캠퍼스 전경만(no people in the foreground), 2번 컷부터는 말하는 영상이면 인물이 첫 1초부터 말하고 화면 밖 나레이션 전용이면 인물은 입을 열지 않고 자연스럽게 행동(without speaking)하게 작성하세요.
                    - 말하는 영상(%s)이면 2번 컷 이후 대사 씬에 Kling 네이티브 음성(%s speaks clearly in Korean with a %s: "narrationKo")을 포함하세요.
                 5) 특정 모델 ID 문자열을 프롬프트에 하드코딩하지 마세요.
                 6) 반드시 순수 JSON 객체만 출력하세요.
@@ -548,7 +572,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 + "영상길이: " + command.durationSec() + "초 (5초 × " + cutCount + "컷)\n"
                 + "화면비율: " + ratio.getCode() + "\n"
                 + "해상도: " + (command.resolution() == null ? "720p" : command.resolution().getCode()) + "\n"
-                + "BGM: " + (command.bgmPreset() == null ? "campus_bright" : command.bgmPreset().getCode()) + "\n"
+                + "BGM: " + (command.bgmPreset() == null ? "none" : command.bgmPreset().getCode()) + "\n"
                 + "대본모드: " + (command.scriptMode() == null ? "AI" : command.scriptMode().name()) + "\n"
                 + "사용자대본: " + escapeXml(truncate(command.scriptText(), 600)) + "\n"
                 + "선택팩트: " + escapeXml(command.selectedFacts() == null ? "" : String.join(" | ", command.selectedFacts())) + "\n"
@@ -684,7 +708,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         ? sc.path("visualPromptEn").asText().trim()
                         : "Cinematic shot of Korean university campus in golden hour";
                 // 1컷은 캠퍼스 전경(무발화), 2컷 이후는 발화 설정에 따라 Kling 네이티브 음성 주입
-                // 2인 대화형이면 짝수 컷(2,4,6)=화자 A(수험생), 홀수 컷(3,5)=화자 B(선배)로 성별·음색 교대
+                // 화면 밖 나레이션 전용(isOffScreenVo)이면 인물이 입을 열지 않도록 오프스크린 내레이션 지시만 부여
                 boolean injectNativeSpeech = isTalking && sceneNo > 1;
                 boolean useSecondSpeaker = isTwoPerson && (sceneNo % 2 == 1);
                 String cutPronoun = useSecondSpeaker ? (isMale ? "She" : "He") : pronoun;
@@ -692,6 +716,13 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 String safeVisual = enforceVisualPromptSafety(
                         rawVisual, ratio, sceneNo > 1 && !isNoCharacter,
                         injectNativeSpeech, cutPronoun, cutVoice, narration);
+                if (isOffScreenVo && sceneNo > 1) {
+                    String lv = safeVisual.toLowerCase(Locale.ROOT);
+                    if (!lv.contains("without speaking") && !lv.contains("off-screen narrator")) {
+                        safeVisual = safeVisual.replaceAll("[.\\s]+$", "")
+                                + ", natural silent acting without speaking on camera, off-screen narrator only";
+                    }
+                }
                 // 2인 대화에서 LLM이 상대방 무음 지시를 빠뜨린 경우 명시적으로 덧붙여 동시 발화·립싱크 꼬임 방지
                 if (isTwoPerson && sceneNo > 1) {
                     String lowerVis = safeVisual.toLowerCase(Locale.ROOT);
@@ -798,7 +829,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 1) 기존 1차 시안의 총 컷 수(%d컷)와 수정이 필요 없는 컷의 장점은 유지하되, [2차 수정 요청]에 적힌 내용을 대사(narrationKo)와 영문 화면 연출(visualPromptEn)에 정확히 반영하세요.
                 2) 각 컷 narrationKo는 공백 제외 %d자 이내(전체 16~24자 목표)의 완결된 한국어 한 문장으로 작성하고("…으로/…에서/…하고"처럼 미완성 조사 끝맺음 및 임의 사람 이름 금지), 학교 이름은 반드시 "충남도립대학교" 또는 "충남도립대"로 쓰세요.
                 3) %s
-                4) 강의실/실습실 컷에는 부드러운 카메라 줌인(smooth slow camera push-in zoom)과 shallow depth of field를 포함하고, 교복·화면문자·로고·워터마크·배경음악 금지 규칙을 유지하세요.
+                4) 강의실/실습실 컷에는 부드러운 카메라 줌인(smooth slow camera push-in zoom), clean blank walls, shallow depth of field를 포함하고, 화면 속 글자·텍스트 오버레이·현수막·플랜카드·간판·교복·로고·워터마크 금지 규칙을 반드시 유지하세요.
                 5) 반드시 {"scenes":[{"sceneNo":1,"label":"...","photoId":"...","narrationKo":"...","visualPromptEn":"..."}]} 형식의 순수 JSON만 출력하세요.
                 """.formatted(
                 base.size(),
@@ -1243,9 +1274,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         // 충남도립대학교(Chungnam State University)를 충남대학교(Chungnam National University)로 오번역하는 현상 자동 교정
         p = p.replaceAll("(?i)Chungnam\\s+National\\s+University", "Chungnam State University");
         p = normalizeSchoolName(p);
-        // 화면에 한글·문구를 그려 넣으라는 금지 지시("displayed '등록금 0원'" 등) 제거 (v2.19)
-        p = FORBIDDEN_ONSCREEN_TEXT_PATTERN.matcher(p).replaceAll("");
-        p = p.replaceAll("\\s*,\\s*,+", ", ").replaceAll("\\s{2,}", " ").trim();
+        // 화면에 한글·오버레이·현수막·간판 문구를 그려 넣으라는 금지 지시와 비대화 한글 텍스트를 원천 제거 (v1.0)
+        p = stripForbiddenOnScreenText(p);
         // 말미 마침표/쉼표 정리로 후속 가드 태그 연결 시 "., " 형태 방지
         p = p.replaceAll("[\\s.,]+$", "");
         String expectedRatio = ratio == AspectRatioCode.PORTRAIT_9_16 ? "9:16" : "16:9";
@@ -1294,6 +1324,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         if (!lower.contains("no text")) {
             sb.append(", no text on screen");
         }
+        if (!lower.contains("no banners") && !lower.contains("no placards")) {
+            sb.append(", no banners, no placards, no signs");
+        }
         if (!lower.contains("no logos") && !lower.contains("no logo")) {
             sb.append(", no logos");
         }
@@ -1305,6 +1338,44 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             return stripped.trim();
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * Kling 영문 연출 프롬프트에서 화면 텍스트 오버레이·현수막·플랜카드·간판 문구와
+     * 발화 구문 바깥에 섞인 비대화 한글 텍스트를 원천 제거합니다 (v1.0).
+     *
+     * <p>Kling 네이티브 한국어 대사({@code speaks clearly in Korean ... "..."}) 및
+     * 멀티샷 발화 태그({@code [VO:"..."]}, {@code [Says:"..."]}, {@code [Speaker A/B:"..."]})는
+     * 임시 플레이스홀더로 보호한 뒤 원형 그대로 복원하므로 음성은 100% 보존됩니다.</p>
+     */
+    public static String stripForbiddenOnScreenText(String rawPrompt) {
+        if (rawPrompt == null || rawPrompt.isBlank()) {
+            return rawPrompt == null ? "" : "";
+        }
+        List<String> protectedSpeech = new ArrayList<>();
+        Matcher sm = PROTECTED_SPEECH_SEGMENT_PATTERN.matcher(rawPrompt);
+        StringBuffer masked = new StringBuffer();
+        while (sm.find()) {
+            String token = "__CNSU_DLG_" + protectedSpeech.size() + "__";
+            protectedSpeech.add(sm.group());
+            sm.appendReplacement(masked, token);
+        }
+        sm.appendTail(masked);
+
+        String cleaned = masked.toString();
+        cleaned = FORBIDDEN_ONSCREEN_TEXT_PATTERN.matcher(cleaned).replaceAll("");
+        cleaned = FORBIDDEN_QUOTED_SIGN_PATTERN.matcher(cleaned).replaceAll("");
+        cleaned = FORBIDDEN_OVERLAY_VERB_PATTERN.matcher(cleaned).replaceAll("");
+        cleaned = STRAY_VISUAL_HANGUL_PATTERN.matcher(cleaned).replaceAll("");
+
+        for (int i = 0; i < protectedSpeech.size(); i++) {
+            cleaned = cleaned.replace("__CNSU_DLG_" + i + "__", protectedSpeech.get(i));
+        }
+        return cleaned
+                .replaceAll("\\s*([,.;])(\\s*[,.;])+", "$1")
+                .replaceAll("\\s{2,}", " ")
+                .replaceAll("^[\\s,.;]+", "")
+                .trim();
     }
 
     // ==========================================================================

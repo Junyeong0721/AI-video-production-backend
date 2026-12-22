@@ -2692,7 +2692,7 @@ public class ContentRequestService {
         LocalDate desiredDate = parseDate(dto.desiredPublishDate());
         VideoResolution resolution = dto.resolution() == null ? VideoResolution.P720 : dto.resolution();
         AspectRatioCode aspectRatio = dto.aspectRatio() == null ? AspectRatioCode.LANDSCAPE_16_9 : dto.aspectRatio();
-        BgmPresetCode bgmPreset = dto.bgmPreset() == null ? BgmPresetCode.CAMPUS_BRIGHT : dto.bgmPreset();
+        BgmPresetCode bgmPreset = dto.bgmPreset() == null ? BgmPresetCode.NONE : dto.bgmPreset();
         ScriptMode scriptMode = dto.scriptMode() == null ? ScriptMode.AI : dto.scriptMode();
         String scriptText = dto.scriptText() == null ? "" : dto.scriptText().trim();
         if (scriptMode == ScriptMode.MANUAL && !scriptText.isEmpty()) {
@@ -4499,7 +4499,7 @@ public class ContentRequestService {
         if (prompt == null) {
             return null;
         }
-        String normalized = prompt.trim();
+        String normalized = kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.stripForbiddenOnScreenText(prompt.trim());
         if (normalized.isEmpty()) {
             return "";
         }
@@ -4518,7 +4518,9 @@ public class ContentRequestService {
             missing.add("no high school uniforms");
         }
         if (!lower.contains("no text on screen") && !lower.contains("no text")) {
-            missing.add("no text on screen, no letters, no logos");
+            missing.add("no text on screen, no letters, no banners, no placards, no signs, no logos");
+        } else if (!lower.contains("no banners") && !lower.contains("no placards")) {
+            missing.add("no banners, no placards, no signs");
         }
         if (!lower.contains("no watermark")) {
             missing.add("no watermark");

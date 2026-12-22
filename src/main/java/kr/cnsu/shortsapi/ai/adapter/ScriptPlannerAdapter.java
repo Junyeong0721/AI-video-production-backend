@@ -187,7 +187,7 @@ public interface ScriptPlannerAdapter {
                 String combinedExtractedText
         ) {
             this(requestId, title, dept, purpose, durationSec, documentFacts, combinedExtractedText,
-                    "", "16:9", "720p", "campus_bright", "clean_white", 0, false, Map.of(), List.of(), List.of());
+                    "", "16:9", "720p", "none", "clean_white", 0, false, Map.of(), List.of(), List.of());
         }
     }
 

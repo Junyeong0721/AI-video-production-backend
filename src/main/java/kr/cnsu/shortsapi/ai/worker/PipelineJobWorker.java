@@ -1186,6 +1186,7 @@ public class PipelineJobWorker {
                     }
                 };
 
+                boolean allowNativeBgm = ctx.bgmPreset() == null || ctx.bgmPreset() == BgmPresetCode.NONE;
                 VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateContinuous(
                         new VideoGeneratorAdapter.ContinuousGenerationCommand(
                                 job.requestId(),
@@ -1200,7 +1201,8 @@ public class PipelineJobWorker {
                                 characterRefId,
                                 aiProperties.getLipsyncMode(),
                                 anyTalking,
-                                ctx.storyScenarioMode()
+                                ctx.storyScenarioMode(),
+                                allowNativeBgm
                         ),
                         tracker
                 );
@@ -1839,6 +1841,8 @@ public class PipelineJobWorker {
                 txTemplate.executeWithoutResult(s -> touchJobHeartbeat(job.id()));
             }
         };
+        boolean allowNativeBgm = ctx.bgmPreset() == null || ctx.bgmPreset() == BgmPresetCode.NONE;
+        boolean partialRegenCut = "PARTIAL_REGEN".equals(job.jobType());
         VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateCut(
                 new VideoGeneratorAdapter.CutGenerationCommand(
                         job.requestId(), job.targetVersion(), sc.sceneNo(), cutDur,
@@ -1846,7 +1850,8 @@ public class PipelineJobWorker {
                         sc.visualPromptEn() == null ? "" : sc.visualPromptEn(),
                         sc.narrationKo() == null ? "" : sc.narrationKo(),
                         refPhotoKey, aiProperties.getLipsyncMode(), talking,
-                        secondaryRefKey, refSceneTag, refDesc
+                        secondaryRefKey, refSceneTag, refDesc,
+                        allowNativeBgm, partialRegenCut
                 ), cutTracker);
         BigDecimal cutCost = generated.costUsd() == null
                 ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);

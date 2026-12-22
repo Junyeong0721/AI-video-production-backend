@@ -111,7 +111,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneId.of("Asia/Seoul"));
     /** 레거시 `/v1/` API 전용 negative_prompt (Kling 4.0은 별도 필드가 없어 본문 꼬리 가드로 주입). */
     private static final String NEGATIVE_PROMPT =
-            "high school uniform, school uniform, text on screen, subtitle, watermark, logo, distorted hands, extra fingers";
+            "high school uniform, school uniform, text on screen, subtitle, floating text, caption, title card, "
+                    + "banner, placard, poster, signboard, billboard, wall text, garbled text, distorted letters, "
+                    + "watermark, logo, distorted hands, extra fingers";
     /** LLM·이전 단계가 붙인 대사 지시(… speaks/says … "대사") 한 덩어리. 앞 구분자(쉼표 등)는 group(1)로 보존합니다. */
     private static final Pattern SPEECH_CLAUSE_PATTERN = Pattern.compile(
             "(?i)(^|[,.;]\\s*)[^,.;]*?\\b(speaks?|says?|narrat\\w*|voice-?over)\\b[^\"\u201C]*[\"\u201C][^\"\u201D]*[\"\u201D]");
@@ -508,12 +510,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 String tag = ref.sceneTag() == null ? "" : ref.sceneTag().trim().toUpperCase(Locale.ROOT);
                 roles.append("@").append(ref.refId()).append("=");
                 switch (tag) {
-                    case "CAMPUS_AERIAL" -> roles.append("CNSU red-brick campus aerial; ");
-                    case "CLASSROOM_LAB" -> roles.append("university lab interior(slow push-in zoom, shallow DoF blur background text/bystanders); ");
+                    case "CAMPUS_AERIAL" -> roles.append("CNSU red-brick campus aerial(clean scenery, no overlaid text or signs); ");
+                    case "CLASSROOM_LAB" -> roles.append("university lab interior(clean blank walls, zero banners/placards/wall text, slow push-in zoom, shallow DoF softly blurring background); ");
                     case "CHARACTER" -> roles.append("main Korean university student(keep exact face & hair; keep clothes unless outfit change specified); ");
-                    case "FACILITY" -> roles.append("university facility interior; ");
-                    case "EVENT" -> roles.append("campus event(blur background banners); ");
-                    default -> roles.append("campus reference; ");
+                    case "FACILITY" -> roles.append("university facility interior(clean blank walls, zero banners/placards/signs); ");
+                    case "EVENT" -> roles.append("campus event(clean background, zero banners/placards/signs, shallow DoF); ");
+                    default -> roles.append("campus reference(clean text-free surfaces); ");
                 }
             }
         }
@@ -559,8 +561,13 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     : "[Voice] " + primaryVoice + ". ";
         }
 
-        // Kling 4.0은 별도 negative_prompt/BGM 토글이 없으므로 교복·텍스트·로고·배경음악 금지와 교명 표기를 꼬리에 1회 집약
-        String tailGuard = "No high school uniforms, no text/logos/watermark, no background music; any campus sign must read \"충남도립대학교\".";
+        // Kling 4.0은 별도 negative_prompt/BGM 토글이 없으므로 무텍스트 클린 배경과 BGM 정책을 꼬리에 1회 집약 (v1.0)
+        // - bgmPreset=NONE(기본값, allowNativeBgm=true): Kling이 장면에 어울리는 자연스러운 배경음악을 함께 생성
+        // - 별도 서버 BGM 프리셋 지정 시(allowNativeBgm=false): Kling 자체 음악을 억제해 이중 믹싱 충돌 방지
+        String bgmTail = command.allowNativeBgm()
+                ? "natural cohesive soft instrumental background music matching the scene mood, kept gentle under clear Korean speech."
+                : "no background music.";
+        String tailGuard = "Clean cinematic footage with blank unprinted walls and empty surfaces; strictly zero on-screen text, zero floating captions, zero banners, zero placards, zero posters, zero signs, zero logos, zero watermarks, no high school uniforms, " + bgmTail;
         int maxBodyChars = maxPromptChars - tailGuard.length() - 2;
         String header = (roles.toString() + intro + voiceHeader).trim();
 
@@ -588,6 +595,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (sc.sceneNo() <= 1) {
                 rawVisual = enforceOpeningCampusOnly(rawVisual, sc.sceneNo());
             }
+            // LLM·수동 편집 경로에서 흘러들어간 화면 오버레이 텍스트('지원하세요!' 등)·현수막·비대화 한글 문구 제거 (v1.0)
+            rawVisual = LiveScriptPlannerAdapter.stripForbiddenOnScreenText(rawVisual);
             // 컷별로 중복 반복되는 대사 구문·금지 규칙·화면비 문구를 제거(헤더/tailGuard에 1회만 선언해 글자 예산 확보)
             String cleanVisual = SPEECH_CLAUSE_PATTERN.matcher(rawVisual).replaceAll("$1")
                     .replaceAll("(?i),?\\s*college students in casual clothes or college varsity jackets", "")
@@ -595,6 +604,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     .replaceAll("(?i),?\\s*no high school uniforms", "")
                     .replaceAll("(?i),?\\s*no school uniforms", "")
                     .replaceAll("(?i),?\\s*no text on screen", "")
+                    .replaceAll("(?i),?\\s*no banners", "")
+                    .replaceAll("(?i),?\\s*no placards", "")
+                    .replaceAll("(?i),?\\s*no signs", "")
                     .replaceAll("(?i),?\\s*no logos?", "")
                     .replaceAll("(?i),?\\s*no watermark", "")
                     .replaceAll("(?i),?\\s*no background music", "")
@@ -632,11 +644,15 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             }
             if (command.anyTalkingScene() && !narration.isBlank()
                     && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
-                // 1컷은 오프닝 전경 위 화면 밖 내레이션([VO:...]), 2컷 이상은 1인([Says:...]) 또는 2인([Speaker A/B:...]) 발화 태그로 구분
-                if (sc.sceneNo() <= 1) {
+                // 1컷 오프닝 또는 화면 밖 나레이션 전용 컷은 [VO:...], 2컷 이상 직접 발화는 1인([Says:...])/2인([Speaker A/B:...])으로 구분
+                String lowerRaw = rawVisual.toLowerCase(Locale.ROOT);
+                boolean offScreenVoBeat = sc.sceneNo() <= 1
+                        || lowerRaw.contains("off-screen narrator")
+                        || lowerRaw.contains("without speaking")
+                        || lowerRaw.contains("nobody on screen talks");
+                if (offScreenVoBeat) {
                     speech.append(" [VO:\"").append(narration).append("\"]");
                 } else {
-                    String lowerRaw = rawVisual.toLowerCase(Locale.ROOT);
                     boolean twoPersonBeat = anyTwoPerson || lowerRaw.contains("two korean university students")
                             || lowerRaw.contains("speaker a") || lowerRaw.contains("speaker b");
                     if (twoPersonBeat) {
@@ -721,7 +737,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 primaryRefBase64 != null,
                 secondaryRefBase64 != null,
                 effectiveTag,
-                command.refPhotoDescription()
+                command.refPhotoDescription(),
+                command.allowNativeBgm(),
+                command.partialRegenCut()
         );
 
         Map<String, Object> settings = new LinkedHashMap<>();
@@ -816,7 +834,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 .replaceAll("^[\\s,.;]+", "")
                 .replaceAll("[\\s,.;]+$", "");
         String line = narrationKo.trim().replaceAll("\\s+", " ").replace("\"", "'");
-        String directive = sceneNo <= 1
+        String lowerBase = base.toLowerCase(Locale.ROOT);
+        boolean offScreenVo = sceneNo <= 1
+                || lowerBase.contains("off-screen narrator")
+                || lowerBase.contains("without speaking")
+                || lowerBase.contains("nobody on screen talks");
+        String directive = offScreenVo
                 ? "An off-screen narrator (" + voice + ") speaks in Korean from the very first second: \""
                         + line + "\", while nobody on screen talks."
                 : "One continuous shot with no cutaways or scene changes: from the very first second the student is on screen, "
@@ -907,29 +930,50 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             String refSceneTag,
             String refDescription
     ) {
+        return buildKling4Prompt(rawVisualPrompt, hasRef1, hasRef2, refSceneTag, refDescription, true, false);
+    }
+
+    static String buildKling4Prompt(
+            String rawVisualPrompt,
+            boolean hasRef1,
+            boolean hasRef2,
+            String refSceneTag,
+            String refDescription,
+            boolean allowNativeBgm,
+            boolean partialRegenCut
+    ) {
         String p = rawVisualPrompt == null ? "" : rawVisualPrompt.trim();
         if (p.isBlank()) {
             p = "Cinematic shot of Chungnam State University campus in golden hour";
         }
-        // 다른 대학인 "충남대(학교)"가 대사·간판에 그려지지 않도록 정식 이름으로 바로잡습니다(화면에서 고친 지시 포함).
+        // 다른 대학인 "충남대(학교)"가 대사에 섞이지 않도록 정식 이름으로 바로잡고, 화면 오버레이 텍스트·비대화 한글 문구를 제거합니다.
         p = LiveScriptPlannerAdapter.normalizeSchoolName(p);
+        p = LiveScriptPlannerAdapter.stripForbiddenOnScreenText(p);
+        if (allowNativeBgm) {
+            // Kling 네이티브 BGM 허용 모드에서는 기존 프롬프트/LLM에 남아있을 수 있는 'no background music' 충돌 문구를 제거
+            p = p.replaceAll("(?i),?\\s*no background music", "")
+                    .replaceAll("(?i),?\\s*no music\\b", "")
+                    .replaceAll("\\s*,\\s*,+", ", ")
+                    .replaceAll("\\s{2,}", " ")
+                    .trim();
+        }
         String lower = p.toLowerCase(Locale.ROOT);
         String tag = refSceneTag == null ? "" : refSceneTag.trim().toUpperCase(Locale.ROOT);
         StringBuilder prefix = new StringBuilder();
         if (hasRef1 && !lower.contains("@ref_1")) {
             switch (tag) {
                 case "CAMPUS_AERIAL" -> prefix.append(
-                        "Using @ref_1 as exact visual reference for the Chungnam State University campus red-brick buildings, athletic field, and hillside architecture, ");
+                        "Using @ref_1 as exact visual reference for the Chungnam State University campus red-brick buildings, athletic field, and hillside architecture (clean scenery with no overlaid text or signs), ");
                 case "CLASSROOM_LAB" -> prefix.append(
-                        "Using @ref_1 as the authentic university classroom/computer lab environment, desks, and monitor layout with a smooth slow camera push-in zoom toward the speaking student (use shallow depth of field to softly blur background banners and screen text so no warped text appears, without copying bystanders' faces), ");
+                        "Using @ref_1 as the authentic university classroom/computer lab environment with clean blank unprinted back walls and zero hanging banners, placards, posters, or readable screen text, smooth slow camera push-in zoom toward the student with shallow depth of field softly blurring background surfaces, without copying bystanders' faces, ");
                 case "CHARACTER" -> prefix.append(
                         "Preserving the exact protagonist's facial features, hairstyle, and university outfit from @ref_1, ");
                 case "FACILITY" -> prefix.append(
-                        "Using @ref_1 as authentic visual reference for the university facility interior and bright campus atmosphere, ");
+                        "Using @ref_1 as authentic visual reference for the university facility interior with clean blank unprinted walls and no banners, placards, or wall signs, ");
                 case "EVENT" -> prefix.append(
-                        "Using @ref_1 as authentic visual reference for the university campus lecture/event atmosphere (softly blurring background banners so no text warps), ");
+                        "Using @ref_1 as authentic visual reference for the university campus atmosphere with clean background surfaces and zero hanging banners, placards, or text signs (shallow depth of field), ");
                 default -> prefix.append(
-                        "Using @ref_1 as visual reference for the authentic campus environment/subject, ");
+                        "Using @ref_1 as visual reference for the authentic campus environment with clean text-free surfaces, ");
             }
         }
         // @ref_2 인물 참조 시 씬 프롬프트에 의상 변경 키워드가 있으면 복장 고정 지시와 충돌하므로 얼굴·헤어만 고정
@@ -951,23 +995,31 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 suffix.append(", preserving the exact protagonist's facial features, hairstyle, and university outfit consistently from @ref_2");
             }
         }
-        // Kling 4.0은 별도 negative_prompt 필드가 없으므로 필수 금지 항목이 누락된 경우 본문에 자연스럽게 보강
+        // Kling 4.0은 별도 negative_prompt 필드가 없으므로 무텍스트 클린 배경·현수막/간판/오버레이 전면 차단과 BGM 억제를 꼬리에 집약
         if (!lower.contains("no high school uniforms") && !lower.contains("no school uniforms")) {
             suffix.append(", no high school uniforms");
         }
         if (!lower.contains("no text")) {
             suffix.append(", no text on screen");
         }
+        if (!lower.contains("no banners") && !lower.contains("no placards")) {
+            suffix.append(", clean blank unprinted walls, zero floating captions, zero banners, zero placards, zero signs");
+        }
         if (!lower.contains("watermark")) {
             suffix.append(", no logos, no watermark");
         }
-        // Kling 4.0은 기본으로 배경음악을 넣을 수 있고 끄는 스위치가 없어(프롬프트 지시만 가능),
-        // 빠지면 컷마다 서로 다른 음악이 생성되어 합친 영상에서 노래가 계속 바뀝니다. BGM은 FFmpeg에서 한 곡으로 깝니다.
-        if (!lower.contains("no background music") && !lower.contains("no music")) {
-            suffix.append(", no background music");
-        }
-        if (!p.contains("\"충남도립대학교\"")) {
-            suffix.append(", if the university name appears on any sign, banner or tent, write it exactly as \"충남도립대학교\" (Chungnam State University)");
+        // v1.0 BGM 정책:
+        // - 기본값(bgmPreset=NONE, allowNativeBgm=true): Kling이 직접 자연스러운 배경음악 생성
+        //   (단, 5초 부분 재생성 컷은 인접 기존 컷과 음악이 튀지 않도록 매우 부드럽고 최소한의 앰비언트 언더스코어로 블렌딩 유도)
+        // - 서버 BGM 프리셋 지정 시(allowNativeBgm=false): FFmpeg에서 단일 트랙 BGM을 깔므로 Kling 음악 억제
+        if (!allowNativeBgm) {
+            if (!lower.contains("no background music") && !lower.contains("no music")) {
+                suffix.append(", no background music");
+            }
+        } else if (partialRegenCut) {
+            suffix.append(", very soft minimal ambient background music without sudden beats or loud intro so audio blends smoothly with adjacent cuts");
+        } else {
+            suffix.append(", subtle natural instrumental background music matching the scene mood kept soft under clear Korean speech");
         }
         String middle = p.replaceAll("[\\s.,]+$", "");
         // 단일 컷 / S06 부분 재생성도 Kling 4.0 2,500자 상한 이내(<= 2,400자)로 안전 클램핑 (v2.27)
