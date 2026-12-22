@@ -69,6 +69,18 @@ public class FfmpegVideoComposerService {
     private static final long FFMPEG_TIMEOUT_SECONDS = 180L;
     /** 모든 오디오 브랜치(클립·TTS·BGM·무음 소스)를 동일 규격으로 통일해 acrossfade/amix 불일치 오류를 막는 필터 체인 */
     private static final String AUDIO_NORM_FILTER = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo";
+    /**
+     * 최종 오디오 마스터링 체인 (v1.0.1):
+     * Kling 원본이 -12 LUFS / -0.1 dBFS로 과도하게 크게 마스터링되어 AAC 재인코딩 시 치찰음·클리핑이 발생하는 문제를 해소하기 위해
+     * 유튜브·홍보영상 표준(-16 LUFS, True Peak -2.0 dBTP)으로 정규화하고 피크 리미터(0.82 ≈ -1.7 dB, 자동 게인업 비활성)로 천장을 보호합니다.
+     */
+    private static final String AUDIO_MASTER_FILTER =
+            "loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.82:level=disabled:attack=5:release=50";
+    /** 엔딩카드 결합 등 2차 패스에서는 이미 마스터링된 라우드니스를 중복 변형하지 않고 피크 천장(0.84 ≈ -1.5 dB)만 안전하게 보호합니다. */
+    private static final String AUDIO_SAFETY_LIMITER =
+            "alimiter=limit=0.84:level=disabled:attack=5:release=50";
+    /** AAC 손실 재인코딩 열화 및 고음 치찰음 왜곡을 방지하기 위한 오디오 인코딩 비트레이트 */
+    private static final String AUDIO_BITRATE = "192k";
     private static final String DEFAULT_LINUX_CJK_FONT =
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
     private static final DateTimeFormatter PHYSICAL_TS_FMT =
@@ -402,23 +414,25 @@ public class FfmpegVideoComposerService {
                     prevAudio = outAudio;
                 }
             }
-            // TTS/BGM 믹싱: duration=first로 본 영상 길이에 맞춰 종료하고, normalize=0으로 입력 수(2~3)에 따른 자동 음량 감쇄를 방지
+            // TTS/BGM 믹싱: duration=first로 본 영상 길이에 맞춰 종료하고, normalize=0으로 입력 수(2~3)에 따른 자동 음량 감쇄를 방지한 뒤
+            // 최종 -16 LUFS / -2.0 dBTP 정규화 + 피크 리미터를 적용해 Kling 고음량 원본의 AAC 클리핑을 차단합니다.
             if (ttsInputIndex >= 0 && bgmInputIndex >= 0) {
                 filter.append(";[").append(ttsInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=1.0[atts];")
                         .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=0.22[abgm];")
-                        .append("[avoice][atts][abgm]amix=inputs=3:duration=first:dropout_transition=2:normalize=0[aout]");
+                        .append("[avoice][atts][abgm]amix=inputs=3:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (ttsInputIndex >= 0) {
                 filter.append(";[").append(ttsInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=1.0[atts];")
-                        .append("[avoice][atts]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
+                        .append("[avoice][atts]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (bgmInputIndex >= 0) {
                 filter.append(";[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=0.22[abgm];")
-                        .append("[avoice][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
+                        .append("[avoice][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (clips.size() > 1 && req.bgmPreset() == BgmPresetCode.NONE) {
                 // 5초 부분 재생성 등 다중 클립 연결 시 Kling 네이티브 오디오 음량 편차를 부드럽게 평탄화 (v1.0)
-                filter.append(";[avoice]dynaudnorm=f=150:g=15:m=4:p=0.9[aout]");
+                filter.append(";[avoice]dynaudnorm=f=150:g=15:m=4:p=0.9[amixed]");
             } else {
-                filter.append(";[avoice]anull[aout]");
+                filter.append(";[avoice]anull[amixed]");
             }
+            filter.append(";[amixed]").append(AUDIO_MASTER_FILTER).append("[aout]");
         }
 
         cmd.add("-filter_complex");
@@ -429,7 +443,7 @@ public class FfmpegVideoComposerService {
             cmd.add("-map");
             cmd.add("[aout]");
         }
-        // 모든 브라우저·모바일 호환성을 위해 H.264(yuv420p) + AAC 128k + 웹 스트리밍 즉시 재생용 moov 전치(+faststart) 적용
+        // 모든 브라우저·모바일 호환성을 위해 H.264(yuv420p) + AAC 192k + 웹 스트리밍 즉시 재생용 moov 전치(+faststart) 적용
         cmd.add("-c:v");
         cmd.add("libx264");
         cmd.add("-pix_fmt");
@@ -437,7 +451,7 @@ public class FfmpegVideoComposerService {
         cmd.add("-c:a");
         cmd.add("aac");
         cmd.add("-b:a");
-        cmd.add("128k");
+        cmd.add(AUDIO_BITRATE);
         cmd.add("-movflags");
         cmd.add("+faststart");
         cmd.add(outputPath.toString());
@@ -675,13 +689,15 @@ public class FfmpegVideoComposerService {
     }
 
     /**
-     * AI 생성 영상 뒤에 2.5초 네이비·골드 브랜드 공식 엔딩카드를 0.35초 {@code xfade/acrossfade}로 부드럽게 이어 붙입니다 (v2.19).
+     * AI 생성 영상 뒤에 2.5초 네이비·골드 브랜드 공식 엔딩카드를 부드러운 페이드 전환과 {@code concat}으로 이어 붙입니다 (v1.0.1).
      *
      * <p><b>설계 포인트:</b></p>
      * <ul>
      *   <li>본 영상의 실제 해상도와 길이를 {@code ffprobe}로 감지해 9:16 세로 쇼츠와 16:9 가로 영상 모두 왜곡 없는 반응형 여백·폰트 크기를 계산합니다.</li>
      *   <li>배지/헤드라인/서브문구/CTA 4개 문구는 모두 임시 UTF-8 텍스트 파일({@code textfile}) + {@code expansion=none}으로 전달해 FFmpeg 필터 인젝션을 원천 차단합니다.</li>
-     *   <li>본 영상 오디오는 마지막 0.8초간 부드럽게 페이드아웃하고, 엔딩카드 구간의 2.5초 무음과 {@code acrossfade}로 자연스럽게 이어 줍니다.</li>
+     *   <li>FFmpeg 4.4에서 합성 {@code color+drawtext} 소스를 {@code xfade}로 이으면 75프레임 전체가 {@code AV_NOPTS_VALUE}로 드롭되는 버그가 있으므로,
+     *       본 영상 말미 0.35초 페이드아웃 → 엔딩카드 0.35초 페이드인/아웃 → {@code concat=n=2:v=1:a=0} 및 {@code anullsrc + concat=n=2:v=0:a=1}로
+     *       모든 FFmpeg 버전에서 영상·오디오 길이가 100% 일치하도록 보장합니다.</li>
      * </ul>
      */
     public boolean appendOfficialEndingCard(
@@ -704,8 +720,8 @@ public class FfmpegVideoComposerService {
         double mainDur = probeClipDurationSec(mainVideoPath, fallbackDurationSec);
         boolean hasAudio = clipHasAudioStream(mainVideoPath);
         double cardDur = 2.5;
-        double xfadeDur = 0.35;
-        double xfadeOffset = Math.max(0.5, mainDur - xfadeDur);
+        double fadeDur = 0.35;
+        double mainFadeStart = Math.max(0.5, mainDur - fadeDur);
 
         String baseName = outputPath.getFileName().toString();
         Path badgeFile = outputPath.resolveSibling(baseName + ".ec.badge.txt");
@@ -743,72 +759,21 @@ public class FfmpegVideoComposerService {
             int ctaSize = fitCardFontSize(cta, innerW - 24, 14, Math.max(15, (int) Math.round(height * (portrait ? 0.020 : 0.027))));
             String fontArg = resolveFontArg();
 
-            // 엔딩카드 그래픽 생성: 브랜드 네이비(#0F2744) 캔버스 → 골드 테두리·포인트 바 → 4단 중앙 정렬 텍스트 → AI 워터마크 → 0.35초 끝 페이드아웃
-            StringBuilder cardVf = new StringBuilder();
-            cardVf.append("color=c=#0F2744:s=").append(width).append("x").append(height)
-                    .append(":r=30:d=").append(String.format(java.util.Locale.US, "%.2f", cardDur))
-                    .append(",format=yuv420p")
-                    // 은은한 브랜드 프레임 + 중앙 상단 골드 포인트 바
-                    .append(",drawbox=x=").append(padX).append(":y=").append(padY)
-                    .append(":w=").append(width - padX * 2).append(":h=").append(height - padY * 2)
-                    .append(":color=#D4AF37@0.35:t=2")
-                    .append(",drawbox=x=").append(barX).append(":y=").append((int) Math.round(height * 0.31))
-                    .append(":w=").append(barW).append(":h=").append(barH).append(":color=#D4AF37@0.95:t=fill")
-                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(badgeFile))
-                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.24))
-                    .append(":fontsize=").append(badgeSize).append(":fontcolor=#E8D28A")
-                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(headFile))
-                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.40))
-                    .append(":fontsize=").append(headSize).append(":fontcolor=white")
-                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(subFile))
-                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.56))
-                    .append(":fontsize=").append(subSize).append(":fontcolor=#D6E4F5")
-                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(ctaFile))
-                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.72))
-                    .append(":fontsize=").append(ctaSize).append(":fontcolor=white@0.95:box=1:boxcolor=#1D4ED8@0.75:boxborderw=12");
-            if (showWatermark && watermarkFilePath != null && Files.isRegularFile(watermarkFilePath)) {
-                cardVf.append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(watermarkFilePath))
-                        .append("':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.85:box=1:boxcolor=black@0.45:boxborderw=8");
-            }
-            cardVf.append(",fade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", cardDur - 0.35))
-                    .append(":d=0.35[vcard];");
-
-            String mainDurStr = String.format(java.util.Locale.US, "%.2f", mainDur);
-            StringBuilder fc = new StringBuilder();
-            fc.append("[0:v]scale=").append(width).append(":").append(height)
-                    .append(":force_original_aspect_ratio=decrease,pad=")
-                    .append(width).append(":").append(height)
-                    .append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[vmain];");
-            fc.append(cardVf);
-            fc.append("[vmain][vcard]xfade=transition=fade:duration=")
-                    .append(String.format(java.util.Locale.US, "%.2f", xfadeDur))
-                    .append(":offset=").append(String.format(java.util.Locale.US, "%.2f", xfadeOffset))
-                    .append("[vout];");
-            if (hasAudio) {
-                fc.append("[0:a]").append(AUDIO_NORM_FILTER)
-                        .append(",apad=whole_dur=").append(mainDurStr)
-                        .append(",atrim=0:").append(mainDurStr)
-                        .append(",asetpts=PTS-STARTPTS")
-                        .append(",afade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", Math.max(0.2, mainDur - 0.8)))
-                        .append(":d=0.8[amain];")
-                        .append("aevalsrc=0:c=stereo:s=44100:d=").append(String.format(java.util.Locale.US, "%.2f", cardDur))
-                        .append(",").append(AUDIO_NORM_FILTER).append("[acard];")
-                        .append("[amain][acard]acrossfade=d=").append(String.format(java.util.Locale.US, "%.2f", xfadeDur))
-                        .append(":c1=tri:c2=tri[aout]");
-            } else {
-                fc.append("aevalsrc=0:c=stereo:s=44100:d=")
-                        .append(String.format(java.util.Locale.US, "%.2f", mainDur + cardDur - xfadeDur))
-                        .append(",").append(AUDIO_NORM_FILTER).append("[aout]");
-            }
+            String fc = buildEndingCardFilterComplex(
+                    width, height, mainDur, cardDur, fadeDur, mainFadeStart, hasAudio,
+                    padX, padY, barX, barW, barH, fontArg,
+                    badgeFile, headFile, subFile, ctaFile,
+                    badgeSize, headSize, subSize, ctaSize,
+                    showWatermark, watermarkFilePath);
 
             List<String> cmd = List.of(
                     ffmpegBinary(), "-nostdin", "-y",
                     "-i", mainVideoPath.toString(),
-                    "-filter_complex", fc.toString(),
+                    "-filter_complex", fc,
                     "-map", "[vout]",
                     "-map", "[aout]",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-                    "-c:a", "aac", "-b:a", "128k",
+                    "-c:a", "aac", "-b:a", AUDIO_BITRATE,
                     "-movflags", "+faststart",
                     outputPath.toString()
             );
@@ -822,6 +787,82 @@ public class FfmpegVideoComposerService {
             try { Files.deleteIfExists(subFile); } catch (Exception ignored) {}
             try { Files.deleteIfExists(ctaFile); } catch (Exception ignored) {}
         }
+    }
+
+    /**
+     * 공식 엔딩카드 합성을 위한 FFmpeg {@code -filter_complex} 문자열을 조립합니다 (단위 테스트 검증 가능).
+     * <p>본 영상 말미 페이드아웃 + 엔딩카드 페이드인/아웃을 {@code concat}으로 결합해 FFmpeg 4.4의 {@code xfade} 프레임 드롭을 방지하고,
+     * 오디오는 {@code anullsrc} 무음 구간 결합 후 {@link #AUDIO_SAFETY_LIMITER}로 피크 클리핑을 차단합니다.</p>
+     */
+    String buildEndingCardFilterComplex(
+            int width, int height, double mainDur, double cardDur, double fadeDur, double mainFadeStart,
+            boolean hasAudio, int padX, int padY, int barX, int barW, int barH, String fontArg,
+            Path badgeFile, Path headFile, Path subFile, Path ctaFile,
+            int badgeSize, int headSize, int subSize, int ctaSize,
+            boolean showWatermark, Path watermarkFilePath
+    ) {
+        String cardDurStr = String.format(java.util.Locale.US, "%.2f", cardDur);
+        String fadeDurStr = String.format(java.util.Locale.US, "%.2f", fadeDur);
+        String mainDurStr = String.format(java.util.Locale.US, "%.2f", mainDur);
+
+        StringBuilder cardVf = new StringBuilder();
+        cardVf.append("color=c=#0F2744:s=").append(width).append("x").append(height)
+                .append(":r=30:d=").append(cardDurStr)
+                .append(",format=yuv420p")
+                // 은은한 브랜드 프레임 + 중앙 상단 골드 포인트 바
+                .append(",drawbox=x=").append(padX).append(":y=").append(padY)
+                .append(":w=").append(width - padX * 2).append(":h=").append(height - padY * 2)
+                .append(":color=#D4AF37@0.35:t=2")
+                .append(",drawbox=x=").append(barX).append(":y=").append((int) Math.round(height * 0.31))
+                .append(":w=").append(barW).append(":h=").append(barH).append(":color=#D4AF37@0.95:t=fill")
+                .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(badgeFile))
+                .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.24))
+                .append(":fontsize=").append(badgeSize).append(":fontcolor=#E8D28A")
+                .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(headFile))
+                .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.40))
+                .append(":fontsize=").append(headSize).append(":fontcolor=white")
+                .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(subFile))
+                .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.56))
+                .append(":fontsize=").append(subSize).append(":fontcolor=#D6E4F5")
+                .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(ctaFile))
+                .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.72))
+                .append(":fontsize=").append(ctaSize).append(":fontcolor=white@0.95:box=1:boxcolor=#1D4ED8@0.75:boxborderw=12");
+        if (showWatermark && watermarkFilePath != null && Files.isRegularFile(watermarkFilePath)) {
+            cardVf.append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(watermarkFilePath))
+                    .append("':expansion=none:x=w-tw-24:y=24:fontsize=20:fontcolor=white@0.85:box=1:boxcolor=black@0.45:boxborderw=8");
+        }
+        cardVf.append(",fade=t=in:st=0:d=").append(fadeDurStr)
+                .append(",fade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", Math.max(0.2, cardDur - fadeDur)))
+                .append(":d=").append(fadeDurStr)
+                .append(",setpts=PTS-STARTPTS[vcard];");
+
+        StringBuilder fc = new StringBuilder();
+        fc.append("[0:v]scale=").append(width).append(":").append(height)
+                .append(":force_original_aspect_ratio=decrease,pad=")
+                .append(width).append(":").append(height)
+                .append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p,setpts=PTS-STARTPTS")
+                .append(",fade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", mainFadeStart))
+                .append(":d=").append(fadeDurStr)
+                .append("[vmain];");
+        fc.append(cardVf);
+        fc.append("[vmain][vcard]concat=n=2:v=1:a=0[vout];");
+        if (hasAudio) {
+            fc.append("[0:a]").append(AUDIO_NORM_FILTER)
+                    .append(",apad=whole_dur=").append(mainDurStr)
+                    .append(",atrim=0:").append(mainDurStr)
+                    .append(",asetpts=PTS-STARTPTS")
+                    .append(",afade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", Math.max(0.2, mainDur - 0.8)))
+                    .append(":d=0.80[amain];")
+                    .append("anullsrc=r=44100:cl=stereo,atrim=0:").append(cardDurStr)
+                    .append(",asetpts=PTS-STARTPTS,").append(AUDIO_NORM_FILTER).append("[acard];")
+                    .append("[amain][acard]concat=n=2:v=0:a=1,")
+                    .append(AUDIO_SAFETY_LIMITER).append("[aout]");
+        } else {
+            fc.append("anullsrc=r=44100:cl=stereo,atrim=0:")
+                    .append(String.format(java.util.Locale.US, "%.2f", mainDur + cardDur))
+                    .append(",asetpts=PTS-STARTPTS,").append(AUDIO_NORM_FILTER).append("[aout]");
+        }
+        return fc.toString();
     }
 
     // ==========================================================================
@@ -1054,7 +1095,7 @@ public class FfmpegVideoComposerService {
                     "-i", sourceVideo.toString(),
                     "-t", durArg,
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
-                    "-c:a", "aac", "-b:a", "128k",
+                    "-c:a", "aac", "-b:a", AUDIO_BITRATE,
                     "-movflags", "+faststart",
                     outPath.toString()
             ));

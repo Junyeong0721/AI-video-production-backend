@@ -176,7 +176,9 @@ class MediaAndFfmpegPipelineTests {
         assertThat(ttsMixCmd).contains(tempDir.resolve("tts.mp3").toString());
         assertThat(filterArg).contains("[2:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[atts]");
         assertThat(filterArg).contains("[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.22[abgm]");
-        assertThat(filterArg).contains("amix=inputs=3:duration=first:dropout_transition=2:normalize=0[aout]");
+        assertThat(filterArg).contains("amix=inputs=3:duration=first:dropout_transition=2:normalize=0[amixed]");
+        assertThat(filterArg).contains("[amixed]loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.82:level=disabled:attack=5:release=50[aout]");
+        assertThat(ttsMixCmd).contains("192k");
 
         // 클린 마스터(-raw.mp4) 명령은 subtitles/drawtext 소각을 포함하지 않아 자막 재합성 시 이중 소각 방지
         List<String> cleanCmd = composer.buildCleanMasterCommand(
@@ -197,7 +199,8 @@ class MediaAndFfmpegPipelineTests {
         String cleanFilter = cleanCmd.get(cleanCmd.indexOf("-filter_complex") + 1);
         assertThat(cleanFilter).doesNotContain("subtitles=");
         assertThat(cleanFilter).doesNotContain("drawtext=");
-        assertThat(cleanFilter).contains("amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
+        assertThat(cleanFilter).contains("amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
+        assertThat(cleanFilter).contains("[amixed]loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.82:level=disabled:attack=5:release=50[aout]");
 
         // v1.0: bgmPreset=NONE 다중 클립(5초 부분 재생성) 합성 시 비발화 컷도 Kling 네이티브 오디오를 음소거하지 않고
         // 0.3초 acrossfade + dynaudnorm으로 컷 경계 음량 편차를 평탄화하는지 검증
@@ -224,8 +227,49 @@ class MediaAndFfmpegPipelineTests {
         );
         String partialFilter = partialRegenNativeCmd.get(partialRegenNativeCmd.indexOf("-filter_complex") + 1);
         assertThat(partialFilter).contains("acrossfade=d=0.3:c1=tri:c2=tri");
-        assertThat(partialFilter).contains("dynaudnorm=f=150:g=15:m=4:p=0.9[aout]");
+        assertThat(partialFilter).contains("dynaudnorm=f=150:g=15:m=4:p=0.9[amixed]");
+        assertThat(partialFilter).contains("[amixed]loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.82:level=disabled:attack=5:release=50[aout]");
         assertThat(partialFilter).doesNotContain("volume=0.0");
+
+        // v1.0.1: 공식 엔딩카드 필터그래프는 FFmpeg 4.4 xfade 75프레임 드롭을 막기 위해
+        // fade-out + fade-in/out + concat(v/a) + anullsrc + 안전 리미터를 사용한다.
+        String endingFc = invokeEndingCardFilter(composer, tempDir, true);
+        assertThat(endingFc)
+                .contains("fade=t=out:st=29.69:d=0.35[vmain]")
+                .contains("fade=t=in:st=0:d=0.35,fade=t=out:st=2.15:d=0.35,setpts=PTS-STARTPTS[vcard]")
+                .contains("[vmain][vcard]concat=n=2:v=1:a=0[vout]")
+                .contains("anullsrc=r=44100:cl=stereo,atrim=0:2.50")
+                .contains("[amain][acard]concat=n=2:v=0:a=1,alimiter=limit=0.84:level=disabled:attack=5:release=50[aout]")
+                .doesNotContain("xfade=")
+                .doesNotContain("aevalsrc=");
+
+        String silentEndingFc = invokeEndingCardFilter(composer, tempDir, false);
+        assertThat(silentEndingFc)
+                .contains("[vmain][vcard]concat=n=2:v=1:a=0[vout]")
+                .contains("anullsrc=r=44100:cl=stereo,atrim=0:32.54")
+                .doesNotContain("xfade=");
+    }
+
+    private static String invokeEndingCardFilter(FfmpegVideoComposerService composer, Path tempDir, boolean hasAudio) {
+        try {
+            var m = FfmpegVideoComposerService.class.getDeclaredMethod(
+                    "buildEndingCardFilterComplex",
+                    int.class, int.class, double.class, double.class, double.class, double.class,
+                    boolean.class, int.class, int.class, int.class, int.class, int.class, String.class,
+                    Path.class, Path.class, Path.class, Path.class,
+                    int.class, int.class, int.class, int.class,
+                    boolean.class, Path.class);
+            m.setAccessible(true);
+            return (String) m.invoke(composer,
+                    1280, 720, 30.04, 2.5, 0.35, 29.69,
+                    hasAudio, 70, 47, 538, 205, 4, "",
+                    tempDir.resolve("b.txt"), tempDir.resolve("h.txt"),
+                    tempDir.resolve("s.txt"), tempDir.resolve("c.txt"),
+                    22, 45, 24, 19,
+                    false, null);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
     }
 
     /**

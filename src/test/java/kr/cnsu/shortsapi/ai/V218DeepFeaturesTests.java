@@ -2137,6 +2137,57 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .contains("Bold=1");
     }
 
+    /**
+     * v1.0.1 실영상 검수(#17)에서 도출된 4대 기획·정제 가드를 검증한다:
+     * 1) 과거 입시 연도("2024 수시", "2025학년도") → 2027 자동 교정(사용자 명시 시 예외 보존)
+     * 2) 요청 목적({@code purpose}) 기반 2인 대화 및 남학생 질문 선행 성별 감지
+     * 3) 2인 짝이름("수진과 준호, ...") 및 대사 앞뒤 따옴표 제거
+     * 4) 영문 프롬프트 전치사 뒤 한글 인명("on 수진", "by 준호") 자연 주어 치환(문장 공백 방지)
+     */
+    @Test
+    void v101AdmissionYearTwoPersonPurposeAndNamePromptCleanupGuards() {
+        // 1) 과거 입시 연도 자동 2027 교정 (단, 사용자가 직접 과거 연도를 입력한 경우는 보존)
+        assertThat(LiveScriptPlannerAdapter.normalizeAdmissionYear("2024 수시, 지금 지원!", "컴퓨터공학과 홍보"))
+                .isEqualTo("2027 수시, 지금 지원!");
+        assertThat(LiveScriptPlannerAdapter.normalizeAdmissionYear("2025학년도 신입생 모집 안내", "입시 홍보"))
+                .isEqualTo("2027학년도 신입생 모집 안내");
+        assertThat(LiveScriptPlannerAdapter.normalizeAdmissionYear("2024 수시 합격 후기", "2024 수시 합격자 인터뷰"))
+                .isEqualTo("2024 수시 합격 후기");
+        assertThat(LiveScriptPlannerAdapter.normalizeAdmissionYear("2024년 개관한 최신 실습실", "실습실 소개"))
+                .isEqualTo("2024년 개관한 최신 실습실");
+
+        // 2) 코칭 답변이 비어 있어도 purpose에서 2인 대화 + 남학생 질문 선행 여부를 정확히 감지
+        String req17Purpose = "여자 대학생 한 명과 남자 대학생 한 명이 함께 캠퍼스를 걸으며 소개. "
+                + "남학생이 짧게 질문하고 여학생이 답변하는 방식으로 총 4번 정도 대사를 주고받아 주세요.";
+        assertThat(PromptChecklistSupport.isTwoPersonDialogue(null, null, req17Purpose)).isTrue();
+        assertThat(PromptChecklistSupport.isMaleFirstSpeaker(null, req17Purpose)).isTrue();
+        // 단, 코칭에서 명시적으로 1인 독백을 선택한 경우에는 purpose가 있더라도 1인 유지
+        assertThat(PromptChecklistSupport.isTwoPersonDialogue("1인 독백 직접 말하기", "대학생(여)", req17Purpose)).isFalse();
+
+        // 3) 2인 임의 짝이름("수진과 준호, ...") + 앞뒤 따옴표 제거 (사용자 입력에 이름이 있으면 보존)
+        assertThat(LiveScriptPlannerAdapter.stripInventedNamePrefix("수진과 준호, 미래 향해 걷는 중.", "컴퓨터공학과 홍보"))
+                .isEqualTo("미래 향해 걷는 중.");
+        assertThat(LiveScriptPlannerAdapter.stripInventedNamePrefix("수진과 준호, 미래 향해 걷는 중.", "수진의 캠퍼스 일기"))
+                .isEqualTo("수진과 준호, 미래 향해 걷는 중.");
+        assertThat(LiveScriptPlannerAdapter.stripSurroundingQuotes("\"이 프로젝트 어떻게 진행되나요?\""))
+                .isEqualTo("이 프로젝트 어떻게 진행되나요?");
+        assertThat(LiveScriptPlannerAdapter.clampKoreanNarration("\"이 프로젝트 어떻게 진행되나요?\"", 21))
+                .isEqualTo("이 프로젝트 어떻게 진행되나요?");
+
+        // 4) 영문 프롬프트 전치사 뒤 한글 인명이 빈칸("on  speaking") 대신 자연스러운 영문 주어로 치환
+        String rawCut5 = "Close-up on 수진 speaking clearly in Korean (young Korean female voice): \"이 프로젝트 어떻게 진행되나요?\", "
+                + "followed by 준호 with clear expression, shot of 수진과 준호 walking";
+        String cleanedCut5 = LiveScriptPlannerAdapter.stripForbiddenOnScreenText(rawCut5);
+        assertThat(cleanedCut5)
+                .contains("Close-up on the student speaking clearly in Korean")
+                .contains("\"이 프로젝트 어떻게 진행되나요?\"")
+                .contains("followed by the student with clear expression")
+                .contains("shot of the two students walking")
+                .doesNotContain("수진")
+                .doesNotContain("준호")
+                .doesNotContain("on  speaking");
+    }
+
     // ==========================================================================
     // 6. 리플렉션 기반 비공개 정렬 헬퍼 호출 유틸리티
     // ==========================================================================

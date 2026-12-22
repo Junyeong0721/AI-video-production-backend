@@ -2135,8 +2135,11 @@ public class PipelineJobWorker {
                         qaRaw, new TypeReference<Map<String, List<String>>>() {});
                 String charAns = firstNonBlankAnswer(qa, "charactersAndOutfit", "q5");
                 String voiceAns = firstNonBlankAnswer(qa, "voiceAndDialogueStyle", "q4");
-                if (kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns)) {
+                if (kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns, title, purpose)) {
                     return true;
+                }
+                if (voiceAns != null || charAns != null) {
+                    return false;
                 }
             } catch (Exception ignored) {
                 // fallback to title/purpose check below

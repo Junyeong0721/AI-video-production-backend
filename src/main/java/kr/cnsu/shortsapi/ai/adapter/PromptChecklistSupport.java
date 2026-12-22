@@ -190,30 +190,97 @@ public final class PromptChecklistSupport {
     }
 
     /**
-     * 2인 대화형(수험생↔선배, 교수+대학생 멘토링 등) 여부 판별 (v2.21 — 1인 선배 브이로그 오판 방지).
+     * 2인 대화형(수험생↔선배, 남녀 학생 Q&A, 교수+대학생 멘토링 등) 여부 판별 (v2.21 / v1.0.1).
      *
      * <p>"친근한 선배 브이로그"나 "1인 독백"에 "선배"·"대화 톤" 같은 단어가 섞여 있어도
      * 2인 화자(Speaker A/B) 프롬프트로 잘못 분기하지 않도록 1인/브이로그 제외 가드를 먼저 적용합니다.
      */
     public static boolean isTwoPersonDialogue(String voiceAns, String charAns) {
-        String combined = ((voiceAns == null ? "" : voiceAns) + " " + (charAns == null ? "" : charAns))
+        return isTwoPersonDialogue(voiceAns, charAns, new String[0]);
+    }
+
+    /**
+     * 코칭 슬롯(voice/char)과 사용자 요청 목적({@code purpose})·대본({@code scriptText})까지 함께 검사해
+     * 2인 대화형 여부를 판별합니다 (v1.0.1).
+     * <p>코칭 단계에서 명시적으로 "1인 독백"·"인물 없음"·"1인 브이로그"를 고른 경우에는 항상 {@code false}를 우선 존중합니다.</p>
+     */
+    public static boolean isTwoPersonDialogue(String voiceAns, String charAns, String... extraTexts) {
+        String primary = ((voiceAns == null ? "" : voiceAns) + " " + (charAns == null ? "" : charAns))
                 .toLowerCase(Locale.ROOT);
-        if (combined.contains("1인 독백") || combined.contains("1인 소개")
-                || combined.contains("인물 없") || combined.contains("장비 중심")) {
+        if (primary.contains("1인 독백") || primary.contains("1인 소개")
+                || primary.contains("인물 없") || primary.contains("장비 중심")) {
             return false;
         }
-        if ((combined.contains("브이로그") || combined.contains("1인")) && !combined.contains("2인")) {
+        if ((primary.contains("브이로그") || primary.contains("1인")) && !primary.contains("2인")) {
             return false;
         }
-        return combined.contains("2인")
+        StringBuilder sb = new StringBuilder(primary);
+        if (extraTexts != null) {
+            for (String t : extraTexts) {
+                if (t != null && !t.isBlank()) {
+                    sb.append(' ').append(t.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        String combined = sb.toString();
+        if (combined.contains("2인")
                 || combined.contains("대화형")
                 || combined.contains("질문 ↔")
                 || combined.contains("번갈아")
+                || combined.contains("주고받")
+                || combined.contains("주고 받")
                 || combined.contains("수험생+선배")
                 || combined.contains("선배와")
                 || combined.contains("교수님+대학생")
                 || combined.contains("투샷")
-                || combined.contains("인터뷰");
+                || combined.contains("인터뷰")
+                || combined.contains("두 명")
+                || combined.contains("두 사람")
+                || combined.contains("남녀")) {
+            return true;
+        }
+        boolean hasFemale = combined.contains("여학생") || combined.contains("여자 대학생") || combined.contains("여대생");
+        boolean hasMale = combined.contains("남학생") || combined.contains("남자 대학생") || combined.contains("남대생");
+        if (hasFemale && hasMale) {
+            return true;
+        }
+        return combined.contains("질문") && (combined.contains("답변") || combined.contains("대답"));
+    }
+
+    /**
+     * 1인 화자 성별 또는 2인 대화의 첫 번째 화자(질문자)가 남성인지 판별합니다 (v1.0.1).
+     * <p>"남학생이 짧게 질문하고 여학생이 답변하는 방식"처럼 요청문에 남학생 선행 발화가 명시되면 {@code true}를 반환해
+     * 짝수/홀수 컷의 성별·음색 프로필이 사용자 지시와 반대로 뒤집히지 않도록 합니다.</p>
+     */
+    public static boolean isMaleFirstSpeaker(String charAns, String... extraTexts) {
+        if (charAns != null && !charAns.isBlank()) {
+            boolean charHasFemale = charAns.contains("여대생") || charAns.contains("여학생")
+                    || charAns.contains("여성") || charAns.contains("여자") || charAns.contains("(여)");
+            boolean charHasMale = charAns.contains("(남)") || charAns.contains("남학생")
+                    || charAns.contains("남대생") || charAns.contains("남성") || charAns.contains("남자");
+            if (charHasMale && !charHasFemale) {
+                return true;
+            }
+            if (charHasFemale && !charHasMale) {
+                return false;
+            }
+        }
+        if (extraTexts != null) {
+            StringBuilder sb = new StringBuilder();
+            for (String t : extraTexts) {
+                if (t != null && !t.isBlank()) {
+                    sb.append(' ').append(t);
+                }
+            }
+            String extra = sb.toString();
+            if (extra.matches("(?s).*남(?:학생|대생|자)[^.!?\\n]{0,20}(?:질문|먼저|물어).*")) {
+                return true;
+            }
+            if (extra.matches("(?s).*여(?:학생|대생|자)[^.!?\\n]{0,20}(?:질문|먼저|물어).*")) {
+                return false;
+            }
+        }
+        return false;
     }
 
     /** 반전 스토리형(초반 호기심·긴장감 → 반전 전환, 살목지 스타일) 요청 여부 판별 (v2.18) */

@@ -96,10 +96,10 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
 
         // 발화 여부 · 2인 교대 대화 여부 · 반전 시나리오 여부 · 주인공 성별/음성 프로필 결정
         boolean isTalking = PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, true);
-        boolean isTwoPerson = isTalking && PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns);
+        boolean isTwoPerson = isTalking && PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns, cmd.purpose(), cmd.scriptText());
         boolean isTwist = PromptChecklistSupport.isTwistScenario(cmd.title(), cmd.purpose(), cmd.scriptText());
         String protagonist = charAns == null ? "대학생(여)" : charAns;
-        boolean isMale = LiveScriptPlannerAdapter.isMaleProtagonist(protagonist);
+        boolean isMale = PromptChecklistSupport.isMaleFirstSpeaker(charAns, cmd.purpose(), cmd.scriptText());
         boolean isHighSchool = protagonist.contains("고3");
         String pronoun = isMale ? "He" : "She";
         String voiceProfile = isMale

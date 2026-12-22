@@ -98,7 +98,9 @@ class SubtitleAndFfmpegUnitTests {
         assertThat(joined).contains("[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0,apad=whole_dur=5,atrim=0:5,asetpts=PTS-STARTPTS[a1]");
         assertThat(joined).contains("acrossfade=d=0.3:c1=tri:c2=tri");
         assertThat(joined).contains("aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.22[abgm]");
-        assertThat(joined).contains("amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]");
+        assertThat(joined).contains("amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
+        assertThat(joined).contains("[amixed]loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.82:level=disabled:attack=5:release=50[aout]");
+        assertThat(joined).contains("-b:a 192k");
         assertThat(joined).contains("format=yuv420p");
         assertThat(joined).contains("subtitles=filename=");
         assertThat(joined).contains("drawtext=");
