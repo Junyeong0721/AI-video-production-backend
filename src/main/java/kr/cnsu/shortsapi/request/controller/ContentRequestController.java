@@ -305,6 +305,19 @@ public class ContentRequestController {
         return requestService.recomposeMotion(actorId(jwt), id, version, request);
     }
 
+    /**
+     * S06 검수실 $0 온디맨드 AI 음성(Whisper/scdet) + 화면(RTX 4090 qwen2.5vl:7b) 정밀 품질 검수 실행.
+     * 완성된 MP4의 음성 발화·시각 컷·깨진 배경 문자·자막 가독성을 즉시 진단해 {@code speech_qa_json}에 저장합니다.
+     */
+    @PostMapping("/{id}/versions/{version}/run-qa")
+    public ContentRequestResponseDto runVersionQa(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id,
+            @PathVariable int version
+    ) {
+        return requestService.runVersionQa(actorId(jwt), id, version);
+    }
+
     /** S06 검수 결과 제출 (승인 {@code APPROVED} 또는 반려 {@code REJECTED} + 사유 코드·코멘트 기록). */
     @PostMapping("/{id}/review")
     public ContentRequestResponseDto submitReview(

@@ -31,6 +31,7 @@ import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
 import kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService;
 import kr.cnsu.shortsapi.ai.service.TvcfMotionOrchestratorService;
+import kr.cnsu.shortsapi.ai.service.VisualFrameQaService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
@@ -128,6 +129,7 @@ public class PipelineJobWorker {
     private final SubtitleTimingAlignerService subtitleTimingAlignerService;
     private final FfmpegVideoComposerService composerService;
     private final TvcfMotionOrchestratorService tvcfMotionOrchestratorService;
+    private final VisualFrameQaService visualFrameQaService;
     private final BgmAssetResolver bgmAssetResolver;
     private final MediaStorageService storageService;
     private final NotificationService notificationService;
@@ -139,6 +141,44 @@ public class PipelineJobWorker {
     /**
      * 파이프라인 실행에 필요한 AI 어댑터·합성 서비스·스토리지·트랜잭션 관리자를 주입받아 워커를 초기화합니다.
      */
+    @org.springframework.beans.factory.annotation.Autowired
+    public PipelineJobWorker(
+            JdbcTemplate jdbcTemplate,
+            AdminPolicyService policyService,
+            AiPipelineProperties aiProperties,
+            TtsSynthesizerAdapter ttsAdapter,
+            VideoGeneratorAdapter videoGeneratorAdapter,
+            SubtitleSrtService subtitleSrtService,
+            SubtitleTimingAlignerService subtitleTimingAlignerService,
+            FfmpegVideoComposerService composerService,
+            TvcfMotionOrchestratorService tvcfMotionOrchestratorService,
+            VisualFrameQaService visualFrameQaService,
+            BgmAssetResolver bgmAssetResolver,
+            MediaStorageService storageService,
+            NotificationService notificationService,
+            AuditLogService auditLogService,
+            ObjectMapper objectMapper,
+            PlatformTransactionManager transactionManager
+    ) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.policyService = policyService;
+        this.aiProperties = aiProperties;
+        this.ttsAdapter = ttsAdapter;
+        this.videoGeneratorAdapter = videoGeneratorAdapter;
+        this.subtitleSrtService = subtitleSrtService;
+        this.subtitleTimingAlignerService = subtitleTimingAlignerService;
+        this.composerService = composerService;
+        this.tvcfMotionOrchestratorService = tvcfMotionOrchestratorService;
+        this.visualFrameQaService = visualFrameQaService;
+        this.bgmAssetResolver = bgmAssetResolver;
+        this.storageService = storageService;
+        this.notificationService = notificationService;
+        this.auditLogService = auditLogService;
+        this.objectMapper = objectMapper;
+        this.txTemplate = new TransactionTemplate(transactionManager);
+    }
+
+    /** 단위 테스트 하위 호환용 15-인자 생성자. */
     public PipelineJobWorker(
             JdbcTemplate jdbcTemplate,
             AdminPolicyService policyService,
@@ -156,21 +196,10 @@ public class PipelineJobWorker {
             ObjectMapper objectMapper,
             PlatformTransactionManager transactionManager
     ) {
-        this.jdbcTemplate = jdbcTemplate;
-        this.policyService = policyService;
-        this.aiProperties = aiProperties;
-        this.ttsAdapter = ttsAdapter;
-        this.videoGeneratorAdapter = videoGeneratorAdapter;
-        this.subtitleSrtService = subtitleSrtService;
-        this.subtitleTimingAlignerService = subtitleTimingAlignerService;
-        this.composerService = composerService;
-        this.tvcfMotionOrchestratorService = tvcfMotionOrchestratorService;
-        this.bgmAssetResolver = bgmAssetResolver;
-        this.storageService = storageService;
-        this.notificationService = notificationService;
-        this.auditLogService = auditLogService;
-        this.objectMapper = objectMapper;
-        this.txTemplate = new TransactionTemplate(transactionManager);
+        this(jdbcTemplate, policyService, aiProperties, ttsAdapter, videoGeneratorAdapter,
+                subtitleSrtService, subtitleTimingAlignerService, composerService,
+                tvcfMotionOrchestratorService, null, bgmAssetResolver, storageService,
+                notificationService, auditLogService, objectMapper, transactionManager);
     }
 
     // ==========================================================================
@@ -829,6 +858,22 @@ public class PipelineJobWorker {
                     ctx.tvcfTemplate(), tvcfMotionOrchestratorService.parseMotionSpecJson(ctx.motionSpecJson()),
                     ctx.title(), ctx.dept(), ctx.selectedFacts(), scenes, cues, ctx.durationSec());
             tvcfMotionSpecJson = objectMapper.writeValueAsString(spec);
+        }
+        // v2.2: 완성 MP4를 학교 RTX 4090 로컬 Vision LLM(qwen2.5vl:7b · $0)으로 자동 화면 검수해 speech_qa_json.visualQa에 병합
+        if (visualFrameQaService != null && composed != null && !composed.placeholder()
+                && composed.videoStorageKey() != null && !composed.videoStorageKey().isBlank()) {
+            try {
+                Path finalMp4Path = storageService.resolveManagedPath(composed.videoStorageKey());
+                var visualQaOpt = visualFrameQaService.inspectVideo(
+                        finalMp4Path, ctx.durationSec(), cues, ctx.dept(), ctx.title());
+                if (visualQaOpt.isPresent()) {
+                    speechQaJson = visualFrameQaService.mergeVisualQaIntoSpeechQaJson(speechQaJson, visualQaOpt.get());
+                    log.info("Auto Vision QA for req #{} v{}: score={} severity={}",
+                            job.requestId(), job.targetVersion(), visualQaOpt.get().visualScore(), visualQaOpt.get().severity());
+                }
+            } catch (Exception e) {
+                log.debug("Auto Vision QA skipped for req #{}: {}", job.requestId(), e.getMessage());
+            }
         }
         } finally {
             // 2막 분할(segments>=2) 연속 마스터 MP4 중 DB 미참조 임시 파일 즉시 회수 (v2.22 디스크 누수 방지)

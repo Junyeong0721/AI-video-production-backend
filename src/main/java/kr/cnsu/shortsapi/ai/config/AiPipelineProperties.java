@@ -85,8 +85,14 @@ public class AiPipelineProperties {
         private String provider = "ollama";
         /** 기본값 127.0.0.1:11434/v1 — 외부 노출 금지, 로컬호스트 전용 바인딩 권장 */
         private String baseUrl = "http://127.0.0.1:11434/v1";
-        /** VRAM 8GB 기본 선정: LG 한국어 특화 exaone3.5:7.8b (대안: qwen2.5:7b / VRAM 16GB+: exaone3.5:32b·qwen2.5:14b) */
+        /** VRAM 8GB 기본 선정: LG 한국어 특화 exaone3.5:7.8b (학교 RTX 4090 24GB 권장: qwen2.5:14b) */
         private String model = "exaone3.5:7.8b";
+        /** $0 로컬 RTX 4090 멀티모달 Vision QA 모델 (완성 영상 키프레임 깨진 글자·구도·자막 가독성 자동 검수) */
+        private String visionModel = "qwen2.5vl:7b";
+        /** 완성 영상 자동 Vision QA 실행 여부 (로컬 Ollama live 모드일 때만 동작, $0 무료) */
+        private boolean visionQaEnabled = true;
+        /** Vision QA 단일 요청 타임아웃(초, 기본 60초) */
+        private int visionTimeoutSeconds = 60;
         /** Ollama 로컬 실행 시 공란 가능, 외부 OpenAI 호환 서버 사용 시 Bearer 키 입력 */
         private String apiKey = "";
         /** Cloudflare 무료 플랜 응답 제한(약 100초)보다 먼저 끝나도록 90초 (넘기면 524 대신 안내 오류를 돌려줌) */

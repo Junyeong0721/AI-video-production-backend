@@ -94,10 +94,10 @@ public final class PromptChecklistSupport {
                     ClarifyMode.SINGLE, 1,
                     List.of("따뜻한 골든아워 아침 햇살 (시네마틱)", "청량하고 맑은 낮 자연광", "모던하고 세련된 실내 실습실 조명", "캠퍼스 저녁 감성·축제 조명")),
             new SlotSpec(SLOT_CAMERA_WORK, "VISUAL", "카메라 구도 · 움직임", false,
-                    "예: 드론 상승 → 트래킹 샷 → 실습 손동작 클로즈업 → 줌아웃 엔딩",
-                    "선호하는 카메라 움직임 스타일을 골라 주세요.",
+                    "예: 상단 여백 30% TVCF 구도, 드론 상승 → 트래킹 샷 → 줌아웃 엔딩",
+                    "선호하는 카메라 움직임과 구도 스타일을 골라 주세요.",
                     ClarifyMode.SINGLE, 1,
-                    List.of("드론 오프닝 + 부드러운 짐벌 트래킹 + 줌아웃 엔딩", "인물 아이레벨 미디엄샷 + 실습 클로즈업 중심", "빠른 컷 전환의 트렌디 숏폼 무빙", "안정적인 고정/슬로우 팬 공식 홍보 스타일")),
+                    List.of("TVCF 상단 여백 구도 + 드론 오프닝 · 짐벌 트래킹", "인물 아이레벨 미디엄샷 + 실습 클로즈업 중심", "빠른 컷 전환의 트렌디 숏폼 무빙", "안정적인 고정/슬로우 팬 공식 홍보 스타일")),
             new SlotSpec(SLOT_FORMAT_BGM, "SPEC_SAFETY", "포맷 · 길이 · BGM 규격", true,
                     "1단계 제작 설정에서 자동 반영", "", ClarifyMode.SINGLE, 1, List.of()),
             new SlotSpec(SLOT_SAFETY_COMPLIANCE, "SPEC_SAFETY", "금지 규칙 & AI 기본법 표기", true,
@@ -623,7 +623,8 @@ public final class PromptChecklistSupport {
             sb.append("• 인물/복장: ").append(slots.get(SLOT_CHARACTERS_OUTFIT)).append("\n");
         }
         if (hasValue(slots, SLOT_VOICE_DIALOGUE)) {
-            sb.append("• Kling 음성/톤: ").append(slots.get(SLOT_VOICE_DIALOGUE)).append(" (컷당 공백제외 ≤21자)\n");
+            sb.append("• Kling 음성/톤: ").append(slots.get(SLOT_VOICE_DIALOGUE))
+                    .append(" (컷당 공백제외 ≤21자 · 쉼표 호흡·교명 또박 발음)\n");
         }
         if (hasValue(slots, SLOT_SCENE_LOCATIONS)) {
             sb.append("• 장면 흐름: ").append(slots.get(SLOT_SCENE_LOCATIONS)).append("\n");
@@ -634,6 +635,7 @@ public final class PromptChecklistSupport {
         if (hasValue(slots, SLOT_CAMERA_WORK)) {
             sb.append("• 카메라 연출: ").append(slots.get(SLOT_CAMERA_WORK)).append("\n");
         }
+        sb.append("• TVCF 디렉팅: 인물 상단 30% 여백 확보(타이포 가독성) · 배경 현수막/소품 잡음 최소화 · 얕은 심도 보케\n");
         if (hasValue(slots, SLOT_CALL_TO_ACTION)) {
             sb.append("• 마무리 CTA: ").append(slots.get(SLOT_CALL_TO_ACTION)).append("\n");
         }

@@ -39,6 +39,7 @@ import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
 import kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService;
 import kr.cnsu.shortsapi.ai.service.TvcfMotionOrchestratorService;
+import kr.cnsu.shortsapi.ai.service.VisualFrameQaService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
@@ -209,6 +210,7 @@ public class ContentRequestService {
     private final SubtitleTimingAlignerService subtitleTimingAlignerService;
     private final FfmpegVideoComposerService composerService;
     private final TvcfMotionOrchestratorService tvcfMotionOrchestratorService;
+    private final VisualFrameQaService visualFrameQaService;
     private final AiPipelineProperties aiProperties;
     private final ObjectMapper objectMapper;
     private final PlatformTransactionManager transactionManager;
@@ -1813,6 +1815,7 @@ public class ContentRequestService {
                 boolean includeEndingCard,
                 boolean sfxEnabled,
                 boolean refreshMatte,
+                BgmPresetCode bgmPresetOverride,
                 boolean showWatermark,
                 String watermarkText,
                 Map<String, Object> motionSpecOverride,
@@ -1859,6 +1862,7 @@ public class ContentRequestService {
             boolean targetEnding = dto.includeEndingCard() != null ? dto.includeEndingCard() : prevEnding;
             boolean sfxEnabled = dto.sfxEnabled() == null ? aiProperties.getTvcf().isSfxEnabled() : dto.sfxEnabled();
             boolean refreshMatte = Boolean.TRUE.equals(dto.refreshMatte());
+            BgmPresetCode bgmOverride = dto.bgmPreset();
             Map<String, Object> specOverride = dto.motionSpec() != null && !dto.motionSpec().isEmpty()
                     ? dto.motionSpec()
                     : Map.of();
@@ -1870,7 +1874,7 @@ public class ContentRequestService {
                     row.aspectRatio(), row.resolution(),
                     row.desiredPublishDate().toString(), parseStringList(row.selectedFactsJson()),
                     existingKey, existingMatte, targetTemplate, targetStyle, targetEnding,
-                    sfxEnabled, refreshMatte, showWatermark, policy.aiWatermarkText(), specOverride, cues);
+                    sfxEnabled, refreshMatte, bgmOverride, showWatermark, policy.aiWatermarkText(), specOverride, cues);
         });
 
         String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
@@ -1888,7 +1892,8 @@ public class ContentRequestService {
                         List.of(), pre.cues(), pre.subtitleStyle(),
                         pre.showWatermark(), pre.watermarkText(),
                         pre.sfxEnabled(), endingSpec,
-                        pre.aspectRatio(), pre.resolution(), pre.durationSec()));
+                        pre.aspectRatio(), pre.resolution(), pre.durationSec(),
+                        pre.bgmPresetOverride()));
 
         Map<String, Object> resolvedSpec = renderedOpt.isPresent()
                 ? renderedOpt.get().resolvedMotionSpec()
@@ -1896,8 +1901,10 @@ public class ContentRequestService {
                         pre.template(), pre.motionSpecOverride(), pre.title(), pre.dept(),
                         pre.selectedFacts(), List.of(), pre.cues(), pre.durationSec());
         String resolvedSpecJson = toJson(resolvedSpec);
+        String bgmNote = (pre.bgmPresetOverride() != null && pre.bgmPresetOverride() != BgmPresetCode.NONE)
+                ? ", AI덕킹BGM " + pre.bgmPresetOverride().getCode() : "";
         String versionNote = truncate("TVCF 모션 재합성 (" + pre.template().getCode()
-                + ", 자막 " + pre.subtitleStyle().getCode() + ") ($0)", 255);
+                + ", 자막 " + pre.subtitleStyle().getCode() + bgmNote + ") ($0)", 255);
 
         String[] oldKeyToDelete = { null };
         ContentRequestResponseDto response;
@@ -1945,11 +1952,15 @@ public class ContentRequestService {
                         parseClarifyAnswers(lockedRow.clarifyAnswersJson()),
                         lockedRow.clarifyAnswersJson(),
                         pre.subtitleStyle(), null, pre.includeEndingCard());
+                String effectiveBgmCode = (pre.bgmPresetOverride() != null && pre.bgmPresetOverride() != BgmPresetCode.NONE)
+                        ? pre.bgmPresetOverride().getCode()
+                        : lockedRow.bgmPreset().getCode();
                 jdbcTemplate.update(
                         "UPDATE content_requests SET tvcf_template = ?, motion_spec_json = ?::jsonb, "
-                                + "subtitle_style = ?, clarify_answers_json = ?::jsonb, "
+                                + "subtitle_style = ?, bgm_preset = ?, clarify_answers_json = ?::jsonb, "
                                 + "thumb_image_url = COALESCE(?, thumb_image_url), updated_at = NOW() WHERE id = ?",
                         pre.template().getCode(), resolvedSpecJson, pre.subtitleStyle().toDbColumnCode(),
+                        effectiveBgmCode,
                         updatedClarifyJson == null || updatedClarifyJson.isBlank() ? "{}" : updatedClarifyJson,
                         newThumbUrl, requestId);
                 auditLogService.record(actor.getId(), actor.getName(), versionNote,
@@ -1970,6 +1981,98 @@ public class ContentRequestService {
             storageService.deleteQuietly(FfmpegVideoComposerService.extractRawMasterKey(oldKeyToDelete[0]));
         }
         return response;
+    }
+
+    /**
+     * S06 검수실 $0 온디맨드 AI 정밀 품질 검수 (Whisper 음성/발음 + scdet 시각 컷 + RTX 4090 qwen2.5vl:7b 화면 검수).
+     *
+     * <p>3단계 트랜잭션 분리로 장시간 AI 추론 중 DB 커넥션을 점유하지 않으며,
+     * 분석 결과를 {@code video_versions.speech_qa_json}에 저장해 검수실 QA 배너와 2차 Video-Aware 수정에 즉시 활용합니다.</p>
+     */
+    public ContentRequestResponseDto runVersionQa(Long actorId, Long requestId, int version) {
+        TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+        record QaPrecheck(
+                Long actorIdVal,
+                String actorName,
+                String title,
+                String dept,
+                int durationSec,
+                String videoKey,
+                String sourceAudioKey,
+                String existingSpeechQaJson,
+                List<SubtitleCueDto> cues
+        ) {}
+
+        QaPrecheck pre = txTemplate.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            requireReviewerOrAdmin(actor);
+            RequestRow row = loadRequestRow(requestId);
+            enforceCanView(actor, row);
+            List<Map<String, Object>> verRows = jdbcTemplate.queryForList(
+                    "SELECT video_s3_key, cues_json::text AS cues_json, speech_qa_json::text AS speech_qa_json "
+                            + "FROM video_versions WHERE request_id = ? AND version = ?",
+                    requestId, version);
+            if (verRows.isEmpty()) {
+                throw new ApiException(HttpStatus.NOT_FOUND, "VERSION_NOT_FOUND",
+                        "해당 영상 버전(v" + version + ")을 찾을 수 없습니다.");
+            }
+            Map<String, Object> vr = verRows.get(0);
+            String videoKey = (String) vr.get("video_s3_key");
+            String existingQa = (String) vr.get("speech_qa_json");
+            List<SubtitleCueDto> cues = parseCueList((String) vr.get("cues_json"));
+            List<String> srcKeys = jdbcTemplate.queryForList(
+                    "SELECT source_video_key FROM pipeline_jobs "
+                            + "WHERE request_id = ? AND target_version = ? AND status = 'DONE' "
+                            + "AND source_video_key IS NOT NULL AND source_video_key <> '' "
+                            + "ORDER BY id DESC LIMIT 1",
+                    String.class, requestId, version);
+            String srcAudioKey = srcKeys.isEmpty() ? null : srcKeys.get(0);
+            return new QaPrecheck(
+                    actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
+                    videoKey, srcAudioKey, existingQa, cues);
+        });
+
+        String mergedQaJson = (pre.existingSpeechQaJson() == null || pre.existingSpeechQaJson().isBlank())
+                ? "{}" : pre.existingSpeechQaJson();
+
+        // 1) Whisper + scdet 음성·발음·시각컷 검수 (TX 밖)
+        String audioKey = pre.sourceAudioKey();
+        if (audioKey == null || storageService.sizeBytes(audioKey) <= 256L) {
+            String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.videoKey());
+            audioKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.videoKey();
+        }
+        if (audioKey != null && storageService.sizeBytes(audioKey) > 256L && pre.cues() != null && !pre.cues().isEmpty()) {
+            Path audioPath = storageService.resolveManagedPath(audioKey);
+            var aligned = subtitleTimingAlignerService.alignCuesToSingleMedia(
+                    audioPath, pre.cues(), pre.durationSec(), pre.durationSec() + 0.5);
+            if (aligned.speechQa() != null) {
+                mergedQaJson = toJson(aligned.speechQa());
+            }
+        }
+
+        // 2) RTX 4090 로컬 Vision LLM(qwen2.5vl:7b · $0) 완성 MP4 키프레임 검수 (TX 밖)
+        if (pre.videoKey() != null && storageService.sizeBytes(pre.videoKey()) > 256L) {
+            Path finalMp4 = storageService.resolveManagedPath(pre.videoKey());
+            var visualQaOpt = visualFrameQaService.inspectVideo(
+                    finalMp4, pre.durationSec(), pre.cues(), pre.dept(), pre.title());
+            if (visualQaOpt.isPresent()) {
+                mergedQaJson = visualFrameQaService.mergeVisualQaIntoSpeechQaJson(mergedQaJson, visualQaOpt.get());
+            }
+        }
+
+        final String finalQaJson = mergedQaJson;
+        return txTemplate.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            requireReviewerOrAdmin(actor);
+            RequestRow row = loadRequestRowForUpdate(requestId);
+            enforceCanView(actor, row);
+            jdbcTemplate.update(
+                    "UPDATE video_versions SET speech_qa_json = ?::jsonb WHERE request_id = ? AND version = ?",
+                    finalQaJson, requestId, version);
+            auditLogService.record(actor.getId(), actor.getName(), "AI 음성·화면 정밀 검수 ($0)",
+                    "#" + requestId + " v" + version + " " + row.title());
+            return hydrateOne(loadRequestRow(requestId));
+        });
     }
 
     public ContentRequestResponseDto updateSubtitles(
@@ -2602,6 +2705,16 @@ public class ContentRequestService {
                 }
             }
 
+            String latestSpeechQaJson = null;
+            if (isIterativeFullRevision) {
+                List<String> qaRows = jdbcTemplate.queryForList(
+                        "SELECT speech_qa_json::text FROM video_versions WHERE request_id = ? AND version = ?",
+                        String.class, requestId, row.currentVersion());
+                if (!qaRows.isEmpty()) {
+                    latestSpeechQaJson = qaRows.get(0);
+                }
+            }
+
             return new PartialRegenPrecheck(
                     row.title(), row.dept(), row.durationSec(), row.aspectRatio(),
                     row.status(), row.resolution(), row.updatedAt(),
@@ -2609,7 +2722,8 @@ public class ContentRequestService {
                     generatedCuts, List.copyOf(targetScenes), projectedAddCost, revisionPrompt,
                     keepProtagonist, isIterativeFullRevision, row.selectedProposalId(),
                     parseClarifyAnswers(row.clarifyAnswersJson()),
-                    List.copyOf(currentScenes), List.copyOf(photoContexts), List.copyOf(cutDirectiveInputs));
+                    List.copyOf(currentScenes), List.copyOf(photoContexts), List.copyOf(cutDirectiveInputs),
+                    latestSpeechQaJson);
         });
 
         // 2단계(TX 밖): LLM 호출 수행 (DB 커넥션·전역 락 무점유)
@@ -2618,10 +2732,15 @@ public class ContentRequestService {
         List<String> cutPromptLog = new ArrayList<>();
 
         if (pre.isIterativeFullRevision() && !pre.currentScenes().isEmpty()) {
+            // v2.2 Video-Aware Revision: 직전 버전의 RTX 4090 Vision QA 화면 묘사·결함 및 음성 경고를 자동 주입
+            String videoAwareCtx = visualFrameQaService.buildVideoAwareRevisionContext(pre.latestSpeechQaJson());
+            String enrichedRevisionPrompt = videoAwareCtx.isBlank()
+                    ? pre.revisionPrompt()
+                    : pre.revisionPrompt() + "\n\n" + videoAwareCtx;
             revisedScenes = scriptPlannerAdapter.reviseProposalScenes(
                     new ScriptPlannerAdapter.RevisionCommand(
                             requestId, pre.title(), pre.dept(), pre.durationSec(), pre.aspectRatio(),
-                            pre.revisionPrompt(), pre.keepProtagonist(), pre.currentScenes(),
+                            enrichedRevisionPrompt, pre.keepProtagonist(), pre.currentScenes(),
                             pre.clarifyAnswers(), pre.photoContexts()));
             cutPromptLog.add("2차 전체 수정(" + (pre.keepProtagonist() ? "주인공 유지" : "새 인물") + "): "
                     + truncate(pre.revisionPrompt(), 160));
@@ -4890,7 +5009,8 @@ public class ContentRequestService {
             Map<String, List<String>> clarifyAnswers,
             List<ProposalSceneDto> currentScenes,
             List<ScriptPlannerAdapter.PhotoContext> photoContexts,
-            List<CutDirectiveInput> cutDirectiveInputs
+            List<CutDirectiveInput> cutDirectiveInputs,
+            String latestSpeechQaJson
     ) {}
 
     /** NUL(\u0000), DEL(0x7F) 및 줄바꿈/탭을 제외한 ASCII 제어 문자 포함 여부를 검사합니다. */

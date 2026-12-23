@@ -1,0 +1,168 @@
+package kr.cnsu.shortsapi.ai;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport;
+import kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter;
+import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
+import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
+import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
+import kr.cnsu.shortsapi.ai.service.VisualFrameQaService;
+import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
+import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
+import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
+import kr.cnsu.shortsapi.common.enums.TvcfTemplateCode;
+import kr.cnsu.shortsapi.common.enums.VideoResolution;
+import kr.cnsu.shortsapi.request.dto.RecomposeMotionRequestDto;
+import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
+import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+
+/**
+ * P1(MusicGen 사이드체인 덕킹 · CD 코치) + P2(로컬 RTX 4090 Vision QA · Video-Aware 수정) 품질 회귀 테스트 (v2.2).
+ */
+class P1P2QualityTests {
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @Test
+    void tvcfCompositeCommandUsesBroadcastSidechainDuckingWhenBgmProvided(@TempDir Path tempDir) throws Exception {
+        AiPipelineProperties props = new AiPipelineProperties();
+        // OS에 ffprobe 설치 여부와 무관하게 오디오 스트림 존재 경로를 결정적으로 검증
+        props.getFfmpeg().setBinary("nonexistent-ffmpeg-for-unit-test");
+        LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
+        FfmpegVideoComposerService composer = new FfmpegVideoComposerService(
+                props, new SubtitleSrtService(), storage);
+
+        Path raw = tempDir.resolve("raw.mp4");
+        Path bgm = tempDir.resolve("bgm.wav");
+        Path out = tempDir.resolve("out.mp4");
+        // <=256B 스텁 플레이스홀더로 clipHasAudioStream()=true 경로 검증, BGM은 >256B 실파일 판정
+        Files.write(raw, new byte[64]);
+        Files.write(bgm, new byte[2048]);
+
+        List<String> cmd = composer.buildTvcfLayerCompositeCommand(
+                raw, null, null, null, null, SubtitleStyleCode.NONE,
+                null, List.of(), bgm, 1280, 720, out);
+        String joined = String.join(" ", cmd);
+
+        assertTrue(joined.contains("-stream_loop -1"), "TVCF BGM은 루프 입력으로 연결되어야 함");
+        assertTrue(joined.contains("sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1"),
+                "TVCF BGM은 방송급 사이드체인 덕킹을 적용해야 함: " + joined);
+        assertTrue(joined.contains("loudnorm=I=-16"), "최종 마스터 오디오 -16 LUFS 정규화 유지");
+        assertTrue(joined.contains("alimiter=limit=0.82"), "피크 클리핑 방지 리미터 유지");
+    }
+
+    @Test
+    void visualFrameQaParsesJsonMergesSpeechQaAndBuildsVideoAwareRevisionContext(@TempDir Path tempDir) {
+        AiPipelineProperties props = new AiPipelineProperties();
+        props.setMode("stub");
+        LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
+        FfmpegVideoComposerService composer = new FfmpegVideoComposerService(
+                props, new SubtitleSrtService(), storage);
+        VisualFrameQaService vqa = new VisualFrameQaService(props, composer, objectMapper);
+
+        // stub 모드에서는 외부 호출 없이 안전하게 empty 반환
+        assertTrue(vqa.inspectVideo(tempDir.resolve("missing.mp4"), 10, List.of(), "컴공", "테스트").isEmpty());
+
+        String fencedJson = """
+                ```json
+                {
+                  "visualScore": 91,
+                  "severity": "OK",
+                  "summary": "캠퍼스 항공샷과 실습실 인물 구도가 선명하고 타이포가 깨지지 않았습니다.",
+                  "issues": [],
+                  "sceneDescriptions": [
+                    "1컷(2.5초): 봄 캠퍼스 항공 전경, 상단 네온 타이포 선명",
+                    "2컷(7.5초): 실습실 여대생 미디엄 샷, 인물 뒤 타이포 분리 자연스러움"
+                  ]
+                }
+                ```
+                """;
+        var parsedOpt = vqa.parseVisionQaJson(fencedJson, "qwen2.5vl:7b", List.of(2.5, 7.5));
+        assertTrue(parsedOpt.isPresent());
+        var report = parsedOpt.get();
+        assertEquals(91, report.visualScore());
+        assertEquals("OK", report.severity());
+        assertEquals(2, report.sceneDescriptions().size());
+
+        String existingSpeechQa = """
+                {"severity":"WARN","matchedCuts":2,"totalCuts":2,"coveragePct":100,"warnings":["2컷 발화 속도 약간 빠름"]}
+                """;
+        String merged = vqa.mergeVisualQaIntoSpeechQaJson(existingSpeechQa, report);
+        JsonNode root = objectMapper.readTree(merged);
+        assertEquals(100, root.path("coveragePct").asInt());
+        assertEquals(91, root.path("visualQa").path("visualScore").asInt());
+        assertEquals("qwen2.5vl:7b", root.path("visualQa").path("model").asText());
+
+        String revCtx = vqa.buildVideoAwareRevisionContext(merged);
+        assertTrue(revCtx.contains("직전 버전 AI 화면·음성 실제 분석"));
+        assertTrue(revCtx.contains("실습실 여대생 미디엄 샷"));
+        assertTrue(revCtx.contains("2컷 발화 속도 약간 빠름"));
+    }
+
+    @Test
+    void recomposeMotionDtoSupportsBgmPresetAndLegacySixArgConstructor() {
+        RecomposeMotionRequestDto legacy = new RecomposeMotionRequestDto(
+                TvcfTemplateCode.NEON_POP, Map.of(), SubtitleStyleCode.CNSU_BADGE, true, true, false);
+        assertNull(legacy.bgmPreset());
+
+        String json = """
+                {"tvcfTemplate":"neon_pop","subtitleStyle":"cnsu_badge","includeEndingCard":true,"bgmPreset":"trendy_beat"}
+                """;
+        RecomposeMotionRequestDto deserialized = objectMapper.readValue(json, RecomposeMotionRequestDto.class);
+        assertEquals(TvcfTemplateCode.NEON_POP, deserialized.tvcfTemplate());
+        assertEquals(BgmPresetCode.TRENDY_BEAT, deserialized.bgmPreset());
+    }
+
+    @Test
+    void cdCoachRefinedPreviewIncludesTvcfHeadroomAndPronunciationDirecting() {
+        ScriptPlannerAdapter.ClarifyCommand cmd = new ScriptPlannerAdapter.ClarifyCommand(
+                1L, "컴공 홍보", "컴퓨터공학과", "실습실 소개", 15,
+                List.of("전액장학금"), "", "", "16:9", "720p", "trendy_beat", "cnsu_badge",
+                1, true, Map.of(), List.of(), List.of());
+        Map<String, String> slots = PromptChecklistSupport.inferBaseSlots(cmd);
+        String preview = PromptChecklistSupport.buildRefinedPromptPreview(cmd, slots);
+        assertTrue(preview.contains("상단 30% 여백"), "CD 코치 미리보기에 TVCF 상단 여백 가이드 포함");
+        assertTrue(preview.contains("쉼표 호흡"), "CD 코치 미리보기에 발음 쉼표 호흡 가이드 포함");
+    }
+
+    @Test
+    void sidechainDuckingAlsoAppliedInStandardComposePipeline(@TempDir Path tempDir) throws Exception {
+        AiPipelineProperties props = new AiPipelineProperties();
+        LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
+        FfmpegVideoComposerService composer = new FfmpegVideoComposerService(
+                props, new SubtitleSrtService(), storage);
+
+        Path clip1 = tempDir.resolve("c1.mp4");
+        Path clip2 = tempDir.resolve("c2.mp4");
+        Path bgm = tempDir.resolve("bgm.wav");
+        Path out = tempDir.resolve("clean.mp4");
+        Files.write(clip1, new byte[1024]);
+        Files.write(clip2, new byte[1024]);
+        Files.write(bgm, new byte[2048]);
+
+        var req = new FfmpegVideoComposerService.ComposeRequest(
+                1L, 1, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                BgmPresetCode.CAMPUS_BRIGHT, bgm, null, SubtitleStyleCode.CNSU_BADGE,
+                true, "AI 제작",
+                List.of(
+                        new FfmpegVideoComposerService.ClipInput(clip1, 5, true),
+                        new FfmpegVideoComposerService.ClipInput(clip2, 5, true)),
+                List.of(
+                        new SubtitleCueDto(1, 0.0, 5.0, "1컷", "충남도립대 캠퍼스"),
+                        new SubtitleCueDto(2, 5.0, 10.0, "2컷", "전액장학금으로 시작해요")),
+                null);
+        List<String> cmd = composer.buildCleanMasterCommand(req, out);
+        String joined = String.join(" ", cmd);
+        assertTrue(joined.contains("sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1"),
+                "일반 파이프라인 BGM도 사이드체인 덕킹 적용: " + joined);
+    }
+}

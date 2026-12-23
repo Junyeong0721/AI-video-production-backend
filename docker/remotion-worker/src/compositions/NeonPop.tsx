@@ -53,9 +53,9 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
     const kineticShift = interpolate(localFrame, [0, visibleFrames], [-12, 12]);
     // 글자 수에 비례해 자동 축소하여 어떤 길이의 한글 카피도 화면 좌우로 절대 잘리지 않도록 보장
     const charUnits = Math.max(4, activeBeat.headline.replace(/\s+/g, "").length + 0.6);
-    const maxFitPx = Math.floor((width * (portrait ? 0.84 : 0.78)) / charUnits);
-    const baseGiant = portrait ? Math.round(width * 0.18) : Math.round(height * 0.205);
-    const giantSize = Math.max(portrait ? 50 : 62, Math.min(baseGiant, maxFitPx));
+    const maxFitPx = Math.floor((width * (portrait ? 0.84 : 0.76)) / charUnits);
+    const baseGiant = portrait ? Math.round(width * 0.175) : Math.round(height * 0.195);
+    const giantSize = Math.max(portrait ? 48 : 58, Math.min(baseGiant, maxFitPx));
     const repeatWord = (activeBeat.accentWord || activeBeat.headline || brandTitle).trim();
 
     return (
@@ -64,50 +64,52 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
           backgroundColor: "transparent",
           justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.14) : Math.round(height * 0.105),
+          paddingTop: portrait ? Math.round(height * 0.115) : Math.round(height * 0.068),
           overflow: "hidden",
           opacity: outOpacity,
         }}
       >
-        {/* 상단 시선 존 2단 초대형 사선 키네틱 타이포그래피 (인물 정수리만 살짝 겹쳐 100% 판독 보장) */}
+        {/* v2.1.1: 한글 메인 헤드라인을 최상단 시선 존(y=7~26%)에 우선 배치해 인물 머리 가림을 최소화하고,
+            반투명 영문 아웃라인을 하단 보조 레이어로 깔아 좌상단 서브라인 뱃지와의 충돌도 원천 제거 */}
         <div
           style={{
-            transform: `rotate(-3.5deg) scale(${scale}) translateY(${translateY}px)`,
+            transform: `rotate(-2.8deg) scale(${scale}) translateY(${translateY}px)`,
             display: "flex",
             flexDirection: "column",
             alignItems: "center",
-            gap: portrait ? 8 : 4,
-            width: "120%",
+            gap: portrait ? 6 : 2,
+            width: "116%",
           }}
         >
           <div
             style={{
               fontFamily: "'Black Han Sans', 'Pretendard', sans-serif",
-              fontSize: Math.round(giantSize * 0.56),
-              lineHeight: 0.94,
-              letterSpacing: "0.02em",
-              color: "transparent",
-              WebkitTextStroke: `2.5px rgba(255,255,255,0.44)`,
-              transform: `translateX(${-kineticShift}px)`,
-              whiteSpace: "nowrap",
-              textTransform: "uppercase",
-            }}
-          >
-            {repeatWord} · {repeatWord}
-          </div>
-          <div
-            style={{
-              fontFamily: "'Black Han Sans', 'Pretendard', sans-serif",
               fontSize: giantSize,
-              lineHeight: 0.98,
+              lineHeight: 0.96,
               letterSpacing: "-0.03em",
               color: neon,
-              textShadow: `0 10px 32px rgba(0, 0, 0, 0.52), 0 0 26px ${neon}66`,
+              textShadow: `0 10px 32px rgba(0, 0, 0, 0.54), 0 0 26px ${neon}66`,
               transform: `translateX(${kineticShift * 0.45}px)`,
               whiteSpace: "nowrap",
             }}
           >
             {activeBeat.headline}
+          </div>
+          <div
+            style={{
+              fontFamily: "'Black Han Sans', 'Pretendard', sans-serif",
+              fontSize: Math.round(giantSize * 0.44),
+              lineHeight: 0.92,
+              letterSpacing: "0.06em",
+              color: "transparent",
+              WebkitTextStroke: `2px rgba(255,255,255,0.36)`,
+              transform: `translateX(${-kineticShift}px)`,
+              whiteSpace: "nowrap",
+              textTransform: "uppercase",
+              opacity: 0.85,
+            }}
+          >
+            {repeatWord} · {repeatWord}
           </div>
         </div>
       </AbsoluteFill>

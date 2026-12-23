@@ -22,6 +22,7 @@ import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.ai.adapter.BoundedHttpReader;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
+import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
 import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
 import kr.cnsu.shortsapi.common.enums.TvcfTemplateCode;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
@@ -68,6 +69,7 @@ public class TvcfMotionOrchestratorService {
     private final MediaStorageService storageService;
     private final ObjectMapper objectMapper;
     private final SceneCutDetectorService sceneCutDetectorService;
+    private final BgmAssetResolver bgmAssetResolver;
     private final HttpClient httpClient;
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -77,7 +79,8 @@ public class TvcfMotionOrchestratorService {
             SfxLibraryService sfxLibraryService,
             MediaStorageService storageService,
             ObjectMapper objectMapper,
-            SceneCutDetectorService sceneCutDetectorService
+            SceneCutDetectorService sceneCutDetectorService,
+            BgmAssetResolver bgmAssetResolver
     ) {
         this.aiProperties = aiProperties;
         this.composerService = composerService;
@@ -85,6 +88,7 @@ public class TvcfMotionOrchestratorService {
         this.storageService = storageService;
         this.objectMapper = objectMapper;
         this.sceneCutDetectorService = sceneCutDetectorService;
+        this.bgmAssetResolver = bgmAssetResolver;
         this.httpClient = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(10))
@@ -101,7 +105,7 @@ public class TvcfMotionOrchestratorService {
             ObjectMapper objectMapper
     ) {
         this(aiProperties, composerService, sfxLibraryService, storageService, objectMapper,
-                new SceneCutDetectorService(aiProperties));
+                new SceneCutDetectorService(aiProperties), null);
     }
 
     /** TVCF 합성 입력 번들. */
@@ -124,8 +128,23 @@ public class TvcfMotionOrchestratorService {
             FfmpegVideoComposerService.EndingCardSpec endingCard,
             AspectRatioCode aspectRatio,
             VideoResolution resolution,
-            int durationSec
-    ) {}
+            int durationSec,
+            BgmPresetCode bgmPresetOverride
+    ) {
+        public TvcfRenderRequest(
+                Long requestId, int version, String rawMasterKey, String existingMatteKey,
+                TvcfTemplateCode template, Map<String, Object> motionSpecOverride,
+                String title, String dept, List<String> selectedFacts,
+                List<ProposalSceneDto> scenes, List<SubtitleCueDto> cues,
+                SubtitleStyleCode subtitleStyle, boolean showWatermark, String watermarkText,
+                boolean sfxEnabled, FfmpegVideoComposerService.EndingCardSpec endingCard,
+                AspectRatioCode aspectRatio, VideoResolution resolution, int durationSec
+        ) {
+            this(requestId, version, rawMasterKey, existingMatteKey, template, motionSpecOverride,
+                    title, dept, selectedFacts, scenes, cues, subtitleStyle, showWatermark, watermarkText,
+                    sfxEnabled, endingCard, aspectRatio, resolution, durationSec, null);
+        }
+    }
 
     /** TVCF 합성 결과: 최종 MP4 + 썸네일 + 클린 마스터 + 재사용 가능한 RVM 매트 키 + 확정된 모션 스펙 JSON + 시각컷 정밀 클램핑 자막. */
     public record TvcfRenderResult(
@@ -235,12 +254,27 @@ public class TvcfMotionOrchestratorService {
                         String.valueOf(spec.getOrDefault("accentColor", "#E8D28A")));
             }
 
-            // 3) 비트 타임스탬프 기반 방송 SFX 트리거 자동 생성
+            // 3) 비트 타임스탬프 기반 방송 SFX 트리거 + 선택적 RTX 4090 MusicGen 사이드체인 덕킹 BGM 생성 ($0)
             List<FfmpegVideoComposerService.SfxTrigger> sfxTriggers = req.sfxEnabled()
                     ? buildSfxTriggersForSpec(template, spec, actualDur)
                     : List.of();
+            Path tvcfBgmPath = null;
+            if (bgmAssetResolver != null && req.bgmPresetOverride() != null && req.bgmPresetOverride() != BgmPresetCode.NONE) {
+                List<String> narrations = visualClampedCues == null ? List.of() : visualClampedCues.stream()
+                        .map(SubtitleCueDto::text)
+                        .filter(t -> t != null && !t.isBlank())
+                        .toList();
+                tvcfBgmPath = bgmAssetResolver.resolveForRequest(new BgmAssetResolver.BgmCompositionRequest(
+                        req.requestId(), req.version(), req.bgmPresetOverride(),
+                        req.title(), req.dept(),
+                        req.selectedFacts() == null ? "" : String.join(", ", req.selectedFacts()),
+                        Math.max(10, req.durationSec()), narrations));
+                if (tvcfBgmPath != null) {
+                    log.info("Resolved $0 TVCF MusicGen sidechain BGM ({}) -> {}", req.bgmPresetOverride().getCode(), tvcfBgmPath.getFileName());
+                }
+            }
 
-            // 4) 단일 패스 FFmpeg 3-Layer + ASS 자막 + SFX + 애니메이션·차임 엔딩카드 마스터 합성
+            // 4) 단일 패스 FFmpeg 3-Layer + ASS 자막 + SFX + 사이드체인 덕킹 BGM + 애니메이션·차임 엔딩카드 마스터 합성
             Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> composed =
                     composerService.composeTvcfLayers(new FfmpegVideoComposerService.TvcfCompositeRequest(
                             req.requestId(),
@@ -258,7 +292,8 @@ public class TvcfMotionOrchestratorService {
                             req.aspectRatio(),
                             req.resolution(),
                             req.durationSec(),
-                            endingCardTmp
+                            endingCardTmp,
+                            tvcfBgmPath
                     ));
             final String finalMatteKey = matteKey;
             final boolean finalUsedRemotion = usedRemotion;

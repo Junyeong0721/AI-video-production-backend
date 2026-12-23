@@ -469,18 +469,25 @@ public class FfmpegVideoComposerService {
                     prevAudio = outAudio;
                 }
             }
-            // TTS/BGM 믹싱: duration=first로 본 영상 길이에 맞춰 종료하고, normalize=0으로 입력 수(2~3)에 따른 자동 음량 감쇄를 방지한 뒤
-            // 최종 -16 LUFS / -2.0 dBTP 정규화 + 피크 리미터를 적용해 Kling 고음량 원본의 AAC 클리핑을 차단합니다.
+            // TTS/BGM 믹싱 (v2.1 방송용 sidechaincompress 자동 덕킹):
+            // - 대사/음성이 없는 오프닝·컷 전환에서는 BGM이 활기차게(volume=0.34) 살아나고,
+            // - 인물이 말하거나 TTS가 나오면 25ms 어택 / 320ms 릴리스로 BGM이 자연스럽게 -18 dB 수준으로 숙여져 발음 명료성과 TVCF 박진감을 동시 확보!
             if (ttsInputIndex >= 0 && bgmInputIndex >= 0) {
                 filter.append(";[").append(ttsInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=1.0[atts];")
-                        .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=0.22[abgm];")
-                        .append("[avoice][atts][abgm]amix=inputs=3:duration=first:dropout_transition=2:normalize=0[amixed]");
+                        .append("[avoice][atts]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,asplit=2[aspeech][aspeech_sc];")
+                        .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER)
+                        .append(",volume=0.34,afade=t=in:st=0:d=0.35[abgm_pre];")
+                        .append("[abgm_pre][aspeech_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm];")
+                        .append("[aspeech][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (ttsInputIndex >= 0) {
                 filter.append(";[").append(ttsInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=1.0[atts];")
                         .append("[avoice][atts]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (bgmInputIndex >= 0) {
-                filter.append(";[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=0.22[abgm];")
-                        .append("[avoice][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
+                filter.append(";[avoice]asplit=2[avoice_main][avoice_sc];")
+                        .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER)
+                        .append(",volume=0.34,afade=t=in:st=0:d=0.35[abgm_pre];")
+                        .append("[abgm_pre][avoice_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm];")
+                        .append("[avoice_main][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (clips.size() > 1 && req.bgmPreset() == BgmPresetCode.NONE) {
                 // 5초 부분 재생성 등 다중 클립 연결 시 Kling 네이티브 오디오 음량 편차를 부드럽게 평탄화 (v1.0)
                 filter.append(";[avoice]dynaudnorm=f=150:g=15:m=4:p=0.9[amixed]");
@@ -1812,6 +1819,7 @@ public class FfmpegVideoComposerService {
             List<String> cmd = buildTvcfLayerCompositeCommand(
                     rawPath, req.behindOverlayPath(), req.matteVideoPath(), req.frontOverlayPath(),
                     activeAss, req.subtitleStyle(), activeWm, req.sfxTriggers(),
+                    req.tvcfBgmPath(),
                     width, height, targetPath);
             boolean rendered = executeFfmpeg(cmd) && Files.isRegularFile(targetPath) && Files.size(targetPath) > 0;
             if (rendered && attachEndingCard) {
@@ -1852,7 +1860,7 @@ public class FfmpegVideoComposerService {
         }
     }
 
-    /** TVCF 3-Layer(Behind + RVM Subject Alphamerge + Front) + ASS 자막 + SFX 단일 패스 FFmpeg 명령을 조립합니다 (단위 테스트 검증 가능). */
+    /** TVCF 3-Layer(Behind + RVM Subject Alphamerge + Front) + ASS 자막 + SFX 단일 패스 FFmpeg 명령 (하위 호환 오버로드). */
     public List<String> buildTvcfLayerCompositeCommand(
             Path rawVideoPath,
             Path behindOverlayPath,
@@ -1862,6 +1870,27 @@ public class FfmpegVideoComposerService {
             SubtitleStyleCode subtitleStyle,
             Path watermarkFilePath,
             List<SfxTrigger> sfxTriggers,
+            int width,
+            int height,
+            Path outputPath
+    ) {
+        return buildTvcfLayerCompositeCommand(
+                rawVideoPath, behindOverlayPath, matteVideoPath, frontOverlayPath,
+                assSubtitlePath, subtitleStyle, watermarkFilePath, sfxTriggers,
+                null, width, height, outputPath);
+    }
+
+    /** TVCF 3-Layer + ASS 자막 + SFX + RTX 4090 MusicGen 사이드체인 덕킹 BGM 단일 패스 FFmpeg 명령을 조립합니다 (v2.1). */
+    public List<String> buildTvcfLayerCompositeCommand(
+            Path rawVideoPath,
+            Path behindOverlayPath,
+            Path matteVideoPath,
+            Path frontOverlayPath,
+            Path assSubtitlePath,
+            SubtitleStyleCode subtitleStyle,
+            Path watermarkFilePath,
+            List<SfxTrigger> sfxTriggers,
+            Path tvcfBgmPath,
             int width,
             int height,
             Path outputPath
@@ -1913,6 +1942,14 @@ public class FfmpegVideoComposerService {
                 }
             }
         }
+        int bgmIdx = -1;
+        if (tvcfBgmPath != null && isRealMediaSize(tvcfBgmPath)) {
+            bgmIdx = nextIdx++;
+            cmd.add("-stream_loop");
+            cmd.add("-1");
+            cmd.add("-i");
+            cmd.add(tvcfBgmPath.toString());
+        }
 
         StringBuilder fc = new StringBuilder();
         fc.append("[0:v]scale=").append(width).append(':').append(height)
@@ -1957,9 +1994,37 @@ public class FfmpegVideoComposerService {
 
         boolean hasAudio = clipHasAudioStream(rawVideoPath);
         boolean mixSfx = hasAudio && !validSfx.isEmpty();
-        if (mixSfx) {
-            fc.append(";[0:a]").append(AUDIO_NORM_FILTER).append("[abase];");
-            StringBuilder mixInputs = new StringBuilder("[abase]");
+        boolean mixBgm = bgmIdx >= 0;
+        boolean reencodeAudio = mixSfx || mixBgm;
+        if (reencodeAudio) {
+            double rawDur = probeClipDurationSec(rawVideoPath, 10);
+            String rawDurStr = String.format(Locale.US, "%.2f", rawDur);
+            StringBuilder mixInputs = new StringBuilder();
+            int mixCount = 0;
+
+            if (hasAudio && mixBgm) {
+                fc.append(";[0:a]").append(AUDIO_NORM_FILTER)
+                        .append(",apad=whole_dur=").append(rawDurStr)
+                        .append(",atrim=0:").append(rawDurStr)
+                        .append(",asetpts=PTS-STARTPTS,asplit=2[abase][abase_sc];");
+                fc.append('[').append(bgmIdx).append(":a]").append(AUDIO_NORM_FILTER)
+                        .append(",atrim=0:").append(rawDurStr)
+                        .append(",asetpts=PTS-STARTPTS,volume=0.34,afade=t=in:st=0:d=0.35[abgm_pre];")
+                        .append("[abgm_pre][abase_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm];");
+                mixInputs.append("[abase][abgm]");
+                mixCount += 2;
+            } else if (hasAudio) {
+                fc.append(";[0:a]").append(AUDIO_NORM_FILTER).append("[abase];");
+                mixInputs.append("[abase]");
+                mixCount += 1;
+            } else if (mixBgm) {
+                fc.append(";[").append(bgmIdx).append(":a]").append(AUDIO_NORM_FILTER)
+                        .append(",atrim=0:").append(rawDurStr)
+                        .append(",asetpts=PTS-STARTPTS,volume=0.40,afade=t=in:st=0:d=0.35[abgm];");
+                mixInputs.append("[abgm]");
+                mixCount += 1;
+            }
+
             for (int i = 0; i < validSfx.size(); i++) {
                 SfxTrigger tr = validSfx.get(i);
                 int inIdx = sfxInputIndices.get(i);
@@ -1970,18 +2035,26 @@ public class FfmpegVideoComposerService {
                         .append(",adelay=").append(delayMs).append('|').append(delayMs)
                         .append("[asfx").append(i).append("];");
                 mixInputs.append("[asfx").append(i).append(']');
+                mixCount += 1;
             }
-            fc.append(mixInputs)
-                    .append("amix=inputs=").append(validSfx.size() + 1)
-                    .append(":duration=first:dropout_transition=0:normalize=0,")
-                    .append(AUDIO_SAFETY_LIMITER).append("[aout]");
+            if (mixCount > 1) {
+                fc.append(mixInputs)
+                        .append("amix=inputs=").append(mixCount)
+                        .append(":duration=first:dropout_transition=0:normalize=0,")
+                        .append(mixBgm ? AUDIO_MASTER_FILTER : AUDIO_SAFETY_LIMITER)
+                        .append("[aout]");
+            } else {
+                fc.append(mixInputs)
+                        .append(mixBgm ? AUDIO_MASTER_FILTER : AUDIO_SAFETY_LIMITER)
+                        .append("[aout]");
+            }
         }
 
         cmd.add("-filter_complex");
         cmd.add(fc.toString());
         cmd.add("-map");
         cmd.add("[vout]");
-        if (mixSfx) {
+        if (reencodeAudio) {
             cmd.add("-map");
             cmd.add("[aout]");
             appendCinemaVideoCodecArgs(cmd);
@@ -2009,7 +2082,7 @@ public class FfmpegVideoComposerService {
     /** 타임스탬프 기반 효과음(SFX) 믹싱 트리거 레코드. */
     public record SfxTrigger(Path wavPath, double atSec, double gain) {}
 
-    /** TVCF 3-Layer + ASS 자막 + SFX 단일 패스 합성 요청 레코드. */
+    /** TVCF 3-Layer + ASS 자막 + SFX + 선택적 MusicGen 사이드체인 덕킹 BGM 단일 패스 합성 요청 레코드. */
     public record TvcfCompositeRequest(
             Long requestId,
             int version,
@@ -2026,7 +2099,8 @@ public class FfmpegVideoComposerService {
             AspectRatioCode aspectRatio,
             VideoResolution resolution,
             int fallbackDurationSec,
-            Path animatedEndingCardPath
+            Path animatedEndingCardPath,
+            Path tvcfBgmPath
     ) {
         public TvcfCompositeRequest(
                 Long requestId, int version, String rawMasterKey,
@@ -2037,7 +2111,20 @@ public class FfmpegVideoComposerService {
         ) {
             this(requestId, version, rawMasterKey, behindOverlayPath, matteVideoPath, frontOverlayPath,
                     subtitleStyle, showWatermark, watermarkText, cues, sfxTriggers, endingCard,
-                    aspectRatio, resolution, fallbackDurationSec, null);
+                    aspectRatio, resolution, fallbackDurationSec, null, null);
+        }
+
+        public TvcfCompositeRequest(
+                Long requestId, int version, String rawMasterKey,
+                Path behindOverlayPath, Path matteVideoPath, Path frontOverlayPath,
+                SubtitleStyleCode subtitleStyle, boolean showWatermark, String watermarkText,
+                List<SubtitleCueDto> cues, List<SfxTrigger> sfxTriggers, EndingCardSpec endingCard,
+                AspectRatioCode aspectRatio, VideoResolution resolution, int fallbackDurationSec,
+                Path animatedEndingCardPath
+        ) {
+            this(requestId, version, rawMasterKey, behindOverlayPath, matteVideoPath, frontOverlayPath,
+                    subtitleStyle, showWatermark, watermarkText, cues, sfxTriggers, endingCard,
+                    aspectRatio, resolution, fallbackDurationSec, animatedEndingCardPath, null);
         }
     }
 
