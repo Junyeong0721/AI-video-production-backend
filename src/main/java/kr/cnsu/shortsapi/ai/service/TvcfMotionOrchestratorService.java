@@ -42,7 +42,7 @@ import tools.jackson.databind.ObjectMapper;
  * <ol>
  *   <li><b>모션 스펙 자동 기획({@link #buildEffectiveMotionSpec})</b>: 요청 제목·학과·선택 팩트·컷별 대본에서
  *       템플릿별 최적 키네틱 타이포 비트({@code beats[]})와 브랜드 악센트 컬러를 자동 구성합니다.</li>
- *   <li><b>인물 전경 알파 매트 추출(RTX 4070 {@code rvm-worker})</b>: {@code neon_pop}/{@code studio_frame} 등
+ *   <li><b>인물 전경 알파 매트 추출(학교 RTX 4090 {@code rvm-worker})</b>: {@code neon_pop}/{@code studio_frame} 등
  *       Subject-Behind-Text 템플릿일 때 {@code -raw.mp4}에서 {@code -matte.mp4}를 추출·캐싱합니다.</li>
  *   <li><b>투명 알파 한글 키네틱 모션 렌더링({@code remotion-worker})</b>: {@code behind.webm} + {@code front.webm}
  *       2개 알파 레이어를 내장 한글 시네마 폰트로 렌더링합니다.</li>
@@ -82,7 +82,8 @@ public class TvcfMotionOrchestratorService {
         this.storageService = storageService;
         this.objectMapper = objectMapper;
         this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(4))
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(10))
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
     }
@@ -276,11 +277,13 @@ public class TvcfMotionOrchestratorService {
             int durationSec
     ) {
         List<Map<String, Object>> beats = new ArrayList<>();
+        String cleanDept = (dept == null || dept.isBlank() || "충남도립대학교".equals(dept.trim()))
+                ? "충남도립대학교" : dept.trim();
         if (cues != null && !cues.isEmpty()) {
             for (int i = 0; i < Math.min(6, cues.size()); i++) {
                 SubtitleCueDto c = cues.get(i);
-                String headline = compactHeadline(c.sceneLabel(), c.text(), i == 0 ? title : dept);
-                String subline = c.text() == null ? "" : (c.text().length() > 26 ? c.text().substring(0, 26) : c.text());
+                String headline = extractTvcfAdHeadline(c.text(), c.sceneLabel(), i == 0 ? title : cleanDept, i);
+                String subline = buildComplementarySubline(headline, cleanDept, c.sceneLabel(), i);
                 Map<String, Object> b = new LinkedHashMap<>();
                 b.put("startSec", Math.max(0.0, c.startSec()));
                 b.put("endSec", Math.max(c.startSec() + 1.0, c.endSec()));
@@ -296,12 +299,13 @@ public class TvcfMotionOrchestratorService {
             for (int i = 0; i < Math.min(6, scenes.size()); i++) {
                 ProposalSceneDto sc = scenes.get(i);
                 double dur = sc.durationSec() != null && sc.durationSec() > 0 ? sc.durationSec() : 5.0;
-                String headline = compactHeadline(sc.label(), sc.narrationKo(), title);
+                String headline = extractTvcfAdHeadline(sc.narrationKo(), sc.label(), i == 0 ? title : cleanDept, i);
+                String subline = buildComplementarySubline(headline, cleanDept, sc.label(), i);
                 Map<String, Object> b = new LinkedHashMap<>();
                 b.put("startSec", cursor);
                 b.put("endSec", cursor + dur);
                 b.put("headline", headline);
-                b.put("subline", sc.narrationKo() == null ? "" : sc.narrationKo());
+                b.put("subline", subline);
                 b.put("accentWord", pickAccentWord(headline, i));
                 beats.add(b);
                 cursor += dur;
@@ -311,7 +315,7 @@ public class TvcfMotionOrchestratorService {
         // 폴백 3-비트 TVCF 구성
         double slice = Math.max(3.0, durationSec / 3.0);
         String fact0 = (selectedFacts != null && !selectedFacts.isEmpty()) ? selectedFacts.get(0) : "등록금 0원 전액장학금";
-        beats.add(Map.of("startSec", 0.3, "endSec", slice, "headline", compactHeadline(title, fact0, "충남도립대학교"), "subline", fact0, "accentWord", "CNSU"));
+        beats.add(Map.of("startSec", 0.3, "endSec", slice, "headline", extractTvcfAdHeadline(fact0, null, title, 0), "subline", fact0, "accentWord", "CNSU"));
         beats.add(Map.of("startSec", slice, "endSec", slice * 2, "headline", dept == null || dept.isBlank() ? "실무 중심 교육" : dept, "subline", "현장 맞춤형 전공 실습", "accentWord", "PRACTICE"));
         beats.add(Map.of("startSec", slice * 2, "endSec", (double) durationSec, "headline", "2027 수시모집", "subline", "지금 바로 도전하세요", "accentWord", "2027"));
         return beats;
@@ -498,15 +502,97 @@ public class TvcfMotionOrchestratorService {
         return out;
     }
 
-    private static String compactHeadline(String primary, String secondary, String fallback) {
-        String cand = (primary != null && !primary.isBlank() && !primary.matches("^\\d+컷$"))
-                ? primary.trim()
-                : (secondary != null && !secondary.isBlank() ? secondary.trim() : (fallback == null ? "충남도립대학교" : fallback.trim()));
-        if (cand.length() > 14) {
-            int sp = cand.lastIndexOf(' ', 14);
-            cand = sp >= 5 ? cand.substring(0, sp).trim() : cand.substring(0, 14).trim();
+    /**
+     * 연출용 내부 컷 라벨("캠퍼스 드론 오프닝" 등) 대신 시청자에게 꽂히는 4~8자 내외 TVCF 핵심 광고 카피를 추출합니다.
+     */
+    private static String extractTvcfAdHeadline(String narration, String sceneLabel, String fallback, int idx) {
+        String text = narration == null ? "" : narration.trim();
+        if (text.contains("등록금") && (text.contains("0원") || text.contains("무료") || text.contains("제로"))) {
+            return "등록금 0원";
         }
-        return cand;
+        if (text.contains("전액") && text.contains("장학")) {
+            return "전액장학금";
+        }
+        if (text.contains("장학금")) {
+            return "든든한 장학금";
+        }
+        if (text.contains("기숙사") || text.contains("생활관")) {
+            return "신축 기숙사";
+        }
+        if (text.contains("최신") && (text.contains("장비") || text.contains("실습"))) {
+            return "최신 실무실습";
+        }
+        if (text.contains("미래") && text.contains("준비")) {
+            return "미래를 열다";
+        }
+        if (text.contains("수시")) {
+            return "2027 수시모집";
+        }
+        if (text.contains("정시")) {
+            return "2027 정시모집";
+        }
+        if (text.contains("공무원") || text.contains("공직")) {
+            return "공직 진출 명문";
+        }
+        if (text.contains("취업") || text.contains("현장")) {
+            return "현장 밀착 취업";
+        }
+        // 대사에서 핵심 2어절 추출 (최대 8자)
+        if (!text.isEmpty()) {
+            String cleaned = text.replaceAll("[!?.~,\"'()\\[\\]]+", " ").replaceAll("\\s+", " ").trim();
+            String[] words = cleaned.split(" ");
+            StringBuilder sb = new StringBuilder();
+            for (String w : words) {
+                if (w.isEmpty() || w.equals("충남도립대") || w.equals("충남도립대학교") || w.equals("2027")) {
+                    continue;
+                }
+                if (sb.length() + w.length() + (sb.length() > 0 ? 1 : 0) <= 8) {
+                    if (sb.length() > 0) sb.append(' ');
+                    sb.append(w);
+                } else if (sb.length() == 0) {
+                    sb.append(w, 0, Math.min(8, w.length()));
+                    break;
+                } else {
+                    break;
+                }
+            }
+            if (sb.length() >= 2) {
+                return sb.toString();
+            }
+        }
+        // 최후 폴백 (내부 제작 용어 "오프닝/드론/컷" 제외)
+        String safeFallback = fallback == null ? "충남도립대학교" : fallback.replaceAll("^\\[[^\\]]+\\]\\s*", "").trim();
+        if (sceneLabel != null && !sceneLabel.isBlank()
+                && !sceneLabel.matches("^\\d+컷$")
+                && !sceneLabel.contains("오프닝") && !sceneLabel.contains("드론") && !sceneLabel.contains("엔딩")) {
+            return compactShort(sceneLabel, 8);
+        }
+        String[] defaults = { "전액장학금", "실무중심 교육", "2027 수시모집" };
+        return safeFallback.length() <= 8 && !safeFallback.isBlank() ? safeFallback : defaults[idx % defaults.length];
+    }
+
+    /** 하단 자막과 문장이 겹치지 않는 간결한 브랜드 보조 태그(12~18자)를 생성합니다. */
+    private static String buildComplementarySubline(String headline, String cleanDept, String sceneLabel, int idx) {
+        if (headline.contains("장학") || headline.contains("0원")) {
+            return "충남도립대학교 2027 입학 혜택";
+        }
+        if (headline.contains("기숙사")) {
+            return "쾌적한 신축 학생생활관";
+        }
+        if (headline.contains("실습") || headline.contains("미래")) {
+            return cleanDept + " · 현장형 실무 교육";
+        }
+        String[] tags = {
+                "충남도립대학교 2027 수시모집",
+                cleanDept + " · 실무 중심 캠퍼스",
+                "국공립 충남도립대학교"
+        };
+        return tags[idx % tags.length];
+    }
+
+    private static String compactShort(String raw, int maxChars) {
+        String s = raw == null ? "" : raw.trim();
+        return s.length() <= maxChars ? s : s.substring(0, maxChars).trim();
     }
 
     private static String pickAccentWord(String headline, int idx) {

@@ -38,6 +38,10 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
     );
     const tracking = interpolate(localFrame, [0, beatFrames], [0.16, 0.34]);
 
+    const charUnits = Math.max(4, activeBeat.headline.replace(/\s+/g, "").length + 1);
+    const baseTrailer = portrait ? Math.round(width * 0.11) : Math.round(height * 0.13);
+    const trailerSize = Math.max(38, Math.min(baseTrailer, Math.floor((width * 0.74) / charUnits)));
+
     return (
       <AbsoluteFill
         style={{
@@ -51,7 +55,7 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
           style={{
             fontFamily: "'Gowun Batang', serif",
             fontWeight: 700,
-            fontSize: portrait ? Math.round(width * 0.12) : Math.round(height * 0.14),
+            fontSize: trailerSize,
             color: "#F8FAFC",
             letterSpacing: `${tracking}em`,
             textShadow: "0 8px 32px rgba(0,0,0,0.65)",

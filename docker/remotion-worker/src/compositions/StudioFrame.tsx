@@ -42,7 +42,9 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
       [1, 0],
       { extrapolateLeft: "clamp", extrapolateRight: "clamp" }
     );
-    const headSize = portrait ? Math.round(width * 0.14) : Math.round(height * 0.17);
+    const charUnits = Math.max(4, activeBeat.headline.replace(/\s+/g, "").length + 0.6);
+    const baseHead = portrait ? Math.round(width * 0.14) : Math.round(height * 0.16);
+    const headSize = Math.max(42, Math.min(baseHead, Math.floor((width * 0.78) / charUnits)));
 
     return (
       <AbsoluteFill
