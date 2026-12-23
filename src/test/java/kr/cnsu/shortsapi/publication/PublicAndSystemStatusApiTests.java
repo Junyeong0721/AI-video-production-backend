@@ -55,26 +55,24 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
      * 내부 민감 필드(이메일·비용·영문 프롬프트) 제외 및 미서명 MP4 접근 403 차단이 동작하는지 검증한다.
      */
     @Test
-    void publicPublicationEndpointOnlyExposesPublishedVideosWithoutInternalPii() throws Exception {
+    void approvedVideoSupportsSignedMp4DownloadAndRetiredPublicEndpointIsClosed() throws Exception {
         User admin = createUser(UserRole.ADMIN);
         String adminAuth = bearer(admin);
 
-        // 1) 요청 생성 -> 시안 생성 -> 제출 -> 워커 완료 -> 검수 승인 (아직 PUBLISH_PENDING)
         MvcResult createRes = mockMvc.perform(post("/api/v1/requests")
                         .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.ofEntries(
-                                Map.entry("title", "공개 뷰어 검증용 홍보영상"),
+                                Map.entry("title", "승인 영상 다운로드 검증용 홍보영상"),
                                 Map.entry("dept", "컴퓨터공학과"),
                                 Map.entry("purpose", "2027 수시 홍보"),
                                 Map.entry("durationSec", 15),
                                 Map.entry("resolution", "720p"),
                                 Map.entry("aspectRatio", "9:16"),
-                                Map.entry("bgmPreset", "campus_bright"),
+                                Map.entry("bgmPreset", "none"),
                                 Map.entry("scriptMode", "AI"),
                                 Map.entry("scriptText", ""),
-                                Map.entry("ttsVoice", "ko_female_bright"),
-                                Map.entry("subtitleStyle", "navy_bar"),
+                                Map.entry("subtitleStyle", "cinema_white"),
                                 Map.entry("showAiWatermark", true),
                                 Map.entry("desiredPublishDate", "2027-01-15"),
                                 Map.entry("status", "DRAFT")
@@ -83,23 +81,21 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                 .andReturn();
         long reqId = objectMapper.readTree(createRes.getResponse().getContentAsString()).get("id").asLong();
 
-        // 미배포(DRAFT) 상태에서 비인증 공개 API는 404 반환 (만료된 토큰이 붙어도 401이 아니라 404)
-        mockMvc.perform(get("/api/v1/public/publications/" + reqId)
-                        .header("Authorization", "Bearer invalid.expired.jwt"))
-                .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.code").value("PUBLICATION_NOT_FOUND"));
+        // 은퇴한 공개 링크 뷰어 API는 비인증 요청 시 차단(401/404)
+        mockMvc.perform(get("/api/v1/public/publications/" + reqId))
+                .andExpect(status().is4xxClientError());
 
         MvcResult propRes = mockMvc.perform(post("/api/v1/requests/" + reqId + "/proposals")
                         .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.ofEntries(
-                                Map.entry("title", "공개 뷰어 검증용 홍보영상"),
+                                Map.entry("title", "승인 영상 다운로드 검증용 홍보영상"),
                                 Map.entry("dept", "컴퓨터공학과"),
                                 Map.entry("purpose", "2027 수시 홍보"),
                                 Map.entry("durationSec", 15),
                                 Map.entry("resolution", "720p"),
                                 Map.entry("aspectRatio", "9:16"),
-                                Map.entry("bgmPreset", "campus_bright"),
+                                Map.entry("bgmPreset", "none"),
                                 Map.entry("scriptMode", "AI"),
                                 Map.entry("scriptText", ""),
                                 Map.entry("selectedFacts", List.of("전액장학금")),
@@ -116,14 +112,12 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                         .content("{}"))
                 .andExpect(status().isOk());
 
-        // 워커 실행으로 REVIEW_PENDING 도달 (이전 테스트 잔여 큐 포함 드레인)
         int processed = 0;
         while (processed < 10 && pipelineJobWorker.processNextQueuedJob()) {
             processed++;
         }
         assertThat(processed).isGreaterThanOrEqualTo(1);
 
-        // 승인 (PUBLISH_PENDING)
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
                         .header("Authorization", adminAuth)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -131,63 +125,18 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                                 "decision", "APPROVED",
                                 "comment", "승인합니다."
                         ))))
-                .andExpect(status().isOk());
-
-        // 승인만 되고 아직 미배포 상태에서는 여전히 404
-        mockMvc.perform(get("/api/v1/public/publications/" + reqId))
-                .andExpect(status().isNotFound());
-
-        // 즉시 배포 실행 (PUBLISHED)
-        mockMvc.perform(post("/api/v1/publications")
-                        .header("Authorization", adminAuth)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(Map.of(
-                                "requestId", reqId,
-                                "mode", "IMMEDIATE"
-                        ))))
-                .andExpect(status().isCreated());
-
-        // 배포 완료 후 비인증 공개 API 200 OK + 내부 민감 정보(이메일·비용·프롬프트) 미포함 검증
-        MvcResult pubRes = mockMvc.perform(get("/api/v1/public/publications/" + reqId))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.requestId").value(reqId))
-                .andExpect(jsonPath("$.title").value("공개 뷰어 검증용 홍보영상"))
-                .andExpect(jsonPath("$.dept").value("컴퓨터공학과"))
-                .andExpect(jsonPath("$.aspectRatio").value("9:16"))
-                .andExpect(jsonPath("$.subtitleStyle").value("navy_bar"))
-                .andExpect(jsonPath("$.showAiWatermark").value(true))
-                .andExpect(jsonPath("$.videoUrl").isNotEmpty())
-                .andExpect(jsonPath("$.cues").isArray())
+                .andExpect(jsonPath("$.status").value("PUBLISH_PENDING"));
+
+        // 서명된 MP4 다운로드 URL 발급 및 서명/미서명 접근 제어 검증
+        MvcResult dlRes = mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/1/download")
+                        .header("Authorization", adminAuth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.downloadUrl").isNotEmpty())
                 .andReturn();
-
-        String body = pubRes.getResponse().getContentAsString();
-        assertThat(body).doesNotContain(admin.getEmail());
-        assertThat(body).doesNotContain("totalCostUsd");
-        assertThat(body).doesNotContain("visualPromptEn");
-
-        // v2.20: publicationId(p.id) 폴백 조회 및 공개 목록 API(GET /api/v1/public/publications) 검증
-        long pubId = objectMapper.readTree(body).path("publicationId").asLong();
-        mockMvc.perform(get("/api/v1/public/publications/" + pubId))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.requestId").value(reqId))
-                .andExpect(jsonPath("$.publicationId").value(pubId));
-
-        MvcResult listRes = mockMvc.perform(get("/api/v1/public/publications"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$").isArray())
-                .andReturn();
-        String listBody = listRes.getResponse().getContentAsString();
-        assertThat(listBody).contains("공개 뷰어 검증용 홍보영상");
-        assertThat(listBody).doesNotContain(admin.getEmail());
-        assertThat(listBody).doesNotContain("totalCostUsd");
-
-        // HEAD /api/v1/public/publications/{id} 및 서명된 MP4 200 OK · 미서명 MP4 403 차단 검증
-        mockMvc.perform(head("/api/v1/public/publications/" + reqId))
-                .andExpect(status().isOk());
-        String videoUrl = objectMapper.readTree(body).path("videoUrl").asText();
+        String videoUrl = objectMapper.readTree(dlRes.getResponse().getContentAsString()).path("downloadUrl").asText();
         assertThat(videoUrl).startsWith("/api/v1/files/videos/").contains("?exp=").contains("&sig=");
-        mockMvc.perform(head(videoUrl))
-                .andExpect(status().isOk());
+        mockMvc.perform(head(videoUrl)).andExpect(status().isOk());
         String unsignedVideoUrl = videoUrl.substring(0, videoUrl.indexOf('?'));
         mockMvc.perform(get(unsignedVideoUrl))
                 .andExpect(status().isForbidden())
@@ -244,7 +193,7 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
         MvcResult res = mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", bearer(admin)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v1.0"))
+                .andExpect(jsonPath("$.appVersion").value("v2.0"))
                 .andExpect(jsonPath("$.aiMode").value("stub"))
                 .andExpect(jsonPath("$.providers.llmProvider").value("ollama"))
                 .andExpect(jsonPath("$.providers.llmModel").value("exaone3.5:7.8b"))

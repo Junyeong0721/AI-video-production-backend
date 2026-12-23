@@ -53,7 +53,10 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD를 .env 파일에 설정해 주세요}
       APP_STORAGE_LOCAL_DIR: /app/uploads
       APP_SEED_ENABLED: ${APP_SEED_ENABLED:-false}
-      APP_FFMPEG_FONT_PATH: ${APP_FFMPEG_FONT_PATH:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}
+      APP_FFMPEG_FONT_DIR: ${APP_FFMPEG_FONT_DIR:-/app/fonts}
+      APP_FFMPEG_FONT_PATH: ${APP_FFMPEG_FONT_PATH:-/app/fonts/Pretendard-SemiBold.otf}
+      APP_REMOTION_API_URL: ${APP_REMOTION_API_URL:-}
+      APP_RVM_API_URL: ${APP_RVM_API_URL:-}
     ports:
       # 기본값 127.0.0.1 바인딩(터널/리버스프록시 전용). 교내 LAN 직접 노출 시에만 API_BIND_HOST=0.0.0.0 지정
       - "${API_BIND_HOST:-127.0.0.1}:${PORT:-8080}:8080"
@@ -78,6 +81,47 @@ services:
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
     command: tunnel --no-autoupdate run
+
+  # TVCF 모션그래픽(Remotion 투명 알파 오버레이) 워커 — $0 무료 로컬 렌더링:
+  # docker compose --profile tvcf up -d
+  remotion-worker:
+    build:
+      context: ./docker/remotion-worker
+      dockerfile: Dockerfile
+    container_name: cnsu-shorts-remotion
+    profiles: ["tvcf", "gpu"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 3g
+    environment:
+      PORT: 8103
+    ports:
+      - "127.0.0.1:8103:8103"
+
+  # 학교 RTX 4090(24GB VRAM) GPU 인물 전경 분리(RobustVideoMatting) 워커 — Subject-Behind-Text ($0 무료 로컬):
+  # docker compose --profile gpu up -d
+  rvm-worker:
+    build:
+      context: ./docker/rvm-worker
+      dockerfile: Dockerfile
+    container_name: cnsu-shorts-rvm
+    profiles: ["gpu"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    environment:
+      RVM_BACKBONE: ${RVM_BACKBONE:-auto}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ports:
+      - "127.0.0.1:8102:8102"
 
 volumes:
   pgdata:

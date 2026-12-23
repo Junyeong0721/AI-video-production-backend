@@ -7,34 +7,37 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 영상 자막(ASS/FFmpeg 번인)의 시각적 스타일 프리셋 열거형.
+ * 시네마·TVCF 자막(.ASS v4+ / FFmpeg 번인)의 시각적 스타일 프리셋 열거형 (9종 + 하위 호환 별칭 2종).
  *
- * <p>시스템 내 역할 및 연결 구조:
- * <ul>
- *   <li>프론트엔드 제작 요청 폼 및 자막 편집기에서 사용자가 선택하며, FFmpeg 자막 렌더링 필터의
- *       폰트 색상·외곽선·배경 박스 스타일을 결정합니다.</li>
- *   <li>DB 저장 시 {@link kr.cnsu.shortsapi.common.enums.converter.SubtitleStyleCodeConverter}가
- *       {@link #toDbColumnCode()}를 사용해 {@code V1__init.sql}의 CHECK 제약조건과 호환되는 값을 기록합니다.</li>
- * </ul>
- *
- * <p>주의사항 ({@link #NONE} 호환 전략):
- * <ul>
- *   <li>초기 마이그레이션({@code V1__init.sql})의 CHECK 제약이 {@code clean_white}, {@code highlight_yellow},
- *       {@code navy_bar} 3종만 허용하므로, 자막 없음({@link #NONE})은 DB 컬럼에 {@code clean_white}를 유지하고
- *       {@code clarify_answers_json}의 {@code _subtitleMode="none"} 메타 키에 별도 기록해 복원합니다.</li>
- * </ul>
+ * <p>V13 마이그레이션으로 DB CHECK 제약이 9종 신규 시네마/TVCF 프리셋과 기존 {@code clean_white}/{@code navy_bar}를
+ * 모두 허용하도록 확장되었습니다.
  */
 public enum SubtitleStyleCode {
-    /** 깔끔한 흰색 글씨 + 어두운 외곽선 기본 자막 스타일 */
-    CLEAN_WHITE("clean_white"),
-    /** 핵심 키워드를 강조하기 좋은 노란색 하이라이트 자막 스타일 */
+    /** 시네마 화이트 (기본값 · '살목지'/넷플릭스 스타일: Pretendard SemiBold + 소프트 블러 섀도우, 박스 없음) */
+    CINEMA_WHITE("cinema_white"),
+    /** 시네마 명조 (영화 예고편·감성 다큐: GowunBatang Bold 세리프 + 딥 섀도우 + 넓은 자간) */
+    CINEMA_SERIF("cinema_serif"),
+    /** 하단 그라데이션 (밝은 야외 캠퍼스용: 박스 없이 하단 18% 자연 암전 비네팅 + Pretendard SemiBold 화이트) */
+    CINEMA_GRADIENT("cinema_gradient"),
+    /** 글래스 캡슐 (모던 유튜브·브이로그: ASS 벡터 둥근 반투명 다크 캡슐 + Pretendard Medium 화이트) */
+    GLASS_PILL("glass_pill"),
+    /** 충남 블루 배지 (공식 홍보: 둥근 네이비 글래스 + 좌측 스카이블루 액센트 바 + Pretendard SemiBold) */
+    CNSU_BADGE("cnsu_badge"),
+    /** 쇼츠 키워드 강조 (9:16 숏폼: 굵은 디스플레이 폰트 + 핵심 숫자/키워드 골드 옐로 인라인 강조 + 팝인) */
+    SHORTS_POP("shorts_pop"),
+    /** 옐로 포인트 박스 (고대비 시인성: 둥근 웜 옐로 캡슐 + 다크 네이비 Pretendard Bold) */
     HIGHLIGHT_YELLOW("highlight_yellow"),
-    /** 가독성을 높인 네이비 배경 바 + 흰색 글씨 자막 스타일 */
-    NAVY_BAR("navy_bar"),
-    /** 자막 없이 생성/재합성 (V1 CHECK 제약 호환을 위해 DB 컬럼은 clean_white 유지 + clarify_answers_json._subtitleMode 저장) */
-    NONE("none");
+    /** 2인 대화 듀얼 톤 (화자 구분: 화자 A 블루 팁 / 화자 B 민트·앰버 팁 + 소형 화자 라벨) */
+    DUAL_SPEAKER("dual_speaker"),
+    /** 자막 없음 (클린 피드 · AI 기본법 표기만 정책에 따라 유지) */
+    NONE("none"),
 
-    /** {@code clarify_answers_json} 내부에 자막 없음 모드({@code "none"})를 보관하는 예약 메타 키 */
+    /** 하위 호환 별칭 — 기존 DB/클라이언트 {@code clean_white} 요청 시 {@link #CINEMA_WHITE}와 동일 렌더링 */
+    CLEAN_WHITE("clean_white"),
+    /** 하위 호환 별칭 — 기존 DB/클라이언트 {@code navy_bar} 요청 시 {@link #CNSU_BADGE}와 동일 렌더링 */
+    NAVY_BAR("navy_bar");
+
+    /** 구버전(V1~V12) {@code clarify_answers_json} 내부 자막 없음 메타 키 (기존 행 역호환 읽기용) */
     public static final String CLARIFY_SUBTITLE_MODE_KEY = "_subtitleMode";
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -44,23 +47,26 @@ public enum SubtitleStyleCode {
         this.code = code;
     }
 
-    /** API JSON 응답/요청에서 사용하는 표준 스타일 코드를 반환합니다. */
     @JsonValue
     public String getCode() {
         return code;
     }
 
-    /** V1__init.sql subtitle_style CHECK 제약('clean_white','highlight_yellow','navy_bar') 호환 DB 코드 */
+    /** V13 확장 CHECK 제약에 직접 저장 가능한 DB 컬럼 코드를 반환합니다. */
     public String toDbColumnCode() {
-        return this == NONE ? CLEAN_WHITE.code : this.code;
+        return this.code;
     }
 
-    /**
-     * DB 컬럼값과 {@code clarify_answers_json} 최상위 내부 메타({@code _subtitleMode})를 JSON 구조 파싱으로 안전 복원합니다.
-     *
-     * <p>{@code _subtitleMode}가 문자열 {@code "none"}이거나 배열 요소에 {@code "none"}이 포함되면
-     * DB 컬럼값({@code clean_white})보다 우선하여 {@link #NONE}으로 복원합니다.
-     */
+    /** 레거시 별칭({@code clean_white}, {@code navy_bar})을 표준 시네마 프리셋으로 정규화합니다. */
+    public SubtitleStyleCode canonical() {
+        return switch (this) {
+            case CLEAN_WHITE -> CINEMA_WHITE;
+            case NAVY_BAR -> CNSU_BADGE;
+            default -> this;
+        };
+    }
+
+    /** DB 컬럼값과 구버전 {@code clarify_answers_json._subtitleMode} 메타를 안전하게 복원합니다. */
     public static SubtitleStyleCode fromDbWithClarifyJson(String dbCode, String clarifyAnswersJson) {
         if (clarifyAnswersJson != null && !clarifyAnswersJson.isBlank()) {
             try {
@@ -84,14 +90,16 @@ public enum SubtitleStyleCode {
                 // 손상된 JSON이면 DB 컬럼값 기준으로 안전 폴백
             }
         }
-        return dbCode == null || dbCode.isBlank() ? CLEAN_WHITE : from(dbCode);
+        return dbCode == null || dbCode.isBlank() ? CINEMA_WHITE : from(dbCode);
     }
 
-    /** 대소문자를 무시하고 문자열 코드를 {@link SubtitleStyleCode}로 변환합니다. */
     @JsonCreator
     public static SubtitleStyleCode from(String value) {
+        if (value == null || value.isBlank()) {
+            return CINEMA_WHITE;
+        }
         return Arrays.stream(values())
-                .filter(v -> v.code.equalsIgnoreCase(value))
+                .filter(v -> v.code.equalsIgnoreCase(value.trim()))
                 .findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Unsupported subtitleStyle: " + value));
     }

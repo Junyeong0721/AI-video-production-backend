@@ -108,11 +108,9 @@ public class SecurityConfig {
      * <p>핵심 규칙:
      * <ul>
      *   <li>REST JWT 인증을 사용하므로 세션·폼 로그인·HTTP Basic·CSRF를 비활성화하고 완전 무상태(STATELESS)로 동작합니다.</li>
-     *   <li>공개 뷰어({@code /api/v1/public/publications/**})와 미디어 파일({@code /api/v1/files/**})은
-     *       브라우저 플레이어 사전 확인(HEAD)을 포함해 비로그인 접근을 허용합니다.</li>
+     *   <li>미디어 파일({@code /api/v1/files/**})과 공식 사진함 이미지({@code /api/v1/campus-photos/{id}/image|thumb})는
+     *       브라우저 플레이어·이미지 태그(HEAD/Range 포함)를 위해 비로그인 읽기 접근을 허용합니다.</li>
      *   <li>관리자 하위 경로라도 스케줄·정책·시나리오 프리셋 조회(GET)는 홈/스튜디오 화면에서 공용으로 사용하므로 인증 사용자 전체에게 개방합니다.</li>
-     *   <li>배포 목록 조회({@code GET /api/v1/publications})는 관리자 외에 동적 검수 권한 보유자도 조회할 수 있도록
-     *       URL 단에서는 {@code authenticated()}로 열고, 세부 권한 검증은 {@code PublicationService}에서 수행합니다.</li>
      * </ul>
      */
     @Bean
@@ -128,7 +126,7 @@ public class SecurityConfig {
             @Value("${app.security.rate-limit.clarify-per-minute:20}") int clarifyPerMin,
             @Value("${app.security.rate-limit.proposals-per-minute:10}") int proposalsPerMin,
             @Value("${app.security.rate-limit.uploads-per-minute:20}") int uploadsPerMin,
-            @Value("${app.security.rate-limit.public-per-minute:120}") int publicPerMin
+            @Value("${app.security.rate-limit.files-per-minute:360}") int filesPerMin
     ) throws Exception {
         // 401/403 응답을 Spring 기본 HTML/빈 바디 대신 프론트엔드가 파싱하는 공통 JSON 규격으로 통일
         AuthenticationEntryPoint unauthorized = (request, response, authException) ->
@@ -146,16 +144,14 @@ public class SecurityConfig {
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(PUBLIC_PATHS.toArray(String[]::new)).permitAll()
-                        // Presigned 단건 업로드(토큰 검증), 공개 배포 영상 조회(목록·단건), 미디어 파일 조회(GET/HEAD 모두 허용)
+                        // Presigned 단건 업로드(토큰 검증), 미디어 파일 조회, 공식 사진함 이미지(GET/HEAD 모두 허용)
                         .requestMatchers(HttpMethod.PUT, "/api/v1/uploads/direct/**").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/v1/files/**", "/api/v1/public/publications", "/api/v1/public/publications/**").permitAll()
-                        .requestMatchers(HttpMethod.HEAD, "/api/v1/files/**", "/api/v1/public/publications", "/api/v1/public/publications/**").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/files/**", "/api/v1/campus-photos/*/image", "/api/v1/campus-photos/*/thumb").permitAll()
+                        .requestMatchers(HttpMethod.HEAD, "/api/v1/files/**", "/api/v1/campus-photos/*/image", "/api/v1/campus-photos/*/thumb").permitAll()
                         // 홈·스튜디오 화면이 모든 역할에게 보여주는 조회 API
                         .requestMatchers(HttpMethod.GET, "/api/v1/admin/schedules", "/api/v1/admin/policy", "/api/v1/admin/scenario-presets").authenticated()
-                        // 배포 현황(GET)은 관리자 또는 동적 검수 권한(reviewVideo)을 보유한 활성 계정에 한해 서비스 계층에서 검증 (v2.23)
-                        .requestMatchers(HttpMethod.GET, "/api/v1/publications").authenticated()
-                        // 나머지 관리자·트리거·배포 변경 API는 ADMIN 역할 전용
-                        .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**", "/api/v1/publications/**").hasRole("ADMIN")
+                        // 나머지 관리자·트리거 API는 ADMIN 역할 전용
+                        .requestMatchers("/api/v1/admin/**", "/api/v1/triggers/**").hasRole("ADMIN")
                         .anyRequest().authenticated()
                 )
                 .oauth2ResourceServer(oauth -> oauth
@@ -173,7 +169,7 @@ public class SecurityConfig {
                 // Rate Limit은 JWT 검증보다 앞서 실행해 무효 토큰 폭주로부터 CPU/DB 보호
                 .addFilterBefore(
                         new ApiRateLimitFilter(rateLimitEnabled, loginPerMin, resetPerMin, clarifyPerMin, proposalsPerMin,
-                                uploadsPerMin, publicPerMin, objectMapper),
+                                uploadsPerMin, filesPerMin, objectMapper),
                         BearerTokenAuthenticationFilter.class)
                 // 계정 강제 필터는 JWT 검증 직후 실행해 DB 최신 상태·토큰 폐기·역할 변경을 즉시 반영
                 .addFilterAfter(new AccountEnforcementFilter(userRepository, tokenRevocationService, objectMapper),
@@ -209,7 +205,7 @@ public class SecurityConfig {
             if (PUBLIC_PATHS.contains(path)
                     || path.startsWith("/api/v1/uploads/direct/")
                     || path.startsWith("/api/v1/files/")
-                    || path.startsWith("/api/v1/public/")) {
+                    || (path.startsWith("/api/v1/campus-photos/") && (path.endsWith("/image") || path.endsWith("/thumb")))) {
                 return null;
             }
             return delegate.resolve(request);

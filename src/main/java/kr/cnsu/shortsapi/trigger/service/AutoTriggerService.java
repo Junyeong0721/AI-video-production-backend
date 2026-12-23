@@ -70,9 +70,11 @@ public class AutoTriggerService {
     public AutoTriggerResponseDto create(Long actorId, AutoTriggerRequestDto request) {
         User actor = adminGuard.requireActiveAdmin(actorId);
         validate(request);
+        String safeVoice = (request.ttsVoice() == null || request.ttsVoice().isBlank())
+                ? "kling-native" : request.ttsVoice().trim();
         AutoTrigger trigger = triggerRepository.save(AutoTrigger.create(
                 request.name().trim(), request.scheduleId(), request.offsetDays(),
-                request.durationSec(), request.ttsVoice().trim(), request.active()));
+                request.durationSec(), safeVoice, request.active()));
         audit(actor, "자동 생성 규칙 등록", trigger);
         return AutoTriggerResponseDto.from(trigger);
     }
@@ -91,8 +93,10 @@ public class AutoTriggerService {
         // 잠금 순서 통일(admission_schedules -> auto_triggers)로 데드락·last_triggered_at 유실 경합 동시 차단 (v2.30)
         validate(request);
         AutoTrigger trigger = loadTriggerForUpdate(triggerId);
+        String safeVoice = (request.ttsVoice() == null || request.ttsVoice().isBlank())
+                ? "kling-native" : request.ttsVoice().trim();
         trigger.update(request.name().trim(), request.scheduleId(), request.offsetDays(),
-                request.durationSec(), request.ttsVoice().trim(), request.active());
+                request.durationSec(), safeVoice, request.active());
         audit(actor, "자동 생성 규칙 수정", trigger);
         return AutoTriggerResponseDto.from(trigger);
     }

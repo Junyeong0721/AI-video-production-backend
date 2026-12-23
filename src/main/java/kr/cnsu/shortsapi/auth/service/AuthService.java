@@ -145,7 +145,7 @@ public class AuthService {
         if (user.getStatus() == UserStatus.INACTIVE) {
             safeMatches(request.password(), dummyPasswordHash);
             throw new ApiException(HttpStatus.FORBIDDEN, "ACCOUNT_INACTIVE",
-                    "사용이 중지된 계정입니다. 입학홍보처 관리자에게 문의해 주세요.");
+                    "사용이 중지된 계정입니다. 시스템 관리자에게 문의해 주세요.");
         }
         if (!safeMatches(request.password(), user.getPasswordHash())) {
             boolean lockedNow = user.recordLoginFailure(MAX_FAILED_ATTEMPTS, now.plus(lockoutDuration));
@@ -170,12 +170,12 @@ public class AuthService {
     /** 잠긴 계정의 유형(관리자 수동 잠금 vs 시간제 자동 잠금)에 따라 남은 분을 올림 계산해 안내 문구를 생성합니다. */
     private static String lockedMessage(User user, Instant now) {
         if (user.getLockedUntil() == null) {
-            return "잠긴 계정입니다. 입학홍보처 관리자에게 잠금 해제를 요청해 주세요.";
+            return "잠긴 계정입니다. 시스템 관리자에게 잠금 해제를 요청해 주세요.";
         }
         // 남은 시간이 1~59초일 때도 "0분 뒤"가 아니라 "약 1분 뒤"로 안내되도록 올림 처리
         long minutes = Math.max(1L, (Duration.between(now, user.getLockedUntil()).getSeconds() + 59) / 60);
         return "5회 실패로 잠긴 계정입니다. 약 " + minutes
-                + "분 뒤 다시 시도하거나 입학홍보처 관리자에게 잠금 해제를 요청해 주세요.";
+                + "분 뒤 다시 시도하거나 시스템 관리자에게 잠금 해제를 요청해 주세요.";
     }
 
     /**
@@ -192,17 +192,6 @@ public class AuthService {
     // ==========================================================================
     // 3. 비밀번호 변경 및 타 세션 토큰 무효화 (/change-password)
     // ==========================================================================
-
-    /**
-     * 현재 토큰 예외 없이(테스트·내부 호출용) 비밀번호를 변경하고 해당 사용자의 모든 이전 토큰을 무효화합니다.
-     *
-     * @param userId  대상 사용자 ID
-     * @param request 현재 비밀번호와 새 비밀번호 요청 DTO
-     */
-    @Transactional
-    public void changePassword(Long userId, ChangePasswordRequestDto request) {
-        changePassword(userId, request, null);
-    }
 
     /**
      * 본인 확인 후 비밀번호를 변경하고, 현재 세션을 제외한 기존 모든 세션 JWT를 즉시 폐기합니다.

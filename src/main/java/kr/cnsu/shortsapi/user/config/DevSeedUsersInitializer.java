@@ -74,7 +74,7 @@ public class DevSeedUsersInitializer implements ApplicationRunner {
 
         String hash = passwordEncoder.encode(effectivePassword);
         userRepository.saveAll(List.of(
-                User.create("김진욱", "입학홍보처", "admin@cnsu.ac.kr", hash,
+                User.create("김진욱", "충남도립대학교", "admin@cnsu.ac.kr", hash,
                         UserRole.ADMIN, UserStatus.ACTIVE, false),
                 User.create("박서윤", "컴퓨터공학과", "requester@cnsu.ac.kr", hash,
                         UserRole.REQUESTER, UserStatus.ACTIVE, false),

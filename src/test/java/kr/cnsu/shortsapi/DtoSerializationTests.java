@@ -6,7 +6,6 @@ import java.math.BigDecimal;
 import java.util.List;
 import kr.cnsu.shortsapi.admin.dto.NotificationResponseDto;
 import kr.cnsu.shortsapi.common.enums.*;
-import kr.cnsu.shortsapi.common.enums.converter.*;
 import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.RequestUpsertRequestDto;
@@ -53,6 +52,11 @@ class DtoSerializationTests {
 
         assertThat(jsonMapper.writeValueAsString(SubtitleStyleCode.CLEAN_WHITE)).isEqualTo("\"clean_white\"");
         assertThat(jsonMapper.readValue("\"navy_bar\"", SubtitleStyleCode.class)).isEqualTo(SubtitleStyleCode.NAVY_BAR);
+        assertThat(jsonMapper.writeValueAsString(SubtitleStyleCode.CINEMA_SERIF)).isEqualTo("\"cinema_serif\"");
+        assertThat(jsonMapper.readValue("\"dual_speaker\"", SubtitleStyleCode.class)).isEqualTo(SubtitleStyleCode.DUAL_SPEAKER);
+
+        assertThat(jsonMapper.writeValueAsString(TvcfTemplateCode.NEON_POP)).isEqualTo("\"neon_pop\"");
+        assertThat(jsonMapper.readValue("\"cinema_trailer\"", TvcfTemplateCode.class)).isEqualTo(TvcfTemplateCode.CINEMA_TRAILER);
 
         assertThat(jsonMapper.writeValueAsString(ClarifyMode.SINGLE)).isEqualTo("\"single\"");
         assertThat(jsonMapper.readValue("\"multi\"", ClarifyMode.class)).isEqualTo(ClarifyMode.MULTI);
@@ -121,35 +125,19 @@ class DtoSerializationTests {
     }
 
     // ==========================================================================
-    // 3. JPA AttributeConverter ↔ DB CHECK 제약 코드 일치 검증
+    // 3. Enum DB CHECK 코드 매핑 검증 (V13 9종 자막 + 5종 TVCF 템플릿 포함)
     // ==========================================================================
 
-    /**
-     * JPA {@code AttributeConverter} 5종이 PostgreSQL 테이블의 {@code CHECK} 제약 코드 문자열과
-     * 정확히 1:1 매핑되며, {@code null} 입력 시 예외 없이 {@code null}을 안전하게 반환하는지 검증한다.
-     */
     @Test
-    void jpaAttributeConvertersMatchDatabaseCheckConstraintCodes() {
-        var resConv = new VideoResolutionConverter();
-        assertThat(resConv.convertToDatabaseColumn(VideoResolution.P720)).isEqualTo("720p");
-        assertThat(resConv.convertToEntityAttribute("1080p")).isEqualTo(VideoResolution.P1080);
-        assertThat(resConv.convertToDatabaseColumn(null)).isNull();
-        assertThat(resConv.convertToEntityAttribute(null)).isNull();
-
-        var ratioConv = new AspectRatioCodeConverter();
-        assertThat(ratioConv.convertToDatabaseColumn(AspectRatioCode.LANDSCAPE_16_9)).isEqualTo("16:9");
-        assertThat(ratioConv.convertToEntityAttribute("9:16")).isEqualTo(AspectRatioCode.PORTRAIT_9_16);
-
-        var bgmConv = new BgmPresetCodeConverter();
-        assertThat(bgmConv.convertToDatabaseColumn(BgmPresetCode.CAMPUS_BRIGHT)).isEqualTo("campus_bright");
-        assertThat(bgmConv.convertToEntityAttribute("none")).isEqualTo(BgmPresetCode.NONE);
-
-        var subConv = new SubtitleStyleCodeConverter();
-        assertThat(subConv.convertToDatabaseColumn(SubtitleStyleCode.CLEAN_WHITE)).isEqualTo("clean_white");
-        assertThat(subConv.convertToEntityAttribute("highlight_yellow")).isEqualTo(SubtitleStyleCode.HIGHLIGHT_YELLOW);
-
-        var clarifyConv = new ClarifyModeConverter();
-        assertThat(clarifyConv.convertToDatabaseColumn(ClarifyMode.SINGLE)).isEqualTo("single");
-        assertThat(clarifyConv.convertToEntityAttribute("multi")).isEqualTo(ClarifyMode.MULTI);
+    void enumDbCodesMatchV13CheckConstraints() {
+        assertThat(VideoResolution.from("1080p")).isEqualTo(VideoResolution.P1080);
+        assertThat(AspectRatioCode.from("9:16")).isEqualTo(AspectRatioCode.PORTRAIT_9_16);
+        assertThat(BgmPresetCode.from("none")).isEqualTo(BgmPresetCode.NONE);
+        assertThat(SubtitleStyleCode.from("cinema_white").canonical()).isEqualTo(SubtitleStyleCode.CINEMA_WHITE);
+        assertThat(SubtitleStyleCode.from("clean_white").canonical()).isEqualTo(SubtitleStyleCode.CINEMA_WHITE);
+        assertThat(SubtitleStyleCode.from("navy_bar").canonical()).isEqualTo(SubtitleStyleCode.CNSU_BADGE);
+        assertThat(SubtitleStyleCode.from("shorts_pop").toDbColumnCode()).isEqualTo("shorts_pop");
+        assertThat(TvcfTemplateCode.from("neon_pop").usesBehindSubjectLayer()).isTrue();
+        assertThat(TvcfTemplateCode.from("none").usesBehindSubjectLayer()).isFalse();
     }
 }

@@ -44,3 +44,9 @@ out/
 ### Local File Storage & Local AI Models ###
 uploads/
 models/
+
+### Docker Sidecar Workers (Remotion Node.js / RVM Python) ###
+**/node_modules/
+**/__pycache__/
+*.pyc
+.venv/

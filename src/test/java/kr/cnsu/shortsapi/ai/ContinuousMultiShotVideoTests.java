@@ -194,16 +194,16 @@ class ContinuousMultiShotVideoTests extends ApiTestSupport {
             assertThat(sent.path("contents")).hasSize(4); // 1 prompt + 3 refer_images
             String promptText = sent.path("contents").get(0).path("text").asText();
             assertThat(promptText).contains("[Asset Roles]").contains("@ref_1").contains("@ref_2").contains("@ref_3");
-            assertThat(promptText).contains("[Continuous Story Film — 30s");
+            assertThat(promptText).contains("[Continuous Cinema Film — 30s");
             assertThat(promptText).contains("0-5s:").contains("5-10s:").contains("25-30s:");
             assertThat(promptText)
-                    .contains("cohesive soft instrumental background music")
+                    .contains("natural cohesive soft cinematic instrumental music")
                     .doesNotContain("no background music")
                     .contains("zero on-screen text")
                     .contains("zero banners")
                     .contains("zero placards")
                     .doesNotContain("any campus sign must read");
-            assertThat(promptText.length()).isLessThanOrEqualTo(2400);
+            assertThat(promptText.length()).isLessThanOrEqualTo(7600);
 
             // 재시도 이어받기: resumableTaskId가 있으면 새 POST 제출 없이(postCount 유지=1) 결과만 수령
             VideoGeneratorAdapter.CutGenerationResult resumed = adapter.generateContinuous(cmd, new VideoGeneratorAdapter.CutTaskTracker() {

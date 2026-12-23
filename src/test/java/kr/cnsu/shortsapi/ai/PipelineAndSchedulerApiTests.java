@@ -18,7 +18,6 @@ import java.time.ZoneId;
 import java.util.Map;
 import kr.cnsu.shortsapi.ai.worker.PipelineJobWorker;
 import kr.cnsu.shortsapi.common.enums.UserRole;
-import kr.cnsu.shortsapi.publication.scheduler.PublicationScheduler;
 import kr.cnsu.shortsapi.support.ApiTestSupport;
 import kr.cnsu.shortsapi.trigger.scheduler.AutoTriggerScheduler;
 import kr.cnsu.shortsapi.user.entity.User;
@@ -57,9 +56,6 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
 
     @Autowired
     private AutoTriggerScheduler autoTriggerScheduler;
-
-    @Autowired
-    private PublicationScheduler publicationScheduler;
 
     // ==========================================================================
     // 1. 풀 E2E 제작·문서 추출·부분 재생성·예약 배포 흐름
@@ -253,7 +249,7 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
         assertThat(v2Cut2.get("interaction_id")).isNotEqualTo(v1Cut2Interaction);
         assertThat((BigDecimal) v2Cut2.get("cost_usd")).isGreaterThan(BigDecimal.ZERO);
 
-        // 10) 검수 승인 → 예약 배포 생성 → 예약 시각 도래 시 PublicationScheduler 자동 게시 검증
+        // 10) 검수 승인 → PUBLISH_PENDING 전환 및 MP4 서명 다운로드 URL 발급 검증 (링크 공개/배포 API 은퇴 반영)
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
                         .header("Authorization", bearer(reviewer))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -261,32 +257,10 @@ class PipelineAndSchedulerApiTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PUBLISH_PENDING"));
 
-        MvcResult pubRes = mockMvc.perform(post("/api/v1/publications")
-                        .header("Authorization", bearer(admin))
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"requestId":%d,"mode":"SCHEDULED","scheduledAt":"2029-01-10T10:00"}
-                                """.formatted(reqId)))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.status").value("SCHEDULED"))
-                .andReturn();
-        Long pubId = ((Number) JsonPath.read(pubRes.getResponse().getContentAsString(), "$.id")).longValue();
-
-        // 예약 시각을 과거로 당긴 뒤 스케줄러 실행 → 자동 PUBLISHED + externalUrl 발급
-        jdbcTemplate.update("UPDATE publications SET scheduled_at = NOW() - INTERVAL '1 minute' WHERE id = ?", pubId);
-        int publishedCount = publicationScheduler.publishDueScheduled(Instant.now());
-        assertThat(publishedCount).isEqualTo(1);
-
-        String pubStatus = jdbcTemplate.queryForObject("SELECT status FROM publications WHERE id = ?", String.class, pubId);
-        String reqStatus = jdbcTemplate.queryForObject("SELECT status FROM content_requests WHERE id = ?", String.class, reqId);
-        assertThat(pubStatus).isEqualTo("PUBLISHED");
-        assertThat(reqStatus).isEqualTo("PUBLISHED");
-
-        // 예약 배포 완료 시 요청자 알림은 관리자 전용 /publications가 아닌 검수실(/review)로 안내되어야 함
-        String requesterNotifUrl = jdbcTemplate.queryForObject(
-                "SELECT target_url FROM notifications WHERE target_user_id = ? AND message LIKE '예약하신 %' ORDER BY id DESC LIMIT 1",
-                String.class, requester.getId());
-        assertThat(requesterNotifUrl).isEqualTo("/requests/" + reqId + "/review");
+        mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/2/download")
+                        .header("Authorization", bearer(admin)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.downloadUrl").isNotEmpty());
     }
 
     // ==========================================================================

@@ -12,6 +12,7 @@ import kr.cnsu.shortsapi.request.dto.GenerateProposalsRequestDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsResponseDto;
 import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
 import kr.cnsu.shortsapi.request.dto.ProposalVariantDto;
+import kr.cnsu.shortsapi.request.dto.RecomposeMotionRequestDto;
 import kr.cnsu.shortsapi.request.dto.RequestDocumentDto;
 import kr.cnsu.shortsapi.request.dto.RequestProgressResponseDto;
 import kr.cnsu.shortsapi.request.dto.RequestUpsertRequestDto;
@@ -287,6 +288,21 @@ public class ContentRequestController {
             @Valid @RequestBody UpdateSubtitlesRequestDto request
     ) {
         return requestService.updateSubtitles(actorId(jwt), id, version, request);
+    }
+
+    /**
+     * S06 검수실 $0 TVCF 모션그래픽·자막·SFX 즉시 재합성 (Step 2).
+     * Kling AI를 재호출하지 않고 클린 마스터({@code *-raw.mp4}) + 캐시된 RVM 인물 매트({@code *-matte.mp4}) 위에서
+     * Remotion 키네틱 타이포·9종 ASS 자막·방송 SFX·엔딩카드만 약 10~15초 만에 다시 합성합니다.
+     */
+    @PostMapping("/{id}/versions/{version}/recompose-motion")
+    public ContentRequestResponseDto recomposeMotion(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id,
+            @PathVariable int version,
+            @Valid @RequestBody RecomposeMotionRequestDto request
+    ) {
+        return requestService.recomposeMotion(actorId(jwt), id, version, request);
     }
 
     /** S06 검수 결과 제출 (승인 {@code APPROVED} 또는 반려 {@code REJECTED} + 사유 코드·코멘트 기록). */

@@ -52,6 +52,7 @@ class ShortsapiApplicationTests {
             "video_versions",
             "reviews",
             "publications",
+            "campus_media_assets",
             "notifications",
             "audit_logs"
     );

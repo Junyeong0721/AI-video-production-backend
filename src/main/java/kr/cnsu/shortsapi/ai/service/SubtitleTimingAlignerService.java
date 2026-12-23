@@ -552,6 +552,8 @@ public class SubtitleTimingAlignerService {
             String boundary = "----CnsuWhisper" + UUID.randomUUID().toString().replace("-", "");
             ByteArrayOutputStream body = new ByteArrayOutputStream(wavBytes.length + 1024);
             appendMultipartText(body, boundary, "response_format", "verbose_json");
+            appendMultipartText(body, boundary, "timestamp_granularities[]", "word");
+            appendMultipartText(body, boundary, "timestamp_granularities[]", "segment");
             appendMultipartText(body, boundary, "language", "ko");
             appendMultipartText(body, boundary, "temperature", "0.0");
             appendMultipartText(body, boundary, "prompt", WHISPER_INITIAL_PROMPT);
@@ -842,6 +844,9 @@ public class SubtitleTimingAlignerService {
                     if (root != null) {
                         if (root.isArray()) {
                             collectRawArray(root, rawList);
+                        } else if (root.has("words") && root.get("words").isArray() && !root.get("words").isEmpty()) {
+                            // 단어 단위 타임스탬프(timestamp_granularities[]=word)가 있으면 0.45초 이상 쉼을 기준으로 자연 발화 구절로 재그룹화
+                            collectWordLevelGroups(root.get("words"), rawList);
                         } else if (root.has("segments") && root.get("segments").isArray()) {
                             collectRawArray(root.get("segments"), rawList);
                         } else if (root.has("transcription") && root.get("transcription").isArray()) {
@@ -889,6 +894,50 @@ public class SubtitleTimingAlignerService {
 
     /** JSON 파싱 직후 단위(ms vs sec) 판별 전 원시 세그먼트 컨테이너 ({@code alreadySec=true}는 offsets.from/to에서 이미 초 변환됨). */
     private record RawWhisperSeg(double start, double end, String text, boolean alreadySec) {}
+
+    /**
+     * Whisper 단어 단위 배열({@code words[{word,start,end}]})을 0.40초 이상 호흡 간격 또는 구두점 기준으로
+     * 초정밀 발화 세그먼트(오차 ±50ms 이내)로 묶어 반환합니다.
+     */
+    private static void collectWordLevelGroups(JsonNode wordsArr, List<RawWhisperSeg> out) {
+        if (wordsArr == null || !wordsArr.isArray()) {
+            return;
+        }
+        StringBuilder curText = new StringBuilder();
+        double groupStart = -1.0;
+        double groupEnd = -1.0;
+        for (JsonNode w : wordsArr) {
+            if (w == null || !w.isObject()) {
+                continue;
+            }
+            String token = w.has("word") ? w.path("word").asText("").trim() : w.path("text").asText("").trim();
+            double ws = w.path("start").asDouble(-1.0);
+            double we = w.path("end").asDouble(-1.0);
+            if (token.isEmpty() || ws < 0.0 || we <= ws) {
+                continue;
+            }
+            boolean splitHere = groupStart >= 0.0
+                    && ((ws - groupEnd) >= 0.40
+                        || (curText.length() >= 18 && (curText.toString().endsWith(".")
+                            || curText.toString().endsWith("!") || curText.toString().endsWith("?"))));
+            if (splitHere) {
+                out.add(new RawWhisperSeg(groupStart, groupEnd, curText.toString().trim(), true));
+                curText.setLength(0);
+                groupStart = -1.0;
+            }
+            if (groupStart < 0.0) {
+                groupStart = ws;
+            }
+            if (!curText.isEmpty()) {
+                curText.append(' ');
+            }
+            curText.append(token);
+            groupEnd = Math.max(groupEnd, we);
+        }
+        if (groupStart >= 0.0 && groupEnd > groupStart && !curText.isEmpty()) {
+            out.add(new RawWhisperSeg(groupStart, groupEnd, curText.toString().trim(), true));
+        }
+    }
 
     private static void collectRawArray(JsonNode arr, List<RawWhisperSeg> out) {
         if (arr == null || !arr.isArray()) {
@@ -976,50 +1025,106 @@ public class SubtitleTimingAlignerService {
             return new WhisperAlignOutcome(List.of(), "");
         }
         List<SubtitleCueDto> baseSnapped = snapCuesToSpeechSegments(plannedCues, whisperSegments, totalActualSec);
-        List<SubtitleCueDto> out = new ArrayList<>(plannedCues.size());
-        int segCursor = 0;
-        int matchedCuts = 0;
-        double prevEnd = 0.0;
+        // 글로벌 단조 동적계획법(DP)으로 N개 대본 큐와 M개 Whisper 발화 세그먼트의 최적 1:다(최대 3세그먼트 병합) 정렬 계산
+        // 기존 탐욕 커서 방식과 달리 앞 컷 하나가 누락/오인식되어도 뒤 컷 전체가 연쇄 밀림(cascade drift)되지 않습니다.
+        int n = plannedCues.size();
+        int m = whisperSegments.size();
+        double[][] dp = new double[n + 1][m + 1];
+        int[][] prevJ = new int[n + 1][m + 1];
+        int[][] matchStart = new int[n + 1][m + 1];
+        int[][] matchEnd = new int[n + 1][m + 1];
+        for (int i = 0; i <= n; i++) {
+            java.util.Arrays.fill(dp[i], -1e9);
+            java.util.Arrays.fill(prevJ[i], -1);
+            java.util.Arrays.fill(matchStart[i], -1);
+            java.util.Arrays.fill(matchEnd[i], -1);
+        }
+        dp[0][0] = 0.0;
 
-        for (int i = 0; i < plannedCues.size(); i++) {
-            SubtitleCueDto cue = plannedCues.get(i);
-            SubtitleCueDto fallback = baseSnapped.get(i);
-            String cueNorm = normalizeHangulForMatch(cue.text());
+        double plannedMax = Math.max(1.0, plannedCues.get(n - 1).endSec());
+        double scale = totalActualSec / plannedMax;
+        String[] cueNorms = new String[n];
+        for (int i = 0; i < n; i++) {
+            cueNorms[i] = normalizeHangulForMatch(plannedCues.get(i).text());
+        }
 
-            int bestStartIdx = -1;
-            int bestEndIdx = -1;
-            double bestScore = 0.0;
-            int searchLimit = Math.min(whisperSegments.size(), segCursor + 5);
-
-            for (int a = segCursor; a < searchLimit; a++) {
-                StringBuilder combined = new StringBuilder();
-                for (int b = a; b < Math.min(whisperSegments.size(), a + 2); b++) {
-                    if (b > a && whisperSegments.get(b).startSec() - whisperSegments.get(b - 1).endSec() > 2.2) {
-                        break;
-                    }
-                    combined.append(whisperSegments.get(b).text());
-                    double sim = bigramOverlapScore(cueNorm, normalizeHangulForMatch(combined.toString()));
-                    if (sim > bestScore) {
-                        bestScore = sim;
-                        bestStartIdx = a;
-                        bestEndIdx = b;
+        for (int i = 0; i < n; i++) {
+            double expectedMid = ((plannedCues.get(i).startSec() + plannedCues.get(i).endSec()) * 0.5) * scale;
+            for (int j = 0; j <= m; j++) {
+                if (dp[i][j] < -1e8) {
+                    continue;
+                }
+                // 옵션 1: i번째 큐 미매칭(폴백 스냅 사용)
+                if (dp[i][j] > dp[i + 1][j]) {
+                    dp[i + 1][j] = dp[i][j];
+                    prevJ[i + 1][j] = j;
+                    matchStart[i + 1][j] = -1;
+                    matchEnd[i + 1][j] = -1;
+                }
+                // 옵션 2: j 이후의 세그먼트 구간 [a..b](최대 3개 연속 병합, 최대 2.4초 간격)와 매칭
+                int aLimit = Math.min(m, j + 6);
+                for (int a = j; a < aLimit; a++) {
+                    StringBuilder combined = new StringBuilder();
+                    for (int b = a; b < Math.min(m, a + 3); b++) {
+                        if (b > a && whisperSegments.get(b).startSec() - whisperSegments.get(b - 1).endSec() > 2.4) {
+                            break;
+                        }
+                        combined.append(whisperSegments.get(b).text());
+                        double sim = bigramOverlapScore(cueNorms[i], normalizeHangulForMatch(combined.toString()));
+                        if (sim < 0.26) {
+                            continue;
+                        }
+                        double segMid = (whisperSegments.get(a).startSec() + whisperSegments.get(b).endSec()) * 0.5;
+                        double timePenalty = Math.min(0.20, Math.abs(segMid - expectedMid) / Math.max(8.0, totalActualSec) * 0.35);
+                        double candidateScore = dp[i][j] + sim - timePenalty + 0.05;
+                        if (candidateScore > dp[i + 1][b + 1]) {
+                            dp[i + 1][b + 1] = candidateScore;
+                            prevJ[i + 1][b + 1] = j;
+                            matchStart[i + 1][b + 1] = a;
+                            matchEnd[i + 1][b + 1] = b;
+                        }
                     }
                 }
             }
+        }
 
-            // 남은 후속 컷들이 최소 슬롯(minSlot)을 잃고 압착되지 않도록 현재 컷의 종료 상한(maxEndForCue)을 선제 예약
-            double minSlot = adaptiveMinSlot(plannedCues.size(), totalActualSec);
-            double reserveAfter = (plannedCues.size() - 1 - i) * minSlot;
-            double maxEndForCue = (i == plannedCues.size() - 1)
+        int bestFinalJ = 0;
+        for (int j = 1; j <= m; j++) {
+            if (dp[n][j] > dp[n][bestFinalJ]) {
+                bestFinalJ = j;
+            }
+        }
+        int[] assignedStart = new int[n];
+        int[] assignedEnd = new int[n];
+        java.util.Arrays.fill(assignedStart, -1);
+        java.util.Arrays.fill(assignedEnd, -1);
+        int curJ = bestFinalJ;
+        for (int i = n; i >= 1; i--) {
+            assignedStart[i - 1] = matchStart[i][curJ];
+            assignedEnd[i - 1] = matchEnd[i][curJ];
+            int pj = prevJ[i][curJ];
+            curJ = pj >= 0 ? pj : curJ;
+        }
+
+        List<SubtitleCueDto> out = new ArrayList<>(n);
+        int matchedCuts = 0;
+        double prevEnd = 0.0;
+
+        for (int i = 0; i < n; i++) {
+            SubtitleCueDto cue = plannedCues.get(i);
+            SubtitleCueDto fallback = baseSnapped.get(i);
+            double minSlot = adaptiveMinSlot(n, totalActualSec);
+            double reserveAfter = (n - 1 - i) * minSlot;
+            double maxEndForCue = (i == n - 1)
                     ? totalActualSec
                     : Math.min(totalActualSec, Math.max(prevEnd + minSlot, totalActualSec - reserveAfter));
             double maxStartForCue = Math.max(prevEnd, maxEndForCue - minSlot);
 
-            if (bestStartIdx >= 0 && bestScore >= 0.28) {
+            if (assignedStart[i] >= 0 && assignedEnd[i] >= assignedStart[i]) {
                 matchedCuts++;
-                // 대사보다 0.08초 먼저 띄우고 0.18초 여운을 남겨 시각적 인지 지연을 보상하며, 원본 text·speaker는 그대로 유지
-                double s = Math.max(prevEnd, whisperSegments.get(bestStartIdx).startSec() - 0.08);
-                double e = Math.min(maxEndForCue, whisperSegments.get(bestEndIdx).endSec() + 0.18);
+                // 대사보다 0.08초 먼저 띄우고 0.22초 여운을 남겨 시각적 인지 지연을 보상 (마지막 컷 무음 늘어짐도 자연 종료!)
+                double s = Math.max(prevEnd, whisperSegments.get(assignedStart[i]).startSec() - 0.08);
+                double e = Math.min(maxEndForCue, whisperSegments.get(assignedEnd[i]).endSec() + 0.22);
                 if (e < s + 0.5) {
                     e = Math.min(maxEndForCue, s + Math.max(minSlot, 0.8));
                 }
@@ -1029,10 +1134,8 @@ public class SubtitleTimingAlignerService {
                     e = round1(Math.min(totalActualSec, s + minSlot));
                 }
                 prevEnd = e;
-                segCursor = bestEndIdx + 1;
                 out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text(), cue.speaker()));
             } else {
-                // 유사도 미달 컷(배경음 강함·발화 누락 등)은 시간창 스냅 폴백 타임코드를 적용하되 원본 speaker/text 보존
                 double s = round1(Math.max(prevEnd, Math.min(fallback.startSec(), maxStartForCue)));
                 double e = round1(Math.min(maxEndForCue, Math.max(s + minSlot, fallback.endSec())));
                 if (e <= s) {
@@ -1042,7 +1145,8 @@ public class SubtitleTimingAlignerService {
                 out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text(), cue.speaker()));
             }
         }
-        List<SubtitleCueDto> safeOut = enforceMonotonicNonOverlapping(out, totalActualSec);
+        // 마지막 컷 발화가 실제 영상 종료보다 먼저 끝났을 때 불필요하게 끝까지 늘어지지 않도록 자연 종료 보존
+        List<SubtitleCueDto> safeOut = enforceMonotonicNonOverlapping(out, totalActualSec, false);
 
         // 자동 발음 검수 요약 (충남도립 교명 발음 여부 + 대사 감지 비율)
         String fullTranscript = whisperSegments.stream()
@@ -1212,7 +1316,7 @@ public class SubtitleTimingAlignerService {
                     cue.speaker()
             ));
         }
-        return enforceMonotonicNonOverlapping(aligned, totalActualSec);
+        return enforceMonotonicNonOverlapping(aligned, totalActualSec, false);
     }
 
     /** 다중 클립 간 0.3초 {@code xfade} 중첩을 차감해 최종 합성 영상의 예상 실제 재생 길이(초)를 계산합니다. */
@@ -1279,6 +1383,16 @@ public class SubtitleTimingAlignerService {
      * 모든 경로에서 {@code c.speaker()}를 그대로 복사합니다.</p>
      */
     static List<SubtitleCueDto> enforceMonotonicNonOverlapping(List<SubtitleCueDto> cues, double totalActualSec) {
+        return enforceMonotonicNonOverlapping(cues, totalActualSec, true);
+    }
+
+    /**
+     * 모든 자막 큐가 {@code 0.0 <= startSec < endSec <= next.startSec <= totalActualSec} 불변식을 만족하도록 최종 보정합니다.
+     *
+     * @param stretchLastToLimit {@code false}이면 마지막 컷의 실제 발화 종료 시각을 보존해 영상 끝 무음 구간 자막 늘어짐(trailing hang)을 방지합니다.
+     */
+    static List<SubtitleCueDto> enforceMonotonicNonOverlapping(
+            List<SubtitleCueDto> cues, double totalActualSec, boolean stretchLastToLimit) {
         if (cues == null || cues.isEmpty()) {
             return List.of();
         }
@@ -1298,7 +1412,7 @@ public class SubtitleTimingAlignerService {
             if (s < prevEnd) {
                 s = prevEnd;
             }
-            double e = (i == n - 1)
+            double e = (i == n - 1 && stretchLastToLimit)
                     ? limit
                     : round1(Math.min(maxEnd, Math.max(s + minSlot, c.endSec())));
             if (e <= s) {

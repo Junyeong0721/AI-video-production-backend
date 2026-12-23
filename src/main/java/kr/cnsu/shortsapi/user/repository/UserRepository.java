@@ -5,7 +5,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import kr.cnsu.shortsapi.common.enums.UserRole;
-import kr.cnsu.shortsapi.common.enums.UserStatus;
 import kr.cnsu.shortsapi.user.entity.User;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
@@ -62,20 +61,6 @@ public interface UserRepository extends JpaRepository<User, Long> {
     Optional<User> findForUpdateById(@Param("id") Long id);
 
     /**
-     * 특정 역할·상태에 해당하는 사용자들을 ID 오름차순으로 정렬해 비관적 쓰기 락을 확보합니다.
-     * 다건 잠금 순서를 {@code id ASC}로 고정해 트랜잭션 간 교착 상태(데드락)를 방지합니다.
-     *
-     * @param role   대상 역할
-     * @param status 대상 상태
-     * @return 행 잠금이 확보된 사용자 목록
-     */
-    @Lock(LockModeType.PESSIMISTIC_WRITE)
-    @Query("SELECT u FROM User u WHERE u.role = :role AND u.status = :status ORDER BY u.id ASC")
-    List<User> findForUpdateByRoleAndStatusOrderByIdAsc(
-            @Param("role") UserRole role,
-            @Param("status") UserStatus status);
-
-    /**
      * 특정 역할 중 실질적 활성 사용자({@code ACTIVE} 또는 자동 잠금 해제 시각이 이미 경과한 {@code LOCKED})를
      * ID 오름차순으로 비관적 쓰기 락과 함께 조회합니다.
      * 포털에 활성 관리자가 최소 1명 이상 남도록 보장하는 "마지막 관리자 보호" 검증에 사용됩니다.
@@ -108,13 +93,4 @@ public interface UserRepository extends JpaRepository<User, Long> {
      * @return ID 오름차순 전체 사용자 목록
      */
     List<User> findAllByOrderByIdAsc();
-
-    /**
-     * 특정 역할과 상태를 동시에 만족하는 사용자 수를 집계합니다.
-     *
-     * @param role   집계할 역할
-     * @param status 집계할 계정 상태
-     * @return 조건에 맞는 사용자 수
-     */
-    long countByRoleAndStatus(UserRole role, UserStatus status);
 }

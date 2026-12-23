@@ -30,11 +30,13 @@ import kr.cnsu.shortsapi.ai.service.BgmAssetResolver;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
 import kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService;
+import kr.cnsu.shortsapi.ai.service.TvcfMotionOrchestratorService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
 import kr.cnsu.shortsapi.common.enums.PipelineStep;
 import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
+import kr.cnsu.shortsapi.common.enums.TvcfTemplateCode;
 import kr.cnsu.shortsapi.common.enums.UserRole;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import kr.cnsu.shortsapi.notification.service.NotificationService;
@@ -125,6 +127,7 @@ public class PipelineJobWorker {
     private final SubtitleSrtService subtitleSrtService;
     private final SubtitleTimingAlignerService subtitleTimingAlignerService;
     private final FfmpegVideoComposerService composerService;
+    private final TvcfMotionOrchestratorService tvcfMotionOrchestratorService;
     private final BgmAssetResolver bgmAssetResolver;
     private final MediaStorageService storageService;
     private final NotificationService notificationService;
@@ -145,6 +148,7 @@ public class PipelineJobWorker {
             SubtitleSrtService subtitleSrtService,
             SubtitleTimingAlignerService subtitleTimingAlignerService,
             FfmpegVideoComposerService composerService,
+            TvcfMotionOrchestratorService tvcfMotionOrchestratorService,
             BgmAssetResolver bgmAssetResolver,
             MediaStorageService storageService,
             NotificationService notificationService,
@@ -160,6 +164,7 @@ public class PipelineJobWorker {
         this.subtitleSrtService = subtitleSrtService;
         this.subtitleTimingAlignerService = subtitleTimingAlignerService;
         this.composerService = composerService;
+        this.tvcfMotionOrchestratorService = tvcfMotionOrchestratorService;
         this.bgmAssetResolver = bgmAssetResolver;
         this.storageService = storageService;
         this.notificationService = notificationService;
@@ -537,6 +542,8 @@ public class PipelineJobWorker {
         List<String> ephemeralSegmentKeys = new ArrayList<>();
         List<SubtitleCueDto> cues;
         FfmpegVideoComposerService.ComposeResult composed;
+        String tvcfMatteKey = null;
+        String tvcfMotionSpecJson = "{}";
         try {
         if (startIdx <= 2) {
             activeStep.set(PipelineStep.CLIPS);
@@ -544,9 +551,6 @@ public class PipelineJobWorker {
             String explicitCharRefKey = findExplicitCharacterRefKey(photoRefs);
             Set<Integer> regenTargetScenes = job.targetSceneNos().isEmpty()
                     ? Set.of() : new HashSet<>(job.targetSceneNos());
-            boolean isTtsOnlyRegen = "PARTIAL_REGEN".equals(job.jobType())
-                    && PipelineStep.TTS.name().equals(job.targetStep())
-                    && prevCuts != null && !prevCuts.isEmpty();
             boolean isPartialCutRegen = "PARTIAL_REGEN".equals(job.jobType())
                     && !regenTargetScenes.isEmpty() && prevCuts != null && !prevCuts.isEmpty();
 
@@ -602,7 +606,7 @@ public class PipelineJobWorker {
                             continue;
                         }
                         boolean hasPrev = prevCuts != null && prevCuts.containsKey(sc.sceneNo());
-                        boolean reusePrev = hasPrev && (isTtsOnlyRegen || (isPartialCutRegen && !regenTargetScenes.contains(sc.sceneNo())));
+                        boolean reusePrev = hasPrev && (isPartialCutRegen && !regenTargetScenes.contains(sc.sceneNo()));
 
                         if (reusePrev) {
                             PreviousCut prev = prevCuts.get(sc.sceneNo());
@@ -694,9 +698,9 @@ public class PipelineJobWorker {
             }
         }
 
-        // STEP 4: SUBTITLE — 부분 재생성(현재 버전에서 SCRIPT가 실행되지 않은 경우)에만 직전 버전 $0 수정 자막 보존
-        // SCRIPT가 새로 실행된 전면 재생성은 변경된 대본으로 자막을 새로 빌드해야 하므로 이전 cues_json을 승계하지 않습니다.
+        // STEP 4: SUBTITLE — 부분 재생성 시에도 새 클립이 생성된 경우(PARTIAL_REGEN CLIPS) 음성 싱크를 재정렬해 밀림 방지
         activeStep.set(PipelineStep.SUBTITLE);
+        boolean clipsRegeneratedThisJob = startIdx <= 2 && !"SUBTITLE_ONLY".equals(job.jobType());
         boolean shouldCarryPrevCues = job.targetVersion() > 1
                 && startIdx > 0
                 && !Boolean.TRUE.equals(txTemplate.execute(
@@ -704,7 +708,6 @@ public class PipelineJobWorker {
         List<SubtitleCueDto> carriedCues = shouldCarryPrevCues
                 ? txTemplate.execute(s -> loadLatestPreviousCues(job.requestId(), job.targetVersion()))
                 : List.of();
-        // 승계 자막이라도 개수가 비정상적이거나 빈 텍스트·길이 초과가 있으면 대본 기반 재생성으로 안전 폴백
         boolean validCarriedCues = carriedCues != null && !carriedCues.isEmpty()
                 && carriedCues.size() <= Math.max(12, scenes.size() * 2)
                 && carriedCues.stream().allMatch(c ->
@@ -714,9 +717,8 @@ public class PipelineJobWorker {
                 ? subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, carriedCues, ctx.durationSec())
                 : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec(), ctx.twoPersonDialogue());
         String alignSuffix = "";
-        if (!validCarriedCues && !clipInputs.isEmpty()) {
+        if ((!validCarriedCues || clipsRegeneratedThisJob) && !clipInputs.isEmpty()) {
             if (startIdx <= 3) {
-                // 새로 생성한 자막은 실제 클립의 음성 발화 구간(Whisper 또는 FFmpeg 음성 감지)에 맞춰 타임코드를 자동 정렬
                 SubtitleTimingAlignerService.AlignmentResult aligned =
                         subtitleTimingAlignerService.alignCuesToClips(clipInputs, cues, ctx.durationSec());
                 cues = aligned.cues();
@@ -726,7 +728,6 @@ public class PipelineJobWorker {
                     alignSuffix = " · 음성 싱크 자동 정렬(" + aligned.method() + qaPart + ")";
                 }
             } else {
-                // COMPOSE 단계 재시도 시에도 실제 컷 길이에 맞춰 자막 초과 방지 (v2.21)
                 cues = subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, cues, ctx.durationSec());
             }
         }
@@ -777,6 +778,48 @@ public class PipelineJobWorker {
                         ctx.bgmPreset(), bgmPath, ttsPath, ctx.subtitleStyle(),
                         showWatermark, policy.aiWatermarkText(), clipInputs, cues, endingCardSpec
                 ));
+        // Step 2 TVCF 템플릿 활성화 시: 클린 마스터(-raw.mp4) 위에 RVM 인물 분리 + Remotion 키네틱 타이포 + SFX + ASS 단일 패스 합성
+        if (ctx.tvcfTemplate() != null && ctx.tvcfTemplate() != TvcfTemplateCode.NONE
+                && composed != null && !composed.placeholder()
+                && composed.rawMasterStorageKey() != null && !composed.rawMasterStorageKey().isBlank()) {
+            Map<String, Object> specOverride = tvcfMotionOrchestratorService.parseMotionSpecJson(ctx.motionSpecJson());
+            var tvcfOpt = tvcfMotionOrchestratorService.renderTvcfMaster(
+                    new TvcfMotionOrchestratorService.TvcfRenderRequest(
+                            job.requestId(), job.targetVersion(),
+                            composed.rawMasterStorageKey(), null,
+                            ctx.tvcfTemplate(), specOverride,
+                            ctx.title(), ctx.dept(), ctx.selectedFacts(),
+                            scenes, cues, ctx.subtitleStyle(),
+                            showWatermark, policy.aiWatermarkText(),
+                            aiProperties.getTvcf().isSfxEnabled(),
+                            endingCardSpec, ctx.aspectRatio(), job.resolution(), ctx.durationSec()));
+            if (tvcfOpt.isPresent()) {
+                var tvcfRes = tvcfOpt.get();
+                // 이전 plain 합성 산출물을 정리하고 TVCF 마스터로 교체
+                storageService.deleteQuietly(composed.videoStorageKey());
+                storageService.deleteQuietly(composed.thumbnailStorageKey());
+                storageService.deleteQuietly(composed.rawMasterStorageKey());
+                tvcfMatteKey = tvcfRes.matteVideoKey();
+                tvcfMotionSpecJson = objectMapper.writeValueAsString(tvcfRes.resolvedMotionSpec());
+                String tvcfTag = "TVCF(" + ctx.tvcfTemplate().getCode()
+                        + (tvcfRes.usedRvmMatte() ? "+인물분리" : "")
+                        + (tvcfRes.usedRemotion() ? "+키네틱타이포" : "")
+                        + (tvcfRes.sfxCount() > 0 ? "+SFX " + tvcfRes.sfxCount() + "건" : "") + ")";
+                composed = new FfmpegVideoComposerService.ComposeResult(
+                        tvcfRes.videoStorageKey(), tvcfRes.videoPublicUrl(),
+                        composed.srtStorageKey(),
+                        tvcfRes.thumbnailStorageKey(),
+                        tvcfRes.thumbnailStorageKey() == null ? null : "/api/v1/files/" + tvcfRes.thumbnailStorageKey(),
+                        tvcfRes.rawMasterStorageKey(),
+                        false,
+                        composed.summaryLog() + " · " + tvcfTag);
+            }
+        } else if (ctx.tvcfTemplate() != null && ctx.tvcfTemplate() != TvcfTemplateCode.NONE) {
+            Map<String, Object> spec = tvcfMotionOrchestratorService.buildEffectiveMotionSpec(
+                    ctx.tvcfTemplate(), tvcfMotionOrchestratorService.parseMotionSpecJson(ctx.motionSpecJson()),
+                    ctx.title(), ctx.dept(), ctx.selectedFacts(), scenes, cues, ctx.durationSec());
+            tvcfMotionSpecJson = objectMapper.writeValueAsString(spec);
+        }
         } finally {
             // 2막 분할(segments>=2) 연속 마스터 MP4 중 DB 미참조 임시 파일 즉시 회수 (v2.22 디스크 누수 방지)
             for (String ephemeralKey : ephemeralSegmentKeys) {
@@ -795,6 +838,10 @@ public class PipelineJobWorker {
             default -> job.targetVersion() == 1 ? "최초 생성본" : "수정 후 재생성 v" + job.targetVersion();
         };
 
+        final FfmpegVideoComposerService.ComposeResult finalComposed = composed;
+        final String finalTvcfMatteKey = tvcfMatteKey;
+        final String finalTvcfMotionSpecJson = tvcfMotionSpecJson;
+
         // 단일 완료 TX: content_requests -> pipeline_jobs 순으로 잠그고 RUNNING 상태일 때만 원자적 커밋 + 고아/교체 파일 완전 정리 (QA10 P1-8)
         String[] replacedVideoKeyHolder = { null };
         String[] replacedThumbKeyHolder = { null };
@@ -806,8 +853,8 @@ public class PipelineJobWorker {
                         String.class, job.requestId());
                 if (!prevThumbs.isEmpty() && prevThumbs.get(0) != null
                         && prevThumbs.get(0).startsWith("/api/v1/files/videos/")
-                        && composed.thumbnailPublicUrl() != null
-                        && !prevThumbs.get(0).equals(composed.thumbnailPublicUrl())) {
+                        && finalComposed.thumbnailPublicUrl() != null
+                        && !prevThumbs.get(0).equals(finalComposed.thumbnailPublicUrl())) {
                     replacedThumbKeyHolder[0] = prevThumbs.get(0).substring("/api/v1/files/".length());
                 }
                 int updatedJob = jdbcTemplate.update(
@@ -824,33 +871,35 @@ public class PipelineJobWorker {
                 List<String> prevVideoKeys = jdbcTemplate.queryForList(
                         "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND version = ? AND video_s3_key IS NOT NULL",
                         String.class, job.requestId(), job.targetVersion());
-                if (!prevVideoKeys.isEmpty() && !prevVideoKeys.get(0).equals(composed.videoStorageKey())) {
+                if (!prevVideoKeys.isEmpty() && !prevVideoKeys.get(0).equals(finalComposed.videoStorageKey())) {
                     replacedVideoKeyHolder[0] = prevVideoKeys.get(0);
                 }
 
                 markStepDoneUnchecked(job.requestId(), job.id(), PipelineStep.COMPOSE, BigDecimal.ZERO, 3,
-                        "배경음악·자막 하나로 합치기 완료", composed.summaryLog(), null);
+                        "배경음악·자막 하나로 합치기 완료", finalComposed.summaryLog(), null);
 
-                // V8 plan_snapshot_json 보존 규칙: SUBTITLE_ONLY 자막 재합성 시에는 기존 기획 스냅샷이 이미 채워져 있으면 그대로 유지
+                // V8 plan_snapshot_json + V13 matte_video_key / motion_spec_json 영속화
                 jdbcTemplate.update(
-                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note, plan_snapshot_json) "
-                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb) "
+                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note, plan_snapshot_json, matte_video_key, motion_spec_json) "
+                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?, ?::jsonb) "
                                 + "ON CONFLICT (request_id, version) DO UPDATE SET "
                                 + "resolution = EXCLUDED.resolution, video_s3_key = EXCLUDED.video_s3_key, "
                                 + "video_url = EXCLUDED.video_url, cues_json = EXCLUDED.cues_json, note = EXCLUDED.note, "
+                                + "matte_video_key = COALESCE(EXCLUDED.matte_video_key, video_versions.matte_video_key), "
+                                + "motion_spec_json = EXCLUDED.motion_spec_json, "
                                 + "plan_snapshot_json = CASE "
                                 + "WHEN video_versions.plan_snapshot_json = '{}'::jsonb OR ? <> 'SUBTITLE_ONLY' "
                                 + "THEN EXCLUDED.plan_snapshot_json ELSE video_versions.plan_snapshot_json END",
                         job.requestId(), job.targetVersion(), job.resolution().getCode(),
-                        composed.videoStorageKey(), composed.videoPublicUrl(), cuesJson, versionNote,
-                        planSnapshotJson, job.jobType());
+                        finalComposed.videoStorageKey(), finalComposed.videoPublicUrl(), cuesJson, versionNote,
+                        planSnapshotJson, finalTvcfMatteKey, finalTvcfMotionSpecJson, job.jobType());
 
                 jdbcTemplate.update(
                         "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, "
                                 + "thumb_image_url = COALESCE(?, thumb_image_url), "
                                 + "updated_at = NOW() "
                                 + "WHERE id = ? AND status = 'GENERATING'",
-                        job.targetVersion(), composed.thumbnailPublicUrl(), job.requestId());
+                        job.targetVersion(), finalComposed.thumbnailPublicUrl(), job.requestId());
 
                 // 완료 커밋과 동일 트랜잭션에서 검수자/관리자·요청자 알림과 감사 로그를 기록해 알림 유실 방지
                 notificationService.notifyRoles(
@@ -2082,7 +2131,8 @@ public class PipelineJobWorker {
     private RequestContext loadRequestContext(Long requestId) {
         List<RequestContext> list = jdbcTemplate.query(
                 "SELECT id, title, dept, purpose, script_mode, script_text, requester_id, duration_sec, aspect_ratio, bgm_preset, tts_voice, "
-                        + "subtitle_style, show_ai_watermark, selected_proposal_id, desired_publish_date, "
+                        + "subtitle_style, tvcf_template, motion_spec_json::text AS motion_spec, "
+                        + "show_ai_watermark, selected_proposal_id, desired_publish_date, "
                         + "clarify_answers_json::text AS qa, selected_facts_json::text AS facts "
                         + "FROM content_requests WHERE id = ?",
                 (rs, rowNum) -> {
@@ -2092,8 +2142,8 @@ public class PipelineJobWorker {
                     String scriptText = rs.getString("script_text");
                     String qaRaw = rs.getString("qa");
                     boolean talking = isTalkingVideoFromClarifyJson(qaRaw);
-                    boolean twoPerson = isTwoPersonFromClarifyJson(qaRaw, title, purpose);
-                    boolean storyMode = isStoryScenarioText(title, purpose, qaRaw);
+                    boolean twoPerson = isTwoPersonFromClarifyJson(qaRaw, title, purpose, scriptText);
+                    boolean storyMode = isStoryScenarioText(title, purpose, scriptText, qaRaw);
                     boolean keepProtagonist = readClarifyTopLevelFlag(qaRaw, "_keepProtagonist", true);
                     boolean includeEndingCard = readClarifyTopLevelFlag(qaRaw, "_endingCard", false);
                     List<String> selectedFacts = parseStringListQuietly(rs.getString("facts"));
@@ -2112,6 +2162,8 @@ public class PipelineJobWorker {
                             BgmPresetCode.from(rs.getString("bgm_preset")),
                             rs.getString("tts_voice"),
                             SubtitleStyleCode.fromDbWithClarifyJson(rs.getString("subtitle_style"), qaRaw),
+                            TvcfTemplateCode.from(rs.getString("tvcf_template")),
+                            rs.getString("motion_spec"),
                             rs.getBoolean("show_ai_watermark"),
                             rs.getString("selected_proposal_id"),
                             talking,
@@ -2127,25 +2179,26 @@ public class PipelineJobWorker {
         return list.isEmpty() ? null : list.get(0);
     }
 
-    /** 코칭 답변 JSON(또는 제목·목적 텍스트)에서 2인 대화형(티키타카/인터뷰) 영상인지 판별합니다. */
-    private boolean isTwoPersonFromClarifyJson(String qaRaw, String title, String purpose) {
+    /** 코칭 답변 JSON(또는 제목·목적·직접대본 텍스트)에서 2인 대화형(티키타카/인터뷰) 영상인지 판별합니다. */
+    private boolean isTwoPersonFromClarifyJson(String qaRaw, String title, String purpose, String scriptText) {
         if (qaRaw != null && !qaRaw.isBlank()) {
             try {
                 Map<String, List<String>> qa = objectMapper.readValue(
                         qaRaw, new TypeReference<Map<String, List<String>>>() {});
                 String charAns = firstNonBlankAnswer(qa, "charactersAndOutfit", "q5");
                 String voiceAns = firstNonBlankAnswer(qa, "voiceAndDialogueStyle", "q4");
-                if (kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns, title, purpose)) {
+                if (kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTwoPersonDialogue(
+                        voiceAns, charAns, title, purpose, scriptText)) {
                     return true;
                 }
                 if (voiceAns != null || charAns != null) {
                     return false;
                 }
             } catch (Exception ignored) {
-                // fallback to title/purpose check below
+                // fallback to title/purpose/scriptText check below
             }
         }
-        return kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTwoPersonDialogue(title, purpose);
+        return kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.isTwoPersonDialogue(title, purpose, scriptText);
     }
 
     /** JSON 문자열 배열을 안전하게 파싱하며, null·손상 입력 시 빈 리스트를 반환합니다. */
@@ -2263,7 +2316,8 @@ public class PipelineJobWorker {
             // request_proposals.request_id 조인 강제(IDOR 차단) + 요청 길이 상한(maxCuts) 클램프
             List<ProposalSceneDto> scenes = jdbcTemplate.query(
                     "SELECT ps.scene_no, ps.duration_sec, ps.time_range_label, ps.label, ps.bg, "
-                            + "ps.image_url, ps.narration_ko, ps.visual_prompt_en, ps.photo_id "
+                            + "ps.image_url, ps.narration_ko, ps.visual_prompt_en, ps.photo_id, "
+                            + "ps.speaker, ps.speaker_label "
                             + "FROM proposal_scenes ps "
                             + "JOIN request_proposals rp ON rp.id = ps.proposal_id "
                             + "WHERE ps.proposal_id = ? AND rp.request_id = ? ORDER BY ps.scene_no ASC LIMIT ?",
@@ -2276,7 +2330,9 @@ public class PipelineJobWorker {
                             rs.getString("image_url"),
                             rs.getString("narration_ko"),
                             rs.getString("visual_prompt_en"),
-                            rs.getString("photo_id")),
+                            rs.getString("photo_id"),
+                            rs.getString("speaker"),
+                            rs.getString("speaker_label")),
                     proposalId, ctx.id(), maxCuts);
             if (!scenes.isEmpty()) {
                 return scenes;
@@ -2475,9 +2531,7 @@ public class PipelineJobWorker {
                     String imageUrl = rs.getString("image_url");
                     String refKey = (storageKey != null && !storageKey.isBlank())
                             ? storageKey.trim()
-                            : (imageUrl != null && imageUrl.trim().startsWith("/samples/campus/")
-                                    ? imageUrl.trim()
-                                    : null);
+                            : resolveOfficialOrSamplePhotoRefKey(imageUrl);
                     if (refKey != null) {
                         map.put(rs.getString("id"), new RequestPhotoRef(
                                 rs.getString("id"),
@@ -2488,6 +2542,30 @@ public class PipelineJobWorker {
                 },
                 requestId);
         return map;
+    }
+
+    /** {@code /samples/campus/...} 또는 {@code /api/v1/campus-photos/{id}/image} 공식 사진 URL을 로컬 스토리지 키로 해석합니다. */
+    private String resolveOfficialOrSamplePhotoRefKey(String imageUrl) {
+        if (imageUrl == null || imageUrl.isBlank()) {
+            return null;
+        }
+        String trimmed = imageUrl.trim();
+        if (trimmed.startsWith("/samples/campus/")) {
+            return trimmed;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^/api/v1/campus-photos/([A-Za-z0-9._-]+)/(?:image|thumb)$")
+                .matcher(trimmed);
+        if (m.matches()) {
+            String assetId = m.group(1);
+            List<String> keys = jdbcTemplate.queryForList(
+                    "SELECT storage_key FROM campus_media_assets WHERE id = ? AND is_active = TRUE",
+                    String.class, assetId);
+            if (!keys.isEmpty() && keys.get(0) != null && !keys.get(0).isBlank()) {
+                return keys.get(0).trim();
+            }
+        }
+        return null;
     }
 
     /** 첨부 사진 목록 중 사용자가 명시적으로 {@code CHARACTER} 태그를 지정한 주인공 참조 사진 키를 찾아 반환합니다. */
@@ -2593,6 +2671,8 @@ public class PipelineJobWorker {
             BgmPresetCode bgmPreset,
             String ttsVoice,
             SubtitleStyleCode subtitleStyle,
+            TvcfTemplateCode tvcfTemplate,
+            String motionSpecJson,
             boolean showAiWatermark,
             String selectedProposalId,
             boolean talkingVideo,

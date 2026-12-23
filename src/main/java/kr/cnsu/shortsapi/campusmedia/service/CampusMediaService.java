@@ -1,0 +1,286 @@
+package kr.cnsu.shortsapi.campusmedia.service;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import kr.cnsu.shortsapi.admin.service.AdminGuard;
+import kr.cnsu.shortsapi.audit.service.AuditLogService;
+import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaAdminPatchDto;
+import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaAssetDto;
+import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaListResponseDto;
+import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaSyncRequestDto;
+import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaSyncResultDto;
+import kr.cnsu.shortsapi.common.exception.ApiException;
+import kr.cnsu.shortsapi.storage.service.MediaStorageService;
+import kr.cnsu.shortsapi.user.entity.User;
+import lombok.RequiredArgsConstructor;
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * 충남도립대학교 공식 사진함({@code campus_media_assets}) 조회·스트리밍·관리자 큐레이션 서비스 (v2.0).
+ */
+@Service
+@RequiredArgsConstructor
+public class CampusMediaService {
+
+    private final JdbcTemplate jdbcTemplate;
+    private final MediaStorageService storageService;
+    private final CnsuOfficialPhotoSyncService syncService;
+    private final AdminGuard adminGuard;
+    private final AuditLogService auditLogService;
+
+    /**
+     * 공식 사진함 목록을 범위({@code ALL}/{@code UNIVERSITY}/{@code DEPARTMENT})·학과·장면태그·검색어·추천 필터로 조회하고
+     * 14개 학과별 사진 보유 건수 집계를 함께 반환합니다.
+     */
+    @Transactional(readOnly = true)
+    public CampusMediaListResponseDto listAssets(
+            String scope,
+            String deptSlug,
+            String deptName,
+            String sceneTag,
+            Boolean recommendedOnly,
+            String query,
+            boolean includeInactive,
+            int limit,
+            int offset
+    ) {
+        rejectNullByte(scope);
+        rejectNullByte(deptSlug);
+        rejectNullByte(deptName);
+        rejectNullByte(sceneTag);
+        rejectNullByte(query);
+
+        StringBuilder sql = new StringBuilder(
+                "SELECT id, scope, dept_slug, dept_name, title, description, scene_tag, "
+                        + "storage_key, thumb_storage_key, source_page_url, width, height, "
+                        + "quality_score, clean_recommended, has_banner_text, source_type, is_active, synced_at "
+                        + "FROM campus_media_assets WHERE 1=1 ");
+        List<Object> params = new ArrayList<>();
+        if (!includeInactive) {
+            sql.append("AND is_active = TRUE ");
+        }
+        String normScope = scope == null ? "ALL" : scope.trim().toUpperCase(Locale.ROOT);
+        if ("UNIVERSITY".equals(normScope) || "DEPARTMENT".equals(normScope)) {
+            sql.append("AND scope = ? ");
+            params.add(normScope);
+        }
+        if (deptSlug != null && !deptSlug.isBlank()) {
+            sql.append("AND dept_slug = ? ");
+            params.add(deptSlug.trim().toLowerCase(Locale.ROOT));
+        } else if (deptName != null && !deptName.isBlank()
+                && !"전체".equals(deptName.trim()) && !"학교 전체".equals(deptName.trim())
+                && !"충남도립대학교".equals(deptName.trim())) {
+            sql.append("AND dept_name = ? ");
+            params.add(deptName.trim());
+        }
+        if (sceneTag != null && !sceneTag.isBlank() && !"ALL".equalsIgnoreCase(sceneTag.trim())) {
+            sql.append("AND scene_tag = ? ");
+            params.add(sceneTag.trim().toUpperCase(Locale.ROOT));
+        }
+        if (Boolean.TRUE.equals(recommendedOnly)) {
+            sql.append("AND clean_recommended = TRUE ");
+        }
+        if (query != null && !query.isBlank()) {
+            String escaped = query.trim().toLowerCase(Locale.ROOT)
+                    .replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_");
+            String like = "%" + escaped + "%";
+            sql.append("AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(description) LIKE ? ESCAPE '\\' OR LOWER(dept_name) LIKE ? ESCAPE '\\') ");
+            params.add(like);
+            params.add(like);
+            params.add(like);
+        }
+        sql.append("ORDER BY clean_recommended DESC, quality_score DESC, synced_at DESC, id ASC LIMIT ? OFFSET ?");
+        int safeLimit = Math.max(1, Math.min(200, limit));
+        int safeOffset = Math.max(0, offset);
+        params.add(safeLimit);
+        params.add(safeOffset);
+
+        List<CampusMediaAssetDto> items = jdbcTemplate.query(
+                sql.toString(),
+                (rs, rowNum) -> mapRow(rs),
+                params.toArray());
+
+        String activeClause = includeInactive ? "" : "WHERE is_active = TRUE ";
+        Integer universityCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM campus_media_assets " + activeClause
+                        + (activeClause.isEmpty() ? "WHERE " : "AND ") + "scope = 'UNIVERSITY'",
+                Integer.class);
+        Integer departmentCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM campus_media_assets " + activeClause
+                        + (activeClause.isEmpty() ? "WHERE " : "AND ") + "scope = 'DEPARTMENT'",
+                Integer.class);
+        Timestamp latestSync = jdbcTemplate.queryForObject(
+                "SELECT MAX(synced_at) FROM campus_media_assets",
+                Timestamp.class);
+
+        Map<String, Integer> countBySlug = new LinkedHashMap<>();
+        jdbcTemplate.query(
+                "SELECT dept_slug, COUNT(*) AS cnt FROM campus_media_assets "
+                        + activeClause + (activeClause.isEmpty() ? "WHERE " : "AND ")
+                        + "dept_slug IS NOT NULL GROUP BY dept_slug",
+                rs -> {
+                    countBySlug.put(rs.getString("dept_slug"), rs.getInt("cnt"));
+                });
+
+        List<CampusMediaListResponseDto.DepartmentCountDto> deptCounts = new ArrayList<>();
+        for (CnsuOfficialPhotoSyncService.OfficialDepartment d : CnsuOfficialPhotoSyncService.OFFICIAL_DEPARTMENTS) {
+            deptCounts.add(new CampusMediaListResponseDto.DepartmentCountDto(
+                    d.slug(), d.name(), countBySlug.getOrDefault(d.slug(), 0)));
+        }
+
+        int uCnt = universityCount == null ? 0 : universityCount;
+        int dCnt = departmentCount == null ? 0 : departmentCount;
+        return new CampusMediaListResponseDto(
+                items,
+                uCnt + dCnt,
+                uCnt,
+                dCnt,
+                deptCounts,
+                latestSync == null ? null : latestSync.toInstant()
+        );
+    }
+
+    /** 공식 사진 원본 또는 480px 썸네일 바이트를 스트리밍용으로 안전하게 로드합니다 (공개 읽기 허용). */
+    @Transactional(readOnly = true)
+    public MediaStorageService.LoadedFile loadAssetFile(String id, boolean thumb) {
+        if (id == null || id.isBlank() || !id.matches("^[A-Za-z0-9._-]{2,120}$")) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "CAMPUS_PHOTO_NOT_FOUND", "공식 사진을 찾을 수 없습니다.");
+        }
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT storage_key, thumb_storage_key, is_active FROM campus_media_assets WHERE id = ?",
+                id.trim());
+        if (rows.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "CAMPUS_PHOTO_NOT_FOUND", "공식 사진을 찾을 수 없습니다.");
+        }
+        String storageKey = (String) rows.get(0).get("storage_key");
+        String thumbKey = (String) rows.get(0).get("thumb_storage_key");
+        String targetKey = (thumb && thumbKey != null && !thumbKey.isBlank()) ? thumbKey : storageKey;
+        if (targetKey == null || targetKey.isBlank()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "CAMPUS_PHOTO_FILE_MISSING", "공식 사진 파일이 존재하지 않습니다.");
+        }
+        String trimmed = targetKey.trim();
+        if (trimmed.startsWith("/samples/campus/")) {
+            byte[] bytes = storageService.readBuiltInSampleBytes(trimmed);
+            if (bytes == null || bytes.length == 0) {
+                throw new ApiException(HttpStatus.NOT_FOUND, "CAMPUS_PHOTO_FILE_MISSING", "내장 공식 캠퍼스 사진 파일이 없습니다.");
+            }
+            return new MediaStorageService.LoadedFile(
+                    new ByteArrayResource(bytes), null, MediaType.IMAGE_JPEG, id + ".jpg", true);
+        }
+        Path managed = storageService.resolveManagedPath(trimmed);
+        if (!Files.isRegularFile(managed)) {
+            // 썸네일이 없으면 원본으로 폴백
+            if (thumb && storageKey != null && !storageKey.equals(targetKey)) {
+                Path fallback = storageService.resolveManagedPath(storageKey.trim());
+                if (Files.isRegularFile(fallback)) {
+                    return new MediaStorageService.LoadedFile(
+                            new FileSystemResource(fallback), fallback, MediaType.IMAGE_JPEG, id + ".jpg", true);
+                }
+            }
+            throw new ApiException(HttpStatus.NOT_FOUND, "CAMPUS_PHOTO_FILE_MISSING", "공식 사진 파일이 존재하지 않습니다.");
+        }
+        return new MediaStorageService.LoadedFile(
+                new FileSystemResource(managed), managed, MediaType.IMAGE_JPEG, id + ".jpg", true);
+    }
+
+    /** 관리자 전용: {@code www.cnsu.ac.kr} 공식 사진 동기화를 실행하고 감사 로그를 남깁니다. */
+    public CampusMediaSyncResultDto triggerAdminSync(Long actorId, CampusMediaSyncRequestDto req) {
+        User admin = adminGuard.requireActiveAdmin(actorId);
+        CampusMediaSyncResultDto result = syncService.syncOfficialPhotos(req);
+        auditLogService.record(admin.getId(), admin.getName(), "공식 사진함 동기화", result.summary());
+        return result;
+    }
+
+    /** 관리자 전용: 공식 사진의 제목·설명·장면태그·추천 여부·활성화를 수정합니다. */
+    @Transactional
+    public CampusMediaAssetDto patchAsset(Long actorId, String id, CampusMediaAdminPatchDto req) {
+        User admin = adminGuard.requireActiveAdmin(actorId);
+        List<CampusMediaAssetDto> existing = jdbcTemplate.query(
+                "SELECT id, scope, dept_slug, dept_name, title, description, scene_tag, "
+                        + "storage_key, thumb_storage_key, source_page_url, width, height, "
+                        + "quality_score, clean_recommended, has_banner_text, source_type, is_active, synced_at "
+                        + "FROM campus_media_assets WHERE id = ?",
+                (rs, rn) -> mapRow(rs),
+                id);
+        if (existing.isEmpty()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "CAMPUS_PHOTO_NOT_FOUND", "공식 사진을 찾을 수 없습니다.");
+        }
+        CampusMediaAssetDto cur = existing.get(0);
+        String newTitle = req.title() != null && !req.title().isBlank() ? req.title().trim() : cur.title();
+        String newDesc = req.description() != null ? req.description().trim() : cur.description();
+        String newTag = req.sceneTag() != null && !req.sceneTag().isBlank()
+                ? req.sceneTag().trim().toUpperCase(Locale.ROOT) : cur.sceneTag();
+        boolean newRec = req.cleanRecommended() != null ? req.cleanRecommended() : cur.cleanRecommended();
+        boolean newBanner = req.hasBannerText() != null ? req.hasBannerText() : cur.hasBannerText();
+        boolean newActive = req.active() != null ? req.active() : cur.active();
+
+        jdbcTemplate.update(
+                "UPDATE campus_media_assets SET title = ?, description = ?, scene_tag = ?, "
+                        + "clean_recommended = ?, has_banner_text = ?, is_active = ? WHERE id = ?",
+                newTitle, newDesc, newTag, newRec, newBanner, newActive, id);
+        auditLogService.record(admin.getId(), admin.getName(), "공식 사진 큐레이션", id + " (" + newTitle + ")");
+
+        return jdbcTemplate.queryForObject(
+                "SELECT id, scope, dept_slug, dept_name, title, description, scene_tag, "
+                        + "storage_key, thumb_storage_key, source_page_url, width, height, "
+                        + "quality_score, clean_recommended, has_banner_text, source_type, is_active, synced_at "
+                        + "FROM campus_media_assets WHERE id = ?",
+                (rs, rn) -> mapRow(rs),
+                id);
+    }
+
+    private static CampusMediaAssetDto mapRow(java.sql.ResultSet rs) throws java.sql.SQLException {
+        String id = rs.getString("id");
+        String storageKey = rs.getString("storage_key");
+        String thumbKey = rs.getString("thumb_storage_key");
+        boolean isBuiltInSample = storageKey != null && storageKey.startsWith("/samples/campus/");
+        String imageUrl = isBuiltInSample ? storageKey : ("/api/v1/campus-photos/" + id + "/image");
+        String thumbUrl = isBuiltInSample
+                ? (thumbKey != null && thumbKey.startsWith("/samples/campus/") ? thumbKey : storageKey)
+                : ("/api/v1/campus-photos/" + id + "/thumb");
+        Timestamp ts = rs.getTimestamp("synced_at");
+        return new CampusMediaAssetDto(
+                id,
+                rs.getString("scope"),
+                rs.getString("dept_slug"),
+                rs.getString("dept_name"),
+                rs.getString("title"),
+                rs.getString("description"),
+                rs.getString("scene_tag"),
+                imageUrl,
+                thumbUrl,
+                rs.getString("source_page_url"),
+                rs.getInt("width"),
+                rs.getInt("height"),
+                rs.getInt("quality_score"),
+                rs.getBoolean("clean_recommended"),
+                rs.getBoolean("has_banner_text"),
+                rs.getString("source_type"),
+                rs.getBoolean("is_active"),
+                ts == null ? null : ts.toInstant()
+        );
+    }
+
+    /** PostgreSQL UTF-8 텍스트 쿼리 진입 전 NUL(\u0000) 바이트를 선제 차단합니다. */
+    private static void rejectNullByte(String value) {
+        if (value != null && value.indexOf('\u0000') >= 0) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_CHARACTER",
+                    "입력값에 허용되지 않는 제어 문자(NUL)가 포함되어 있습니다.");
+        }
+    }
+}

@@ -4,7 +4,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.UUID;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
-import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
@@ -32,11 +31,6 @@ public class StubVideoGeneratorAdapter implements VideoGeneratorAdapter {
     @Autowired
     public StubVideoGeneratorAdapter(AiPipelineProperties aiProperties) {
         this.aiProperties = aiProperties;
-    }
-
-    /** 스프링 컨텍스트 없이 단위 테스트에서 직접 인스턴스화할 때 사용하는 기본 생성자. */
-    public StubVideoGeneratorAdapter() {
-        this(new AiPipelineProperties());
     }
 
     /**

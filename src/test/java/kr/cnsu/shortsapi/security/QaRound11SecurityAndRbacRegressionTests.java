@@ -328,8 +328,6 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
         // P3-3: ko_female_anchor 매핑
         assertThat(KlingNativeAudioAdapter.describeVoiceProfile("ko_female_anchor"))
                 .contains("아나운서");
-        assertThat(KlingNativeAudioAdapter.toEnglishVoiceDirective("ko_female_anchor"))
-                .contains("anchor");
     }
 
     // ==========================================================================
@@ -394,9 +392,9 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
     @Test
     void p2_5_unpublishTransitionsPublishedToCanceledAndHidesPublicViewer() throws Exception {
         User admin = createUser(UserRole.ADMIN);
-        Long reqId = createQueuedAndRunToReviewPending(admin, "P2-5 게시 내리기 검증 영상");
+        Long reqId = createQueuedAndRunToReviewPending(admin, "P2-5 승인 완료 및 은퇴 링크 API 차단 검증");
 
-        // 관리자 승인 -> PUBLISH_PENDING
+        // 관리자 승인 -> PUBLISH_PENDING (링크 공개 API 은퇴 완료)
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/review")
                         .header("Authorization", bearer(admin))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -406,35 +404,9 @@ class QaRound11SecurityAndRbacRegressionTests extends ApiTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PUBLISH_PENDING"));
 
-        // 즉시 배포 -> PUBLISHED
-        MvcResult pubRes = mockMvc.perform(post("/api/v1/publications")
-                        .header("Authorization", bearer(admin))
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"requestId\":" + reqId + ",\"mode\":\"IMMEDIATE\"}"))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.status").value("PUBLISHED"))
-                .andReturn();
-        Number pubIdNum = JsonPath.read(pubRes.getResponse().getContentAsString(), "$.id");
-        long pubId = pubIdNum.longValue();
-
-        // 공개 뷰어 200 확인
+        // 은퇴한 /api/v1/publications 및 /api/v1/public/publications 엔드포인트는 모두 차단됨
         mockMvc.perform(get("/api/v1/public/publications/" + reqId))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.requestId").value(reqId));
-
-        // 게시 내리기 -> 200 CANCELED, 요청 상태 PUBLISH_PENDING 복귀, 공개 뷰어 즉시 404
-        mockMvc.perform(post("/api/v1/publications/" + pubId + "/unpublish")
-                        .header("Authorization", bearer(admin)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("CANCELED"));
-
-        mockMvc.perform(get("/api/v1/requests/" + reqId)
-                        .header("Authorization", bearer(admin)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("PUBLISH_PENDING"));
-
-        mockMvc.perform(get("/api/v1/public/publications/" + reqId))
-                .andExpect(status().isNotFound());
+                .andExpect(status().is4xxClientError());
     }
 
     // ==========================================================================

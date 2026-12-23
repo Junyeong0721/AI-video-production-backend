@@ -57,7 +57,7 @@ public class AdminSystemStatusController {
     // 1. 상수 및 의존성
     // ==========================================================================
 
-    private static final String APP_VERSION = "v1.0";
+    private static final String APP_VERSION = "v2.0";
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
     /**
@@ -127,21 +127,10 @@ public class AdminSystemStatusController {
                 ? probeLocalOllama(aiProperties.getLlm().getBaseUrl())
                 : isPresent(aiProperties.getLlm().getApiKey());
 
-        // [2] Kling 모델 및 인증 모드 판정
-        // Kling 4.0 계열(경로 기반 엔드포인트)은 Bearer API 키만 허용하며, 레거시 v1 계열은 JWT(Access/Secret) 또는 Bearer를 지원합니다.
+        // [2] Kling 4.0 / 4.0 Flash Bearer API 키 점검
         String klingModel = blankToDefault(aiProperties.getKling().getModel(), "kling-4.0");
-        boolean klingPathBased = AiPipelineProperties.KlingProperties.isPathBasedModel(klingModel);
-        boolean klingJwt = isPresent(aiProperties.getKling().getAccessKey())
-                && isPresent(aiProperties.getKling().getSecretKey());
-        boolean klingBearer = isPresent(aiProperties.getKling().getApiKey());
-        boolean klingConfigured = klingPathBased ? klingBearer : (klingJwt || klingBearer);
-        String klingAuthMode;
-        if (klingPathBased) {
-            // Kling 4.0에 레거시 Access/Secret 키만 넣은 운영 실수를 화면에서 바로 식별할 수 있도록 전용 코드 반환
-            klingAuthMode = klingBearer ? "bearer" : (klingJwt ? "legacy-jwt-unsupported" : "none");
-        } else {
-            klingAuthMode = klingJwt ? "jwt" : (klingBearer ? "bearer" : "none");
-        }
+        boolean klingConfigured = isPresent(aiProperties.getKling().getApiKey());
+        String klingAuthMode = klingConfigured ? "bearer" : "none";
 
         var providers = new SystemStatusResponseDto.ProviderStatus(
                 llmProvider,

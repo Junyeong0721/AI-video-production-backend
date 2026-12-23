@@ -101,7 +101,7 @@ app:
       provider: ${APP_LLM_PROVIDER:ollama}
       # OpenAI 호환 API 기본 URL (로컬 Ollama 기본 루프백 엔드포인트)
       base-url: ${APP_LLM_BASE_URL:http://127.0.0.1:11434/v1}
-      # RTX 4070(8GB VRAM) 1:1 벤치마크 최종 선정: LG 한국어 특화 exaone3.5:7.8b (대안: qwen2.5:7b)
+      # 로컬 GPU($0 무료): LG 한국어 특화 exaone3.5:7.8b 기본 (학교 RTX 4090 24GB에서는 qwen2.5:14b 등 대형 무료 모델도 여유 운용)
       model: ${APP_LLM_MODEL:exaone3.5:7.8b}
       # 원격 OpenAI 호환 LLM 사용 시 인증 키 (로컬 Ollama는 비워 둠)
       api-key: ${APP_LLM_API_KEY:}
@@ -110,13 +110,10 @@ app:
       # S03 프롬프트 코치 최대 질문·응답 턴 수 (무한 대화 및 LLM 리소스 점유 방지)
       max-interview-turns: ${APP_LLM_MAX_INTERVIEW_TURNS:5}
 
-    # [Kling] AI 영상·네이티브 음성 생성 API 설정 (S08 시스템 진단에서 인증 모드 자동 판정)
+    # [Kling] AI 영상·네이티브 음성 생성 API 설정 (Kling 4.0 / 4.0 Flash 공식 Bearer 인증 단일화)
     kling:
-      # Kling 4.0 / 4.0 Flash 공식 글로벌 API (Trial-Video-Flagship-637Units 패키지 전용 · Bearer KLING_API_KEY 필수)
+      # Kling 4.0 / 4.0 Flash 공식 글로벌 API (Bearer KLING_API_KEY 필수)
       api-key: ${KLING_API_KEY:}
-      # 레거시 /v1/ 경로 호환용 (Kling 4.0에는 위 api-key 사용)
-      access-key: ${KLING_ACCESS_KEY:}
-      secret-key: ${KLING_SECRET_KEY:}
       # Kling 공식 API 베이스 URL
       base-url: ${KLING_BASE_URL:https://api-singapore.klingai.com}
       # 본제작: kling-4.0 (720p/1080p) | 저비용 테스트: kling-4.0-flash (720p 전용 · 0.6 Units/초)
@@ -138,7 +135,9 @@ app:
     ffmpeg:
       # FFmpeg 실행 바이너리 경로 (PATH 등록 시 기본 "ffmpeg")
       binary: ${APP_FFMPEG_BINARY:ffmpeg}
-      # 자막·워터마크용 한글 폰트 파일 경로 (비우면 OS 기본 한글 폰트 자동 탐색)
+      # 번들 한글 시네마·TVCF 폰트 디렉터리 (Pretendard, GowunBatang, BlackHanSans)
+      font-dir: ${APP_FFMPEG_FONT_DIR:}
+      # 워터마크/엔딩카드용 대표 한글 폰트 경로 (비우면 번들 폰트 자동 탐색)
       font-path: ${APP_FFMPEG_FONT_PATH:}
       # 선택: FFmpeg 9.1 내장 whisper.cpp 로컬 ggml 모델 경로 ($0 무료, 미지정 시 FFmpeg 음성감지 자동 정렬 사용)
       whisper-model-path: ${APP_FFMPEG_WHISPER_MODEL:}
@@ -156,10 +155,18 @@ app:
       api-url: ${APP_BGM_API_URL:}
       timeout-seconds: ${APP_BGM_TIMEOUT_SECONDS:90}
 
+    # [TVCF Motion Engine] Remotion 키네틱 타이포그래피 + 학교 RTX 4090 RobustVideoMatting 인물 분리 + SFX ($0 무료 로컬)
+    tvcf:
+      remotion-api-url: ${APP_REMOTION_API_URL:}
+      rvm-api-url: ${APP_RVM_API_URL:}
+      timeout-seconds: ${APP_TVCF_TIMEOUT_SECONDS:180}
+      sfx-enabled: ${APP_TVCF_SFX_ENABLED:true}
+
   # ----------------------------------------------------------------------------
   # 3-3. API 요청 속도 제한(Rate Limit) — 분당 클라이언트 IP별 허용 횟수
   # ----------------------------------------------------------------------------
   security:
+    lockout-minutes: ${APP_SECURITY_LOCKOUT_MINUTES:15}
     rate-limit:
       # 전체 Rate Limit 필터 활성화 여부 (테스트 환경에서만 비활성화 가능)
       enabled: ${APP_RATE_LIMIT_ENABLED:true}
@@ -173,8 +180,8 @@ app:
       proposals-per-minute: ${APP_RATE_LIMIT_PROPOSALS_PER_MIN:10}
       # 사진 presign 남용 및 고아 파일 디스크 소진 방어
       uploads-per-minute: ${APP_RATE_LIMIT_UPLOADS_PER_MIN:20}
-      # 비인증 공개 조회 API(배포 영상/공유 링크 등) 분당 호출 한도
-      public-per-minute: ${APP_RATE_LIMIT_PUBLIC_PER_MIN:120}
+      # 미디어 스트리밍(Range 분할 요청 포함) 분당 호출 한도
+      files-per-minute: ${APP_RATE_LIMIT_FILES_PER_MIN:360}
 
   # ----------------------------------------------------------------------------
   # 3-4. 백그라운드 스케줄러 폴링 주기 및 크론 표현식
@@ -184,8 +191,6 @@ app:
     enabled: ${APP_SCHEDULER_ENABLED:true}
     # AI 영상 파이프라인 작업 큐(pipeline_jobs) 폴링 간격(ms, 기본 3초)
     pipeline-poll-ms: ${APP_PIPELINE_POLL_MS:3000}
-    # 예약 배포(publication) 도래 여부 확인 간격(ms, 기본 60초)
-    publication-poll-ms: ${APP_PUBLICATION_POLL_MS:60000}
     # 입시 일정 기반 자동 생성 트리거(auto_triggers) 실행 크론 (기본 매시 정각)
     auto-trigger-cron: ${APP_AUTO_TRIGGER_CRON:0 0 * * * *}
 
@@ -210,13 +215,10 @@ app:
     password: ${APP_SEED_PASSWORD:}
 
   # ----------------------------------------------------------------------------
-  # 3-7. 미디어 파일 저장소 및 대학 홈페이지 배포 URL
+  # 3-7. 미디어 파일 저장소
   # ----------------------------------------------------------------------------
   storage:
-    # 로컬 파일 저장 디렉터리 (운영 전환 시 S3/R2 어댑터로 교체)
+    # 로컬 파일 저장 디렉터리
     local-dir: ${APP_STORAGE_LOCAL_DIR:./uploads}
-    # 선택: 프록시 뒤에서 presign 업로드 URL의 공개 Origin을 고정할 때 사용 (예: https://api.cnsu-shorts.kr)
+    # 선택: 프록시 뒤에서 presign 업로드 URL의 공개 Origin을 고정할 때 사용
     public-origin: ${APP_PUBLIC_API_ORIGIN:}
-  publication:
-    # 대학 홈페이지 배포 URL 접두사
-    base-url: ${APP_PUBLICATION_BASE_URL:https://ipsi.cnsu.ac.kr/shorts}

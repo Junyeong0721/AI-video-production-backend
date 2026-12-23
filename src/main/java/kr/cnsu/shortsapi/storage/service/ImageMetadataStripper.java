@@ -1,9 +1,22 @@
 package kr.cnsu.shortsapi.storage.service;
 
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.geom.AffineTransform;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.Set;
+import javax.imageio.IIOImage;
+import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.stream.ImageInputStream;
+import javax.imageio.stream.MemoryCacheImageOutputStream;
 
 /**
  * 업로드 이미지(JPEG · PNG · WebP) 무손실 바이너리 메타데이터 제거 유틸리티 (v2.13).
@@ -76,6 +89,18 @@ public final class ImageMetadataStripper {
      * </ul>
      */
     static byte[] stripJpeg(byte[] data) {
+        int exifOrientation = extractJpegExifOrientation(data);
+        byte[] stripped = stripJpegContainer(data);
+        if (exifOrientation >= 2 && exifOrientation <= 8) {
+            byte[] oriented = applyExifOrientationSafe(stripped, exifOrientation);
+            if (oriented != null) {
+                return oriented;
+            }
+        }
+        return stripped;
+    }
+
+    private static byte[] stripJpegContainer(byte[] data) {
         // JPEG 매직 바이트(SOI: FF D8) 확인
         if (data.length < 4 || (data[0] & 0xFF) != 0xFF || (data[1] & 0xFF) != 0xD8) {
             throw new IllegalArgumentException("유효한 JPEG 시그니처가 아닙니다.");
@@ -161,8 +186,10 @@ public final class ImageMetadataStripper {
                 continue;
             }
 
-            // APP1~APP15(EXIF/XMP/IPTC 등)와 COM(주석) 세그먼트만 선택적으로 제외
-            boolean shouldStrip = (marker >= 0xE1 && marker <= 0xEF) || marker == 0xFE;
+            // APP2(ICC_PROFILE)는 Display P3 등 색공간 보존을 위해 유지(PII 없음), 나머지 APP1~APP15 및 COM 제거
+            boolean isIccProfile = marker == 0xE2 && segLen >= 14
+                    && "ICC_PROFILE\0".equals(new String(data, pos + 2, 12, StandardCharsets.US_ASCII));
+            boolean shouldStrip = !isIccProfile && ((marker >= 0xE1 && marker <= 0xEF) || marker == 0xFE);
             if (!shouldStrip) {
                 out.write(0xFF);
                 out.write(marker);
@@ -173,6 +200,117 @@ public final class ImageMetadataStripper {
         throw new IllegalArgumentException(sawSos
                 ? "종료 마커(EOI)가 없는 손상된 JPEG 파일입니다."
                 : "이미지 본문(SOS)이 없는 손상된 JPEG 파일입니다.");
+    }
+
+    /** EXIF APP1 세그먼트에서 TIFF Orientation 태그(0x0112, 값 1~8)만 경량 파싱합니다. */
+    private static int extractJpegExifOrientation(byte[] data) {
+        int pos = 2;
+        while (pos + 4 < data.length && (data[pos] & 0xFF) == 0xFF) {
+            while (pos < data.length && (data[pos] & 0xFF) == 0xFF) pos++;
+            if (pos >= data.length) break;
+            int marker = data[pos++] & 0xFF;
+            if (marker == 0xDA || marker == 0xD9) break;
+            if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) continue;
+            if (pos + 2 > data.length) break;
+            int segLen = ((data[pos] & 0xFF) << 8) | (data[pos + 1] & 0xFF);
+            if (segLen < 2 || pos + segLen > data.length) break;
+            if (marker == 0xE1 && segLen >= 16
+                    && data[pos + 2] == 'E' && data[pos + 3] == 'x'
+                    && data[pos + 4] == 'i' && data[pos + 5] == 'f'
+                    && data[pos + 6] == 0 && data[pos + 7] == 0) {
+                int tiffStart = pos + 8;
+                int segEnd = pos + segLen;
+                if (tiffStart + 8 > segEnd) break;
+                boolean littleEndian = data[tiffStart] == 'I' && data[tiffStart + 1] == 'I';
+                boolean bigEndian = data[tiffStart] == 'M' && data[tiffStart + 1] == 'M';
+                if (!littleEndian && !bigEndian) break;
+                int ifdOffset = readInt32(data, tiffStart + 4, littleEndian);
+                int ifdPos = tiffStart + ifdOffset;
+                if (ifdOffset < 8 || ifdPos + 2 > segEnd) break;
+                int entries = readUint16(data, ifdPos, littleEndian);
+                int cursor = ifdPos + 2;
+                for (int i = 0; i < entries && cursor + 12 <= segEnd; i++, cursor += 12) {
+                    int tag = readUint16(data, cursor, littleEndian);
+                    if (tag == 0x0112) {
+                        int val = readUint16(data, cursor + 8, littleEndian);
+                        return (val >= 1 && val <= 8) ? val : 1;
+                    }
+                }
+            }
+            pos += segLen;
+        }
+        return 1;
+    }
+
+    private static int readUint16(byte[] b, int off, boolean le) {
+        return le
+                ? ((b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8))
+                : (((b[off] & 0xFF) << 8) | (b[off + 1] & 0xFF));
+    }
+
+    private static int readInt32(byte[] b, int off, boolean le) {
+        return le
+                ? ((b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8) | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24))
+                : (((b[off] & 0xFF) << 24) | ((b[off + 1] & 0xFF) << 16) | ((b[off + 2] & 0xFF) << 8) | (b[off + 3] & 0xFF));
+    }
+
+    /** 회전된 스마트폰 JPEG(Orientation 2~8)을 Decompression Bomb 가드(≤8192px, ≤33MP) 내에서 정방향 회전합니다. */
+    private static byte[] applyExifOrientationSafe(byte[] strippedJpeg, int orientation) {
+        try (ImageInputStream iis = ImageIO.createImageInputStream(new ByteArrayInputStream(strippedJpeg))) {
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) return null;
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis, true, true);
+                int w = reader.getWidth(0);
+                int h = reader.getHeight(0);
+                if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || (long) w * h > 33_554_432L) {
+                    return null;
+                }
+                BufferedImage src = reader.read(0);
+                if (src == null) return null;
+                boolean swapDims = (orientation >= 5 && orientation <= 8);
+                int dstW = swapDims ? h : w;
+                int dstH = swapDims ? w : h;
+                BufferedImage dst = new BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_RGB);
+                Graphics2D g = dst.createGraphics();
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                AffineTransform tx = new AffineTransform();
+                switch (orientation) {
+                    case 2 -> { tx.scale(-1, 1); tx.translate(-w, 0); }
+                    case 3 -> { tx.translate(w, h); tx.rotate(Math.PI); }
+                    case 4 -> { tx.scale(1, -1); tx.translate(0, -h); }
+                    case 5 -> { tx.rotate(Math.PI / 2); tx.scale(1, -1); }
+                    case 6 -> { tx.translate(h, 0); tx.rotate(Math.PI / 2); }
+                    case 7 -> { tx.scale(-1, 1); tx.translate(-h, 0); tx.translate(0, w); tx.rotate(3 * Math.PI / 2); }
+                    case 8 -> { tx.translate(0, w); tx.rotate(3 * Math.PI / 2); }
+                    default -> {}
+                }
+                g.drawImage(src, tx, null);
+                g.dispose();
+
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
+                if (!writers.hasNext()) return null;
+                ImageWriter writer = writers.next();
+                try (MemoryCacheImageOutputStream mcios = new MemoryCacheImageOutputStream(baos)) {
+                    writer.setOutput(mcios);
+                    ImageWriteParam param = writer.getDefaultWriteParam();
+                    if (param.canWriteCompressed()) {
+                        param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                        param.setCompressionQuality(0.94f);
+                    }
+                    writer.write(null, new IIOImage(dst, null, null), param);
+                } finally {
+                    writer.dispose();
+                }
+                return baos.toByteArray();
+            } finally {
+                reader.dispose();
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     // ==========================================================================

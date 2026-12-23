@@ -6,7 +6,6 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import kr.cnsu.shortsapi.admin.dto.SystemPolicyDto;
@@ -14,7 +13,6 @@ import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.common.enums.PipelineStep;
 import kr.cnsu.shortsapi.common.enums.UserRole;
-import kr.cnsu.shortsapi.common.enums.UserStatus;
 import kr.cnsu.shortsapi.notification.service.NotificationService;
 import kr.cnsu.shortsapi.user.entity.User;
 import kr.cnsu.shortsapi.user.repository.UserRepository;
@@ -223,11 +221,11 @@ public class AutoTriggerScheduler {
                             + "resolution, aspect_ratio, bgm_preset, script_mode, script_text, "
                             + "tts_voice, subtitle_style, show_ai_watermark, desired_publish_date, "
                             + "status, current_version, total_cost_usd, thumb_color"
-                            + ") VALUES (?, ?, ?, ?, ?, ?, '720p', '16:9', 'campus_bright', 'AI', '', "
-                            + "?, 'clean_white', ?, ?, 'DRAFT', 1, 0.0000, '#1B365D')",
+                            + ") VALUES (?, ?, ?, ?, ?, ?, '720p', '16:9', 'none', 'AI', '', "
+                            + "?, 'cinema_white', ?, ?, 'DRAFT', 1, 0.0000, '#1B365D')",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, title);
-            ps.setString(2, "입학홍보처");
+            ps.setString(2, "충남도립대학교");
             ps.setLong(3, owner.getId());
             ps.setString(4, owner.getName());
             ps.setString(5, purpose);

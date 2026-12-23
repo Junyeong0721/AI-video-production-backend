@@ -89,18 +89,40 @@ public class SubtitleSrtService {
      * </ol>
      */
     static String resolveSceneSpeaker(ProposalSceneDto sc, int sceneNo, boolean twoPersonDialogue) {
+        // 1순위: V13 구조화 화자 라벨(proposal_scenes.speaker / speaker_label) 우선 적용 (BUG-3 수정)
+        if (sc != null) {
+            String spkCode = sc.speaker() == null ? "" : sc.speaker().trim().toUpperCase(java.util.Locale.ROOT);
+            if ("NARRATOR".equals(spkCode) || "VO".equals(spkCode)) {
+                return null;
+            }
+            if (sc.speakerLabel() != null && !sc.speakerLabel().isBlank()) {
+                return sc.speakerLabel().trim();
+            }
+            if ("B".equals(spkCode)) {
+                return "선배";
+            }
+            if ("A".equals(spkCode) && twoPersonDialogue) {
+                return "수험생";
+            }
+        }
+        // 2순위: 레거시 영문 프롬프트 화자 힌트 (단, "Speaker A asks Speaker B" 이중 언급 오탐 방지를 위해 위치 비교)
         String prompt = sc == null || sc.visualPromptEn() == null
                 ? "" : sc.visualPromptEn().toLowerCase(java.util.Locale.ROOT);
-        if (prompt.contains("speaker b") || prompt.contains("university senior")) {
+        int idxA = prompt.indexOf("speaker a");
+        int idxB = prompt.indexOf("speaker b");
+        if (idxB >= 0 && (idxA < 0 || idxB < idxA)) {
             return "선배";
         }
-        if (prompt.contains("speaker a") || prompt.contains("curious student protagonist")) {
+        if (idxA >= 0) {
             return "수험생";
         }
-        if (!twoPersonDialogue) {
-            return null;
+        if (prompt.contains("university senior")) {
+            return "선배";
         }
-        if (sceneNo <= 1) {
+        if (prompt.contains("curious student protagonist")) {
+            return "수험생";
+        }
+        if (!twoPersonDialogue || sceneNo <= 1) {
             return null;
         }
         return (sceneNo % 2 == 1) ? "선배" : "수험생";

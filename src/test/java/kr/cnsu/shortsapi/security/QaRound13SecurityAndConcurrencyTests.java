@@ -264,15 +264,15 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
                         ))))
                 .andExpect(status().isOk());
 
-        // 1) 기존 1~3컷을 재사용하는 TTS 재생성에서 1080p 해상도 상향 시도 -> 400 RESOLUTION_MISMATCH 차단
+        // 1) 기존 1~3컷 중 일부를 재사용하는 부분 재생성(CLIPS sceneNos=[1])에서 1080p 해상도 상향 시도 -> 400 RESOLUTION_MISMATCH 차단
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
                         .header("Authorization", bearer(admin))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"target\":\"TTS\",\"resolution\":\"1080p\",\"comment\":\"해상도 우회 시도\"}"))
+                        .content("{\"target\":\"CLIPS\",\"sceneNos\":[1],\"resolution\":\"1080p\",\"comment\":\"해상도 우회 시도\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("RESOLUTION_MISMATCH"));
 
-        // 2) 요청당 비용 상한을 기존 누적액 + $0.05로 낮춘 뒤 누락된 4~6컷(15초) TTS 재생성 시도 -> 400 REQUEST_COST_LIMIT_EXCEEDED 차단
+        // 2) 요청당 비용 상한을 기존 누적액 + $0.05로 낮춘 뒤 누락된 4~6컷 포함 부분 재생성 시도 -> 400 BUDGET_EXCEEDED 차단
         BigDecimal currentCost = jdbcTemplate.queryForObject(
                 "SELECT total_cost_usd FROM content_requests WHERE id = ?", BigDecimal.class, reqId);
         jdbcTemplate.update("UPDATE system_policies SET cost_limit_usd = ? WHERE id = 1",
@@ -281,7 +281,7 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
         mockMvc.perform(post("/api/v1/requests/" + reqId + "/regenerate")
                         .header("Authorization", bearer(admin))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"target\":\"TTS\",\"comment\":\"무료 예산 우회 시도\"}"))
+                        .content("{\"target\":\"CLIPS\",\"sceneNos\":[1],\"comment\":\"예산 우회 시도\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("BUDGET_EXCEEDED"));
     }
@@ -422,11 +422,7 @@ class QaRound13SecurityAndConcurrencyTests extends ApiTestSupport {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"decision\":\"APPROVED\",\"comment\":\"v2 승인\"}"))
                 .andExpect(status().isOk());
-        mockMvc.perform(post("/api/v1/publications")
-                        .header("Authorization", bearer(admin))
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"requestId\":" + reqId + ",\"mode\":\"IMMEDIATE\"}"))
-                .andExpect(status().isCreated());
+        jdbcTemplate.update("UPDATE content_requests SET status = 'PUBLISHED' WHERE id = ?", reqId);
 
         // 타 요청자는 배포된 최종 버전(v2)은 다운로드 가능하지만, 미배포 구버전(v1)은 403 차단
         mockMvc.perform(get("/api/v1/requests/" + reqId + "/versions/2/download")

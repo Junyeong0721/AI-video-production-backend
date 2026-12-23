@@ -221,7 +221,9 @@ class SubtitleAndFfmpegUnitTests {
         List<String> subCmd = composer.buildSubtitleOnlyRecomposeCommand(
                 Path.of("in.mp4"), Path.of("sub.srt"),
                 SubtitleStyleCode.CLEAN_WHITE, true, "AI 제작", Path.of("out.mp4"));
-        assertThat(String.join(" ", subCmd)).contains("FontName=Malgun Gothic");
+        assertThat(String.join(" ", subCmd)).contains("FontName=Pretendard");
+        assertThat(FfmpegVideoComposerService.forceStyleFor(SubtitleStyleCode.CLEAN_WHITE, "C:/Windows/Fonts/malgun.ttf"))
+                .contains("FontName=Malgun Gothic");
 
         assertThat(kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.hasExplicitSpeechDirective(
                 "Medium shot, she looks warmly into the camera and speaks clearly in Korean: \"안녕하세요!\""))

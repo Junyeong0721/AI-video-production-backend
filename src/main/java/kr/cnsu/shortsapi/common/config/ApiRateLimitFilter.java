@@ -56,7 +56,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
     /** 파일 업로드/문서 첨부/복제 요청의 분당 기본 한도 */
     static final int DEFAULT_UPLOADS_PER_MINUTE = 20;
     /** 영상/썸네일/미디어 스트리밍(Range 요청 포함) 분당 기본 최소 한도 */
-    static final int DEFAULT_FILES_PER_MINUTE = 300;
+    static final int DEFAULT_FILES_PER_MINUTE = 360;
 
     private final boolean enabled;
     private final int loginPerMinute;
@@ -64,7 +64,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
     private final int clarifyPerMinute;
     private final int proposalsPerMinute;
     private final int uploadsPerMinute;
-    private final int publicPerMinute;
+    private final int filesPerMinute;
     private final ObjectMapper objectMapper;
     /** 스코프별 독립 버킷 맵: 공개·파일 엔드포인트 폭주가 로그인/LLM 제한 버킷을 축출하지 못하도록 격리 (v2.24) */
     private final ConcurrentHashMap<String, ScopeBuckets> scopedBuckets = new ConcurrentHashMap<>();
@@ -79,11 +79,11 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             int loginPerMinute,
             int resetPerMinute,
             int clarifyPerMinute,
-            int publicPerMinute,
+            int filesPerMinute,
             ObjectMapper objectMapper
     ) {
         this(enabled, loginPerMinute, resetPerMinute, clarifyPerMinute, DEFAULT_PROPOSALS_PER_MINUTE,
-                DEFAULT_UPLOADS_PER_MINUTE, publicPerMinute, objectMapper);
+                DEFAULT_UPLOADS_PER_MINUTE, filesPerMinute, objectMapper);
     }
 
     /** uploads 기본 한도를 사용하는 7인자 생성자 (단위 테스트 호환용) */
@@ -93,11 +93,11 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             int resetPerMinute,
             int clarifyPerMinute,
             int proposalsPerMinute,
-            int publicPerMinute,
+            int filesPerMinute,
             ObjectMapper objectMapper
     ) {
         this(enabled, loginPerMinute, resetPerMinute, clarifyPerMinute, proposalsPerMinute,
-                DEFAULT_UPLOADS_PER_MINUTE, publicPerMinute, objectMapper);
+                DEFAULT_UPLOADS_PER_MINUTE, filesPerMinute, objectMapper);
     }
 
     /** {@link SecurityConfig}에서 application.yaml 프로퍼티 값을 모두 주입받는 주 생성자 (각 한도는 최소 1 이상 보정) */
@@ -108,7 +108,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             int clarifyPerMinute,
             int proposalsPerMinute,
             int uploadsPerMinute,
-            int publicPerMinute,
+            int filesPerMinute,
             ObjectMapper objectMapper
     ) {
         this.enabled = enabled;
@@ -117,7 +117,7 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
         this.clarifyPerMinute = Math.max(1, clarifyPerMinute);
         this.proposalsPerMinute = Math.max(1, proposalsPerMinute);
         this.uploadsPerMinute = Math.max(1, uploadsPerMinute);
-        this.publicPerMinute = Math.max(1, publicPerMinute);
+        this.filesPerMinute = Math.max(1, filesPerMinute);
         this.objectMapper = objectMapper;
     }
 
@@ -221,9 +221,9 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
                 && path.startsWith("/api/v1/requests/") && path.endsWith("/regenerate")) {
             return new LimitRule("regenerate", proposalsPerMinute);
         }
-        if ("PATCH".equalsIgnoreCase(method)
-                && path.startsWith("/api/v1/requests/") && path.endsWith("/subtitles")) {
-            // 자막 수정은 FFmpeg 재인코딩(자막 재합성)을 유발하므로 생성 계열과 동일한 한도 적용
+        if (("PATCH".equalsIgnoreCase(method) && path.startsWith("/api/v1/requests/") && path.endsWith("/subtitles"))
+                || ("POST".equalsIgnoreCase(method) && path.startsWith("/api/v1/requests/") && path.endsWith("/recompose-motion"))) {
+            // 자막 수정·모션 타이포 재합성은 FFmpeg/Remotion 렌더링을 유발하므로 생성 계열과 동일한 한도 적용
             return new LimitRule("subtitles", proposalsPerMinute);
         }
         if ("POST".equalsIgnoreCase(method)
@@ -236,13 +236,10 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             return new LimitRule("uploads", uploadsPerMinute);
         }
         if (("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method))
-                && ("/api/v1/public/publications".equals(path) || path.startsWith("/api/v1/public/publications/"))) {
-            return new LimitRule("public", publicPerMinute);
-        }
-        if (("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method))
-                && path.startsWith("/api/v1/files/")) {
-            // 브라우저 <video> 태그는 Range 분할 요청을 수십 회 보내므로 공개 API의 3배 또는 최소 300회/분 허용
-            return new LimitRule("files", Math.max(DEFAULT_FILES_PER_MINUTE, publicPerMinute * 3));
+                && (path.startsWith("/api/v1/files/")
+                        || (path.startsWith("/api/v1/campus-photos/") && (path.endsWith("/image") || path.endsWith("/thumb"))))) {
+            // 브라우저 <video> 태그는 Range 분할 요청을 수십 회 보내므로 전용 files 한도 적용
+            return new LimitRule("files", Math.max(DEFAULT_FILES_PER_MINUTE, filesPerMinute));
         }
         return null;
     }

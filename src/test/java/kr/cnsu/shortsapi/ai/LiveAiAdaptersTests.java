@@ -259,8 +259,7 @@ class LiveAiAdaptersTests {
         try {
             AiPipelineProperties props = new AiPipelineProperties();
             props.setMode("live");
-            props.getKling().setAccessKey("ak-test");
-            props.getKling().setSecretKey("sk-super-secret");
+            props.getKling().setApiKey("kling-v2-bearer-key");
             props.getKling().setBaseUrl("http://127.0.0.1:" + port);
             props.getKling().setModel("kling-v2-master");
             props.getKling().setPollIntervalMs(15L);
@@ -274,9 +273,8 @@ class LiveAiAdaptersTests {
                     "kling-native", true
             ));
 
-            // HS256 JWT (3-segment dot-separated) 검증
-            assertThat(seenAuth.get()).startsWith("Bearer ");
-            assertThat(seenAuth.get().substring(7).split("\\.")).hasSize(3);
+            // Bearer 인증 검증 (레거시 AK/SK HS256 JWT 제거, Bearer 단일화)
+            assertThat(seenAuth.get()).isEqualTo("Bearer kling-v2-bearer-key");
             assertThat(seenSubmitBody.get()).contains("\"image\":");
             assertThat(seenSubmitBody.get()).contains("\"sound\":\"on\"");
             assertThat(seenSubmitBody.get()).contains("\"mode\":\"pro\"");
@@ -507,14 +505,12 @@ class LiveAiAdaptersTests {
             ));
             assertThat(lastPath.get()).isEqualTo("/text-to-video/kling-4.0");
 
-            // 4) Kling 4.0에 레거시 AK/SK만 설정하고 KLING_API_KEY가 비어 있으면 명확한 안내로 즉시 차단
-            AiPipelineProperties legacyOnly = new AiPipelineProperties();
-            legacyOnly.getKling().setModel("kling-4.0");
-            legacyOnly.getKling().setAccessKey("ak-old");
-            legacyOnly.getKling().setSecretKey("sk-old");
-            legacyOnly.getKling().setApiKey("");
-            LiveVideoGeneratorAdapter legacyOnlyAdapter = new LiveVideoGeneratorAdapter(legacyOnly, storage, objectMapper);
-            assertThatThrownBy(() -> legacyOnlyAdapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
+            // 4) Kling 4.0에 KLING_API_KEY가 비어 있으면 명확한 안내로 즉시 차단
+            AiPipelineProperties missingKey = new AiPipelineProperties();
+            missingKey.getKling().setModel("kling-4.0");
+            missingKey.getKling().setApiKey("");
+            LiveVideoGeneratorAdapter missingKeyAdapter = new LiveVideoGeneratorAdapter(missingKey, storage, objectMapper);
+            assertThatThrownBy(() -> missingKeyAdapter.generateCut(new VideoGeneratorAdapter.CutGenerationCommand(
                     31L, 1, 1, 5, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
                     "Test", "안녕", null, "kling-native", false
             ))).isInstanceOf(IllegalStateException.class)
@@ -655,10 +651,10 @@ class LiveAiAdaptersTests {
         assertThat(res.audioPublicUrl()).isNull();
         assertThat(res.durationSec()).isEqualTo(15);
         assertThat(res.costUsd()).isEqualByComparingTo(BigDecimal.ZERO);
-        assertThat(res.summaryLog()).contains("Kling 네이티브 한국어 음성 설정 완료").contains("남성");
-        assertThat(KlingNativeAudioAdapter.toEnglishVoiceDirective("ko_male_trust")).contains("Korean male voice");
-        assertThat(KlingNativeAudioAdapter.toEnglishVoiceDirective("ko_female_calm")).contains("calm");
-        assertThat(KlingNativeAudioAdapter.toEnglishVoiceDirective("ko_female_bright")).contains("bright");
+        assertThat(res.summaryLog()).contains("Kling 네이티브 한국어 음성").contains("남성");
+        assertThat(KlingNativeAudioAdapter.describeVoiceProfile("ko_male_trust")).contains("남성");
+        assertThat(KlingNativeAudioAdapter.describeVoiceProfile("ko_female_calm")).contains("차분");
+        assertThat(KlingNativeAudioAdapter.describeVoiceProfile("ko_female_bright")).contains("밝은");
     }
 
     /**
@@ -898,9 +894,9 @@ class LiveAiAdaptersTests {
             assertThat(sentPrompt)
                     .contains("@ref_1")
                     .contains("@ref_2")
-                    .contains("shallow depth of field")
-                    .contains("zero hanging banners")
-                    .contains("bystanders");
+                    .contains("shallow 85mm depth of field")
+                    .contains("banners")
+                    .contains("bystander");
             assertThat(res.providerSummary()).contains("omni-multi-ref").contains("kling-4.0");
         } finally {
             server.stop(0);

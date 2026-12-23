@@ -1,0 +1,547 @@
+package kr.cnsu.shortsapi.ai.service;
+
+import java.io.ByteArrayOutputStream;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.regex.Pattern;
+import kr.cnsu.shortsapi.ai.adapter.BoundedHttpReader;
+import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
+import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
+import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
+import kr.cnsu.shortsapi.common.enums.TvcfTemplateCode;
+import kr.cnsu.shortsapi.common.enums.VideoResolution;
+import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
+import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
+import kr.cnsu.shortsapi.storage.service.MediaStorageService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
+
+/**
+ * Step 2 TVCF 3-Layer 모션그래픽·인물 분리(RVM)·효과음(SFX) 통합 오케스트레이터 (v2.0).
+ *
+ * <p>Kling 단독 사용 대비 충남도립대학교 스튜디오만의 결정적 차별점인
+ * <b>UNICON·살목지급 TVCF 후반 제작 파이프라인</b>을 $0 오픈소스 로컬 스택으로 자동 실행합니다:</p>
+ * <ol>
+ *   <li><b>모션 스펙 자동 기획({@link #buildEffectiveMotionSpec})</b>: 요청 제목·학과·선택 팩트·컷별 대본에서
+ *       템플릿별 최적 키네틱 타이포 비트({@code beats[]})와 브랜드 악센트 컬러를 자동 구성합니다.</li>
+ *   <li><b>인물 전경 알파 매트 추출(RTX 4070 {@code rvm-worker})</b>: {@code neon_pop}/{@code studio_frame} 등
+ *       Subject-Behind-Text 템플릿일 때 {@code -raw.mp4}에서 {@code -matte.mp4}를 추출·캐싱합니다.</li>
+ *   <li><b>투명 알파 한글 키네틱 모션 렌더링({@code remotion-worker})</b>: {@code behind.webm} + {@code front.webm}
+ *       2개 알파 레이어를 내장 한글 시네마 폰트로 렌더링합니다.</li>
+ *   <li><b>FFmpeg 단일 패스 CRF 17 합성</b>: 원본 + Behind + RVM Alphamerge 인물 전경 + Front + 9종 ASS 자막 +
+ *       6종 SFX 믹싱 + 2.5초 공식 엔딩카드를 단 1회 인코딩으로 마스터링합니다.</li>
+ * </ol>
+ *
+ * <p><b>우아한 폴백(Graceful Degradation):</b> Remotion/RVM 사이드카 컨테이너가 일시 오프라인이어도
+ * 제작 전체가 실패하지 않고 가용 레이어(SFX + 9종 ASS 자막 + 공식 엔딩카드)만으로 고화질 완결합니다.</p>
+ */
+@Service
+public class TvcfMotionOrchestratorService {
+
+    private static final Logger log = LoggerFactory.getLogger(TvcfMotionOrchestratorService.class);
+    private static final long MAX_OVERLAY_BYTES = 120L * 1024 * 1024;
+    private static final long MAX_MATTE_BYTES = 80L * 1024 * 1024;
+    private static final Pattern STRICT_IPV4_RE = Pattern.compile(
+            "^(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}$");
+
+    private final AiPipelineProperties aiProperties;
+    private final FfmpegVideoComposerService composerService;
+    private final SfxLibraryService sfxLibraryService;
+    private final MediaStorageService storageService;
+    private final ObjectMapper objectMapper;
+    private final HttpClient httpClient;
+
+    public TvcfMotionOrchestratorService(
+            AiPipelineProperties aiProperties,
+            FfmpegVideoComposerService composerService,
+            SfxLibraryService sfxLibraryService,
+            MediaStorageService storageService,
+            ObjectMapper objectMapper
+    ) {
+        this.aiProperties = aiProperties;
+        this.composerService = composerService;
+        this.sfxLibraryService = sfxLibraryService;
+        this.storageService = storageService;
+        this.objectMapper = objectMapper;
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(4))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+    }
+
+    /** TVCF 합성 입력 번들. */
+    public record TvcfRenderRequest(
+            Long requestId,
+            int version,
+            String rawMasterKey,
+            String existingMatteKey,
+            TvcfTemplateCode template,
+            Map<String, Object> motionSpecOverride,
+            String title,
+            String dept,
+            List<String> selectedFacts,
+            List<ProposalSceneDto> scenes,
+            List<SubtitleCueDto> cues,
+            SubtitleStyleCode subtitleStyle,
+            boolean showWatermark,
+            String watermarkText,
+            boolean sfxEnabled,
+            FfmpegVideoComposerService.EndingCardSpec endingCard,
+            AspectRatioCode aspectRatio,
+            VideoResolution resolution,
+            int durationSec
+    ) {}
+
+    /** TVCF 합성 결과: 최종 MP4 + 썸네일 + 클린 마스터 + 재사용 가능한 RVM 매트 키 + 확정된 모션 스펙 JSON. */
+    public record TvcfRenderResult(
+            String videoStorageKey,
+            String videoPublicUrl,
+            String thumbnailStorageKey,
+            String rawMasterStorageKey,
+            String matteVideoKey,
+            Map<String, Object> resolvedMotionSpec,
+            boolean usedRemotion,
+            boolean usedRvmMatte,
+            int sfxCount
+    ) {}
+
+    /**
+     * 클린 마스터({@code -raw.mp4})를 기반으로 TVCF 모션그래픽 + RVM 인물 분리 + SFX + ASS 자막을 단일 패스 합성합니다.
+     */
+    public Optional<TvcfRenderResult> renderTvcfMaster(TvcfRenderRequest req) {
+        if (req == null || req.rawMasterKey() == null || req.rawMasterKey().isBlank()
+                || storageService.sizeBytes(req.rawMasterKey()) <= 256L
+                || !composerService.isFfmpegAvailable()) {
+            return Optional.empty();
+        }
+        TvcfTemplateCode template = req.template() == null ? TvcfTemplateCode.NONE : req.template();
+        Map<String, Object> spec = buildEffectiveMotionSpec(
+                template, req.motionSpecOverride(), req.title(), req.dept(),
+                req.selectedFacts(), req.scenes(), req.cues(), req.durationSec());
+
+        // 템플릿이 NONE이면 일반 ASS 자막·엔딩카드 재합성으로 깔끔히 처리
+        if (template == TvcfTemplateCode.NONE) {
+            Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> plain =
+                    composerService.recomposeSubtitlesOnly(
+                            req.requestId(), req.version(), req.rawMasterKey(),
+                            req.subtitleStyle(), req.showWatermark(), req.watermarkText(),
+                            req.cues(), req.endingCard(), req.aspectRatio(), req.resolution(), req.durationSec());
+            return plain.map(r -> new TvcfRenderResult(
+                    r.videoStorageKey(), r.videoPublicUrl(), r.thumbnailStorageKey(),
+                    r.rawMasterStorageKey(), req.existingMatteKey(), spec, false, false, 0));
+        }
+
+        Path rawPath = storageService.resolveManagedPath(req.rawMasterKey());
+        int[] fallbackDims = req.aspectRatio() == AspectRatioCode.PORTRAIT_9_16
+                ? (req.resolution() == VideoResolution.P1080 ? new int[] { 1080, 1920 } : new int[] { 720, 1280 })
+                : (req.resolution() == VideoResolution.P1080 ? new int[] { 1920, 1080 } : new int[] { 1280, 720 });
+        double actualDur = composerService.probeClipDurationSec(rawPath, Math.max(5, req.durationSec()));
+        double nativeFps = composerService.probeVideoFps(rawPath, 24.0);
+
+        String matteKey = req.existingMatteKey();
+        Path mattePath = (matteKey != null && !matteKey.isBlank() && storageService.sizeBytes(matteKey) > 256L)
+                ? storageService.resolveManagedPath(matteKey) : null;
+
+        // 1) Subject-Behind-Text 템플릿 + 기존 매트 미존재 시 RTX 4070 RVM 워커 호출
+        if (template.usesBehindSubjectLayer() && mattePath == null) {
+            String generatedMatteKey = requestRvmMatte(rawPath);
+            if (generatedMatteKey != null) {
+                matteKey = generatedMatteKey;
+                mattePath = storageService.resolveManagedPath(generatedMatteKey);
+            }
+        }
+
+        // 2) Remotion 투명 알파 오버레이(behind / front) 렌더링
+        Path behindTmp = null;
+        Path frontTmp = null;
+        boolean usedRemotion = false;
+        try {
+            Map<String, Object> baseProps = new LinkedHashMap<>(spec);
+            baseProps.put("template", template.getCode());
+            baseProps.put("width", fallbackDims[0]);
+            baseProps.put("height", fallbackDims[1]);
+            baseProps.put("fps", (int) Math.round(nativeFps));
+            baseProps.put("durationSec", actualDur);
+
+            if (template.usesBehindSubjectLayer()) {
+                Map<String, Object> behindProps = new LinkedHashMap<>(baseProps);
+                behindProps.put("layer", "behind");
+                behindTmp = requestRemotionLayer(behindProps, "behind");
+            }
+            Map<String, Object> frontProps = new LinkedHashMap<>(baseProps);
+            frontProps.put("layer", "front");
+            frontTmp = requestRemotionLayer(frontProps, "front");
+            usedRemotion = (behindTmp != null || frontTmp != null);
+
+            // 3) 비트 타임스탬프 기반 방송 SFX 트리거 자동 생성
+            List<FfmpegVideoComposerService.SfxTrigger> sfxTriggers = req.sfxEnabled()
+                    ? buildSfxTriggersForSpec(template, spec, actualDur)
+                    : List.of();
+
+            // 4) 단일 패스 FFmpeg 3-Layer + ASS 자막 + SFX 마스터 합성
+            Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> composed =
+                    composerService.composeTvcfLayers(new FfmpegVideoComposerService.TvcfCompositeRequest(
+                            req.requestId(),
+                            req.version(),
+                            req.rawMasterKey(),
+                            behindTmp,
+                            mattePath,
+                            frontTmp,
+                            req.subtitleStyle(),
+                            req.showWatermark(),
+                            req.watermarkText(),
+                            req.cues(),
+                            sfxTriggers,
+                            req.endingCard(),
+                            req.aspectRatio(),
+                            req.resolution(),
+                            req.durationSec()
+                    ));
+            final String finalMatteKey = matteKey;
+            final boolean finalUsedRemotion = usedRemotion;
+            final boolean finalUsedRvm = mattePath != null && behindTmp != null;
+            final int sfxCount = sfxTriggers.size();
+            return composed.map(r -> new TvcfRenderResult(
+                    r.videoStorageKey(), r.videoPublicUrl(), r.thumbnailStorageKey(),
+                    r.rawMasterStorageKey(), finalMatteKey, spec,
+                    finalUsedRemotion, finalUsedRvm, sfxCount));
+        } finally {
+            deleteQuietly(behindTmp);
+            deleteQuietly(frontTmp);
+        }
+    }
+
+    /**
+     * 템플릿과 컷별 대본/제목/학과 정보를 바탕으로 Remotion·프론트엔드 공용 {@code motionSpec} JSON 맵을 구성합니다.
+     */
+    public Map<String, Object> buildEffectiveMotionSpec(
+            TvcfTemplateCode template,
+            Map<String, Object> overrideSpec,
+            String title,
+            String dept,
+            List<String> selectedFacts,
+            List<ProposalSceneDto> scenes,
+            List<SubtitleCueDto> cues,
+            int durationSec
+    ) {
+        TvcfTemplateCode safeTpl = template == null ? TvcfTemplateCode.NONE : template;
+        Map<String, Object> out = new LinkedHashMap<>();
+        String defaultAccent = switch (safeTpl) {
+            case NEON_POP -> "#B4FF00";
+            case STUDIO_FRAME -> "#38BDF8";
+            case RELAY_GAME -> "#F59E0B";
+            case CINEMA_TRAILER -> "#E8D28A";
+            case NONE -> "#38BDF8";
+        };
+        String deptClean = (dept == null || dept.isBlank() || "충남도립대학교".equals(dept.trim()))
+                ? "충남도립대학교" : "충남도립대학교 · " + dept.trim();
+        out.put("template", safeTpl.getCode());
+        out.put("deptBadge", readStr(overrideSpec, "deptBadge", deptClean));
+        out.put("brandTitle", readStr(overrideSpec, "brandTitle", title == null || title.isBlank() ? "충남도립대학교" : title.trim()));
+        out.put("accentColor", readStr(overrideSpec, "accentColor", defaultAccent));
+        out.put("sfxEnabled", overrideSpec != null && overrideSpec.get("sfxEnabled") instanceof Boolean b ? b : true);
+
+        List<Map<String, Object>> beats = extractCustomBeats(overrideSpec);
+        if (beats.isEmpty()) {
+            beats = autoGenerateBeats(title, dept, selectedFacts, scenes, cues, Math.max(5, durationSec));
+        }
+        out.put("beats", beats);
+        return out;
+    }
+
+    private List<Map<String, Object>> autoGenerateBeats(
+            String title,
+            String dept,
+            List<String> selectedFacts,
+            List<ProposalSceneDto> scenes,
+            List<SubtitleCueDto> cues,
+            int durationSec
+    ) {
+        List<Map<String, Object>> beats = new ArrayList<>();
+        if (cues != null && !cues.isEmpty()) {
+            for (int i = 0; i < Math.min(6, cues.size()); i++) {
+                SubtitleCueDto c = cues.get(i);
+                String headline = compactHeadline(c.sceneLabel(), c.text(), i == 0 ? title : dept);
+                String subline = c.text() == null ? "" : (c.text().length() > 26 ? c.text().substring(0, 26) : c.text());
+                Map<String, Object> b = new LinkedHashMap<>();
+                b.put("startSec", Math.max(0.0, c.startSec()));
+                b.put("endSec", Math.max(c.startSec() + 1.0, c.endSec()));
+                b.put("headline", headline);
+                b.put("subline", subline);
+                b.put("accentWord", pickAccentWord(headline, i));
+                beats.add(b);
+            }
+            return beats;
+        }
+        if (scenes != null && !scenes.isEmpty()) {
+            double cursor = 0.0;
+            for (int i = 0; i < Math.min(6, scenes.size()); i++) {
+                ProposalSceneDto sc = scenes.get(i);
+                double dur = sc.durationSec() != null && sc.durationSec() > 0 ? sc.durationSec() : 5.0;
+                String headline = compactHeadline(sc.label(), sc.narrationKo(), title);
+                Map<String, Object> b = new LinkedHashMap<>();
+                b.put("startSec", cursor);
+                b.put("endSec", cursor + dur);
+                b.put("headline", headline);
+                b.put("subline", sc.narrationKo() == null ? "" : sc.narrationKo());
+                b.put("accentWord", pickAccentWord(headline, i));
+                beats.add(b);
+                cursor += dur;
+            }
+            return beats;
+        }
+        // 폴백 3-비트 TVCF 구성
+        double slice = Math.max(3.0, durationSec / 3.0);
+        String fact0 = (selectedFacts != null && !selectedFacts.isEmpty()) ? selectedFacts.get(0) : "등록금 0원 전액장학금";
+        beats.add(Map.of("startSec", 0.3, "endSec", slice, "headline", compactHeadline(title, fact0, "충남도립대학교"), "subline", fact0, "accentWord", "CNSU"));
+        beats.add(Map.of("startSec", slice, "endSec", slice * 2, "headline", dept == null || dept.isBlank() ? "실무 중심 교육" : dept, "subline", "현장 맞춤형 전공 실습", "accentWord", "PRACTICE"));
+        beats.add(Map.of("startSec", slice * 2, "endSec", (double) durationSec, "headline", "2027 수시모집", "subline", "지금 바로 도전하세요", "accentWord", "2027"));
+        return beats;
+    }
+
+    private List<FfmpegVideoComposerService.SfxTrigger> buildSfxTriggersForSpec(
+            TvcfTemplateCode template,
+            Map<String, Object> spec,
+            double actualDurationSec
+    ) {
+        List<FfmpegVideoComposerService.SfxTrigger> triggers = new ArrayList<>();
+        Object rawBeats = spec.get("beats");
+        if (!(rawBeats instanceof List<?> list) || list.isEmpty()) {
+            return triggers;
+        }
+        Path impactWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.IMPACT_SUB);
+        Path whooshWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.WHOOSH);
+        Path popWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.POP);
+        Path chimeWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.CHIME);
+
+        for (int i = 0; i < list.size() && i < 6; i++) {
+            if (!(list.get(i) instanceof Map<?, ?> m)) continue;
+            double start = toDouble(m.get("startSec"), i * 5.0);
+            if (start < 0.0 || start >= actualDurationSec - 0.3) continue;
+            if (i == 0 && impactWav != null) {
+                triggers.add(new FfmpegVideoComposerService.SfxTrigger(
+                        impactWav, Math.max(0.15, start), template == TvcfTemplateCode.CINEMA_TRAILER ? 0.42 : 0.36));
+            } else if (i == list.size() - 1 && chimeWav != null) {
+                triggers.add(new FfmpegVideoComposerService.SfxTrigger(chimeWav, start, 0.32));
+            } else if (template == TvcfTemplateCode.RELAY_GAME && popWav != null) {
+                triggers.add(new FfmpegVideoComposerService.SfxTrigger(popWav, start, 0.34));
+            } else if (whooshWav != null) {
+                triggers.add(new FfmpegVideoComposerService.SfxTrigger(whooshWav, Math.max(0.0, start - 0.12), 0.30));
+            }
+        }
+        return triggers;
+    }
+
+    private String requestRvmMatte(Path rawVideoPath) {
+        URI uri = resolveSafeInternalUri(aiProperties.getTvcf().getRvmApiUrl());
+        if (uri == null) {
+            return null;
+        }
+        try {
+            byte[] videoBytes = Files.readAllBytes(rawVideoPath);
+            String boundary = "----CnsuRvm" + UUID.randomUUID().toString().replace("-", "");
+            ByteArrayOutputStream body = new ByteArrayOutputStream(videoBytes.length + 512);
+            body.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+            body.write("Content-Disposition: form-data; name=\"video\"; filename=\"raw.mp4\"\r\n".getBytes(StandardCharsets.UTF_8));
+            body.write("Content-Type: video/mp4\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            body.write(videoBytes);
+            body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+
+            URI endpoint = uri.resolve("/matte");
+            int timeoutSec = Math.max(30, aiProperties.getTvcf().getTimeoutSeconds());
+            HttpRequest httpReq = HttpRequest.newBuilder(endpoint)
+                    .timeout(Duration.ofSeconds(timeoutSec))
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
+                    .build();
+            BoundedHttpReader.BoundedResponse resp =
+                    BoundedHttpReader.sendBytes(httpClient, httpReq, MAX_MATTE_BYTES);
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null && resp.body().length > 512) {
+                String matteKey = "videos/" + FfmpegVideoComposerService.newPhysicalMediaToken() + "-matte.mp4";
+                storageService.storeBytes(matteKey, resp.body());
+                log.info("RVM matte extracted ({} bytes) -> {}", resp.body().length, matteKey);
+                return matteKey;
+            }
+            log.warn("RVM worker returned HTTP {} — continuing without foreground cutout", resp.statusCode());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.info("RVM worker unreachable ({}) — gracefully skipping subject cutout", e.getMessage());
+        }
+        return null;
+    }
+
+    private Path requestRemotionLayer(Map<String, Object> props, String layerTag) {
+        URI uri = resolveSafeInternalUri(aiProperties.getTvcf().getRemotionApiUrl());
+        if (uri == null) {
+            return null;
+        }
+        try {
+            String json = objectMapper.writeValueAsString(props);
+            URI endpoint = uri.resolve("/render-layer");
+            int timeoutSec = Math.max(30, aiProperties.getTvcf().getTimeoutSeconds());
+            HttpRequest httpReq = HttpRequest.newBuilder(endpoint)
+                    .timeout(Duration.ofSeconds(timeoutSec))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
+                    .build();
+            BoundedHttpReader.BoundedResponse resp =
+                    BoundedHttpReader.sendBytes(httpClient, httpReq, MAX_OVERLAY_BYTES);
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null && resp.body().length > 512) {
+                Path tmp = Files.createTempFile("cnsu-remotion-" + layerTag + "-", ".webm");
+                Files.write(tmp, resp.body());
+                log.info("Remotion {} layer rendered ({} bytes)", layerTag, resp.body().length);
+                return tmp;
+            }
+            log.warn("Remotion worker returned HTTP {} for layer={}", resp.statusCode(), layerTag);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.info("Remotion worker unreachable ({}) — continuing with ASS + SFX layer", e.getMessage());
+        }
+        return null;
+    }
+
+    public Map<String, Object> parseMotionSpecJson(String json) {
+        if (json == null || json.isBlank() || "{}".equals(json.trim())) {
+            return Map.of();
+        }
+        try {
+            Map<String, Object> map = objectMapper.readValue(json, new TypeReference<Map<String, Object>>() {});
+            return map == null ? Map.of() : map;
+        } catch (Exception ignored) {
+            return Map.of();
+        }
+    }
+
+    /** SSRF 방어: 내부망·루프백·Docker 서비스명만 Remotion/RVM 워커 URL로 허용합니다. */
+    static URI resolveSafeInternalUri(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            URI uri = URI.create(raw.trim());
+            if (uri.getRawUserInfo() != null || uri.getRawFragment() != null) {
+                return null;
+            }
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if (!"http".equals(scheme) && !"https".equals(scheme)) {
+                return null;
+            }
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            if (host.isBlank()) {
+                return null;
+            }
+            boolean syntaxOk = "127.0.0.1".equals(host) || "localhost".equals(host) || "host.docker.internal".equals(host)
+                    || (!host.contains(".") && !host.contains(":") && host.matches("^[a-z][a-z0-9-]{0,62}$"))
+                    || (STRICT_IPV4_RE.matcher(host).matches() && (host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("172.")));
+            if (!syntaxOk) {
+                return null;
+            }
+            InetAddress[] addrs = InetAddress.getAllByName(host);
+            for (InetAddress addr : addrs) {
+                if (addr.isLinkLocalAddress() || addr.isMulticastAddress() || addr.isAnyLocalAddress()) {
+                    return null;
+                }
+                if (!addr.isLoopbackAddress() && !addr.isSiteLocalAddress()) {
+                    if (addr instanceof Inet4Address && !addr.isSiteLocalAddress()) {
+                        return null;
+                    }
+                    if (addr instanceof Inet6Address && (addr.getAddress()[0] & 0xFE) != 0xFC) {
+                        return null;
+                    }
+                }
+            }
+            return uri;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> extractCustomBeats(Map<String, Object> overrideSpec) {
+        if (overrideSpec == null || !(overrideSpec.get("beats") instanceof List<?> raw) || raw.isEmpty()) {
+            return List.of();
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object item : raw) {
+            if (item instanceof Map<?, ?> m) {
+                String headline = m.get("headline") == null ? "" : String.valueOf(m.get("headline")).trim();
+                if (headline.isEmpty()) continue;
+                Map<String, Object> clean = new LinkedHashMap<>();
+                clean.put("startSec", toDouble(m.get("startSec"), out.size() * 5.0));
+                clean.put("endSec", toDouble(m.get("endSec"), (out.size() + 1) * 5.0));
+                clean.put("headline", headline.length() > 20 ? headline.substring(0, 20) : headline);
+                clean.put("subline", m.get("subline") == null ? "" : String.valueOf(m.get("subline")).trim());
+                clean.put("accentWord", m.get("accentWord") == null ? pickAccentWord(headline, out.size()) : String.valueOf(m.get("accentWord")).trim());
+                out.add(clean);
+            }
+        }
+        return out;
+    }
+
+    private static String compactHeadline(String primary, String secondary, String fallback) {
+        String cand = (primary != null && !primary.isBlank() && !primary.matches("^\\d+컷$"))
+                ? primary.trim()
+                : (secondary != null && !secondary.isBlank() ? secondary.trim() : (fallback == null ? "충남도립대학교" : fallback.trim()));
+        if (cand.length() > 14) {
+            int sp = cand.lastIndexOf(' ', 14);
+            cand = sp >= 5 ? cand.substring(0, sp).trim() : cand.substring(0, 14).trim();
+        }
+        return cand;
+    }
+
+    private static String pickAccentWord(String headline, int idx) {
+        if (headline != null && headline.contains("0원")) return "ZERO";
+        if (headline != null && headline.contains("장학")) return "FREE";
+        if (headline != null && headline.contains("2027")) return "2027";
+        String[] defaults = { "CNSU", "FOCUS", "FUTURE", "READY", "DREAM", "NOW" };
+        return defaults[idx % defaults.length];
+    }
+
+    private static String readStr(Map<String, Object> m, String key, String fallback) {
+        if (m != null && m.get(key) != null) {
+            String s = String.valueOf(m.get(key)).trim();
+            if (!s.isEmpty()) return s;
+        }
+        return fallback;
+    }
+
+    private static double toDouble(Object v, double fallback) {
+        if (v instanceof Number n) return n.doubleValue();
+        if (v != null) {
+            try {
+                return Double.parseDouble(String.valueOf(v).trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return fallback;
+    }
+
+    private static void deleteQuietly(Path p) {
+        if (p != null) {
+            try {
+                Files.deleteIfExists(p);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+}

@@ -363,11 +363,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 String.class, reqId);
         assertThat(jobType).isEqualTo("FULL");
 
-        // 5) 시스템 상태 API v1.0 및 subtitleAlignMode / bgmGenerationMode 노출 검증
+        // 5) 시스템 상태 API v2.0 및 subtitleAlignMode / bgmGenerationMode 노출 검증
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v1.0"))
+                .andExpect(jsonPath("$.appVersion").value("v2.0"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString())
                 .andExpect(jsonPath("$.storage.bgmGenerationMode").isString());
     }
@@ -427,11 +427,11 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         method.setAccessible(true);
         String prompt = (String) method.invoke(null, cmd, refs, 30);
 
-        assertThat(prompt.length()).isLessThanOrEqualTo(2400);
+        assertThat(prompt.length()).isLessThanOrEqualTo(7600);
         // 1컷~6컷 전체 타임스탬프·6컷 봄 캠퍼스(@ref_2)·6컷 한국어 대사·목소리 헤더가 단 한 글자도 잘리지 않아야 함
         assertThat(prompt)
                 .contains("[Asset Roles]")
-                .contains("[Voice]")
+                .contains("[Voice Cast]")
                 .contains("0-5s:")
                 .contains("5-10s:")
                 .contains("10-15s:")
@@ -685,20 +685,16 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_DATE"));
 
-        // 4) 긴급 철회용 MediaUrlSigner 키 세대 회전: 기발급 서명은 즉시 무효화되고 신규 서명은 정상 통과
+        // 4) Stateless MediaUrlSigner HMAC 서명·검증 및 내부 파일(-raw/-matte) 차단 확인
         javax.crypto.SecretKey key = new javax.crypto.spec.SecretKeySpec(
                 "0123456789abcdef0123456789abcdef".getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256");
         var signer = new kr.cnsu.shortsapi.storage.service.MediaUrlSigner(key);
-        String oldSigned = signer.signUrl("/api/v1/files/videos/demo.mp4", 7200L);
-        String oldExp = oldSigned.replaceAll(".*exp=(\\d+)&.*", "$1");
-        String oldSig = oldSigned.replaceAll(".*sig=([^&]+).*", "$1");
-        assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(oldExp), oldSig)).isTrue();
-        signer.revokeMediaKey("videos/demo.mp4");
-        assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(oldExp), oldSig)).isFalse();
-        String newSigned = signer.signUrl("/api/v1/files/videos/demo.mp4", 1800L);
-        String newExp = newSigned.replaceAll(".*exp=(\\d+)&.*", "$1");
-        String newSig = newSigned.replaceAll(".*sig=([^&]+).*", "$1");
-        assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(newExp), newSig)).isTrue();
+        String signed = signer.signUrl("/api/v1/files/videos/demo.mp4", 1800L);
+        String exp = signed.replaceAll(".*exp=(\\d+)&.*", "$1");
+        String sig = signed.replaceAll(".*sig=([^&]+).*", "$1");
+        assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(exp), sig)).isTrue();
+        assertThat(signer.verify("videos", "demo.mp4", Long.valueOf(exp), "tampered")).isFalse();
+        assertThat(kr.cnsu.shortsapi.storage.service.MediaUrlSigner.isBlockedInternalFile("abc-matte.mp4")).isTrue();
     }
 
     /**
@@ -964,7 +960,7 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         String reviewerAuth = bearer(inactiveReviewer);
         inactiveReviewer.changeStatus(kr.cnsu.shortsapi.common.enums.UserStatus.INACTIVE);
         userRepository.saveAndFlush(inactiveReviewer);
-        mockMvc.perform(get("/api/v1/publications")
+        mockMvc.perform(get("/api/v1/requests")
                         .header("Authorization", reviewerAuth))
                 .andExpect(status().isUnauthorized());
     }
@@ -1241,9 +1237,9 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_CHARACTER"));
 
-        mockMvc.perform(get("/api/v1/publications")
+        mockMvc.perform(get("/api/v1/campus-photos")
                         .header("Authorization", bearer(admin))
-                        .param("q", "배포\u0000검색"))
+                        .param("q", "캠퍼스\u0000검색"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_CHARACTER"));
 
@@ -1305,20 +1301,13 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         assertThat(clearedJob.get("source_video_key")).isNull();
         assertThat(clearedJob.get("source_duration_sec")).isNull();
 
-        // 3) L-1: 존재하지 않는 날짜(2027-02-30 12:00) 예약 배포 요청 -> STRICT 파싱으로 400 INVALID_SCHEDULED_AT 거부
+        // 3) 은퇴한 /api/v1/publications 엔드포인트 차단 확인
         jdbcTemplate.update("UPDATE content_requests SET status = 'PUBLISH_PENDING', current_version = 1 WHERE id = ?", reqId);
         mockMvc.perform(post("/api/v1/publications")
                         .header("Authorization", bearer(admin))
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {
-                                  "requestId": %d,
-                                  "mode": "SCHEDULED",
-                                  "scheduledAt": "2027-02-30 12:00"
-                                }
-                                """.formatted(reqId)))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("INVALID_SCHEDULED_AT"));
+                        .content("{\"requestId\":" + reqId + "}"))
+                .andExpect(status().is4xxClientError());
 
         // 4) H-2: cleanupOrphanUploads FOR UPDATE SKIP LOCKED + post-lock 참조 재검증 + afterCommit 물리 삭제 검증
         String orphanKey = "photos/v226_orphan_" + System.nanoTime() + ".jpg";
@@ -1368,37 +1357,29 @@ class V218DeepFeaturesTests extends ApiTestSupport {
      */
     @Test
     void v227DeepAdaptersPolicyAndSignerTests() throws Exception {
-        // 1) BE H-1: MediaUrlSigner fails closed for videos/ when cold-start DB hydration fails
+        // 1) Stateless MediaUrlSigner 서명/검증 확인 (publications DB 의존 제거)
         javax.crypto.SecretKey testKey = new javax.crypto.spec.SecretKeySpec(
                 "cnsu-v227-test-hmac-secret-key-32bytes!".getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 "HmacSHA256");
-        var referenceSigner = new kr.cnsu.shortsapi.storage.service.MediaUrlSigner(testKey, null);
+        var referenceSigner = new kr.cnsu.shortsapi.storage.service.MediaUrlSigner(testKey);
         String signedVideo = referenceSigner.signUrl("/api/v1/files/videos/demo.mp4", 3600);
         String signedPhoto = referenceSigner.signUrl("/api/v1/files/photos/campus.jpg", 3600);
         long videoExp = Long.parseLong(signedVideo.split("exp=")[1].split("&")[0]);
         String videoSig = signedVideo.split("sig=")[1];
         long photoExp = Long.parseLong(signedPhoto.split("exp=")[1].split("&")[0]);
         String photoSig = signedPhoto.split("sig=")[1];
+        assertThat(referenceSigner.verify("videos", "demo.mp4", videoExp, videoSig)).isTrue();
+        assertThat(referenceSigner.verify("photos", "campus.jpg", photoExp, photoSig)).isTrue();
 
-        org.springframework.jdbc.core.JdbcTemplate failingJdbc = new org.springframework.jdbc.core.JdbcTemplate() {
-            @Override
-            public void query(String sql, org.springframework.jdbc.core.RowCallbackHandler rch) {
-                throw new org.springframework.dao.DataAccessResourceFailureException("Simulated DB outage");
-            }
-        };
-        var failingSigner = new kr.cnsu.shortsapi.storage.service.MediaUrlSigner(testKey, failingJdbc);
-        assertThat(failingSigner.verify("videos", "demo.mp4", videoExp, videoSig)).isFalse();
-        assertThat(failingSigner.verify("photos", "campus.jpg", photoExp, photoSig)).isTrue();
-
-        // 2) BE H-2 & H-3: buildKling4Prompt <= 2400 chars & buildKling4ContinuousPrompt balanced quotes <= 2400 chars
+        // 2) Kling 4.0 8,000자(안전 상한 7,600자) 및 참조 설명·안티클러터 가드 주입 확인
         var buildKling4Prompt = kr.cnsu.shortsapi.ai.adapter.LiveVideoGeneratorAdapter.class.getDeclaredMethod(
                 "buildKling4Prompt", String.class, boolean.class, boolean.class, String.class, String.class);
         buildKling4Prompt.setAccessible(true);
-        String hugeVisual = "Cinematic camera gliding across sunlit campus courtyard with students walking and talking. ".repeat(35);
+        String hugeVisual = "Cinematic camera gliding across sunlit campus courtyard with students walking and talking. ".repeat(110);
         String clampedSingle = (String) buildKling4Prompt.invoke(
                 null, hugeVisual, true, true, "CLASSROOM_LAB", "예지관 2211호 실습실 사진 설명");
-        assertThat(clampedSingle.length()).isLessThanOrEqualTo(2400);
-        assertThat(clampedSingle).contains("@ref_1").contains("@ref_2").contains("zero banners");
+        assertThat(clampedSingle.length()).isLessThanOrEqualTo(7600);
+        assertThat(clampedSingle).contains("@ref_1").contains("@ref_2").contains("zero banners").contains("예지관 2211호");
 
         List<ProposalSceneDto> longScenes = new ArrayList<>();
         for (int i = 1; i <= 6; i++) {
@@ -1423,7 +1404,7 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 List.class, int.class);
         buildCont.setAccessible(true);
         String clampedCont = (String) buildCont.invoke(null, contCmd, preparedRefs, 30);
-        assertThat(clampedCont.length()).isLessThanOrEqualTo(2400);
+        assertThat(clampedCont.length()).isLessThanOrEqualTo(7600);
         long quoteCount = clampedCont.chars().filter(ch -> ch == '"').count();
         assertThat(quoteCount % 2).isZero();
 
@@ -1637,12 +1618,12 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         filter.doFilter(m1, r2, new org.springframework.mock.web.MockFilterChain());
         assertThat(r2.getStatus()).isEqualTo(429);
 
-        // 7) BE L4: PublicationService parses lowercase 'z' and colonless '+0900' ISO timestamps
-        var parseFuture = kr.cnsu.shortsapi.publication.service.PublicationService.class
-                .getDeclaredMethod("parseFutureKstDateTime", String.class);
-        parseFuture.setAccessible(true);
-        assertThat(parseFuture.invoke(null, "2028-06-15T09:00:00z")).isNotNull();
-        assertThat(parseFuture.invoke(null, "2028-06-15T09:00:00+0900")).isNotNull();
+        // 7) 은퇴한 PublicationService 대신 recompose-motion 레이트 리밋 버킷 확인
+        var mMotion = new org.springframework.mock.web.MockHttpServletRequest("POST", "/api/v1/requests/1/versions/1/recompose-motion");
+        mMotion.setRemoteAddr("198.51.100.11");
+        var rm1 = new org.springframework.mock.web.MockHttpServletResponse();
+        filter.doFilter(mMotion, rm1, new org.springframework.mock.web.MockFilterChain());
+        assertThat(rm1.getStatus()).isEqualTo(200);
 
         // 8) Round 14 Diff Audit #1: openZipWithFallback handles CP949/MS949 Korean entry names on JDK 21 (ZipException)
         java.nio.file.Path cp949Zip = java.nio.file.Files.createTempFile("v228-ms949-", ".hwpx");

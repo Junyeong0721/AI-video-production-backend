@@ -50,6 +50,8 @@ public class AiPipelineProperties {
     private FfmpegProperties ffmpeg = new FfmpegProperties();
     /** 배경음악(BGM) 외부 프리셋 디렉터리 설정 */
     private BgmProperties bgm = new BgmProperties();
+    /** TVCF 모션 그래픽 엔진(Remotion 키네틱 타이포 + 학교 RTX 4090 RVM 인물 분리 + SFX · $0 로컬) 설정 */
+    private TvcfProperties tvcf = new TvcfProperties();
 
     /**
      * 프롬프트 코치·3안 기획 LLM의 실효 실행 모드({@code "live"} 또는 {@code "stub"})를 계산합니다.
@@ -103,14 +105,11 @@ public class AiPipelineProperties {
     @Getter
     @Setter
     public static class KlingProperties {
-        /** 신규 Kling API Key (Authorization: Bearer <key> — Kling 4.0 / 4.0 Flash 및 전 모델 공식 인증) */
+        /** Kling 4.0 / 4.0 Flash 공식 Bearer API Key */
         private String apiKey = "";
-        /** 레거시 Access Key / Secret Key (구 /v1/ 경로 전용 HS256 JWT 서명용) */
-        private String accessKey = "";
-        private String secretKey = "";
-        /** 중국 외 글로벌 공식 엔드포인트 (api.klingai.com → api-singapore.klingai.com 이전 완료) */
+        /** 중국 외 글로벌 공식 엔드포인트 */
         private String baseUrl = "https://api-singapore.klingai.com";
-        /** 기본 kling-4.0 (720p/1080p 풀지원) | 저비용 테스트 kling-4.0-flash (720p 전용 · 0.6 Units/초) | 레거시 kling-v2-master */
+        /** 기본 kling-4.0 (720p/1080p 풀지원) | 저비용 테스트 kling-4.0-flash (720p 전용 · 0.6 Units/초) */
         private String model = "kling-4.0";
         /** 비동기 영상 생성 태스크 상태 폴링 간격(밀리초, 기본 5초) */
         private long pollIntervalMs = 5000L;
@@ -204,7 +203,9 @@ public class AiPipelineProperties {
     public static class FfmpegProperties {
         /** 실행할 FFmpeg 바이너리 경로 또는 PATH 등록 명령어명 */
         private String binary = "ffmpeg";
-        /** 한글 자막 번인(drawtext/ass)에 사용할 폰트 파일 경로(미지정 시 OS 기본 한글 폰트 탐색) */
+        /** 번들 한글 시네마·TVCF 폰트 디렉터리 (Pretendard, GowunBatang, BlackHanSans) */
+        private String fontDir = "";
+        /** 워터마크·엔딩카드용 대표 한글 폰트 파일 경로(미지정 시 번들 폰트 자동 탐색) */
         private String fontPath = "";
         /** 선택: FFmpeg 9.1 내장 whisper.cpp 필터용 로컬 ggml 모델 경로 (예: models/whisper/ggml-small.bin, $0 무료) */
         private String whisperModelPath = "";
@@ -228,5 +229,21 @@ public class AiPipelineProperties {
         private String apiUrl = "";
         /** MusicGen HTTP 작곡 요청 타임아웃(초, 기본 90초) */
         private int timeoutSeconds = 90;
+    }
+
+    /**
+     * TVCF 모션 그래픽 엔진(Remotion + 학교 RTX 4090 RobustVideoMatting + 방송 효과음 · $0 무료) 설정 (`app.ai.tvcf.*`).
+     */
+    @Getter
+    @Setter
+    public static class TvcfProperties {
+        /** 로컬/Docker Remotion 모션 타이포 렌더러 HTTP 엔드포인트 (예: http://remotion-worker:8103) */
+        private String remotionApiUrl = "";
+        /** 로컬/Docker 학교 RTX 4090 RobustVideoMatting 인물 분리 사이드카 HTTP 엔드포인트 (예: http://rvm-worker:8102) */
+        private String rvmApiUrl = "";
+        /** 모션 오버레이/매팅 요청 타임아웃(초, 기본 180초) */
+        private int timeoutSeconds = 180;
+        /** TVCF 타이포·컷 전환 시 내장 CC0 방송 효과음(Whoosh/Pop/Impact) 자동 믹싱 여부 */
+        private boolean sfxEnabled = true;
     }
 }

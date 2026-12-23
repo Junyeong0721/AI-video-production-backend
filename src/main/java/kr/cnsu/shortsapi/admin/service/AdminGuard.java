@@ -50,17 +50,4 @@ public class AdminGuard {
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "UNAUTHORIZED",
                         "로그인이 필요합니다."));
     }
-
-    /**
-     * 요청자가 현재 DB 기준으로 활성 상태인 {@code ADMIN} 또는 {@code REVIEWER}인지 검증합니다.
-     *
-     * <p>S05 영상 검수 등 관리자·검수자 공용 권한이 필요한 서비스에서 호출하며, 미충족 시 {@code 403 FORBIDDEN}을 던집니다.
-     */
-    public User requireActiveAdminOrReviewer(Long actorId) {
-        return userRepository.findById(actorId)
-                .filter(User::isActive)
-                .filter(user -> user.getRole() == UserRole.ADMIN || user.getRole() == UserRole.REVIEWER)
-                .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
-                        "접근 권한이 없습니다."));
-    }
 }

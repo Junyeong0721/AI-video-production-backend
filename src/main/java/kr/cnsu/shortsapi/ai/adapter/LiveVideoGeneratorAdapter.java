@@ -29,8 +29,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import javax.imageio.ImageIO;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
@@ -92,10 +90,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     private static final long MAX_REF_IMAGE_BYTES = 30L * 1024 * 1024;
     /** 연속 멀티샷 다중 참조 Base64 합산 예산 (24MB) — HTTP 요청 페이로드 과대(413) 방지. */
     private static final long MAX_TOTAL_REF_BASE64_BYTES = 24L * 1024 * 1024;
-    /** Kling 4.0 API 2,500자 제한 대비 안전 여유(100자)를 둔 프롬프트 최대 글자 수. */
-    private static final int MAX_KLING4_PROMPT_CHARS = 2400;
-    /** 연속 멀티샷 내 단일 컷 한국어 대사 절단 상한(80자) — 과도한 대사가 타 컷 예산을 잠식하지 않도록 방어. */
-    private static final int MAX_CONTINUOUS_CUT_NARRATION_CHARS = 80;
+    /** Kling 4.0 공식 8,000자 한도 대비 안전 여유(400자)를 둔 시네마틱 프롬프트 최대 글자 수 (기존 2,400자 → 7,600자 해방). */
+    private static final int MAX_KLING4_PROMPT_CHARS = 7600;
+    /** 연속 멀티샷 내 단일 컷 한국어 대사 절단 상한(120자). */
+    private static final int MAX_CONTINUOUS_CUT_NARRATION_CHARS = 120;
     /** Kling 4.0 참조 이미지 최소 가로·세로 해상도(px); 미달 시 API 거절을 피하기 위해 T2V로 폴백. */
     private static final int MIN_REF_IMAGE_PX = 300;
     /** 수동 리다이렉트 추적 허용 최대 홉 수 (매 홉 SSRF 재검증). */
@@ -453,7 +451,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String promptText = buildKling4ContinuousPrompt(command, preparedRefs, duration);
 
         Map<String, Object> settings = new LinkedHashMap<>();
-        if (!preparedRefs.isEmpty()) {
+        // Kling 4.0은 참조 사진 유무(omni-video / text-to-video)와 무관하게 오디오 네이티브 설정을 일관 적용 (0장 누락 버그 수정)
+        if (command.anyTalkingScene() || command.allowNativeBgm()) {
             settings.put("audio", "native");
         }
         settings.put("resolution", resCode);
@@ -500,7 +499,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             List<PreparedRefImage> preparedRefs,
             int clampedDurationSec
     ) {
-        final int maxPromptChars = 2400;
+        final int maxPromptChars = MAX_KLING4_PROMPT_CHARS;
         java.util.Set<String> availableRefIds = new java.util.HashSet<>();
         StringBuilder roles = new StringBuilder();
         if (preparedRefs != null && !preparedRefs.isEmpty()) {
@@ -508,15 +507,20 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             for (PreparedRefImage ref : preparedRefs) {
                 availableRefIds.add(ref.refId());
                 String tag = ref.sceneTag() == null ? "" : ref.sceneTag().trim().toUpperCase(Locale.ROOT);
+                String descNote = sanitizeRefDescription(ref.description());
                 roles.append("@").append(ref.refId()).append("=");
                 switch (tag) {
-                    case "CAMPUS_AERIAL" -> roles.append("CNSU red-brick campus aerial(clean scenery, no overlaid text or signs); ");
-                    case "CLASSROOM_LAB" -> roles.append("university lab interior(clean blank walls, zero banners/placards/wall text, slow push-in zoom, shallow DoF softly blurring background); ");
-                    case "CHARACTER" -> roles.append("main Korean university student(keep exact face & hair; keep clothes unless outfit change specified); ");
-                    case "FACILITY" -> roles.append("university facility interior(clean blank walls, zero banners/placards/signs); ");
-                    case "EVENT" -> roles.append("campus event(clean background, zero banners/placards/signs, shallow DoF); ");
-                    default -> roles.append("campus reference(clean text-free surfaces); ");
+                    case "CAMPUS_AERIAL" -> roles.append("CNSU Cheongyang red-brick campus aerial(use architecture & hillside scenery only, clean text-free sky/ground");
+                    case "CLASSROOM_LAB" -> roles.append("CNSU lab architecture only(relight cinematically, pristine clutter-free desks with ZERO drink bottles/cans/cups/bags/cables/banners/readable monitor text, slow dolly-in, shallow 85mm DoF");
+                    case "CHARACTER" -> roles.append("Korean university student character reference(keep exact face & hair; keep clothes unless outfit change specified");
+                    case "FACILITY" -> roles.append("CNSU facility architecture only(pristine clutter-free interior, blank unprinted walls, zero bottles/bags/banners/signs, soft cinematic natural light");
+                    case "EVENT" -> roles.append("CNSU campus atmosphere reference(clean background, zero hanging banners/placards/signs, shallow cinematic DoF");
+                    default -> roles.append("CNSU campus environment reference(clean clutter-free surfaces, cinematic lighting");
                 }
+                if (!descNote.isEmpty()) {
+                    roles.append("; context: ").append(descNote);
+                }
+                roles.append("); ");
             }
         }
 
@@ -525,16 +529,18 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String primaryVoice = null;
         String secondaryVoice = null;
         for (ProposalSceneDto sc : scenes) {
+            String spk = sc.speaker() == null ? "" : sc.speaker().trim().toUpperCase(Locale.ROOT);
             String rv = sc.visualPromptEn() == null ? "" : sc.visualPromptEn();
             String lv = rv.toLowerCase(Locale.ROOT);
-            if (lv.contains("two korean university students") || lv.contains("speaker a")
-                    || lv.contains("speaker b") || lv.contains("listens silently")) {
+            if ("B".equals(spk) || lv.contains("two korean university students") || lv.contains("speaker a")
+                    || lv.contains("speaker b") || lv.contains("listens silently") || lv.contains("over-the-shoulder")) {
                 anyTwoPerson = true;
             }
             Matcher vm = VOICE_PROFILE_PATTERN.matcher(rv);
             if (vm.find()) {
                 String found = vm.group(1).trim();
-                if (lv.contains("speaker b") || found.toLowerCase(Locale.ROOT).contains("male senior")) {
+                boolean isB = "B".equals(spk) || (!"A".equals(spk) && (lv.contains("speaker b") || found.toLowerCase(Locale.ROOT).contains("male senior")));
+                if (isB) {
                     if (secondaryVoice == null) {
                         secondaryVoice = found;
                     }
@@ -547,43 +553,45 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             primaryVoice = DEFAULT_SPEECH_VOICE;
         }
         if (anyTwoPerson && secondaryVoice == null) {
-            secondaryVoice = "warm Korean male senior voice, standard Seoul accent";
+            // 1화자 음성이 남성이면 2화자는 여성, 여성이면 남성을 대조해 동성 붕괴 방지 (BUG-4 수정)
+            secondaryVoice = primaryVoice.toLowerCase(Locale.ROOT).contains("male") && !primaryVoice.toLowerCase(Locale.ROOT).contains("female")
+                    ? "bright clear young Korean female voice, natural reassuring tone, standard Seoul accent"
+                    : "warm Korean male senior tenor voice, friendly reassuring tone, standard Seoul accent";
         }
 
+        String protagonistContract = anyTwoPerson
+                ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, outfits, and shot-reverse-shot over-the-shoulder framing; NEVER let both speak at once, always leave a 0.5s silent reaction pause between speaker turns)"
+                : "consistent Korean university protagonist, cinematic natural acting & warm directional lighting";
         String intro = command.storyScenarioMode()
-                ? "[Continuous Story Film — " + clampedDurationSec + "s] Cohesive seamless multi-shot Korean university promo, smooth transitions, consistent protagonist & lighting. "
-                : "[Continuous Multi-Shot — " + clampedDurationSec + "s] Seamless Korean university promo, smooth transitions, consistent protagonist & pacing. ";
+                ? "[Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Cohesive multi-shot Korean university film, smooth visual rhythm, " + protagonistContract + ". "
+                : "[Continuous Multi-Shot — " + clampedDurationSec + "s, 24fps, cinematic color grade] Seamless Korean university promo, smooth visual pacing, " + protagonistContract + ". ";
         String voiceHeader = "";
         if (command.anyTalkingScene() && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
             voiceHeader = anyTwoPerson
-                    ? "[Voice] Speaker A(student): " + primaryVoice + "; Speaker B(senior): " + secondaryVoice
-                            + "; when one speaks the other stays silent. "
-                    : "[Voice] " + primaryVoice + ". ";
+                    ? "[Voice Cast] Speaker A: " + primaryVoice + " | Speaker B: " + secondaryVoice
+                            + " | STRICT TURN-TAKING: only the active speaker moves lips while the listener remains completely silent with closed lips, 0.5s silent pause between turns, zero gibberish filler after line finishes. "
+                    : "[Voice] " + primaryVoice + " (speak naturally and concisely with clean pause after line, zero filler mumbling). ";
         }
 
-        // Kling 4.0은 별도 negative_prompt/BGM 토글이 없으므로 무텍스트 클린 배경과 BGM 정책을 꼬리에 1회 집약 (v1.0)
-        // - bgmPreset=NONE(기본값, allowNativeBgm=true): Kling이 장면에 어울리는 자연스러운 배경음악을 함께 생성
-        // - 별도 서버 BGM 프리셋 지정 시(allowNativeBgm=false): Kling 자체 음악을 억제해 이중 믹싱 충돌 방지
         String bgmTail = command.allowNativeBgm()
-                ? "natural cohesive soft instrumental background music matching the scene mood, kept gentle under clear Korean speech."
+                ? "natural cohesive soft cinematic instrumental music matching the scene mood, kept gentle under crystal-clear Korean speech."
                 : "no background music.";
-        String tailGuard = "Clean cinematic footage with blank unprinted walls and empty surfaces; strictly zero on-screen text, zero floating captions, zero banners, zero placards, zero posters, zero signs, zero logos, zero watermarks, no high school uniforms, " + bgmTail;
+        String tailGuard = "Pristine clutter-free cinematic set (strictly zero soda bottles, plastic bottles, drink cans, paper cups, messy cables, cluttered backpacks, or stray desk junk); clean blank unprinted walls; strictly zero on-screen text, zero floating captions, zero banners, zero placards, zero posters, zero signs, zero logos, zero watermarks, no high school uniforms, " + bgmTail;
         int maxBodyChars = maxPromptChars - tailGuard.length() - 2;
         String header = (roles.toString() + intro + voiceHeader).trim();
 
         String charRefId = (command.characterRefId() != null && availableRefIds.contains(command.characterRefId()))
                 ? command.characterRefId() : null;
 
-        // 1패스: 각 컷의 고정 필수 요소(타임스탬프·@ref·한국어 대사)와 정리된 시각 묘사를 분리 계산
-        // — 시각 묘사에 남은 예산만 배분해야 마지막 6컷 대사/따옴표가 잘리지 않습니다.
         record CutParts(String prefix, String visual, String speechSuffix) {}
         List<CutParts> cutPartsList = new ArrayList<>(scenes.size());
         int elapsed = 0;
         int fixedTimelineChars = 0;
+        String prevSpeakerKey = null;
 
         for (int idx = 0; idx < scenes.size(); idx++) {
             ProposalSceneDto sc = scenes.get(idx);
-            int beatDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 10) : 5;
+            int beatDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 12) : 5;
             int start = elapsed;
             int end = Math.min(clampedDurationSec, elapsed + beatDur);
             if (idx == scenes.size() - 1) {
@@ -595,12 +603,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (sc.sceneNo() <= 1) {
                 rawVisual = enforceOpeningCampusOnly(rawVisual, sc.sceneNo());
             }
-            // LLM·수동 편집 경로에서 흘러들어간 화면 오버레이 텍스트('지원하세요!' 등)·현수막·비대화 한글 문구 제거 (v1.0)
             rawVisual = LiveScriptPlannerAdapter.stripForbiddenOnScreenText(rawVisual);
-            // 컷별로 중복 반복되는 대사 구문·금지 규칙·화면비 문구를 제거(헤더/tailGuard에 1회만 선언해 글자 예산 확보)
+            // BUG-1 수정: 2인 대화 침묵·OTS 지시는 절대 삭제하지 않고, 중복 가드 문구만 정리
             String cleanVisual = SPEECH_CLAUSE_PATTERN.matcher(rawVisual).replaceAll("$1")
                     .replaceAll("(?i),?\\s*college students in casual clothes or college varsity jackets", "")
-                    .replaceAll("(?i),?\\s*two korean university students in natural conversation where[^,.;]*", "")
                     .replaceAll("(?i),?\\s*no high school uniforms", "")
                     .replaceAll("(?i),?\\s*no school uniforms", "")
                     .replaceAll("(?i),?\\s*no text on screen", "")
@@ -624,13 +630,18 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (mappedRef != null && !availableRefIds.contains(mappedRef)) {
                 mappedRef = null;
             }
+            String spkKey = resolveStructuredSpeakerKey(sc, rawVisual, anyTwoPerson);
             StringBuilder prefix = new StringBuilder();
             prefix.append(start).append("-").append(end).append("s: ");
+            if (anyTwoPerson && prevSpeakerKey != null && spkKey != null && !prevSpeakerKey.equals(spkKey) && !"VO".equals(spkKey)) {
+                prefix.append("[0.5s silent turn pause -> reverse OTS cut] ");
+            }
             if (mappedRef != null && !cleanVisual.contains("@" + mappedRef)) {
                 prefix.append("@").append(mappedRef).append(" ");
             }
-            // 1컷은 전경 오프닝이므로 장소 @ref만 붙이고, 2컷부터는 인물 @ref도 함께 붙여 주인공 외형 일관성 유지
-            if (sc.sceneNo() > 1 && charRefId != null && !charRefId.equals(mappedRef)
+            // BUG-2 수정: 2인 대화에서 단일 주인공 @ref를 Speaker B 컷에 강제 덮어쓰지 않음
+            boolean allowCharRef = !anyTwoPerson || "A".equals(spkKey);
+            if (allowCharRef && sc.sceneNo() > 1 && charRefId != null && !charRefId.equals(mappedRef)
                     && !cleanVisual.contains("@" + charRefId)) {
                 prefix.append("@").append(charRefId).append(" ");
             }
@@ -644,40 +655,30 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             }
             if (command.anyTalkingScene() && !narration.isBlank()
                     && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
-                // 1컷 오프닝 또는 화면 밖 나레이션 전용 컷은 [VO:...], 2컷 이상 직접 발화는 1인([Says:...])/2인([Speaker A/B:...])으로 구분
-                String lowerRaw = rawVisual.toLowerCase(Locale.ROOT);
-                boolean offScreenVoBeat = sc.sceneNo() <= 1
-                        || lowerRaw.contains("off-screen narrator")
-                        || lowerRaw.contains("without speaking")
-                        || lowerRaw.contains("nobody on screen talks");
-                if (offScreenVoBeat) {
+                if ("VO".equals(spkKey)) {
                     speech.append(" [VO:\"").append(narration).append("\"]");
+                } else if (anyTwoPerson) {
+                    String who = "B".equals(spkKey) ? "Speaker B" : "Speaker A";
+                    speech.append(" [").append(who).append(" speaks solo, listener silent:\"").append(narration).append("\"]");
                 } else {
-                    boolean twoPersonBeat = anyTwoPerson || lowerRaw.contains("two korean university students")
-                            || lowerRaw.contains("speaker a") || lowerRaw.contains("speaker b");
-                    if (twoPersonBeat) {
-                        String who = lowerRaw.contains("speaker b") ? "Speaker B" : "Speaker A";
-                        speech.append(" [").append(who).append(":\"").append(narration).append("\"]");
-                    } else {
-                        speech.append(" [Says:\"").append(narration).append("\"]");
-                    }
+                    speech.append(" [Says:\"").append(narration).append("\"]");
                 }
             }
+            prevSpeakerKey = spkKey;
             speech.append(". ");
 
             cutPartsList.add(new CutParts(prefix.toString(), cleanVisual, speech.toString()));
             fixedTimelineChars += prefix.length() + speech.length();
         }
 
-        // 2패스: 남은 글자 예산을 모든 컷에 균등 분배해 마지막 6컷 대사·따옴표까지 100% 보존 (v2.27)
-        // 대사와 타임스탬프가 매우 길어 헤더+고정요소만으로 예산을 넘기면 [Asset Roles] 선언을 먼저 덜어내 타임라인을 보호
         if (header.length() + 1 + fixedTimelineChars > maxBodyChars && !roles.isEmpty()) {
             header = (intro + voiceHeader).trim();
         }
         int visualPool = Math.max(0, maxBodyChars - header.length() - 1 - fixedTimelineChars);
+        // 기존 165자 강제 절단 해제 → Kling 4.0 8,000자 예산 내에서 컷당 최대 720자까지 풍부한 시네마 연출 보존
         int perCutVisualMax = scenes.isEmpty()
-                ? 120
-                : Math.max(0, Math.min(165, visualPool / scenes.size()));
+                ? 400
+                : Math.max(0, Math.min(720, visualPool / scenes.size()));
 
         StringBuilder timeline = new StringBuilder();
         for (CutParts cp : cutPartsList) {
@@ -743,8 +744,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         );
 
         Map<String, Object> settings = new LinkedHashMap<>();
-        if (primaryRefBase64 != null) {
-            // /omni-video/kling-4.0* 공식 오디오 설정 (기본 "native": 영상과 함께 스테레오 한국어 음성·환경음 동시 생성)
+        // Kling 4.0 단일 컷도 0장 첨부(text-to-video) 포함 오디오 네이티브 설정 일관 적용
+        if (command.talkingScene() || command.allowNativeBgm()) {
             settings.put("audio", "native");
         }
         settings.put("resolution", resCode);
@@ -839,11 +840,23 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 || lowerBase.contains("off-screen narrator")
                 || lowerBase.contains("without speaking")
                 || lowerBase.contains("nobody on screen talks");
-        String directive = offScreenVo
-                ? "An off-screen narrator (" + voice + ") speaks in Korean from the very first second: \""
-                        + line + "\", while nobody on screen talks."
-                : "One continuous shot with no cutaways or scene changes: from the very first second the student is on screen, "
-                        + "faces the camera and speaks in Korean (" + voice + "): \"" + line + "\".";
+        boolean twoPerson = lowerBase.contains("two korean university students")
+                || lowerBase.contains("speaker a")
+                || lowerBase.contains("speaker b")
+                || lowerBase.contains("over-the-shoulder")
+                || lowerBase.contains("listens silently");
+        String directive;
+        if (offScreenVo) {
+            directive = "An off-screen narrator (" + voice + ") speaks in Korean from the very first second: \""
+                    + line + "\", while nobody on screen talks.";
+        } else if (twoPerson) {
+            // BUG-5 수정: 2인 대화 부분 재생성 시 1인 정면 독백으로 덮어쓰지 않고 OTS·상대 침묵 구도 보존
+            directive = "One continuous over-the-shoulder dialogue shot: only the active speaker speaks naturally in Korean ("
+                    + voice + "): \"" + line + "\", while the other student listens silently with closed lips and nods gently, leaving a brief silent pause after finishing.";
+        } else {
+            directive = "One continuous shot with no cutaways or scene changes: from the very first second the student speaks naturally in Korean ("
+                    + voice + "): \"" + line + "\", with a clean silent smile after finishing.";
+        }
         return scene.isEmpty() ? directive : directive + " " + scene;
     }
 
@@ -960,20 +973,22 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String lower = p.toLowerCase(Locale.ROOT);
         String tag = refSceneTag == null ? "" : refSceneTag.trim().toUpperCase(Locale.ROOT);
         StringBuilder prefix = new StringBuilder();
+        String cleanRefDesc = sanitizeRefDescription(refDescription);
+        String refDescClause = cleanRefDesc.isEmpty() ? "" : " (scene context: " + cleanRefDesc + ")";
         if (hasRef1 && !lower.contains("@ref_1")) {
             switch (tag) {
                 case "CAMPUS_AERIAL" -> prefix.append(
-                        "Using @ref_1 as exact visual reference for the Chungnam State University campus red-brick buildings, athletic field, and hillside architecture (clean scenery with no overlaid text or signs), ");
+                        "Using @ref_1 as architectural reference for Chungnam State University red-brick buildings, athletic field, and Cheongyang hillside scenery (clean scenery with no overlaid text or signs)").append(refDescClause).append(", ");
                 case "CLASSROOM_LAB" -> prefix.append(
-                        "Using @ref_1 as the authentic university classroom/computer lab environment with clean blank unprinted back walls and zero hanging banners, placards, posters, or readable screen text, smooth slow camera push-in zoom toward the student with shallow depth of field softly blurring background surfaces, without copying bystanders' faces, ");
+                        "Using ONLY the room layout and architectural structure of @ref_1 as a pristine clutter-free university lab (relight cinematically with natural directional light, strictly remove all drink bottles, soda cans, cups, bags, messy cables, banners, placards, posters, readable screen text, and bystander clothing; smooth slow camera push-in zoom toward the student with shallow 85mm depth of field softly blurring background)").append(refDescClause).append(", ");
                 case "CHARACTER" -> prefix.append(
-                        "Preserving the exact protagonist's facial features, hairstyle, and university outfit from @ref_1, ");
+                        "Preserving the exact protagonist's facial features, hairstyle, and university outfit from @ref_1").append(refDescClause).append(", ");
                 case "FACILITY" -> prefix.append(
-                        "Using @ref_1 as authentic visual reference for the university facility interior with clean blank unprinted walls and no banners, placards, or wall signs, ");
+                        "Using ONLY the architectural interior of @ref_1 with pristine clutter-free surfaces, blank unprinted walls, zero bottles/bags/banners/signs, and warm cinematic natural light").append(refDescClause).append(", ");
                 case "EVENT" -> prefix.append(
-                        "Using @ref_1 as authentic visual reference for the university campus atmosphere with clean background surfaces and zero hanging banners, placards, or text signs (shallow depth of field), ");
+                        "Using @ref_1 as campus atmosphere reference with clean background surfaces, zero hanging banners/placards/signs, and shallow cinematic depth of field").append(refDescClause).append(", ");
                 default -> prefix.append(
-                        "Using @ref_1 as visual reference for the authentic campus environment with clean text-free surfaces, ");
+                        "Using @ref_1 as clean clutter-free campus environment reference with cinematic lighting and text-free surfaces").append(refDescClause).append(", ");
             }
         }
         // @ref_2 인물 참조 시 씬 프롬프트에 의상 변경 키워드가 있으면 복장 고정 지시와 충돌하므로 얼굴·헤어만 고정
@@ -1003,7 +1018,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             suffix.append(", no text on screen");
         }
         if (!lower.contains("no banners") && !lower.contains("no placards")) {
-            suffix.append(", clean blank unprinted walls, zero floating captions, zero banners, zero placards, zero signs");
+            suffix.append(", pristine clutter-free desks with zero drink bottles, cans, cups, bags, or messy cables, clean blank unprinted walls, zero floating captions, zero banners, zero placards, zero signs");
         }
         if (!lower.contains("watermark")) {
             suffix.append(", no logos, no watermark");
@@ -1862,50 +1877,56 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
      *       HS256 JWT를 실시간 서명하고, 없을 때만 API Key Bearer로 폴백</li>
      * </ul>
      */
+    /**
+     * 구조화 {@code proposal_scenes.speaker} 우선 판별(BUG-3 수정) + 레거시 영문 문자열 폴백.
+     */
+    private static String resolveStructuredSpeakerKey(ProposalSceneDto sc, String rawVisual, boolean anyTwoPerson) {
+        String lowerRaw = rawVisual == null ? "" : rawVisual.toLowerCase(Locale.ROOT);
+        if (sc.sceneNo() <= 1
+                || lowerRaw.contains("off-screen narrator")
+                || lowerRaw.contains("without speaking")
+                || lowerRaw.contains("nobody on screen talks")) {
+            return "VO";
+        }
+        String spk = sc.speaker() == null ? "" : sc.speaker().trim().toUpperCase(Locale.ROOT);
+        if ("NARRATOR".equals(spk) || "VO".equals(spk)) {
+            return "VO";
+        }
+        if ("A".equals(spk) || "B".equals(spk)) {
+            return spk;
+        }
+        if (!anyTwoPerson) {
+            return "A";
+        }
+        // "Speaker A asks Speaker B" 이중 언급 오탐 방지를 위해 화자 선언 위치 우선 비교
+        int idxA = lowerRaw.indexOf("speaker a");
+        int idxB = lowerRaw.indexOf("speaker b");
+        if (idxB >= 0 && (idxA < 0 || idxB < idxA)) {
+            return "B";
+        }
+        if (idxA >= 0) {
+            return "A";
+        }
+        return (sc.sceneNo() % 2 == 1) ? "B" : "A";
+    }
+
+    /** 참조 사진 설명을 영문 Kling 프롬프트에 안전하게 끼워 넣을 수 있도록 제어문자·따옴표 제거 및 90자 제한. */
+    private static String sanitizeRefDescription(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        String clean = raw.replaceAll("[\\r\\n\\u0000-\\u001F\"\\[\\]()]+", " ")
+                .replaceAll("\\s+", " ").trim();
+        return clean.length() > 90 ? clean.substring(0, 90).trim() : clean;
+    }
+
+    /** Kling 4.0 Bearer 인증 헤더를 발급합니다 (레거시 v1 AK/SK JWT 제거). */
     String resolveAuthHeader(boolean pathBased) {
         String apiKey = aiProperties.getKling().getApiKey();
-        if (pathBased) {
-            if (apiKey != null && !apiKey.isBlank()) {
-                return "Bearer " + apiKey.trim();
-            }
-            throw new IllegalStateException(
-                    "Kling 4.0 / 4.0 Flash API는 신규 API Key(KLING_API_KEY)가 필요합니다. "
-                            + "(구 Access Key / Secret Key는 레거시 /v1/ 경로 전용)");
-        }
-        String accessKey = aiProperties.getKling().getAccessKey();
-        String secretKey = aiProperties.getKling().getSecretKey();
-        if (accessKey != null && !accessKey.isBlank() && secretKey != null && !secretKey.isBlank()) {
-            return "Bearer " + signKlingJwt(accessKey.trim(), secretKey.trim());
-        }
         if (apiKey != null && !apiKey.isBlank()) {
             return "Bearer " + apiKey.trim();
         }
-        throw new IllegalStateException(
-                "live 모드에서는 KLING_API_KEY 또는 KLING_ACCESS_KEY/KLING_SECRET_KEY 설정이 필요합니다.");
-    }
-
-    /** Kling 레거시 `/v1/` 공식 API 표준 HS256 JWT 발급 (30분 유효, 30초 클럭 스큐 허용, ObjectMapper JSON 직렬화) */
-    String signKlingJwt(String accessKey, String secretKey) {
-        try {
-            long now = Instant.now().getEpochSecond();
-            Map<String, Object> header = Map.of("alg", "HS256", "typ", "JWT");
-            Map<String, Object> claims = new LinkedHashMap<>();
-            claims.put("iss", accessKey);
-            claims.put("exp", now + 1800);
-            claims.put("nbf", now - 30);
-
-            String headerJson = objectMapper.writeValueAsString(header);
-            String payloadJson = objectMapper.writeValueAsString(claims);
-            Base64.Encoder urlEnc = Base64.getUrlEncoder().withoutPadding();
-            String signingInput = urlEnc.encodeToString(headerJson.getBytes(StandardCharsets.UTF_8))
-                    + "." + urlEnc.encodeToString(payloadJson.getBytes(StandardCharsets.UTF_8));
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(secretKey.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            String sig = urlEnc.encodeToString(mac.doFinal(signingInput.getBytes(StandardCharsets.UTF_8)));
-            return signingInput + "." + sig;
-        } catch (Exception e) {
-            throw new IllegalStateException("Kling JWT 서명에 실패했습니다.", e);
-        }
+        throw new IllegalStateException("Kling 4.0 / 4.0 Flash API는 KLING_API_KEY(Bearer) 설정이 필요합니다.");
     }
 
     /** Kling 다운로드 URL 경로에서 원본 파일명을 안전 문자만 남겨 추출합니다 (운영 추적 로그 기록용). */

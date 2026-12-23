@@ -24,6 +24,6 @@ public record AutoTriggerRequestDto(
         @NotNull Long scheduleId,
         @Min(0) @Max(90) int offsetDays,
         @NotNull Integer durationSec,
-        @NotBlank @Size(max = 50) String ttsVoice,
+        @Size(max = 50) String ttsVoice,
         boolean active
 ) {}

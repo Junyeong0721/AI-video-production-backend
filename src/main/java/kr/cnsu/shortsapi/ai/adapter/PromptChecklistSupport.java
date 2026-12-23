@@ -379,14 +379,21 @@ public final class PromptChecklistSupport {
             } else if (containsAny(lower, "원서", "모집", "지원하세요", "수시", "정시")) {
                 slots.put(SLOT_CALL_TO_ACTION, "2027 수시 원서접수 일정 강조");
             } else if (containsAny(lower, "홈페이지", "입학처")) {
-                slots.put(SLOT_CALL_TO_ACTION, "입학처 홈페이지 확인 유도");
+                slots.put(SLOT_CALL_TO_ACTION, "충남도립대학교 공식 홈페이지 안내");
             }
         }
 
-        // 4. 등장인물 & 복장 추론
+        // 4. 등장인물 & 복장 추론 (2인 대화 의도가 있으면 1인 남/여학생 분기보다 최우선으로 보전 — BUG-7 수정)
+        boolean detectedTwoPerson = isTwoPersonDialogue(null, null, lower);
         if (!hasValue(slots, SLOT_CHARACTERS_OUTFIT)) {
             if (containsAny(lower, "인물 없", "풍경만", "배경만", "장비 중심")) {
                 slots.put(SLOT_CHARACTERS_OUTFIT, "인물 없이 캠퍼스·실습 장비 중심");
+            } else if (detectedTwoPerson) {
+                if (containsAny(lower, "교수", "멘토링")) {
+                    slots.put(SLOT_CHARACTERS_OUTFIT, "교수님+대학생 2인 대화 · 캐주얼 사복/과잠");
+                } else {
+                    slots.put(SLOT_CHARACTERS_OUTFIT, "수험생+선배 2인 대화 · 캐주얼 사복/과잠");
+                }
             } else if (containsAny(lower, "조리복", "제복", "실습복", "가운", "유니폼")) {
                 slots.put(SLOT_CHARACTERS_OUTFIT, "학과 특화 실습복 (조리·경찰·소방·실습가운)");
             } else if (containsAny(lower, "교수", "멘토링")) {
@@ -398,9 +405,11 @@ public final class PromptChecklistSupport {
             }
         }
 
-        // 5. 말하는 방식 & 대사 톤 (Kling 네이티브) 추론
+        // 5. 말하는 방식 & 대사 톤 (Kling 네이티브) 추론 — 2인 대화 감지 시 브이로그 강제 해제 방지 (BUG-7 수정)
         if (!hasValue(slots, SLOT_VOICE_DIALOGUE)) {
-            if (containsAny(lower, "브이로그", "선배", "친근")) {
+            if (detectedTwoPerson) {
+                slots.put(SLOT_VOICE_DIALOGUE, "2인 대화 · 수험생 질문 ↔ 선배 친근한 안내 톤");
+            } else if (containsAny(lower, "브이로그", "선배", "친근")) {
                 slots.put(SLOT_VOICE_DIALOGUE, "친근한 선배 브이로그 · 따뜻한 대화 톤");
             } else if (containsAny(lower, "직접 말", "립싱크", "인터뷰", "대사", "경쾌", "활기")) {
                 slots.put(SLOT_VOICE_DIALOGUE, "1컷 전경 무음 + 본론 주인공 직접 말하기 (밝고 경쾌한 톤)");

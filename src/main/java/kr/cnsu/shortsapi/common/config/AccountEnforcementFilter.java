@@ -157,10 +157,6 @@ public class AccountEnforcementFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/v1/triggers")) {
             return true;
         }
-        if (path.startsWith("/api/v1/publications")) {
-            // GET /api/v1/publications는 검수자(REVIEWER)도 읽기 전용 접근 가능하므로 비활성 계정에 401 반환 (v2.24)
-            return !(HttpMethod.GET.matches(method) && "/api/v1/publications".equals(path));
-        }
         if (!path.startsWith("/api/v1/admin/")) {
             return false;
         }
