@@ -1024,7 +1024,7 @@ public class FfmpegVideoComposerService {
         fc.append("[vmain][vcard]concat=n=2:v=1:a=0[vout];");
         String cardAudioExpr = (chimeAudioIdx >= 0)
                 ? "[" + chimeAudioIdx + ":a]" + AUDIO_NORM_FILTER
-                        + ",volume=0.45,apad=whole_dur=" + cardDurStr
+                        + ",volume=0.78,apad=whole_dur=" + cardDurStr
                         + ",atrim=0:" + cardDurStr
                         + ",afade=t=out:st=" + String.format(java.util.Locale.US, "%.2f", Math.max(0.2, cardDur - 0.55))
                         + ":d=0.55,asetpts=PTS-STARTPTS[acard];"

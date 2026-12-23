@@ -131,70 +131,114 @@ public class VisualFrameQaService {
             }
 
             String visionModel = resolveVisionModel();
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("model", visionModel);
-            body.put("stream", false);
-            body.put("format", "json");
-            body.put("keep_alive", "90s");
-            body.put("options", Map.of("temperature", 0.1, "num_predict", 950));
-
+            int timeoutSec = Math.max(15, Math.min(180, aiProperties.getLlm().getVisionTimeoutSeconds()));
             Map<String, Object> sysMsg = Map.of(
                     "role", "system",
                     "content",
-                    "당신은 한국 대학교 TVCF 홍보영상 전문 품질 검수관입니다. "
-                            + "제공된 시간순 영상 키프레임을 냉정하고 객관적으로 검사해 반드시 순수 JSON 객체 하나만 출력하세요. "
+                    "당신은 한국 대학교 TVCF 홍보영상 품질 검수관입니다. "
+                            + "제공된 단일 영상 프레임 1장만 보고 반드시 순수 JSON 객체 하나만 출력하세요. "
                             + "출력 스키마: {\"visualScore\": 0~100 정수, \"severity\": \"OK\"|\"WARN\"|\"CRITICAL\", "
-                            + "\"summary\": \"전체 화면 품질 한 줄 한국어 총평(60자 이내)\", "
-                            + "\"issues\": [\"발견된 구체적 결함만 0~4개. 결함 없으면 빈 배열 []\"], "
-                            + "\"sceneDescriptions\": [\"1컷(X.X초): 실제 화면에 보이는 인물 성별·복장·배경·타이포 상태 객관 요약\", ...]}. "
-                            + "검사 항목: (1) 배경 현수막·칠판·모니터·옷에 깨진 외계어 글자가 있는지 "
-                            + "(2) 인물 얼굴 뭉개짐·손가락 기형·고등학생 교복 오출력 여부 "
-                            + "(3) 하단 자막이나 상단 대형 타이포가 인물 얼굴이나 배지와 심하게 겹쳐 못 읽히는지. "
-                            + "하단 공식 한국어 자막과 좌상단 '충남도립대학교' 배지는 정상 그래픽이며 결함이 아닙니다."
+                            + "\"sceneDescription\": \"이 프레임에 실제로 보이는 배경(항공 전경/실내 실습실/잔디밭 등)·등장인물 성별과 복장·타이포 가독성을 사실 그대로 한 줄 한국어 요약(100자 이내)\", "
+                            + "\"issues\": [\"이 프레임에서 발견된 실제 결함만 0~2개. 없으면 빈 배열 []\"]}. "
+                            + "검사 항목: (1) 배경 현수막·칠판·모니터·옷의 깨진 외계어 글자 "
+                            + "(2) 인물 얼굴 뭉개짐·손가락 기형·고교 교복 오출력 "
+                            + "(3) 상단 타이포나 하단 자막이 인물 얼굴/좌상단 배지와 심하게 겹쳐 못 읽히는지. "
+                            + "하단 공식 한국어 자막과 좌상단 '충남도립대학교' 뱃지, 우상단 AI 제작 고지는 정상 그래픽입니다."
             );
 
-            StringBuilder userPrompt = new StringBuilder();
-            userPrompt.append("대학/학과: ").append(dept == null || dept.isBlank() ? "충남도립대학교" : dept.trim()).append("\n");
-            userPrompt.append("영상 제목: ").append(title == null || title.isBlank() ? "홍보영상" : title.trim()).append("\n");
-            userPrompt.append("첨부된 키프레임 ").append(extractedTimestamps.size()).append("장의 시점 및 계획 대사:\n");
-            for (int i = 0; i < extractedTimestamps.size(); i++) {
+            // v2.2.1: 7B VLM 다중 이미지 인덱스 혼동을 원천 방지하기 위해 각 컷 프레임을 개별 검사 후 집계(RTX 4090 컷당 ~2.5초, $0)
+            List<Integer> cutScores = new ArrayList<>();
+            List<String> allIssues = new ArrayList<>();
+            List<String> allDescriptions = new ArrayList<>();
+            String worstSeverity = "OK";
+
+            for (int i = 0; i < base64Images.size(); i++) {
                 double ts = extractedTimestamps.get(i);
                 String cueText = (cues != null && i < cues.size() && cues.get(i) != null && cues.get(i).text() != null)
                         ? cues.get(i).text().trim() : "";
-                userPrompt.append(i + 1).append("번 프레임 (").append(ts).append("초)");
+                StringBuilder userPrompt = new StringBuilder();
+                userPrompt.append("대학/학과: ").append(dept == null || dept.isBlank() ? "충남도립대학교" : dept.trim()).append("\n");
+                userPrompt.append("영상 제목: ").append(title == null || title.isBlank() ? "홍보영상" : title.trim()).append("\n");
+                userPrompt.append("현재 검사 대상: ").append(i + 1).append("컷 (").append(ts).append("초 지점 단일 프레임)");
                 if (!cueText.isEmpty()) {
-                    userPrompt.append(" — 계획 자막: \"").append(cueText).append("\"");
+                    userPrompt.append("\n이 컷의 계획 자막: \"").append(cueText).append("\"");
                 }
-                userPrompt.append("\n");
+                userPrompt.append("\n첨부된 이 1장의 화면만 사실대로 묘사하고 JSON으로만 응답하세요.");
+
+                Map<String, Object> userMsg = new LinkedHashMap<>();
+                userMsg.put("role", "user");
+                userMsg.put("content", userPrompt.toString());
+                userMsg.put("images", List.of(base64Images.get(i)));
+
+                Map<String, Object> body = new LinkedHashMap<>();
+                body.put("model", visionModel);
+                body.put("stream", false);
+                body.put("format", "json");
+                body.put("keep_alive", "90s");
+                body.put("options", Map.of("temperature", 0.1, "num_predict", 420));
+                body.put("messages", List.of(sysMsg, userMsg));
+
+                HttpRequest req = HttpRequest.newBuilder(URI.create(chatUrl))
+                        .timeout(Duration.ofSeconds(timeoutSec))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8))
+                        .build();
+
+                var resp = BoundedHttpReader.sendBytes(httpClient, req, MAX_RESPONSE_BYTES);
+                String respBody = resp.bodyAsString();
+                if (resp.statusCode() < 200 || resp.statusCode() >= 300 || respBody == null || respBody.isBlank()) {
+                    log.debug("Vision QA cut {} skipped: HTTP {}", i + 1, resp.statusCode());
+                    continue;
+                }
+                JsonNode root = objectMapper.readTree(respBody);
+                String content = root.path("message").path("content").asText("");
+                String cleaned = extractJsonObject(content);
+                if (cleaned == null) {
+                    continue;
+                }
+                JsonNode cutNode = objectMapper.readTree(cleaned);
+                if (cutNode == null || !cutNode.isObject()) {
+                    continue;
+                }
+                int cutScore = Math.max(0, Math.min(100, cutNode.path("visualScore").asInt(82)));
+                cutScores.add(cutScore);
+
+                List<String> cutIssues = readSanitizedStringArray(cutNode.path("issues"), 2, 140);
+                for (String iss : cutIssues) {
+                    if (allIssues.size() < 5) {
+                        allIssues.add((i + 1) + "컷(" + ts + "초): " + iss);
+                    }
+                }
+                String cutDesc = sanitizeLine(cutNode.path("sceneDescription").asText(""), 150);
+                if (!cutDesc.isBlank()) {
+                    String prefix = (i + 1) + "컷(" + ts + "초): ";
+                    allDescriptions.add(cutDesc.startsWith((i + 1) + "컷") ? cutDesc : prefix + cutDesc);
+                }
+                String cutSev = cutNode.path("severity").asText("").trim().toUpperCase(Locale.ROOT);
+                if ("CRITICAL".equals(cutSev) || cutScore < 60) {
+                    worstSeverity = "CRITICAL";
+                } else if (("WARN".equals(cutSev) || cutScore < 80 || !cutIssues.isEmpty()) && !"CRITICAL".equals(worstSeverity)) {
+                    worstSeverity = "WARN";
+                }
             }
-            userPrompt.append("위 프레임들을 꼼꼼히 확인하고 JSON으로만 응답하세요.");
 
-            Map<String, Object> userMsg = new LinkedHashMap<>();
-            userMsg.put("role", "user");
-            userMsg.put("content", userPrompt.toString());
-            userMsg.put("images", base64Images);
-            body.put("messages", List.of(sysMsg, userMsg));
-
-            int timeoutSec = Math.max(15, Math.min(180, aiProperties.getLlm().getVisionTimeoutSeconds()));
-            HttpRequest req = HttpRequest.newBuilder(URI.create(chatUrl))
-                    .timeout(Duration.ofSeconds(timeoutSec))
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8))
-                    .build();
-
-            var resp = BoundedHttpReader.sendBytes(httpClient, req, MAX_RESPONSE_BYTES);
-            String respBody = resp.bodyAsString();
-            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || respBody == null || respBody.isBlank()) {
-                log.debug("Vision QA skipped: HTTP {} from {}", resp.statusCode(), chatUrl);
+            if (cutScores.isEmpty()) {
                 return Optional.empty();
             }
+            int avgScore = (int) Math.round(cutScores.stream().mapToInt(Integer::intValue).average().orElse(82.0));
+            String summary = allIssues.isEmpty()
+                    ? cutScores.size() + "개 컷 전체 시각 검수 통과 (평균 " + avgScore + "점 · 깨진 글자·구도 결함 없음)"
+                    : cutScores.size() + "개 컷 중 " + allIssues.size() + "건의 시각 점검 항목이 감지되었습니다 (평균 " + avgScore + "점).";
 
-            JsonNode root = objectMapper.readTree(respBody);
-            String content = root.path("message").path("content").asText("");
-            if (content.isBlank()) {
-                return Optional.empty();
-            }
-            return parseVisionQaJson(content, visionModel, extractedTimestamps);
+            return Optional.of(new VisualQaReport(
+                    visionModel,
+                    avgScore,
+                    worstSeverity,
+                    summary,
+                    List.copyOf(allIssues),
+                    List.copyOf(allDescriptions),
+                    List.copyOf(extractedTimestamps)
+            ));
         } catch (Exception e) {
             log.warn("Local Vision QA skipped gracefully: {}", e.getMessage());
             return Optional.empty();

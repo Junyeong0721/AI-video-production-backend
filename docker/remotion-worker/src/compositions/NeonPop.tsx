@@ -51,11 +51,11 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
     const scale = interpolate(slam, [0, 1], [1.22, 1]);
     const translateY = interpolate(slam, [0, 1], [28, 0]);
     const kineticShift = interpolate(localFrame, [0, visibleFrames], [-12, 12]);
-    // 글자 수에 비례해 자동 축소하여 어떤 길이의 한글 카피도 화면 좌우로 절대 잘리지 않도록 보장
+    // 글자 수에 비례해 자동 축소 + 16:9 가로형에서는 좌상단 브랜드/서브라인 필과 절대 겹치지 않도록 우측 균형 여백 확보
     const charUnits = Math.max(4, activeBeat.headline.replace(/\s+/g, "").length + 0.6);
-    const maxFitPx = Math.floor((width * (portrait ? 0.84 : 0.76)) / charUnits);
-    const baseGiant = portrait ? Math.round(width * 0.175) : Math.round(height * 0.195);
-    const giantSize = Math.max(portrait ? 48 : 58, Math.min(baseGiant, maxFitPx));
+    const maxFitPx = Math.floor((width * (portrait ? 0.82 : 0.62)) / charUnits);
+    const baseGiant = portrait ? Math.round(width * 0.17) : Math.round(height * 0.175);
+    const giantSize = Math.max(portrait ? 46 : 54, Math.min(baseGiant, maxFitPx));
     const repeatWord = (activeBeat.accentWord || activeBeat.headline || brandTitle).trim();
 
     return (
@@ -64,7 +64,8 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
           backgroundColor: "transparent",
           justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.115) : Math.round(height * 0.068),
+          paddingTop: portrait ? Math.round(height * 0.11) : Math.round(height * 0.052),
+          paddingLeft: portrait ? 0 : Math.round(width * 0.12),
           overflow: "hidden",
           opacity: outOpacity,
         }}
@@ -206,21 +207,21 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
               display: "inline-flex",
               alignItems: "center",
               gap: 8,
-              padding: portrait ? "8px 18px" : "7px 16px",
-              borderRadius: 12,
+              padding: portrait ? "7px 16px" : "6px 14px",
+              borderRadius: 11,
               backgroundColor: "rgba(15, 23, 42, 0.82)",
               borderLeft: `4px solid ${neon}`,
               boxShadow: "0 6px 20px rgba(0,0,0,0.32)",
               transform: `translateX(${subTranslateX}px)`,
               opacity: subOpacity,
-              maxWidth: portrait ? width - padX * 2 : Math.round(width * 0.44),
+              maxWidth: portrait ? width - padX * 2 : Math.round(width * 0.34),
             }}
           >
             <span
               style={{
                 fontFamily: "'Pretendard', sans-serif",
                 fontWeight: 700,
-                fontSize: portrait ? 21 : 18,
+                fontSize: portrait ? 19 : 16,
                 color: "#F8FAFC",
                 letterSpacing: "0.01em",
                 whiteSpace: "nowrap",
