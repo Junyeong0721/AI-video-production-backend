@@ -51,11 +51,11 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
     const scale = interpolate(slam, [0, 1], [1.22, 1]);
     const translateY = interpolate(slam, [0, 1], [28, 0]);
     const kineticShift = interpolate(localFrame, [0, visibleFrames], [-12, 12]);
-    // 글자 수에 비례해 자동 축소 + 16:9 가로형에서는 좌상단 브랜드/서브라인 필과 절대 겹치지 않도록 우측 균형 여백 확보
+    // 글자 수에 비례해 자동 축소 + 16:9 가로형에서 좌상단 뱃지(x<=300)와 우상단 AI 표기 바(y<=56) 모두 0% 겹침 보장
     const charUnits = Math.max(4, activeBeat.headline.replace(/\s+/g, "").length + 0.6);
-    const maxFitPx = Math.floor((width * (portrait ? 0.82 : 0.62)) / charUnits);
-    const baseGiant = portrait ? Math.round(width * 0.17) : Math.round(height * 0.175);
-    const giantSize = Math.max(portrait ? 46 : 54, Math.min(baseGiant, maxFitPx));
+    const maxFitPx = Math.floor((width * (portrait ? 0.82 : 0.56)) / charUnits);
+    const baseGiant = portrait ? Math.round(width * 0.168) : Math.round(height * 0.155);
+    const giantSize = Math.max(portrait ? 46 : 52, Math.min(baseGiant, maxFitPx));
     const repeatWord = (activeBeat.accentWord || activeBeat.headline || brandTitle).trim();
 
     return (
@@ -64,17 +64,17 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
           backgroundColor: "transparent",
           justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.11) : Math.round(height * 0.052),
-          paddingLeft: portrait ? 0 : Math.round(width * 0.12),
+          paddingTop: portrait ? Math.round(height * 0.115) : Math.round(height * 0.098),
+          paddingLeft: portrait ? 0 : Math.round(width * 0.05),
           overflow: "hidden",
           opacity: outOpacity,
         }}
       >
-        {/* v2.1.1: 한글 메인 헤드라인을 최상단 시선 존(y=7~26%)에 우선 배치해 인물 머리 가림을 최소화하고,
-            반투명 영문 아웃라인을 하단 보조 레이어로 깔아 좌상단 서브라인 뱃지와의 충돌도 원천 제거 */}
+        {/* v2.2.1: 한글 메인 헤드라인을 안전 상단 존(y=10~25%, 좌상단 뱃지·우상단 AI 표기 회피)에 우선 배치하고,
+            반투명 영문 아웃라인을 하단 보조 레이어로 깔아 4면 여백과 인물 뒤 깊이감을 동시에 완성 */}
         <div
           style={{
-            transform: `rotate(-2.8deg) scale(${scale}) translateY(${translateY}px)`,
+            transform: `rotate(-2.0deg) scale(${scale}) translateY(${translateY}px)`,
             display: "flex",
             flexDirection: "column",
             alignItems: "center",
