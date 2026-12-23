@@ -192,6 +192,15 @@ class TvcfAndOfficialPhotoV2Tests extends ApiTestSupport {
                                 Map.entry("tvcfTemplate", "neon_pop"),
                                 Map.entry("showAiWatermark", true),
                                 Map.entry("desiredPublishDate", "2027-01-15"),
+                                Map.entry("photos", List.of(Map.of(
+                                        "id", "ph-official-1",
+                                        "name", "컴공 실습실 공식 앨범",
+                                        "color", "#1B365D",
+                                        "imageUrl", "/api/v1/campus-photos/cnsu-dept-computer-2026-00590-2/image",
+                                        "role", "I2V_REF",
+                                        "sceneTag", "CLASSROOM_LAB",
+                                        "description", "컴퓨터공학과 공식 앨범 현장 사진"
+                                ))),
                                 Map.entry("status", "DRAFT")
                         ))))
                 .andExpect(status().isCreated())

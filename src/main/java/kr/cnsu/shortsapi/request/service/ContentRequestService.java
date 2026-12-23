@@ -3801,7 +3801,7 @@ public class ContentRequestService {
         if (trimmed.startsWith("/api/v1/files/photos/")) {
             return isSafeSingleImageFilename(trimmed.substring("/api/v1/files/photos/".length()), SAFE_PHOTO_EXTENSIONS);
         }
-        if (trimmed.matches("^/api/v1/campus-photos/[0-9]{1,12}/(image|thumb)$")) {
+        if (trimmed.matches("^/api/v1/campus-photos/[A-Za-z0-9._-]{2,120}/(image|thumb)$")) {
             return true;
         }
         if (trimmed.startsWith("/samples/campus/")) {
