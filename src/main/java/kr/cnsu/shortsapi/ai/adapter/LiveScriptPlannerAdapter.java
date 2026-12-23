@@ -502,7 +502,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         boolean isOffScreenVo = PromptChecklistSupport.isOffScreenVoiceoverOnly(voiceAns, command.purpose(), command.scriptText());
         boolean isTalking = !isOffScreenVo && PromptChecklistSupport.isTalkingVoicePreference(voiceAns, charAns, true);
         boolean isTwoPerson = isTalking && PromptChecklistSupport.isTwoPersonDialogue(voiceAns, charAns, command.purpose(), command.scriptText());
-        boolean isMale = PromptChecklistSupport.isMaleFirstSpeaker(charAns, command.purpose(), command.scriptText());
+        boolean isMale = PromptChecklistSupport.isMaleFirstSpeaker(charAns, voiceAns, command.purpose(), command.scriptText());
         String pronoun = isMale ? "He" : "She";
         String voiceProfile = isMale
                 ? "young Korean male voice, warm and clear tenor, standard Seoul accent"
@@ -532,18 +532,34 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                                 ? " [2인 대화형 필수]: 2컷부터 남학생(speaker=\"A\", speakerLabel=\"수험생\", 질문)과 여학생(speaker=\"B\", speakerLabel=\"선배\", 밝고 친근한 답변)이 한 컷씩 번갈아 대화합니다. 각 컷에서는 반드시 오버더숄더(over-the-shoulder) 또는 샷-리버스샷 구도로 활성 화자 한 사람만 말하고 상대방은 입을 닫고 고개만 끄덕이며 경청(the other student listens silently with closed lips)하며, 턴 사이 0.5초 호흡을 두도록 visualPromptEn에 명시하고 JSON의 speaker·speakerLabel을 정확히 채우세요."
                                 : " [2인 대화형 필수]: 2컷부터 여학생(speaker=\"A\", speakerLabel=\"수험생\", 질문·공감)과 남학생(speaker=\"B\", speakerLabel=\"선배\", 밝고 친근한 안내)이 한 컷씩 번갈아 대화합니다. 각 컷에서는 반드시 오버더숄더(over-the-shoulder) 또는 샷-리버스샷 구도로 활성 화자 한 사람만 말하고 상대방은 입을 닫고 고개만 끄덕이며 경청(the other student listens silently with closed lips)하며, 턴 사이 0.5초 호흡을 두도록 visualPromptEn에 명시하고 JSON의 speaker·speakerLabel을 정확히 채우세요.")
                         : "");
+        String speakerAVisualTag = isMale ? "a young Korean male university student" : "a young Korean female university student";
+        String speakerBVisualTag = isMale ? "a warm Korean female university senior" : "a warm Korean male university senior";
         String exampleScene2Visual = isTalking
-                ? "Medium gimbal tracking shot in a bright modern culinary kitchen lab with clean blank walls and shallow depth of field, a smiling young Korean university student in a white chef coat looks at the camera and speaks clearly in Korean ("
-                        + voiceProfile + "): \\\"특급호텔급 주방에서 실무 마스터!\\\", warm lighting, "
-                        + ratioDesc
-                : "Medium gimbal tracking shot in a bright modern culinary kitchen lab with clean blank walls and shallow depth of field, a smiling young Korean university student in a white chef coat plates a dish with focus without speaking, warm lighting, "
+                ? (isTwoPerson
+                        ? "Over-the-shoulder medium shot in a bright modern university lab with clean blank walls, generous clean upper headroom, and shallow depth of field; "
+                                + speakerAVisualTag + " asks in Korean (" + voiceProfile
+                                + "): \\\"등록금 정말 전액 지원되나요?\\\" while the other student listens silently with closed lips, " + ratioDesc
+                        : "Medium gimbal tracking shot in a bright modern university lab with clean blank walls, generous clean upper headroom, and shallow depth of field; "
+                                + speakerAVisualTag + " smiles warmly toward the camera and speaks clearly in Korean ("
+                                + voiceProfile + "): \\\"최신 실습실에서 실무를 키워요!\\\", " + ratioDesc)
+                : "Medium gimbal tracking shot in a bright modern university lab with clean blank walls and shallow depth of field, Korean university students focus on hands-on practice without speaking, warm lighting, "
                         + ratioDesc;
         String exampleScene3Visual = isTalking
-                ? "Smooth slow zoom-out on a sunny green campus lawn, the same smiling student waves warmly and speaks clearly in Korean ("
-                        + voiceProfile + "): \\\"2027 수시, 지금 바로 지원하세요!\\\", golden-hour light, "
-                        + ratioDesc
-                : "Smooth slow zoom-out on a sunny green campus lawn, the same smiling student smiles and waves warmly toward the camera without speaking, golden-hour light, "
+                ? (isTwoPerson
+                        ? "Reverse over-the-shoulder medium close-up with generous clean upper headroom and shallow depth of field; "
+                                + speakerBVisualTag + " smiles reassuringly and answers clearly in Korean ("
+                                + secondVoiceProfile + "): \\\"네, 전액장학금으로 부담 없어요!\\\" while the other student nods silently with closed lips, " + ratioDesc
+                        : "Smooth slow zoom-out on a sunny green campus lawn with generous clean upper headroom; "
+                                + speakerAVisualTag + " waves warmly and speaks clearly in Korean ("
+                                + voiceProfile + "): \\\"2027 수시, 지금 바로 지원하세요!\\\", golden-hour light, " + ratioDesc)
+                : "Smooth slow zoom-out on a sunny green campus lawn, smiling university students wave warmly toward the camera without speaking, golden-hour light, "
                         + ratioDesc;
+        String exampleSpeaker2 = isTwoPerson ? "A" : "A";
+        String exampleLabel2 = isTwoPerson ? "\"수험생\"" : "null";
+        String exampleSpeaker3 = isTwoPerson ? "B" : "A";
+        String exampleLabel3 = isTwoPerson ? "\"선배\"" : "null";
+        String exampleCut2Narration = isTwoPerson ? "등록금 정말 전액 지원되나요?" : "최신 실습실에서 실무를 키워요!";
+        String exampleCut3Narration = isTwoPerson ? "네, 전액장학금으로 부담 없어요!" : "2027 수시, 지금 바로 지원하세요!";
 
         String systemInstruction = """
                 당신은 충남도립대학교 입시홍보영상 전문 PD 겸 Kling 4.0 네이티브 한국어 음성 프롬프트 디렉터입니다.
@@ -575,38 +591,45 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 5) 특정 모델 ID 문자열을 프롬프트에 하드코딩하지 마세요.
                 6) 반드시 순수 JSON 객체만 출력하세요.
 
-                형식 참고 예시 (다른 학과 예시 — 내용은 반드시 <user_request> 학과에 맞게 새로 작성):
+                출력 JSON 스키마 (중요: A안·B안·C안 모두 정확히 %d개 컷을 채우고, 세 시안의 narrationKo·visualPromptEn이 단 한 문장도 중복되지 않도록 서로 완전히 다른 컨셉으로 작성하세요!):
                 {
                   "proposals": [
                     {
                       "code": "A",
-                      "name": "A안 · 전액장학금 & 조리실습 직구형",
-                      "tone": "밝고 경쾌한 핵심 혜택 중심 쇼츠 톤",
+                      "name": "A안 · 핵심 강점 직구형",
+                      "tone": "밝고 경쾌한 핵심 혜택 중심 TVCF 톤",
                       "scenes": [
-                        { "sceneNo": 1, "label": "캠퍼스 드론 오프닝", "photoId": "첨부사진ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "등록금 0원, 호텔조리제빵학과!", "visualPromptEn": "Cinematic aerial drone shot rising over a sunlit Korean university campus in golden-hour morning light, smooth forward glide, %s, empty campus scenery with no people in the foreground, no text on screen, no logos, no watermark" },
-                        { "sceneNo": 2, "label": "호텔 조리실습", "photoId": "첨부사진ID 또는 null", "speaker": "A", "speakerLabel": "수험생", "narrationKo": "특급호텔급 주방에서 실무 마스터!", "visualPromptEn": "%s" },
-                        { "sceneNo": 3, "label": "수시 지원 엔딩", "photoId": "첨부사진ID 또는 null", "speaker": "A", "speakerLabel": "수험생", "narrationKo": "2027 수시, 지금 바로 지원하세요!", "visualPromptEn": "%s" }
+                        { "sceneNo": 1, "label": "캠퍼스 드론 오프닝", "photoId": "첨부사진ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<A안 1컷 고유 대사>", "visualPromptEn": "Cinematic aerial drone shot rising over a sunlit Korean university campus in golden-hour morning light, smooth forward glide, %s, empty campus scenery with no people in the foreground, no text on screen, no logos, no watermark" },
+                        { "sceneNo": 2, "label": "전공 실습 현장", "photoId": "첨부사진ID 또는 null", "speaker": "%s", "speakerLabel": %s, "narrationKo": "%s", "visualPromptEn": "%s" },
+                        { "sceneNo": 3, "label": "수시 지원 엔딩", "photoId": "첨부사진ID 또는 null", "speaker": "%s", "speakerLabel": %s, "narrationKo": "%s", "visualPromptEn": "%s" }
                       ]
                     },
                     {
                       "code": "B",
-                      "name": "B안 · 선배 브이로그 공감형",
-                      "tone": "친근하고 따뜻한 선배 1인 브이로그 톤",
-                      "scenes": [ ... 정확히 %d컷 ... ]
+                      "name": "B안 · 친근한 스토리 공감형",
+                      "tone": "A안과 완전히 다른 공감·스토리 중심 톤",
+                      "scenes": [
+                        { "sceneNo": 1, "label": "<B안 고유 1컷>", "photoId": "첨부사진ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<A안과 다른 B안 고유 1컷 대사>", "visualPromptEn": "<A안과 다른 B안 고유 영문 연출>" }
+                      ]
                     },
                     {
                       "code": "C",
-                      "name": "C안 · 시네마틱 셰프 비전형",
-                      "tone": "세련되고 신뢰감 있는 브랜드 다큐 톤",
-                      "scenes": [ ... 정확히 %d컷 ... ]
+                      "name": "C안 · 시네마틱 미래비전형",
+                      "tone": "A·B안과 완전히 다른 세련된 미래 비전 다큐 톤",
+                      "scenes": [
+                        { "sceneNo": 1, "label": "<C안 고유 1컷>", "photoId": "첨부사진ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<A·B안과 다른 C안 고유 1컷 대사>", "visualPromptEn": "<A·B안과 다른 C안 고유 영문 연출>" }
+                      ]
                     }
                   ]
                 }
+                (주의: 위 B안·C안 scenes 배열에도 반드시 1번부터 %d번까지 모든 컷을 A안과 서로 다른 대사·연출로 완성해 출력하세요!)
                 """.formatted(
                         cutCount, arcGuide, maxNarrationNonSpacePerCut, ratioDesc,
                         isTalking ? "예" : "아니오", pronoun, voiceProfile,
-                        ratioDesc, exampleScene2Visual, exampleScene3Visual,
-                        cutCount, cutCount);
+                        cutCount, ratioDesc,
+                        exampleSpeaker2, exampleLabel2, exampleCut2Narration, exampleScene2Visual,
+                        exampleSpeaker3, exampleLabel3, exampleCut3Narration, exampleScene3Visual,
+                        cutCount);
 
         String photoBlock = PromptChecklistSupport.formatPhotoContextBlock(command.photos());
         String userPayload = "<user_request>\n"
@@ -744,6 +767,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
 
             List<ProposalSceneDto> scenes = new ArrayList<>();
             String prevPhotoId = null;
+            String prevDialogueSpeaker = null;
             for (int c = 0; c < cutCount; c++) {
                 JsonNode sc = (scenesNode.isArray() && c < scenesNode.size()) ? scenesNode.get(c) : null;
                 int sceneNo = c + 1;
@@ -783,17 +807,33 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         resolvedSpeaker = isMale ? "B" : "A";
                     } else if ("M".equals(visualGender)) {
                         resolvedSpeaker = isMale ? "A" : "B";
+                    } else if (prevDialogueSpeaker != null) {
+                        // 시각 성별 단서가 비어 있으면 직전 화자와 반드시 교대(A↔B)해 2인 대화 한쪽 쏠림 원천 차단
+                        resolvedSpeaker = "A".equals(prevDialogueSpeaker) ? "B" : "A";
                     } else if ("A".equals(rawSpeaker) || "B".equals(rawSpeaker)) {
                         resolvedSpeaker = rawSpeaker;
                     } else {
                         resolvedSpeaker = (sceneNo % 2 == 1) ? "B" : "A";
                     }
-                    resolvedSpeakerLabel = !rawSpeakerLabel.isBlank() && !"null".equalsIgnoreCase(rawSpeakerLabel)
+                    // 두 컷 연속 같은 화자로 몰렸고 시각 성별도 모호했다면 교대 보정
+                    if (prevDialogueSpeaker != null && prevDialogueSpeaker.equals(resolvedSpeaker) && visualGender == null) {
+                        resolvedSpeaker = "A".equals(prevDialogueSpeaker) ? "B" : "A";
+                    }
+                    prevDialogueSpeaker = resolvedSpeaker;
+                    String defaultRole = "B".equals(resolvedSpeaker) ? "선배" : "수험생";
+                    boolean labelContradictsRole = ("B".equals(resolvedSpeaker) && rawSpeakerLabel.contains("수험생"))
+                            || ("A".equals(resolvedSpeaker) && rawSpeakerLabel.contains("선배"));
+                    resolvedSpeakerLabel = (!rawSpeakerLabel.isBlank()
+                            && !"null".equalsIgnoreCase(rawSpeakerLabel)
+                            && !labelContradictsRole)
                             ? rawSpeakerLabel
-                            : ("B".equals(resolvedSpeaker) ? "선배" : "수험생");
+                            : defaultRole;
                 } else {
                     resolvedSpeaker = "A";
-                    resolvedSpeakerLabel = (!rawSpeakerLabel.isBlank() && !"null".equalsIgnoreCase(rawSpeakerLabel))
+                    // 1인 독백 영상에는 LLM이 예시에서 베낀 "수험생" 라벨을 강제로 붙이지 않음
+                    resolvedSpeakerLabel = (!rawSpeakerLabel.isBlank()
+                            && !"null".equalsIgnoreCase(rawSpeakerLabel)
+                            && !"수험생".equals(rawSpeakerLabel))
                             ? rawSpeakerLabel : null;
                 }
                 boolean useSecondSpeaker = isTwoPerson && "B".equals(resolvedSpeaker);
@@ -1882,7 +1922,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         if (core.isEmpty()) {
             return false;
         }
-        if (DANGLING_PARTICLE_END_PATTERN.matcher(core).find()) {
+        String coreNoPunct = core.replaceAll("[.!?~…]+$", "").trim();
+        if (coreNoPunct.isEmpty() || DANGLING_PARTICLE_END_PATTERN.matcher(coreNoPunct).find()) {
             return false;
         }
         char last = core.charAt(core.length() - 1);

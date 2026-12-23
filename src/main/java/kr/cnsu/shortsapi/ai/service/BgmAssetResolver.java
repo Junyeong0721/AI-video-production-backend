@@ -80,10 +80,12 @@ public class BgmAssetResolver {
             "^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$");
 
     private static final HttpClient BGM_HTTP_CLIENT = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
     private static final HttpClient HEALTH_HTTP_CLIENT = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(Duration.ofMillis(900))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
@@ -358,7 +360,7 @@ public class BgmAssetResolver {
             ));
 
             HttpRequest httpReq = HttpRequest.newBuilder(chatUri)
-                    .timeout(Duration.ofSeconds(8))
+                    .timeout(Duration.ofSeconds(18))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(payload), StandardCharsets.UTF_8))
                     .build();
@@ -430,8 +432,8 @@ public class BgmAssetResolver {
             BoundedHttpReader.BoundedResponse resp = BoundedHttpReader.sendBytes(
                     BGM_HTTP_CLIENT, httpReq, MAX_BGM_WAV_BYTES);
             if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                log.warn("MusicGen API returned HTTP {} for req=#{} v{}",
-                        resp.statusCode(), req.requestId(), req.version());
+                log.warn("MusicGen API returned HTTP {} for req=#{} v{}: {}",
+                        resp.statusCode(), req.requestId(), req.version(), safeSnippet(resp.bodyAsString(), 200));
                 return null;
             }
             byte[] wav = resp.body();

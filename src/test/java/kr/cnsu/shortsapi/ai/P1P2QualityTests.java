@@ -165,4 +165,15 @@ class P1P2QualityTests {
         assertTrue(joined.contains("sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1"),
                 "일반 파이프라인 BGM도 사이드체인 덕킹 적용: " + joined);
     }
+
+    @Test
+    void maleFirstSpeakerDetectsLongKoreanDialoguePromptAndParticleFragmentTriggersRewrite() {
+        assertTrue(PromptChecklistSupport.isMaleFirstSpeaker(
+                "수험생+선배 2인 대화 · 캐주얼 사복/과잠",
+                "2인 대화 · 남학생 수험생 질문 ↔ 여학생 선배 친근한 안내 톤",
+                "남학생 수험생이 궁금한 점(등록금 0원, 기숙사, 실습실)을 먼저 질문하고 여학생 선배가 답변"));
+        assertTrue(kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.needsNarrationRewrite(
+                "최신 컴퓨터·게임 3D 실습실에서!", 21),
+                "느낌표가 붙어도 미완성 조사('에서!')로 끝나면 자동 재작성 대상이어야 함");
+    }
 }

@@ -273,10 +273,10 @@ public final class PromptChecklistSupport {
                 }
             }
             String extra = sb.toString();
-            if (extra.matches("(?s).*남(?:학생|대생|자)[^.!?\\n]{0,20}(?:질문|먼저|물어).*")) {
+            if (extra.matches("(?s).*남(?:학생|대생|자)[^.!?\\n]{0,60}(?:질문|먼저|물어|수험생).*")) {
                 return true;
             }
-            if (extra.matches("(?s).*여(?:학생|대생|자)[^.!?\\n]{0,20}(?:질문|먼저|물어).*")) {
+            if (extra.matches("(?s).*여(?:학생|대생|자)[^.!?\\n]{0,60}(?:질문|먼저|물어|수험생).*")) {
                 return false;
             }
         }
