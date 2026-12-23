@@ -75,17 +75,17 @@ public class CnsuOfficialPhotoSyncService {
     private static final Pattern BANNER_RISK_PATTERN = Pattern.compile(
             "(현수막|포스터|안내문|공고|모집요강|협약식|MOU|업무협약|개강식|입학식|수료식|시상식|발대식|위촉식|간담회|단체사진|기념촬영|플랜카드)");
 
-    /** 공식 포토갤러리 게시글 상세 링크 패턴 */
+    /** 공식 포토갤러리 게시글 상세 링크 패턴 (예: /univ/promotion/photo-gallery/2026-00776.do) */
     private static final Pattern GALLERY_POST_LINK_PATTERN = Pattern.compile(
-            "/univ/promotion/photo-gallery/(\\d+)\\.do");
-    /** 학과 앨범 게시글 상세 링크 패턴 */
+            "/univ/promotion/photo-gallery/([0-9A-Za-z-]+)\\.do");
+    /** 학과 앨범 게시글 상세 링크 패턴 (예: /dept/computer/album/2026-00590.do) */
     private static final Pattern DEPT_POST_LINK_PATTERN = Pattern.compile(
-            "/dept/([a-z0-9-]+)/album/(\\d+)\\.do");
-    /** CMS 고화질 첨부파일 원본 및 본문 이미지 패턴 */
+            "/dept/([a-z0-9-]+)/album/([0-9A-Za-z-]+)\\.do");
+    /** CMS 고화질 첨부파일 원본 및 본문 이미지 패턴 (예: /board-attachment/2026-00590/HASH.do) */
     private static final Pattern BOARD_ATTACHMENT_PATTERN = Pattern.compile(
-            "(/board-attachment/\\d+/[A-Za-z0-9_-]+\\.do)");
+            "(/board-attachment/[0-9A-Za-z-]+/[A-Za-z0-9_-]+\\.do)");
     private static final Pattern BOARD_IMAGE_PATTERN = Pattern.compile(
-            "(/board-image/\\d+/[A-Za-z0-9_-]+\\.do)");
+            "(/board-image/[0-9A-Za-z-]+/[A-Za-z0-9_-]+\\.do)");
     /** 페이지 제목(<h1>, <h2>, .board-view-title, <title>) 추출 */
     private static final Pattern VIEW_TITLE_PATTERN = Pattern.compile(
             "(?is)<(?:h[1-4]|div|p|td|th)[^>]*class=[\"'][^\"']*(?:subject|title|tit|view-tit|board-tit)[^\"']*[\"'][^>]*>(.*?)</(?:h[1-4]|div|p|td|th)>");

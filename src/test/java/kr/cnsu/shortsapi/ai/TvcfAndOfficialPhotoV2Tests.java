@@ -131,10 +131,10 @@ class TvcfAndOfficialPhotoV2Tests extends ApiTestSupport {
         assertThat(CnsuOfficialPhotoSyncService.isContaminatedWithCnu("충남대 정문 앞")).isTrue();
         assertThat(CnsuOfficialPhotoSyncService.isContaminatedWithCnu("https://plus.cnu.ac.kr/img.jpg")).isTrue();
 
-        // /board-attachment/ 원본 우선 추출
-        String sampleHtml = "<img src=\"/board-image/123/thumb.do\" /><a href=\"/board-attachment/123/origABC.do\">원본</a>";
+        // /board-attachment/ 원본 우선 추출 (연도-번호 하이픈 ID 포함: 2026-00590)
+        String sampleHtml = "<img src=\"/board-image/2026-00590/1.do\" /><a href=\"/board-attachment/2026-00590/origABC.do\">원본</a>";
         assertThat(CnsuOfficialPhotoSyncService.extractPreferredBoardImagePaths(sampleHtml, 5))
-                .containsExactly("/board-attachment/123/origABC.do");
+                .containsExactly("/board-attachment/2026-00590/origABC.do");
     }
 
     @Test
