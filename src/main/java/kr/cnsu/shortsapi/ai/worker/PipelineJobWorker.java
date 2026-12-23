@@ -544,6 +544,7 @@ public class PipelineJobWorker {
         FfmpegVideoComposerService.ComposeResult composed;
         String tvcfMatteKey = null;
         String tvcfMotionSpecJson = "{}";
+        String speechQaJson = "{}";
         try {
         if (startIdx <= 2) {
             activeStep.set(PipelineStep.CLIPS);
@@ -722,6 +723,12 @@ public class PipelineJobWorker {
                 SubtitleTimingAlignerService.AlignmentResult aligned =
                         subtitleTimingAlignerService.alignCuesToClips(clipInputs, cues, ctx.durationSec());
                 cues = aligned.cues();
+                if (aligned.speechQa() != null) {
+                    try {
+                        speechQaJson = objectMapper.writeValueAsString(aligned.speechQa());
+                    } catch (Exception ignored) {
+                    }
+                }
                 if (!"planned-fixed".equals(aligned.method())) {
                     String qaPart = (aligned.speechQaNote() != null && !aligned.speechQaNote().isBlank())
                             ? " · " + aligned.speechQaNote() : "";
@@ -801,6 +808,9 @@ public class PipelineJobWorker {
                 storageService.deleteQuietly(composed.rawMasterStorageKey());
                 tvcfMatteKey = tvcfRes.matteVideoKey();
                 tvcfMotionSpecJson = objectMapper.writeValueAsString(tvcfRes.resolvedMotionSpec());
+                if (tvcfRes.resolvedCues() != null && !tvcfRes.resolvedCues().isEmpty()) {
+                    cues = tvcfRes.resolvedCues();
+                }
                 String tvcfTag = "TVCF(" + ctx.tvcfTemplate().getCode()
                         + (tvcfRes.usedRvmMatte() ? "+인물분리" : "")
                         + (tvcfRes.usedRemotion() ? "+키네틱타이포" : "")
@@ -841,6 +851,7 @@ public class PipelineJobWorker {
         final FfmpegVideoComposerService.ComposeResult finalComposed = composed;
         final String finalTvcfMatteKey = tvcfMatteKey;
         final String finalTvcfMotionSpecJson = tvcfMotionSpecJson;
+        final String finalSpeechQaJson = speechQaJson;
 
         // 단일 완료 TX: content_requests -> pipeline_jobs 순으로 잠그고 RUNNING 상태일 때만 원자적 커밋 + 고아/교체 파일 완전 정리 (QA10 P1-8)
         String[] replacedVideoKeyHolder = { null };
@@ -878,21 +889,22 @@ public class PipelineJobWorker {
                 markStepDoneUnchecked(job.requestId(), job.id(), PipelineStep.COMPOSE, BigDecimal.ZERO, 3,
                         "배경음악·자막 하나로 합치기 완료", finalComposed.summaryLog(), null);
 
-                // V8 plan_snapshot_json + V13 matte_video_key / motion_spec_json 영속화
+                // V8 plan_snapshot_json + V13 matte_video_key / motion_spec_json + V14 speech_qa_json 영속화
                 jdbcTemplate.update(
-                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note, plan_snapshot_json, matte_video_key, motion_spec_json) "
-                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?, ?::jsonb) "
+                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note, plan_snapshot_json, matte_video_key, motion_spec_json, speech_qa_json) "
+                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?, ?::jsonb, ?::jsonb) "
                                 + "ON CONFLICT (request_id, version) DO UPDATE SET "
                                 + "resolution = EXCLUDED.resolution, video_s3_key = EXCLUDED.video_s3_key, "
                                 + "video_url = EXCLUDED.video_url, cues_json = EXCLUDED.cues_json, note = EXCLUDED.note, "
                                 + "matte_video_key = COALESCE(EXCLUDED.matte_video_key, video_versions.matte_video_key), "
                                 + "motion_spec_json = EXCLUDED.motion_spec_json, "
+                                + "speech_qa_json = CASE WHEN EXCLUDED.speech_qa_json <> '{}'::jsonb THEN EXCLUDED.speech_qa_json ELSE video_versions.speech_qa_json END, "
                                 + "plan_snapshot_json = CASE "
                                 + "WHEN video_versions.plan_snapshot_json = '{}'::jsonb OR ? <> 'SUBTITLE_ONLY' "
                                 + "THEN EXCLUDED.plan_snapshot_json ELSE video_versions.plan_snapshot_json END",
                         job.requestId(), job.targetVersion(), job.resolution().getCode(),
                         finalComposed.videoStorageKey(), finalComposed.videoPublicUrl(), cuesJson, versionNote,
-                        planSnapshotJson, finalTvcfMatteKey, finalTvcfMotionSpecJson, job.jobType());
+                        planSnapshotJson, finalTvcfMatteKey, finalTvcfMotionSpecJson, finalSpeechQaJson, job.jobType());
 
                 jdbcTemplate.update(
                         "UPDATE content_requests SET status = 'REVIEW_PENDING', current_version = ?, "

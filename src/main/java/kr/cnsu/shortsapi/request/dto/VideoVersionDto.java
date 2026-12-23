@@ -18,20 +18,21 @@ public record VideoVersionDto(
         List<SubtitleCueDto> cues,
         String note,
         VideoVersionPlanSnapshotDto planSnapshot,
-        Map<String, Object> motionSpec
+        Map<String, Object> motionSpec,
+        Map<String, Object> speechQa
 ) {
     public VideoVersionDto(
             int version, String createdAt, String videoUrl,
             VideoResolution resolution, List<SubtitleCueDto> cues, String note
     ) {
-        this(version, createdAt, videoUrl, null, resolution, cues, note, null, null);
+        this(version, createdAt, videoUrl, null, resolution, cues, note, null, null, null);
     }
 
     public VideoVersionDto(
             int version, String createdAt, String videoUrl, String thumbnailUrl,
             VideoResolution resolution, List<SubtitleCueDto> cues, String note
     ) {
-        this(version, createdAt, videoUrl, thumbnailUrl, resolution, cues, note, null, null);
+        this(version, createdAt, videoUrl, thumbnailUrl, resolution, cues, note, null, null, null);
     }
 
     public VideoVersionDto(
@@ -39,6 +40,14 @@ public record VideoVersionDto(
             VideoResolution resolution, List<SubtitleCueDto> cues, String note,
             VideoVersionPlanSnapshotDto planSnapshot
     ) {
-        this(version, createdAt, videoUrl, thumbnailUrl, resolution, cues, note, planSnapshot, null);
+        this(version, createdAt, videoUrl, thumbnailUrl, resolution, cues, note, planSnapshot, null, null);
+    }
+
+    public VideoVersionDto(
+            int version, String createdAt, String videoUrl, String thumbnailUrl,
+            VideoResolution resolution, List<SubtitleCueDto> cues, String note,
+            VideoVersionPlanSnapshotDto planSnapshot, Map<String, Object> motionSpec
+    ) {
+        this(version, createdAt, videoUrl, thumbnailUrl, resolution, cues, note, planSnapshot, motionSpec, null);
     }
 }

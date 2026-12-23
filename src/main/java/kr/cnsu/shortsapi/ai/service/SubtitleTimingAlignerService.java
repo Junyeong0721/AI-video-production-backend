@@ -110,19 +110,59 @@ public class SubtitleTimingAlignerService {
     private final AiPipelineProperties aiProperties;
     private final FfmpegVideoComposerService composerService;
     private final ObjectMapper objectMapper;
+    private final SceneCutDetectorService sceneCutDetectorService;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    public SubtitleTimingAlignerService(
+            AiPipelineProperties aiProperties,
+            FfmpegVideoComposerService composerService,
+            ObjectMapper objectMapper,
+            SceneCutDetectorService sceneCutDetectorService
+    ) {
+        this.aiProperties = aiProperties;
+        this.composerService = composerService;
+        this.objectMapper = objectMapper;
+        this.sceneCutDetectorService = sceneCutDetectorService;
+    }
+
+    /** 단위 테스트 하위 호환용 3-인자 생성자. */
     public SubtitleTimingAlignerService(
             AiPipelineProperties aiProperties,
             FfmpegVideoComposerService composerService,
             ObjectMapper objectMapper
     ) {
-        this.aiProperties = aiProperties;
-        this.composerService = composerService;
-        this.objectMapper = objectMapper;
+        this(aiProperties, composerService, objectMapper, new SceneCutDetectorService(aiProperties));
     }
 
     /** Whisper 또는 silencedetect가 오디오에서 검출한 단일 발화 구간 (Tier 2에서는 {@code text}가 빈 문자열). */
     public record SpeechSegment(double startSec, double endSec, String text) {}
+
+    /**
+     * Post-Kling 자동 음성·발음·컷 싱크 품질 진단 리포트 (v2.1 · $0 RTX 4090 Whisper/scdet).
+     *
+     * <p>기존 단순 문자열({@code speechQaNote}) 대신 검수실 경고 배너와 DB {@code speech_qa_json}에
+     * 그대로 영속화할 수 있는 구조화 진단 정보를 제공합니다.</p>
+     */
+    public record SpeechQaReport(
+            String severity,
+            String method,
+            int matchedCuts,
+            int totalCuts,
+            int coveragePct,
+            boolean schoolNameExpected,
+            boolean schoolNameHeard,
+            List<Integer> affectedCuts,
+            List<Double> visualCutBoundaries,
+            List<String> warnings,
+            String transcript
+    ) {
+        public static SpeechQaReport empty(String method, int totalCuts) {
+            return new SpeechQaReport(
+                    "OK", method == null ? "planned-fixed" : method,
+                    0, Math.max(0, totalCuts), 0,
+                    false, true, List.of(), List.of(), List.of(), "");
+        }
+    }
 
     /**
      * 자막 싱크 자동 정렬 실행 결과.
@@ -132,16 +172,22 @@ public class SubtitleTimingAlignerService {
      * @param actualDurationSec 실측·상한 보정된 전체 타임라인 길이(초)
      * @param detectedSegments  오디오에서 검출된 발화 세그먼트(또는 발화 섬) 개수
      * @param speechQaNote      Whisper 사용 시 자동 생성되는 발화 확인률 및 교명 발음 점검 요약
+     * @param speechQa          검수실 자동 경고·DB 저장용 구조화 음성/발음/시각컷 진단 리포트 (v2.1)
      */
     public record AlignmentResult(
             List<SubtitleCueDto> cues,
             String method,
             double actualDurationSec,
             int detectedSegments,
-            String speechQaNote
+            String speechQaNote,
+            SpeechQaReport speechQa
     ) {
         public AlignmentResult(List<SubtitleCueDto> cues, String method, double actualDurationSec, int detectedSegments) {
-            this(cues, method, actualDurationSec, detectedSegments, "");
+            this(cues, method, actualDurationSec, detectedSegments, "", SpeechQaReport.empty(method, cues == null ? 0 : cues.size()));
+        }
+
+        public AlignmentResult(List<SubtitleCueDto> cues, String method, double actualDurationSec, int detectedSegments, String speechQaNote) {
+            this(cues, method, actualDurationSec, detectedSegments, speechQaNote, SpeechQaReport.empty(method, cues == null ? 0 : cues.size()));
         }
     }
 
@@ -399,22 +445,41 @@ public class SubtitleTimingAlignerService {
         Path analysisInput = realClipPaths.get(0);
         Path tempMergedWav = null;
         try {
+            // v2.1: 단일 연속 멀티샷 클립은 FFmpeg 시각 컷 감지(scdet)로 실제 화면 전환 시각을 추출해 자막이 다음 컷으로 넘어가는 누수를 차단
+            List<Double> visualCuts = List.of();
+            if (realClipPaths.size() == 1 && plannedCues.size() > 1 && sceneCutDetectorService != null) {
+                visualCuts = sceneCutDetectorService.detectAlignedCutBoundaries(
+                        realClipPaths.get(0), totalActualSec, plannedCues.size());
+            } else if (realClipPaths.size() == plannedCues.size() && realClipPaths.size() > 1) {
+                List<Double> multiBounds = new ArrayList<>();
+                double cursor = clipDurations[0];
+                for (int i = 1; i < clipDurations.length; i++) {
+                    multiBounds.add(round1(Math.max(0.5, cursor - XFADE_SEC * 0.5)));
+                    cursor += Math.max(0.5, clipDurations[i] - XFADE_SEC);
+                }
+                visualCuts = multiBounds;
+            }
+
             if (realClipPaths.size() == 1) {
                 FfmpegVideoComposerService.ClipInput onlyClip = clips.get(0);
                 if (onlyClip == null || !onlyClip.talkingScene() || !composerService.clipHasAudioStream(analysisInput)) {
-                    List<SubtitleCueDto> scaledOnly = scaleCuesToDuration(plannedCues, totalActualSec);
-                    return new AlignmentResult(scaledOnly, "xfade-scaled", totalActualSec, 0);
+                    List<SubtitleCueDto> scaledOnly = clampCuesToVisualBoundaries(
+                            scaleCuesToDuration(plannedCues, totalActualSec), visualCuts, totalActualSec);
+                    return new AlignmentResult(scaledOnly, "xfade-scaled", totalActualSec, 0,
+                            "", SpeechQaReport.empty("xfade-scaled", scaledOnly.size()));
                 }
             }
             if (realClipPaths.size() > 1) {
                 tempMergedWav = extractMergedVoiceWav(clips, clipDurations);
                 if (tempMergedWav == null) {
-                    List<SubtitleCueDto> scaledOnly = scaleCuesToDuration(plannedCues, totalActualSec);
-                    return new AlignmentResult(scaledOnly, "xfade-scaled", totalActualSec, 0);
+                    List<SubtitleCueDto> scaledOnly = clampCuesToVisualBoundaries(
+                            scaleCuesToDuration(plannedCues, totalActualSec), visualCuts, totalActualSec);
+                    return new AlignmentResult(scaledOnly, "xfade-scaled", totalActualSec, 0,
+                            "", SpeechQaReport.empty("xfade-scaled", scaledOnly.size()));
                 }
                 analysisInput = tempMergedWav;
             }
-            return alignAgainstAudioSource(analysisInput, plannedCues, totalActualSec);
+            return alignAgainstAudioSource(analysisInput, plannedCues, totalActualSec, visualCuts);
         } finally {
             if (tempMergedWav != null) {
                 try {
@@ -458,27 +523,31 @@ public class SubtitleTimingAlignerService {
         if (totalActualSec <= 1.0) {
             return new AlignmentResult(plannedCues, "planned-fixed", nominalDurationSec, 0);
         }
-        return alignAgainstAudioSource(mediaPath, plannedCues, totalActualSec);
+        List<Double> visualCuts = (plannedCues.size() > 1 && sceneCutDetectorService != null)
+                ? sceneCutDetectorService.detectAlignedCutBoundaries(mediaPath, totalActualSec, plannedCues.size())
+                : List.of();
+        return alignAgainstAudioSource(mediaPath, plannedCues, totalActualSec, visualCuts);
     }
 
     /**
      * 단일 오디오/비디오 파일에 대해 Tier 1(Whisper) → Tier 2(silencedetect) → Tier 3(비례 스케일링) 순서로
-     * 자막 타임코드 정렬을 시도하고, 가장 먼저 성공한 계층의 결과를 반환합니다.
+     * 자막 타임코드 정렬을 시도하고, 시각 컷 경계 클램핑과 구조화 음성 QA 리포트를 함께 반환합니다.
      */
     private AlignmentResult alignAgainstAudioSource(
             Path audioSource,
             List<SubtitleCueDto> plannedCues,
-            double totalActualSec
+            double totalActualSec,
+            List<Double> visualCuts
     ) {
         // Tier 1a: 로컬/Docker GPU whisper-server HTTP API (APP_WHISPER_API_URL 설정·응답 시, Linux Docker 4090 권장)
         if (isWhisperApiReady()) {
             List<SpeechSegment> apiSegments = runWhisperHttpApi(audioSource);
             if (!apiSegments.isEmpty()) {
-                WhisperAlignOutcome outcome = alignCuesWithWhisperText(plannedCues, apiSegments, totalActualSec);
                 String mode = aiProperties.getFfmpeg().isWhisperUseGpu() ? "whisper-gpu" : "whisper-cpu";
-                log.info("Aligned {} subtitle cues via Whisper HTTP API {} ({} segments, actual={}s, qa={})",
-                        outcome.cues().size(), mode, apiSegments.size(), round1(totalActualSec), outcome.qaNote());
-                return new AlignmentResult(outcome.cues(), mode, totalActualSec, apiSegments.size(), outcome.qaNote());
+                WhisperAlignOutcome outcome = alignCuesWithWhisperText(plannedCues, apiSegments, totalActualSec, visualCuts, mode);
+                log.info("Aligned {} subtitle cues via Whisper HTTP API {} ({} segments, actual={}s, visualCuts={}, qa={})",
+                        outcome.cues().size(), mode, apiSegments.size(), round1(totalActualSec), visualCuts, outcome.qaNote());
+                return new AlignmentResult(outcome.cues(), mode, totalActualSec, apiSegments.size(), outcome.qaNote(), outcome.qaReport());
             }
         }
 
@@ -486,25 +555,32 @@ public class SubtitleTimingAlignerService {
         if (isLocalWhisperModelFileReady()) {
             List<SpeechSegment> whisperSegments = runFfmpegWhisperFilter(audioSource);
             if (!whisperSegments.isEmpty()) {
-                WhisperAlignOutcome outcome = alignCuesWithWhisperText(plannedCues, whisperSegments, totalActualSec);
                 String mode = aiProperties.getFfmpeg().isWhisperUseGpu() ? "whisper-gpu" : "whisper-cpu";
-                log.info("Aligned {} subtitle cues via FFmpeg {} ({} segments, actual={}s, qa={})",
-                        outcome.cues().size(), mode, whisperSegments.size(), round1(totalActualSec), outcome.qaNote());
-                return new AlignmentResult(outcome.cues(), mode, totalActualSec, whisperSegments.size(), outcome.qaNote());
+                WhisperAlignOutcome outcome = alignCuesWithWhisperText(plannedCues, whisperSegments, totalActualSec, visualCuts, mode);
+                log.info("Aligned {} subtitle cues via FFmpeg {} ({} segments, actual={}s, visualCuts={}, qa={})",
+                        outcome.cues().size(), mode, whisperSegments.size(), round1(totalActualSec), visualCuts, outcome.qaNote());
+                return new AlignmentResult(outcome.cues(), mode, totalActualSec, whisperSegments.size(), outcome.qaNote(), outcome.qaReport());
             }
         }
 
-        // Tier 2: 무설치 FFmpeg 음성 대역 감지(silencedetect) + xfade 실측 보정
+        // Tier 2: 무설치 FFmpeg 음성 대역 감지(silencedetect) + 시각 컷 경계 클램핑
         List<SpeechSegment> islands = detectVoiceSpeechIslands(audioSource, totalActualSec);
         if (!islands.isEmpty()) {
-            List<SubtitleCueDto> aligned = snapCuesToSpeechSegments(plannedCues, islands, totalActualSec);
+            List<SubtitleCueDto> aligned = clampCuesToVisualBoundaries(
+                    snapCuesToSpeechSegments(plannedCues, islands, totalActualSec), visualCuts, totalActualSec);
             log.info("Aligned {} subtitle cues via FFmpeg voice silencedetect ({} speech islands, actual={}s)",
                     aligned.size(), islands.size(), round1(totalActualSec));
-            return new AlignmentResult(aligned, "ffmpeg-silencedetect", totalActualSec, islands.size());
+            return new AlignmentResult(aligned, "ffmpeg-silencedetect", totalActualSec, islands.size(),
+                    "", new SpeechQaReport("OK", "ffmpeg-silencedetect", aligned.size(), aligned.size(), 100,
+                            false, true, List.of(), visualCuts, List.of(), ""));
         }
 
-        List<SubtitleCueDto> scaled = scaleCuesToDuration(plannedCues, totalActualSec);
-        return new AlignmentResult(scaled, "xfade-scaled", totalActualSec, 0);
+        List<SubtitleCueDto> scaled = clampCuesToVisualBoundaries(
+                scaleCuesToDuration(plannedCues, totalActualSec), visualCuts, totalActualSec);
+        return new AlignmentResult(scaled, "xfade-scaled", totalActualSec, 0,
+                "", new SpeechQaReport("WARN", "xfade-scaled", 0, scaled.size(), 0,
+                        false, true, List.of(), visualCuts,
+                        List.of("오디오 발화 구간을 감지하지 못했습니다. 영상 음성이 무음인지 확인해 주세요."), ""));
     }
 
     // ==========================================================================
@@ -1001,28 +1077,31 @@ public class SubtitleTimingAlignerService {
     // 6. Whisper 한국어 텍스트 의미 매칭(Bigram) 및 자동 발음 QA 요약
     // ==========================================================================
 
-    private record WhisperAlignOutcome(List<SubtitleCueDto> cues, String qaNote) {}
+    private record WhisperAlignOutcome(List<SubtitleCueDto> cues, String qaNote, SpeechQaReport qaReport) {}
 
-    /**
-     * Whisper 한국어 인식 텍스트와 공식 대본({@code plannedCues})의 2음절(bigram) 의미 유사도를 기반으로
-     * 발화 시점이 3~6초 밀린 경우까지 정확히 스냅하면서, 원본 공식 대본 문구와 화자({@code speaker})를 100% 보존합니다 (v2.19).
-     *
-     * <p><b>매칭 알고리즘:</b></p>
-     * <ul>
-     *   <li>현재 세그먼트 커서({@code segCursor})부터 전방 최대 5개 세그먼트를 탐색하며, 2.2초 이내로 인접한 최대 2개 세그먼트를
-     *       합친 텍스트까지 후보로 평가해 Whisper가 한 문장을 두 조각으로 쪼갠 경우도 자연스럽게 복원합니다.</li>
-     *   <li>유사도 점수가 {@code 0.28} 이상이면 해당 Whisper 발화 구간({@code start - 0.08s ~ end + 0.18s})으로 스냅하고,
-     *       미달 시 시간창 기반 {@link #snapCuesToSpeechSegments} 폴백 결과를 채택합니다.</li>
-     *   <li>대본에 "충남도립"이 포함된 경우 전체 인식 전사본에서 교명 발화 여부를 확인해 검수 참고 QA 노트를 함께 반환합니다.</li>
-     * </ul>
-     */
+    /** 하위 호환 3-인자 오버로드(기존 단위 테스트 호환). */
     static WhisperAlignOutcome alignCuesWithWhisperText(
             List<SubtitleCueDto> plannedCues,
             List<SpeechSegment> whisperSegments,
             double totalActualSec
     ) {
+        return alignCuesWithWhisperText(plannedCues, whisperSegments, totalActualSec, List.of(), "whisper-gpu");
+    }
+
+    /**
+     * Whisper 한국어 인식 텍스트와 공식 대본({@code plannedCues})의 2음절(bigram) 의미 유사도 +
+     * FFmpeg 시각 컷 전환 경계({@code visualCuts})를 결합해 자막이 다음 장면으로 넘어가거나
+     * 17초씩 얼어붙는 현상을 차단하고 구조화 음성 QA 리포트를 생성합니다 (v2.1).
+     */
+    static WhisperAlignOutcome alignCuesWithWhisperText(
+            List<SubtitleCueDto> plannedCues,
+            List<SpeechSegment> whisperSegments,
+            double totalActualSec,
+            List<Double> visualCuts,
+            String mode
+    ) {
         if (plannedCues == null || plannedCues.isEmpty()) {
-            return new WhisperAlignOutcome(List.of(), "");
+            return new WhisperAlignOutcome(List.of(), "", SpeechQaReport.empty(mode, 0));
         }
         List<SubtitleCueDto> baseSnapped = snapCuesToSpeechSegments(plannedCues, whisperSegments, totalActualSec);
         // 글로벌 단조 동적계획법(DP)으로 N개 대본 큐와 M개 Whisper 발화 세그먼트의 최적 1:다(최대 3세그먼트 병합) 정렬 계산
@@ -1107,6 +1186,7 @@ public class SubtitleTimingAlignerService {
         }
 
         List<SubtitleCueDto> out = new ArrayList<>(n);
+        List<Integer> unmatchedCuts = new ArrayList<>();
         int matchedCuts = 0;
         double prevEnd = 0.0;
 
@@ -1119,12 +1199,14 @@ public class SubtitleTimingAlignerService {
                     ? totalActualSec
                     : Math.min(totalActualSec, Math.max(prevEnd + minSlot, totalActualSec - reserveAfter));
             double maxStartForCue = Math.max(prevEnd, maxEndForCue - minSlot);
+            double plannedDur = Math.max(2.0, (cue.endSec() - cue.startSec()) * scale);
 
             if (assignedStart[i] >= 0 && assignedEnd[i] >= assignedStart[i]) {
                 matchedCuts++;
-                // 대사보다 0.08초 먼저 띄우고 0.22초 여운을 남겨 시각적 인지 지연을 보상 (마지막 컷 무음 늘어짐도 자연 종료!)
+                // 대사보다 0.08초 먼저 띄우고 0.20초 여운을 남기되 최대 6.5초 상한으로 비정상 늘어짐 방지
                 double s = Math.max(prevEnd, whisperSegments.get(assignedStart[i]).startSec() - 0.08);
-                double e = Math.min(maxEndForCue, whisperSegments.get(assignedEnd[i]).endSec() + 0.22);
+                double rawEnd = whisperSegments.get(assignedEnd[i]).endSec() + 0.20;
+                double e = Math.min(maxEndForCue, Math.min(rawEnd, s + Math.max(6.5, plannedDur + 1.5)));
                 if (e < s + 0.5) {
                     e = Math.min(maxEndForCue, s + Math.max(minSlot, 0.8));
                 }
@@ -1136,8 +1218,12 @@ public class SubtitleTimingAlignerService {
                 prevEnd = e;
                 out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text(), cue.speaker()));
             } else {
+                unmatchedCuts.add(i + 1);
                 double s = round1(Math.max(prevEnd, Math.min(fallback.startSec(), maxStartForCue)));
-                double e = round1(Math.min(maxEndForCue, Math.max(s + minSlot, fallback.endSec())));
+                // v2.1: 미매칭 폴백 큐(특히 마지막 컷)가 남은 17초 전체로 얼어붙지 않도록 최대 길이 상한 적용 (#26 수정)
+                double maxFallbackDur = Math.max(2.5, Math.min(6.0, plannedDur + 0.8));
+                double cappedFallbackEnd = Math.min(fallback.endSec(), s + maxFallbackDur);
+                double e = round1(Math.min(maxEndForCue, Math.max(s + minSlot, cappedFallbackEnd)));
                 if (e <= s) {
                     e = round1(Math.min(totalActualSec, s + minSlot));
                 }
@@ -1145,25 +1231,112 @@ public class SubtitleTimingAlignerService {
                 out.add(new SubtitleCueDto(cue.index(), s, e, cue.sceneLabel(), cue.text(), cue.speaker()));
             }
         }
-        // 마지막 컷 발화가 실제 영상 종료보다 먼저 끝났을 때 불필요하게 끝까지 늘어지지 않도록 자연 종료 보존
-        List<SubtitleCueDto> safeOut = enforceMonotonicNonOverlapping(out, totalActualSec, false);
+        // 1) 단조·비겹침 정규화 (마지막 컷 무음 늘어짐 금지) -> 2) FFmpeg 시각 컷 경계 클램핑 (1.2s 누수 방지)
+        List<SubtitleCueDto> safeOut = clampCuesToVisualBoundaries(
+                enforceMonotonicNonOverlapping(out, totalActualSec, false),
+                visualCuts, totalActualSec);
 
-        // 자동 발음 검수 요약 (충남도립 교명 발음 여부 + 대사 감지 비율)
+        // 자동 발음·무음·폭주·교명 정밀 검수 리포트 생성 (v2.1)
         String fullTranscript = whisperSegments.stream()
                 .map(SpeechSegment::text)
-                .reduce("", (a, b) -> a + " " + b);
+                .reduce("", (a, b) -> a + " " + b)
+                .trim();
         String transcriptCompact = normalizeHangulForMatch(fullTranscript);
         boolean mentionsSchoolInScript = plannedCues.stream().anyMatch(c -> c.text() != null && c.text().contains("충남도립"));
         boolean heardSchool = transcriptCompact.contains("충남도립") || transcriptCompact.contains("도립대");
+        int coveragePct = n == 0 ? 100 : (int) Math.round(matchedCuts * 100.0 / n);
+
+        List<String> warnings = new ArrayList<>();
+        String severity = "OK";
+        if (coveragePct < 50) {
+            severity = "CRITICAL";
+            warnings.add("발화 감지율이 " + coveragePct + "%(" + matchedCuts + "/" + n
+                    + "컷)로 매우 낮습니다. Kling 오디오 무음 또는 대사 누락 가능성이 높으니 해당 컷 재생성을 권장합니다.");
+        } else if (matchedCuts < n) {
+            severity = "WARN";
+            warnings.add("일부 컷(" + unmatchedCuts + "번)의 음성이 대본과 정확히 일치하지 않았습니다. 재생 후 발음을 확인해 주세요.");
+        }
+        if (mentionsSchoolInScript && !heardSchool) {
+            if (!"CRITICAL".equals(severity)) severity = "WARN";
+            warnings.add("학교 정식 명칭('충남도립대') 발음이 불명확하게 인식되었습니다. 실제 음성을 꼭 들어 확인해 주세요.");
+        }
+        // 핵심 키워드 발음 뭉개짐 점검 ("전액장학금" -> "전액장압금" 등)
+        boolean mentionsScholarship = plannedCues.stream().anyMatch(c -> c.text() != null && c.text().contains("전액장학금"));
+        if (mentionsScholarship && !transcriptCompact.contains("전액장학금") && !transcriptCompact.contains("장학금")) {
+            if (!"CRITICAL".equals(severity)) severity = "WARN";
+            warnings.add("핵심 혜택('전액장학금') 발음이 일부 뭉개졌을 수 있습니다(인식 결과 확인 권장).");
+        }
+        // Kling 조기 발화 종료로 8초 이상 무음 꼬리가 남은 경우 경고 (#26 패턴)
+        double lastSpeechEnd = whisperSegments.stream().mapToDouble(SpeechSegment::endSec).max().orElse(0.0);
+        if (totalActualSec >= 15.0 && lastSpeechEnd > 0.0 && (totalActualSec - lastSpeechEnd) >= 8.0) {
+            severity = "CRITICAL";
+            warnings.add(String.format(Locale.US,
+                    "영상 후반부(%.1f초~%.1f초, 약 %.1f초간)에 음성이 비어 있습니다. 후반 컷 부분 재생성을 권장합니다.",
+                    lastSpeechEnd, totalActualSec, totalActualSec - lastSpeechEnd));
+        }
+
         StringBuilder qa = new StringBuilder();
-        qa.append("발화 확인 ").append(matchedCuts).append("/").append(plannedCues.size()).append("컷");
+        qa.append("발화 확인 ").append(matchedCuts).append("/").append(n).append("컷");
         if (mentionsSchoolInScript) {
             qa.append(heardSchool ? " · 교명 발음 정상" : " · 교명 발음 점검 권장");
         }
-        if (matchedCuts < Math.max(1, plannedCues.size() / 2)) {
+        if (matchedCuts < Math.max(1, n / 2)) {
             qa.append(" · 미감지 구간 확인 필요");
         }
-        return new WhisperAlignOutcome(safeOut, qa.toString());
+        String previewTranscript = fullTranscript.length() > 320
+                ? fullTranscript.substring(0, 320).trim() + "…"
+                : fullTranscript;
+        SpeechQaReport report = new SpeechQaReport(
+                severity,
+                mode == null ? "whisper-gpu" : mode,
+                matchedCuts,
+                n,
+                coveragePct,
+                mentionsSchoolInScript,
+                !mentionsSchoolInScript || heardSchool,
+                List.copyOf(unmatchedCuts),
+                visualCuts == null ? List.of() : List.copyOf(visualCuts),
+                List.copyOf(warnings),
+                previewTranscript
+        );
+        return new WhisperAlignOutcome(safeOut, qa.toString(), report);
+    }
+
+    /**
+     * FFmpeg {@code scdet}로 검출한 실제 시각 컷 전환 경계({@code visualCuts})를 기준으로
+     * 이전 컷 자막이 다음 컷 화면으로 0.12초 넘게 침범하는 현상(#29 1.2초 누수)을 정밀 차단합니다 (v2.1).
+     */
+    static List<SubtitleCueDto> clampCuesToVisualBoundaries(
+            List<SubtitleCueDto> cues,
+            List<Double> visualCuts,
+            double totalActualSec
+    ) {
+        if (cues == null || cues.size() <= 1 || visualCuts == null || visualCuts.isEmpty()) {
+            return cues == null ? List.of() : cues;
+        }
+        if (visualCuts.size() != cues.size() - 1) {
+            return cues;
+        }
+        List<SubtitleCueDto> adjusted = new ArrayList<>(cues);
+        for (int i = 0; i < visualCuts.size(); i++) {
+            double cutSec = visualCuts.get(i);
+            SubtitleCueDto cur = adjusted.get(i);
+            SubtitleCueDto next = adjusted.get(i + 1);
+            // 이전 컷 자막은 시각 전환 + 0.10초를 넘지 않도록 깔끔하게 종료 (단, 최소 0.8초 노출 보장)
+            double maxCurEnd = round1(Math.max(cur.startSec() + 0.8, cutSec + 0.10));
+            double newCurEnd = Math.min(cur.endSec(), Math.min(totalActualSec, maxCurEnd));
+            // 다음 컷 자막이 이전 컷 종료보다 뒤로 너무 밀렸다면(예: 1컷 누수에 밀려 5.7초 시작) 시각 컷 전환 직후(cutSec)로 앞당겨 동기화
+            double newNextStart = next.startSec();
+            if (cur.endSec() > cutSec + 0.25 && next.startSec() > cutSec + 0.35 && next.startSec() <= cur.endSec() + 0.3) {
+                newNextStart = round1(Math.max(newCurEnd, cutSec));
+            } else if (newNextStart < newCurEnd) {
+                newNextStart = newCurEnd;
+            }
+            double newNextEnd = Math.max(newNextStart + 0.5, next.endSec());
+            adjusted.set(i, new SubtitleCueDto(cur.index(), cur.startSec(), round1(newCurEnd), cur.sceneLabel(), cur.text(), cur.speaker()));
+            adjusted.set(i + 1, new SubtitleCueDto(next.index(), round1(newNextStart), round1(Math.min(totalActualSec, newNextEnd)), next.sceneLabel(), next.text(), next.speaker()));
+        }
+        return enforceMonotonicNonOverlapping(adjusted, totalActualSec, false);
     }
 
     /** 띄어쓰기·구두점 차이에 흔들리지 않도록 한글·영문·숫자만 소문자로 정규화합니다. */
@@ -1251,10 +1424,12 @@ public class SubtitleTimingAlignerService {
 
         for (int i = 0; i < plannedCues.size(); i++) {
             SubtitleCueDto cue = plannedCues.get(i);
+            double plannedCueDur = Math.max(2.0, (cue.endSec() - cue.startSec()) * scale);
             double winStart = Math.max(prevEnd, cue.startSec() * scale);
             double winEnd = Math.min(totalActualSec, Math.max(winStart + MIN_CUE_DURATION_SEC, cue.endSec() * scale));
             if (i == plannedCues.size() - 1) {
-                winEnd = totalActualSec;
+                // 마지막 컷이라도 무음 17초 전체로 늘어지지 않도록 계획 길이 + 1.5초 이내로 상한 제한 (#26 방지)
+                winEnd = Math.min(totalActualSec, Math.max(winEnd, winStart + Math.min(6.0, plannedCueDur + 1.5)));
             }
 
             // 현재 컷 시간 창([winStart - 0.55, winEnd + 0.45])과 겹치는 실제 발화 구간 탐색

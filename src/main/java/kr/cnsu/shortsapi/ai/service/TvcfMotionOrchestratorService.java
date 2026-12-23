@@ -67,8 +67,32 @@ public class TvcfMotionOrchestratorService {
     private final SfxLibraryService sfxLibraryService;
     private final MediaStorageService storageService;
     private final ObjectMapper objectMapper;
+    private final SceneCutDetectorService sceneCutDetectorService;
     private final HttpClient httpClient;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    public TvcfMotionOrchestratorService(
+            AiPipelineProperties aiProperties,
+            FfmpegVideoComposerService composerService,
+            SfxLibraryService sfxLibraryService,
+            MediaStorageService storageService,
+            ObjectMapper objectMapper,
+            SceneCutDetectorService sceneCutDetectorService
+    ) {
+        this.aiProperties = aiProperties;
+        this.composerService = composerService;
+        this.sfxLibraryService = sfxLibraryService;
+        this.storageService = storageService;
+        this.objectMapper = objectMapper;
+        this.sceneCutDetectorService = sceneCutDetectorService;
+        this.httpClient = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(10))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+    }
+
+    /** 단위 테스트 하위 호환용 5-인자 생성자. */
     public TvcfMotionOrchestratorService(
             AiPipelineProperties aiProperties,
             FfmpegVideoComposerService composerService,
@@ -76,16 +100,8 @@ public class TvcfMotionOrchestratorService {
             MediaStorageService storageService,
             ObjectMapper objectMapper
     ) {
-        this.aiProperties = aiProperties;
-        this.composerService = composerService;
-        this.sfxLibraryService = sfxLibraryService;
-        this.storageService = storageService;
-        this.objectMapper = objectMapper;
-        this.httpClient = HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_1_1)
-                .connectTimeout(Duration.ofSeconds(10))
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .build();
+        this(aiProperties, composerService, sfxLibraryService, storageService, objectMapper,
+                new SceneCutDetectorService(aiProperties));
     }
 
     /** TVCF 합성 입력 번들. */
@@ -111,7 +127,7 @@ public class TvcfMotionOrchestratorService {
             int durationSec
     ) {}
 
-    /** TVCF 합성 결과: 최종 MP4 + 썸네일 + 클린 마스터 + 재사용 가능한 RVM 매트 키 + 확정된 모션 스펙 JSON. */
+    /** TVCF 합성 결과: 최종 MP4 + 썸네일 + 클린 마스터 + 재사용 가능한 RVM 매트 키 + 확정된 모션 스펙 JSON + 시각컷 정밀 클램핑 자막. */
     public record TvcfRenderResult(
             String videoStorageKey,
             String videoPublicUrl,
@@ -121,8 +137,18 @@ public class TvcfMotionOrchestratorService {
             Map<String, Object> resolvedMotionSpec,
             boolean usedRemotion,
             boolean usedRvmMatte,
-            int sfxCount
-    ) {}
+            int sfxCount,
+            List<SubtitleCueDto> resolvedCues
+    ) {
+        public TvcfRenderResult(
+                String videoStorageKey, String videoPublicUrl, String thumbnailStorageKey,
+                String rawMasterStorageKey, String matteVideoKey, Map<String, Object> resolvedMotionSpec,
+                boolean usedRemotion, boolean usedRvmMatte, int sfxCount
+        ) {
+            this(videoStorageKey, videoPublicUrl, thumbnailStorageKey, rawMasterStorageKey,
+                    matteVideoKey, resolvedMotionSpec, usedRemotion, usedRvmMatte, sfxCount, List.of());
+        }
+    }
 
     /**
      * 클린 마스터({@code -raw.mp4})를 기반으로 TVCF 모션그래픽 + RVM 인물 분리 + SFX + ASS 자막을 단일 패스 합성합니다.
@@ -133,23 +159,6 @@ public class TvcfMotionOrchestratorService {
                 || !composerService.isFfmpegAvailable()) {
             return Optional.empty();
         }
-        TvcfTemplateCode template = req.template() == null ? TvcfTemplateCode.NONE : req.template();
-        Map<String, Object> spec = buildEffectiveMotionSpec(
-                template, req.motionSpecOverride(), req.title(), req.dept(),
-                req.selectedFacts(), req.scenes(), req.cues(), req.durationSec());
-
-        // 템플릿이 NONE이면 일반 ASS 자막·엔딩카드 재합성으로 깔끔히 처리
-        if (template == TvcfTemplateCode.NONE) {
-            Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> plain =
-                    composerService.recomposeSubtitlesOnly(
-                            req.requestId(), req.version(), req.rawMasterKey(),
-                            req.subtitleStyle(), req.showWatermark(), req.watermarkText(),
-                            req.cues(), req.endingCard(), req.aspectRatio(), req.resolution(), req.durationSec());
-            return plain.map(r -> new TvcfRenderResult(
-                    r.videoStorageKey(), r.videoPublicUrl(), r.thumbnailStorageKey(),
-                    r.rawMasterStorageKey(), req.existingMatteKey(), spec, false, false, 0));
-        }
-
         Path rawPath = storageService.resolveManagedPath(req.rawMasterKey());
         int[] fallbackDims = req.aspectRatio() == AspectRatioCode.PORTRAIT_9_16
                 ? (req.resolution() == VideoResolution.P1080 ? new int[] { 1080, 1920 } : new int[] { 720, 1280 })
@@ -157,11 +166,38 @@ public class TvcfMotionOrchestratorService {
         double actualDur = composerService.probeClipDurationSec(rawPath, Math.max(5, req.durationSec()));
         double nativeFps = composerService.probeVideoFps(rawPath, 24.0);
 
+        // v2.1: FFmpeg scdet으로 실제 시각 컷 전환 경계(예: #29의 4.5초)를 감지해 자막·타이포·Whoosh SFX를 화면 전환 프레임에 정확히 일치시킴!
+        int expectedCuts = (req.cues() != null && !req.cues().isEmpty())
+                ? req.cues().size()
+                : (req.scenes() != null && !req.scenes().isEmpty() ? req.scenes().size() : Math.max(2, req.durationSec() / 5));
+        List<Double> visualCuts = sceneCutDetectorService != null
+                ? sceneCutDetectorService.detectAlignedCutBoundaries(rawPath, actualDur, expectedCuts)
+                : List.of();
+        List<SubtitleCueDto> visualClampedCues = SubtitleTimingAlignerService.clampCuesToVisualBoundaries(
+                req.cues(), visualCuts, actualDur);
+
+        TvcfTemplateCode template = req.template() == null ? TvcfTemplateCode.NONE : req.template();
+        Map<String, Object> spec = buildEffectiveMotionSpec(
+                template, req.motionSpecOverride(), req.title(), req.dept(),
+                req.selectedFacts(), req.scenes(), visualClampedCues, req.durationSec(), visualCuts, actualDur);
+
+        // 템플릿이 NONE이면 일반 ASS 자막·엔딩카드 재합성으로 깔끔히 처리
+        if (template == TvcfTemplateCode.NONE) {
+            Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> plain =
+                    composerService.recomposeSubtitlesOnly(
+                            req.requestId(), req.version(), req.rawMasterKey(),
+                            req.subtitleStyle(), req.showWatermark(), req.watermarkText(),
+                            visualClampedCues, req.endingCard(), req.aspectRatio(), req.resolution(), req.durationSec());
+            return plain.map(r -> new TvcfRenderResult(
+                    r.videoStorageKey(), r.videoPublicUrl(), r.thumbnailStorageKey(),
+                    r.rawMasterStorageKey(), req.existingMatteKey(), spec, false, false, 0, visualClampedCues));
+        }
+
         String matteKey = req.existingMatteKey();
         Path mattePath = (matteKey != null && !matteKey.isBlank() && storageService.sizeBytes(matteKey) > 256L)
                 ? storageService.resolveManagedPath(matteKey) : null;
 
-        // 1) Subject-Behind-Text 템플릿 + 기존 매트 미존재 시 RTX 4070 RVM 워커 호출
+        // 1) Subject-Behind-Text 템플릿 + 기존 매트 미존재 시 RTX 4090 RVM 워커 호출
         if (template.usesBehindSubjectLayer() && mattePath == null) {
             String generatedMatteKey = requestRvmMatte(rawPath);
             if (generatedMatteKey != null) {
@@ -170,9 +206,10 @@ public class TvcfMotionOrchestratorService {
             }
         }
 
-        // 2) Remotion 투명 알파 오버레이(behind / front) 렌더링
+        // 2) Remotion 투명 알파 오버레이(behind / front) + 애니메이션 공식 엔딩카드 렌더링
         Path behindTmp = null;
         Path frontTmp = null;
+        Path endingCardTmp = null;
         boolean usedRemotion = false;
         try {
             Map<String, Object> baseProps = new LinkedHashMap<>(spec);
@@ -192,12 +229,18 @@ public class TvcfMotionOrchestratorService {
             frontTmp = requestRemotionLayer(frontProps, "front");
             usedRemotion = (behindTmp != null || frontTmp != null);
 
+            if (req.endingCard() != null && req.endingCard().enabled()) {
+                endingCardTmp = requestRemotionEndingCard(
+                        req.endingCard(), fallbackDims[0], fallbackDims[1], (int) Math.round(nativeFps),
+                        String.valueOf(spec.getOrDefault("accentColor", "#E8D28A")));
+            }
+
             // 3) 비트 타임스탬프 기반 방송 SFX 트리거 자동 생성
             List<FfmpegVideoComposerService.SfxTrigger> sfxTriggers = req.sfxEnabled()
                     ? buildSfxTriggersForSpec(template, spec, actualDur)
                     : List.of();
 
-            // 4) 단일 패스 FFmpeg 3-Layer + ASS 자막 + SFX 마스터 합성
+            // 4) 단일 패스 FFmpeg 3-Layer + ASS 자막 + SFX + 애니메이션·차임 엔딩카드 마스터 합성
             Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> composed =
                     composerService.composeTvcfLayers(new FfmpegVideoComposerService.TvcfCompositeRequest(
                             req.requestId(),
@@ -209,12 +252,13 @@ public class TvcfMotionOrchestratorService {
                             req.subtitleStyle(),
                             req.showWatermark(),
                             req.watermarkText(),
-                            req.cues(),
+                            visualClampedCues,
                             sfxTriggers,
                             req.endingCard(),
                             req.aspectRatio(),
                             req.resolution(),
-                            req.durationSec()
+                            req.durationSec(),
+                            endingCardTmp
                     ));
             final String finalMatteKey = matteKey;
             final boolean finalUsedRemotion = usedRemotion;
@@ -223,10 +267,11 @@ public class TvcfMotionOrchestratorService {
             return composed.map(r -> new TvcfRenderResult(
                     r.videoStorageKey(), r.videoPublicUrl(), r.thumbnailStorageKey(),
                     r.rawMasterStorageKey(), finalMatteKey, spec,
-                    finalUsedRemotion, finalUsedRvm, sfxCount));
+                    finalUsedRemotion, finalUsedRvm, sfxCount, visualClampedCues));
         } finally {
             deleteQuietly(behindTmp);
             deleteQuietly(frontTmp);
+            deleteQuietly(endingCardTmp);
         }
     }
 
@@ -242,6 +287,23 @@ public class TvcfMotionOrchestratorService {
             List<ProposalSceneDto> scenes,
             List<SubtitleCueDto> cues,
             int durationSec
+    ) {
+        return buildEffectiveMotionSpec(
+                template, overrideSpec, title, dept, selectedFacts, scenes, cues,
+                durationSec, List.of(), Math.max(5.0, durationSec));
+    }
+
+    public Map<String, Object> buildEffectiveMotionSpec(
+            TvcfTemplateCode template,
+            Map<String, Object> overrideSpec,
+            String title,
+            String dept,
+            List<String> selectedFacts,
+            List<ProposalSceneDto> scenes,
+            List<SubtitleCueDto> cues,
+            int durationSec,
+            List<Double> visualCuts,
+            double actualDurationSec
     ) {
         TvcfTemplateCode safeTpl = template == null ? TvcfTemplateCode.NONE : template;
         Map<String, Object> out = new LinkedHashMap<>();
@@ -262,7 +324,7 @@ public class TvcfMotionOrchestratorService {
 
         List<Map<String, Object>> beats = extractCustomBeats(overrideSpec);
         if (beats.isEmpty()) {
-            beats = autoGenerateBeats(title, dept, selectedFacts, scenes, cues, Math.max(5, durationSec));
+            beats = autoGenerateBeats(title, dept, selectedFacts, scenes, cues, Math.max(5, durationSec), visualCuts, actualDurationSec);
         }
         out.put("beats", beats);
         return out;
@@ -274,19 +336,31 @@ public class TvcfMotionOrchestratorService {
             List<String> selectedFacts,
             List<ProposalSceneDto> scenes,
             List<SubtitleCueDto> cues,
-            int durationSec
+            int durationSec,
+            List<Double> visualCuts,
+            double actualDurationSec
     ) {
         List<Map<String, Object>> beats = new ArrayList<>();
         String cleanDept = (dept == null || dept.isBlank() || "충남도립대학교".equals(dept.trim()))
                 ? "충남도립대학교" : dept.trim();
+        double safeDur = Math.max(5.0, actualDurationSec > 1.0 ? actualDurationSec : durationSec);
         if (cues != null && !cues.isEmpty()) {
-            for (int i = 0; i < Math.min(6, cues.size()); i++) {
+            int count = Math.min(6, cues.size());
+            boolean hasExactVisualCuts = visualCuts != null && visualCuts.size() == count - 1;
+            for (int i = 0; i < count; i++) {
                 SubtitleCueDto c = cues.get(i);
                 String headline = extractTvcfAdHeadline(c.text(), c.sceneLabel(), i == 0 ? title : cleanDept, i);
                 String subline = buildComplementarySubline(headline, cleanDept, c.sceneLabel(), i);
+                // v2.1: FFmpeg scdet 시각 컷 전환 경계가 감지되면 타이포·Whoosh가 화면 전환 프레임에 정확히 꽂히도록 동기화!
+                double startSec = hasExactVisualCuts
+                        ? (i == 0 ? 0.15 : visualCuts.get(i - 1))
+                        : Math.max(0.0, c.startSec());
+                double endSec = hasExactVisualCuts
+                        ? (i == count - 1 ? safeDur : visualCuts.get(i))
+                        : Math.max(startSec + 1.0, c.endSec());
                 Map<String, Object> b = new LinkedHashMap<>();
-                b.put("startSec", Math.max(0.0, c.startSec()));
-                b.put("endSec", Math.max(c.startSec() + 1.0, c.endSec()));
+                b.put("startSec", Math.round(startSec * 100.0) / 100.0);
+                b.put("endSec", Math.round(Math.max(startSec + 1.0, endSec) * 100.0) / 100.0);
                 b.put("headline", headline);
                 b.put("subline", subline);
                 b.put("accentWord", pickAccentWord(headline, i));
@@ -295,15 +369,19 @@ public class TvcfMotionOrchestratorService {
             return beats;
         }
         if (scenes != null && !scenes.isEmpty()) {
+            int count = Math.min(6, scenes.size());
+            boolean hasExactVisualCuts = visualCuts != null && visualCuts.size() == count - 1;
             double cursor = 0.0;
-            for (int i = 0; i < Math.min(6, scenes.size()); i++) {
+            for (int i = 0; i < count; i++) {
                 ProposalSceneDto sc = scenes.get(i);
                 double dur = sc.durationSec() != null && sc.durationSec() > 0 ? sc.durationSec() : 5.0;
                 String headline = extractTvcfAdHeadline(sc.narrationKo(), sc.label(), i == 0 ? title : cleanDept, i);
                 String subline = buildComplementarySubline(headline, cleanDept, sc.label(), i);
+                double startSec = hasExactVisualCuts ? (i == 0 ? 0.15 : visualCuts.get(i - 1)) : cursor;
+                double endSec = hasExactVisualCuts ? (i == count - 1 ? safeDur : visualCuts.get(i)) : (cursor + dur);
                 Map<String, Object> b = new LinkedHashMap<>();
-                b.put("startSec", cursor);
-                b.put("endSec", cursor + dur);
+                b.put("startSec", Math.round(startSec * 100.0) / 100.0);
+                b.put("endSec", Math.round(Math.max(startSec + 1.0, endSec) * 100.0) / 100.0);
                 b.put("headline", headline);
                 b.put("subline", subline);
                 b.put("accentWord", pickAccentWord(headline, i));
@@ -313,11 +391,11 @@ public class TvcfMotionOrchestratorService {
             return beats;
         }
         // 폴백 3-비트 TVCF 구성
-        double slice = Math.max(3.0, durationSec / 3.0);
+        double slice = Math.max(3.0, safeDur / 3.0);
         String fact0 = (selectedFacts != null && !selectedFacts.isEmpty()) ? selectedFacts.get(0) : "등록금 0원 전액장학금";
         beats.add(Map.of("startSec", 0.3, "endSec", slice, "headline", extractTvcfAdHeadline(fact0, null, title, 0), "subline", fact0, "accentWord", "CNSU"));
         beats.add(Map.of("startSec", slice, "endSec", slice * 2, "headline", dept == null || dept.isBlank() ? "실무 중심 교육" : dept, "subline", "현장 맞춤형 전공 실습", "accentWord", "PRACTICE"));
-        beats.add(Map.of("startSec", slice * 2, "endSec", (double) durationSec, "headline", "2027 수시모집", "subline", "지금 바로 도전하세요", "accentWord", "2027"));
+        beats.add(Map.of("startSec", slice * 2, "endSec", safeDur, "headline", "2027 수시모집", "subline", "지금 바로 도전하세요", "accentWord", "2027"));
         return beats;
     }
 
@@ -420,6 +498,55 @@ public class TvcfMotionOrchestratorService {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
             log.info("Remotion worker unreachable ({}) — continuing with ASS + SFX layer", e.getMessage());
+        }
+        return null;
+    }
+
+    /** Remotion {@code EndingCard} 애니메이션 공식 엔딩카드(2.5초 H.264 MP4)를 렌더링합니다 (v2.1 · 실패 시 FFmpeg 카드 폴백). */
+    private Path requestRemotionEndingCard(
+            FfmpegVideoComposerService.EndingCardSpec spec,
+            int width,
+            int height,
+            int fps,
+            String accentColor
+    ) {
+        URI uri = resolveSafeInternalUri(aiProperties.getTvcf().getRemotionApiUrl());
+        if (uri == null || spec == null || !spec.enabled()) {
+            return null;
+        }
+        try {
+            Map<String, Object> props = new LinkedHashMap<>();
+            props.put("width", width);
+            props.put("height", height);
+            props.put("fps", Math.max(15, Math.min(60, fps)));
+            props.put("durationSec", 2.5);
+            props.put("badge", spec.badgeLine() == null ? "충남도립대학교" : spec.badgeLine());
+            props.put("headline", spec.headline() == null ? "충남도립대학교" : spec.headline());
+            props.put("subline", spec.subline() == null ? "" : spec.subline());
+            props.put("cta", spec.ctaLine() == null ? "입학 안내 · cnsu.ac.kr" : spec.ctaLine());
+            props.put("accentColor", "#E8D28A");
+
+            String json = objectMapper.writeValueAsString(props);
+            URI endpoint = uri.resolve("/render-ending-card");
+            int timeoutSec = Math.max(20, Math.min(60, aiProperties.getTvcf().getTimeoutSeconds()));
+            HttpRequest httpReq = HttpRequest.newBuilder(endpoint)
+                    .timeout(Duration.ofSeconds(timeoutSec))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
+                    .build();
+            BoundedHttpReader.BoundedResponse resp =
+                    BoundedHttpReader.sendBytes(httpClient, httpReq, MAX_OVERLAY_BYTES);
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null && resp.body().length > 512) {
+                Path tmp = Files.createTempFile("cnsu-remotion-ending-", ".mp4");
+                Files.write(tmp, resp.body());
+                log.info("Remotion animated ending card rendered ({} bytes)", resp.body().length);
+                return tmp;
+            }
+            log.warn("Remotion ending card returned HTTP {} — falling back to FFmpeg card", resp.statusCode());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.info("Remotion ending card skipped ({}) — falling back to FFmpeg card", e.getMessage());
         }
         return null;
     }

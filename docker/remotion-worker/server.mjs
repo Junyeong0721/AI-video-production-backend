@@ -81,6 +81,47 @@ app.post("/render-layer", async (req, res) => {
   }
 });
 
+/**
+ * 애니메이션 공식 엔딩카드(H.264 MP4) 렌더링 엔드포인트 (v2.1).
+ * Body: EndingCardProps ({ width, height, fps, durationSec, badge, headline, subline, cta, accentColor })
+ * Response: video/mp4 바이너리 스트림
+ */
+app.post("/render-ending-card", async (req, res) => {
+  const props = req.body || {};
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cnsu-remotion-end-"));
+  const outFile = path.join(tmpDir, "ending-card.mp4");
+  try {
+    const serveUrl = await ensureBundle();
+    const browserExecutable = process.env.REMOTION_CHROME_EXECUTABLE || undefined;
+    const composition = await selectComposition({
+      serveUrl,
+      id: "EndingCard",
+      inputProps: props,
+      browserExecutable,
+    });
+    await renderMedia({
+      composition,
+      serveUrl,
+      codec: "h264",
+      pixelFormat: "yuv420p",
+      crf: 17,
+      outputLocation: outFile,
+      inputProps: props,
+      browserExecutable,
+      concurrency: Math.max(1, Math.min(4, os.cpus().length - 1)),
+    });
+    const bytes = await fs.readFile(outFile);
+    res.setHeader("Content-Type", "video/mp4");
+    res.setHeader("Content-Length", String(bytes.length));
+    res.status(200).send(bytes);
+  } catch (err) {
+    console.error("[remotion-worker] render-ending-card failed:", err);
+    res.status(500).json({ error: String(err?.message || err) });
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`[cnsu-remotion-tvcf-worker] listening on :${PORT}`);
   ensureBundle().catch((e) => console.warn("[remotion-worker] warmup bundle deferred:", e.message));

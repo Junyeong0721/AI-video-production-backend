@@ -16,5 +16,16 @@ public record RecomposeMotionRequestDto(
         Map<String, Object> motionSpec,
         SubtitleStyleCode subtitleStyle,
         Boolean includeEndingCard,
-        Boolean sfxEnabled
-) {}
+        Boolean sfxEnabled,
+        Boolean refreshMatte
+) {
+    public RecomposeMotionRequestDto(
+            TvcfTemplateCode tvcfTemplate,
+            Map<String, Object> motionSpec,
+            SubtitleStyleCode subtitleStyle,
+            Boolean includeEndingCard,
+            Boolean sfxEnabled
+    ) {
+        this(tvcfTemplate, motionSpec, subtitleStyle, includeEndingCard, sfxEnabled, false);
+    }
+}

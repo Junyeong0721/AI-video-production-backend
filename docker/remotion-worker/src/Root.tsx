@@ -4,7 +4,8 @@ import { NeonPop } from "./compositions/NeonPop";
 import { StudioFrame } from "./compositions/StudioFrame";
 import { RelayGame } from "./compositions/RelayGame";
 import { CinemaTrailer } from "./compositions/CinemaTrailer";
-import type { TvcfOverlayProps } from "./types";
+import { EndingCard } from "./compositions/EndingCard";
+import type { EndingCardProps, TvcfOverlayProps } from "./types";
 
 const FontStyleInjector: React.FC = () => (
   <style>{`
@@ -75,29 +76,72 @@ const defaultProps: TvcfOverlayProps = {
   ],
 };
 
+const EndingCardWrapper: React.FC<EndingCardProps> = (props) => (
+  <>
+    <FontStyleInjector />
+    <EndingCard {...props} />
+  </>
+);
+
+const defaultEndingProps: EndingCardProps = {
+  width: 1280,
+  height: 720,
+  fps: 24,
+  durationSec: 2.5,
+  badge: "충남도립대학교",
+  headline: "충남도립대학교",
+  subline: "등록금 0원 · 신입생 전액장학금",
+  cta: "2027 수시모집 · cnsu.ac.kr",
+  accentColor: "#E8D28A",
+};
+
 export const RemotionRoot: React.FC = () => {
   return (
-    <Composition
-      id="TvcfOverlay"
-      component={TvcfOverlayRouter as unknown as React.FC<Record<string, unknown>>}
-      durationInFrames={360}
-      fps={24}
-      width={1280}
-      height={720}
-      defaultProps={defaultProps as unknown as Record<string, unknown>}
-      calculateMetadata={({ props }) => {
-        const p = props as unknown as TvcfOverlayProps;
-        const fps = Math.max(15, Math.min(60, Math.round(p.fps || 24)));
-        const durationSec = Math.max(2, Math.min(45, Number(p.durationSec || 15)));
-        const width = Math.max(320, Math.min(1920, Math.round(p.width || 1280)));
-        const height = Math.max(320, Math.min(1920, Math.round(p.height || 720)));
-        return {
-          fps,
-          width,
-          height,
-          durationInFrames: Math.max(24, Math.round(durationSec * fps)),
-        };
-      }}
-    />
+    <>
+      <Composition
+        id="TvcfOverlay"
+        component={TvcfOverlayRouter as unknown as React.FC<Record<string, unknown>>}
+        durationInFrames={360}
+        fps={24}
+        width={1280}
+        height={720}
+        defaultProps={defaultProps as unknown as Record<string, unknown>}
+        calculateMetadata={({ props }) => {
+          const p = props as unknown as TvcfOverlayProps;
+          const fps = Math.max(15, Math.min(60, Math.round(p.fps || 24)));
+          const durationSec = Math.max(2, Math.min(45, Number(p.durationSec || 15)));
+          const width = Math.max(320, Math.min(1920, Math.round(p.width || 1280)));
+          const height = Math.max(320, Math.min(1920, Math.round(p.height || 720)));
+          return {
+            fps,
+            width,
+            height,
+            durationInFrames: Math.max(24, Math.round(durationSec * fps)),
+          };
+        }}
+      />
+      <Composition
+        id="EndingCard"
+        component={EndingCardWrapper as unknown as React.FC<Record<string, unknown>>}
+        durationInFrames={60}
+        fps={24}
+        width={1280}
+        height={720}
+        defaultProps={defaultEndingProps as unknown as Record<string, unknown>}
+        calculateMetadata={({ props }) => {
+          const p = props as unknown as EndingCardProps;
+          const fps = Math.max(15, Math.min(60, Math.round(p.fps || 24)));
+          const durationSec = Math.max(1.5, Math.min(6.0, Number(p.durationSec || 2.5)));
+          const width = Math.max(320, Math.min(1920, Math.round(p.width || 1280)));
+          const height = Math.max(320, Math.min(1920, Math.round(p.height || 720)));
+          return {
+            fps,
+            width,
+            height,
+            durationInFrames: Math.max(24, Math.round(durationSec * fps)),
+          };
+        }}
+      />
+    </>
   );
 };

@@ -29,7 +29,7 @@ public class SfxLibraryService {
         POP("pop", "aevalsrc='0.55*sin(2*PI*(180+620*exp(-22*t))*t)*exp(-18*t)':s=44100:d=0.20"),
         IMPACT_SUB("impact_sub", "aevalsrc='0.75*sin(2*PI*(115*exp(-4.5*t)+36)*t)*exp(-4.2*t)':s=44100:d=0.75,lowpass=f=260"),
         RISER("riser", "anoisesrc=color=white:d=0.90:a=0.30,bandpass=f=1200:width_type=q:w=1.8,afade=t=in:st=0:d=0.78,afade=t=out:st=0.80:d=0.10"),
-        CHIME("chime", "aevalsrc='(0.35*sin(2*PI*523.25*t)+0.28*sin(2*PI*659.25*t)+0.25*sin(2*PI*783.99*t)+0.18*sin(2*PI*1046.5*t))*exp(-3.2*t)':s=44100:d=0.95"),
+        CHIME("chime", "aevalsrc='(0.28*sin(2*PI*523.25*t)+0.24*sin(2*PI*659.25*t)+0.22*sin(2*PI*783.99*t)+0.16*sin(2*PI*987.77*t)+0.14*sin(2*PI*1046.5*t))*(1-exp(-28*t))*exp(-1.55*t)':s=44100:d=2.20,lowpass=f=4800,afade=t=out:st=1.75:d=0.45"),
         SHUTTER("shutter", "anoisesrc=color=white:d=0.14:a=0.55,bandpass=f=2600:width_type=q:w=2.0,afade=t=out:st=0.03:d=0.11");
 
         private final String code;
@@ -76,7 +76,7 @@ public class SfxLibraryService {
             return null;
         }
         Path sfxDir = storageService.rootDirectory().resolve("sfx");
-        Path wavPath = sfxDir.resolve(type.code() + ".wav");
+        Path wavPath = sfxDir.resolve(type.code() + "-v2.wav");
         try {
             if (Files.isRegularFile(wavPath) && Files.size(wavPath) > 512L) {
                 return wavPath;

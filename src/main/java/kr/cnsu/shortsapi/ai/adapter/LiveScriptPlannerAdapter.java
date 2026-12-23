@@ -123,7 +123,25 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     private static final Pattern HANZI_PATTERN = Pattern.compile("[\\u3400-\\u4DBF\\u4E00-\\u9FFF]");
     /** 7~8B 로컬 LLM이 자주 지어내는 임의 인명 목록 */
     private static final String COMMON_INVENTED_NAMES =
-            "민수|철수|영희|지민|수진|준호|서연|도현|하준|지훈|유진|민지|현우|소연|예진|태현|유나|시우";
+            "민수|철수|영희|지민|수진|준호|서연|도현|하준|지훈|유진|민지|현우|소연|예진|태현|유나|시우|지수|지은|태훈|지혜|민재|서윤|현준|수빈";
+    /** 한국어 최다 성씨 + 임의 인명(3글자 풀네임, 예: "임철수", "김지수", "이수진") 탐지 패턴 (v2.1) */
+    private static final Pattern INVENTED_FULL_NAME_PATTERN = Pattern.compile(
+            "(?:^|\\s)(?:김|이|박|최|정|강|조|윤|장|임|한|오|서|신|권|황|안|송|유|홍)(?:"
+                    + COMMON_INVENTED_NAMES + ")(?:이|가|는|은|아|야|님|입니다)?(?=\\s*[,:\\-]|\\s+|$)");
+    /** 7B/14B 모델이 대사 본문 앞에 화자 접두사("여자 학생 (B):", "남자 학생 (A):", "수험생:", "Speaker A:")를 섞는 현상 정제 (v2.1) */
+    private static final Pattern SPEAKER_ROLE_PREFIX_PATTERN = Pattern.compile(
+            "^(?:(?:남자|여자|남|여)\\s*)?(?:학생|대학생|수험생|선배|후배|교수님?|화자|내레이터|나레이터|진행자|Speaker\\s*[AB]?)"
+                    + "(?:\\s*[(\\[（][A-Za-z가-힣0-9\\s]{1,10}[)\\]）])?\\s*[:：\\-]\\s*",
+            Pattern.CASE_INSENSITIVE);
+    /** 3인칭 지문형 자막("아두이노 실습에 몰입하는 대학생", "미래 향해 걷는 중", "프로젝트 진행") 탐지 패턴 (v2.1) */
+    private static final Pattern STAGE_DIRECTION_ENDING_PATTERN = Pattern.compile(
+            "(?:하는\\s*(?:대학생|학생|친구들|청년|선배|모습)|걷는\\s*중|진행\\s*중|체험\\s*중|코딩\\s*중|프로젝트\\s*진행)\\.?$");
+    /** 영문/한글 컷 연출에서 명시적 여성 화자 단서 탐지 (성별↔목소리 역전 원천 차단 · v2.1) */
+    private static final Pattern VISUAL_FEMALE_CUE_PATTERN = Pattern.compile(
+            "(?i)(?:\\b(?:female\\s+(?:korean\\s+)?(?:university\\s+)?(?:student|senior|presenter|host|speaker|protagonist)|young\\s+(?:korean\\s+)?woman|korean\\s+woman|female\\s+speaker|girl\\s+student)\\b|여학생|여대생|여자\\s*(?:대학생|학생)|여성\\s*(?:화자|선배|학생))");
+    /** 영문/한글 컷 연출에서 명시적 남성 화자 단서 탐지 (성별↔목소리 역전 원천 차단 · v2.1) */
+    private static final Pattern VISUAL_MALE_CUE_PATTERN = Pattern.compile(
+            "(?i)(?:\\b(?:male\\s+(?:korean\\s+)?(?:university\\s+)?(?:student|senior|presenter|host|speaker|protagonist)|young\\s+(?:korean\\s+)?man|korean\\s+man|male\\s+speaker|boy\\s+student)\\b|남학생|남대생|남자\\s*(?:대학생|학생)|남성\\s*(?:화자|선배|학생))");
     /** 7B 모델이 사용자 요청에 없는 1인 임의 인명("민수, ...", "지민아, ...")을 붙이는 현상 정제 (v2.19) */
     private static final Pattern INVENTED_NAME_PREFIX_PATTERN = Pattern.compile(
             "^(?:" + COMMON_INVENTED_NAMES + ")(?:이|가|는|은|아|야|님)?\\s*[,:\\-]\\s*");
@@ -539,18 +557,21 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                    각 시안은 정확히 %d개의 5초 구간(scenes)을 포함하며, A·B·C안의 대사와 장면 연출이 서로 다르게 작성되어야 합니다.
                    - %s
                 2) name(시안명), tone(톤 설명), label(장면명 4~10자), narrationKo(한국어 대사)는 반드시 자연스러운 한국어로 작성하세요. 영어 대문자 제목이나 단어 파편(예: "실습실에서")은 절대 금지합니다!
-                3) narrationKo는 각 컷마다 공백 제외 12~%d자 이내의 **짧고 완결된 한 문장**(두 문장 이상·21자 초과 금지!)으로 작성하고, 반드시 <user_request>의 학과명·전달할 핵심 내용·마무리 CTA를 반영하세요(예시의 학과명/내용을 복사하지 마세요!).
-                   - 각 컷 대사는 그 컷만 들어도 뜻이 통해야 합니다. 다음 컷으로 이어지는 문장(예: "…공부하고", "…전경으로", "…실습실에서")은 금지이며, 반드시 "~요", "~다", "!"처럼 문장을 끝내세요.
-                   - 사용자 입력에 없는 임의의 사람 이름(예: "민수", "지민", "수진", "준호")을 절대 지어내지 말고, 자연스러운 1인칭("저/우리") 또는 시청자 호칭("여러분")을 쓰며 대사 앞뒤에 따옴표(")를 붙이지 마세요.
+                3) narrationKo는 각 컷마다 공백 제외 12~%d자 이내의 **짧고 완결된 구어체 한 문장**(두 문장 이상·21자 초과 금지!)으로 작성하고, 반드시 <user_request>의 학과명·전달할 핵심 내용·마무리 CTA를 반영하세요(예시의 학과명/내용을 복사하지 마세요!).
+                   - **방송 광고 카피 리듬**: 딱딱한 홍보물 요약이나 3인칭 지문(예: "아두이노 실습에 몰입하는 대학생", "미래 향해 걷는 중")을 절대 쓰지 말고, 실제 학생/성우가 카메라를 보고 생생하게 말하듯 1인칭·2인칭 구어체로 쓰세요.
+                   - **발음 명료성(쉼표 호흡)**: "전액장학금 꿈 키우세요"처럼 조사 없이 명사를 연달아 붙이면 AI 음성이 뭉개집니다. 반드시 조사와 자연스러운 쉼표(`,`) 호흡을 넣어 또박또박 읽히게 쓰세요(예: "충남도립대, 전액장학금으로 꿈을 키워요!").
+                   - **화자 접두사·인명 금지**: narrationKo 본문에 "여자 학생 (B):", "남자 학생 (A):", "수험생:", "선배:" 같은 화자 라벨이나 사용자 요청에 없는 임의 인명("임철수", "김지수", "수진", "준호", "민수")을 절대 적지 마세요! 화자 구분은 JSON의 `speaker`·`speakerLabel` 필드로만 표기하세요.
+                   - 각 컷 대사는 그 컷만 들어도 뜻이 통해야 합니다. 다음 컷으로 이어지는 문장(예: "…공부하고", "…전경으로", "…실습실에서")은 금지이며, 반드시 "~요", "~다", "!"처럼 문장을 끝내세요. 대사 앞뒤에 따옴표(")를 붙이지 마세요.
                    - 21자를 넘으면 프로그램이 문장 중간을 잘라 버립니다. 길면 수식어를 빼고 핵심만 남기세요.
                    - 입시·모집 연도를 언급할 때는 사용자가 과거 연도를 직접 적지 않은 한 반드시 "2027"(2027 수시·2027학년도) 기준으로 쓰고 2023·2024·2025·2026 등 과거 연도는 쓰지 마세요.
                    - 학교 이름은 반드시 정식 이름 "충남도립대학교"(줄여 쓸 때는 "충남도립대")로 쓰세요. "충남대", "충남대학교"는 다른 대학이므로 절대 쓰지 마세요.
                 4) visualPromptEn은 32~55 단어의 구체적인 시네마틱 영문 Kling 디렉팅 프롬프트로 작성하세요:
                    - 화면비율(%s), 35mm/85mm 렌즈감·카메라 구도·움직임, 시네마틱 자연광·색감, 해당 학과에 맞는 깔끔한 대학 캠퍼스/실습실 배경과 동작 포함
+                   - **TVCF 상단 여백(Clean Headroom)**: 인물 컷은 화면 상단 30%%에 깨끗한 배경 여백(generous clean upper headroom above the subject for broadcast graphics)이 남는 미디엄 샷/바스트 샷으로 연출하세요.
                    - <user_request>에 [첨부된 실제 캠퍼스·강의실 사진]이 있으면 가장 어울리는 사진 id를 scenes[].photoId에 지정하고, 강의실·실습실 컷에는 push-in zoom과 shallow depth of field를 포함하세요.
                    - 책상 위 음료수병·캔·종이컵·가방·어지러운 전선 등 잡동사니 없는 정돈된 공간(pristine clutter-free desks, clean blank walls)을 유지하고, 대학생 사복/과잠(비실험 학과 lab coat 금지), 화면에 글자·텍스트 오버레이·현수막·간판(예: text overlay '...', banner, sign)은 절대 쓰지 마세요.
                    - 1번 컷은 사람 없이 캠퍼스 전경만(no people in the foreground, speaker="NARRATOR"), 2번 컷부터는 말하는 영상이면 인물이 첫 1초부터 말하고 화면 밖 나레이션 전용이면 인물은 입을 열지 않고 자연스럽게 행동(without speaking)하게 작성하세요.
-                   - 말하는 영상(%s)이면 2번 컷 이후 대사 씬에 Kling 네이티브 음성(%s speaks clearly in Korean with a %s: "narrationKo")을 포함하고, 각 씬 JSON에 "speaker"("NARRATOR"|"A"|"B")와 "speakerLabel"("수험생"|"선배"|"교수님"|null)을 함께 출력하세요.
+                   - 말하는 영상(%s)이면 2번 컷 이후 대사 씬에 Kling 네이티브 음성(%s speaks clearly in Korean with a %s: "narrationKo")을 포함하고, **화면에 등장하는 인물의 성별과 괄호 안 voice 성별이 100%% 일치**하게 작성하며, 각 씬 JSON에 "speaker"("NARRATOR"|"A"|"B")와 "speakerLabel"("수험생"|"선배"|"교수님"|null)을 함께 출력하세요.
                 5) 특정 모델 ID 문자열을 프롬프트에 하드코딩하지 마세요.
                 6) 반드시 순수 JSON 객체만 출력하세요.
 
@@ -683,9 +704,10 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             for (int c = 0; c < cutCount; c++) {
                 JsonNode sc = (scenesNode.isArray() && c < scenesNode.size()) ? scenesNode.get(c) : null;
                 String rawNarration = sc != null ? sc.path("narrationKo").asText("").trim() : "";
-                String normalizedRaw = (!rawNarration.isBlank() && hasHangul(rawNarration) && !containsHanzi(rawNarration))
+                String sanitizedRaw = stripSpeakerRolePrefix(stripSurroundingQuotes(rawNarration));
+                String normalizedRaw = (!sanitizedRaw.isBlank() && hasHangul(sanitizedRaw) && !containsHanzi(sanitizedRaw))
                         ? normalizeAdmissionYear(
-                                normalizeSchoolName(stripSurroundingQuotes(rawNarration)),
+                                normalizeSchoolName(sanitizedRaw),
                                 command.title(), command.purpose(), command.scriptText(), ctaAns, factsJoined)
                         : command.dept() + "에서 미래를 시작하세요.";
                 narrations[i][c] = normalizedRaw;
@@ -732,11 +754,11 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         normalizeSchoolName(sc.path("label").asText("").trim()),
                         command.title(), command.purpose(), command.scriptText(), ctaAns, factsJoined) : "";
                 String label = (hasHangul(rawLabel) && !containsHanzi(rawLabel)) ? rawLabel : defaultCutLabel(sceneNo, cutCount);
-                // 다시 쓰기로도 못 고친 컷만 마지막 안전장치로 자르고 임의 인명·따옴표·과거 입시 연도·미완성 조사를 정제합니다 (v1.0.1).
+                // 다시 쓰기로도 못 고친 컷만 마지막 안전장치로 자르고 화자 접두사·임의 인명(풀네임 포함)·따옴표·과거 입시 연도·미완성 조사를 정제합니다 (v2.1).
                 String narration = clampKoreanNarration(
                         normalizeAdmissionYear(
                                 stripInventedNamePrefix(
-                                        stripSurroundingQuotes(narrations[i][c]),
+                                        stripSpeakerRolePrefix(stripSurroundingQuotes(narrations[i][c])),
                                         command.title(), command.purpose(), command.scriptText()),
                                 command.title(), command.purpose(), command.scriptText(), ctaAns, factsJoined),
                         MAX_NARRATION_NON_SPACE);
@@ -749,13 +771,19 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 String rawSpeaker = sc != null ? sc.path("speaker").asText("").trim().toUpperCase(Locale.ROOT) : "";
                 String rawSpeakerLabel = sc != null && !sc.path("speakerLabel").isNull()
                         ? sc.path("speakerLabel").asText("").trim() : "";
+                // v2.1: 컷의 시각적 주어 성별(female/male student, 여학생/남학생)을 짝/홀수 패리티보다 최우선해 성별↔목소리 역전 원천 차단!
+                String visualGender = resolveVisualGenderOverride(rawVisual, label, rawSpeakerLabel);
                 String resolvedSpeaker;
                 String resolvedSpeakerLabel;
                 if (sceneNo <= 1 || isOffScreenVo || !isTalking) {
                     resolvedSpeaker = "NARRATOR";
                     resolvedSpeakerLabel = null;
                 } else if (isTwoPerson) {
-                    if ("A".equals(rawSpeaker) || "B".equals(rawSpeaker)) {
+                    if ("F".equals(visualGender)) {
+                        resolvedSpeaker = isMale ? "B" : "A";
+                    } else if ("M".equals(visualGender)) {
+                        resolvedSpeaker = isMale ? "A" : "B";
+                    } else if ("A".equals(rawSpeaker) || "B".equals(rawSpeaker)) {
                         resolvedSpeaker = rawSpeaker;
                     } else {
                         resolvedSpeaker = (sceneNo % 2 == 1) ? "B" : "A";
@@ -769,8 +797,18 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                             ? rawSpeakerLabel : null;
                 }
                 boolean useSecondSpeaker = isTwoPerson && "B".equals(resolvedSpeaker);
-                String cutPronoun = useSecondSpeaker ? (isMale ? "She" : "He") : pronoun;
-                String cutVoice = useSecondSpeaker ? secondVoiceProfile : voiceProfile;
+                boolean effectiveMaleCut;
+                if ("M".equals(visualGender)) {
+                    effectiveMaleCut = true;
+                } else if ("F".equals(visualGender)) {
+                    effectiveMaleCut = false;
+                } else {
+                    effectiveMaleCut = useSecondSpeaker ? !isMale : isMale;
+                }
+                String cutPronoun = effectiveMaleCut ? "He" : "She";
+                String cutVoice = effectiveMaleCut
+                        ? (isMale ? voiceProfile : secondVoiceProfile)
+                        : (isMale ? secondVoiceProfile : voiceProfile);
                 String safeVisual = enforceVisualPromptSafety(
                         rawVisual, ratio, sceneNo > 1 && !isNoCharacter,
                         injectNativeSpeech, cutPronoun, cutVoice, narration);
@@ -947,7 +985,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         ? clampKoreanNarration(
                                 normalizeAdmissionYear(
                                         stripInventedNamePrefix(
-                                                normalizeSchoolName(stripSurroundingQuotes(rawNarration)),
+                                                normalizeSchoolName(stripSpeakerRolePrefix(stripSurroundingQuotes(rawNarration))),
                                                 command.title(), command.revisionPrompt()),
                                         command.title(), command.revisionPrompt()),
                                 MAX_NARRATION_NON_SPACE)
@@ -960,13 +998,18 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 String revSpeaker = scNode != null ? scNode.path("speaker").asText("").trim().toUpperCase(Locale.ROOT) : "";
                 String revSpeakerLabel = scNode != null && !scNode.path("speakerLabel").isNull()
                         ? scNode.path("speakerLabel").asText("").trim() : "";
+                String visualGender = resolveVisualGenderOverride(rawVisual, label, revSpeakerLabel);
                 String resolvedSpeaker;
                 String resolvedSpeakerLabel;
                 if (oldSc.sceneNo() <= 1 || !isTalking) {
                     resolvedSpeaker = "NARRATOR";
                     resolvedSpeakerLabel = null;
                 } else if (isTwoPerson) {
-                    if ("A".equals(revSpeaker) || "B".equals(revSpeaker)) {
+                    if ("F".equals(visualGender)) {
+                        resolvedSpeaker = isMale ? "B" : "A";
+                    } else if ("M".equals(visualGender)) {
+                        resolvedSpeaker = isMale ? "A" : "B";
+                    } else if ("A".equals(revSpeaker) || "B".equals(revSpeaker)) {
                         resolvedSpeaker = revSpeaker;
                     } else if ("A".equalsIgnoreCase(oldSc.speaker()) || "B".equalsIgnoreCase(oldSc.speaker())) {
                         resolvedSpeaker = oldSc.speaker().toUpperCase(Locale.ROOT);
@@ -984,12 +1027,16 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                             ? revSpeakerLabel : oldSc.speakerLabel();
                 }
                 boolean useSecondSpeaker = isTwoPerson && "B".equals(resolvedSpeaker);
+                boolean effectiveMaleCut = "M".equals(visualGender)
+                        ? true
+                        : ("F".equals(visualGender) ? false : (useSecondSpeaker ? !isMale : isMale));
+                String cutPronoun = effectiveMaleCut ? "He" : "She";
+                String cutVoice = effectiveMaleCut
+                        ? (isMale ? voiceProfile : secondVoiceProfile)
+                        : (isMale ? secondVoiceProfile : voiceProfile);
                 String safeVisual = enforceVisualPromptSafety(
                         rawVisual, ratio, oldSc.sceneNo() > 1 && !isNoCharacter,
-                        injectNativeSpeech,
-                        useSecondSpeaker ? (isMale ? "She" : "He") : pronoun,
-                        useSecondSpeaker ? secondVoiceProfile : voiceProfile,
-                        narration);
+                        injectNativeSpeech, cutPronoun, cutVoice, narration);
                 if (isTwoPerson && oldSc.sceneNo() > 1) {
                     String lowerVis = safeVisual.toLowerCase(Locale.ROOT);
                     if (!lowerVis.contains("over-the-shoulder") || !lowerVis.contains("closed lips")) {
@@ -1696,13 +1743,16 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
 
     /**
      * 컷 대사가 5초 상한(공백 제외 maxNonSpaceChars자, 공백 포함 28자)을 넘거나
-     * "…공부할 수", "…공부하고"처럼 문장이 끝나지 않으면 true.
+     * "…공부할 수", "…공부하고"처럼 문장이 끝나지 않거나, 3인칭 지문형("~걷는 중", "~하는 대학생")이면 true.
      */
     public static boolean needsNarrationRewrite(String text, int maxNonSpaceChars) {
         if (text == null || text.isBlank()) {
             return false;
         }
         String normalized = text.trim().replaceAll("\\s+", " ");
+        if (STAGE_DIRECTION_ENDING_PATTERN.matcher(normalized).find()) {
+            return true;
+        }
         long nonSpace = normalized.chars().filter(ch -> !Character.isWhitespace(ch)).count();
         if (nonSpace > maxNonSpaceChars || normalized.length() > MAX_NARRATION_TOTAL_CHARS) {
             return true;
@@ -1711,33 +1761,104 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     }
 
     /**
-     * 사용자 입력에 없는 임의의 주인공 이름("민수, ...", "지민아, ...", "수진과 준호, ...")을
-     * 7~8B 모델이 임의로 붙인 경우 깔끔히 제거합니다 (v2.19 / v1.0.1 2인 짝이름 확장).
+     * 대사 본문 앞에 LLM이 섞어 넣은 화자 접두사("여자 학생 (B):", "남자 학생 (A):", "수험생:", "Speaker A:")를 제거합니다 (v2.1).
+     */
+    public static String stripSpeakerRolePrefix(String narration) {
+        if (narration == null || narration.isBlank()) {
+            return narration == null ? "" : "";
+        }
+        String s = narration.trim();
+        for (int pass = 0; pass < 2; pass++) {
+            String next = SPEAKER_ROLE_PREFIX_PATTERN.matcher(s).replaceFirst("").trim();
+            if (next.equals(s) || next.length() < 4) {
+                break;
+            }
+            s = next;
+        }
+        return s;
+    }
+
+    /**
+     * 컷의 시각적 연출(visualPromptEn)·장면명(label)·화자 라벨(speakerLabel)에서 명시적인 단일 성별 단서를 추출합니다 (v2.1).
+     * <p>2인 대화에서 짝/홀수 컷 패리티가 실제 화면 인물 성별과 충돌해 여학생 컷에 남성 음성이, 남학생 컷에 여성 음성이
+     * 강제 주입되는 역전 버그(#24·#25·#26)를 원천 차단합니다.</p>
+     *
+     * @return 명시적 여성 단서만 있으면 {@code "F"}, 남성 단서만 있으면 {@code "M"}, 둘 다 있거나 불명확하면 {@code null}
+     */
+    public static String resolveVisualGenderOverride(String rawVisual, String label, String speakerLabel) {
+        String visualNoSpeech = rawVisual == null ? "" : KOREAN_SPEECH_CLAUSE_PATTERN.matcher(rawVisual).replaceAll("");
+        visualNoSpeech = VOICE_PAREN_PATTERN.matcher(visualNoSpeech).replaceAll("");
+        // 1순위: 장면명·화자 라벨에 명시된 성별 (예: "여자 대학생 화자", "남학생 질문")
+        String meta = ((label == null ? "" : label) + " " + (speakerLabel == null ? "" : speakerLabel)).trim();
+        if (!meta.isEmpty()) {
+            boolean metaF = VISUAL_FEMALE_CUE_PATTERN.matcher(meta).find();
+            boolean metaM = VISUAL_MALE_CUE_PATTERN.matcher(meta).find();
+            if (metaF && !metaM) return "F";
+            if (metaM && !metaF) return "M";
+        }
+        // 2순위: 영문 시각 연출(음성 괄호 제외)의 명시적 단일 성별 주어
+        if (!visualNoSpeech.isBlank()) {
+            boolean visF = VISUAL_FEMALE_CUE_PATTERN.matcher(visualNoSpeech).find();
+            boolean visM = VISUAL_MALE_CUE_PATTERN.matcher(visualNoSpeech).find();
+            if (visF && !visM) return "F";
+            if (visM && !visF) return "M";
+        }
+        return null;
+    }
+
+    /**
+     * 사용자 입력에 없는 임의의 주인공 이름("민수, ...", "지민아, ...", "수진과 준호, ...", 문장 중 "임철수, ...")을
+     * LLM이 임의로 붙인 경우 깔끔히 제거합니다 (v2.19 / v1.0.1 / v2.1 성씨 포함 풀네임 확장).
      */
     public static String stripInventedNamePrefix(String narration, String... userInputs) {
         if (narration == null || narration.isBlank()) {
             return narration == null ? "" : narration;
         }
-        String trimmed = stripSurroundingQuotes(narration);
+        String trimmed = stripSpeakerRolePrefix(stripSurroundingQuotes(narration));
         Matcher pairMatcher = INVENTED_PAIR_NAME_PREFIX_PATTERN.matcher(trimmed);
         if (pairMatcher.find()) {
             if (!containsAnyInventedNameInUserInputs(pairMatcher.group(), userInputs)) {
                 String cleaned = trimmed.substring(pairMatcher.end()).trim();
                 if (cleaned.length() >= 6) {
-                    return cleaned;
+                    trimmed = cleaned;
                 }
             }
-            return trimmed;
         }
         Matcher m = INVENTED_NAME_PREFIX_PATTERN.matcher(trimmed);
-        if (!m.find()) {
-            return trimmed;
+        if (m.find() && !containsAnyInventedNameInUserInputs(m.group(), userInputs)) {
+            String cleaned = trimmed.substring(m.end()).trim();
+            if (cleaned.length() >= 6) {
+                trimmed = cleaned;
+            }
         }
-        if (containsAnyInventedNameInUserInputs(m.group(), userInputs)) {
-            return trimmed;
+        // 문장 중간에 삽입된 성씨 포함 임의 3글자 인명(예: "컴퓨터공학과 2학년 임철수, 소개합니다." -> "컴퓨터공학과 2학년, 소개합니다.")
+        Matcher fullMatcher = INVENTED_FULL_NAME_PATTERN.matcher(trimmed);
+        if (fullMatcher.find()) {
+            StringBuffer sb = new StringBuffer();
+            fullMatcher.reset();
+            boolean changed = false;
+            while (fullMatcher.find()) {
+                String matched = fullMatcher.group().trim();
+                if (!containsAnyInventedNameInUserInputs(matched, userInputs)) {
+                    fullMatcher.appendReplacement(sb, "");
+                    changed = true;
+                } else {
+                    fullMatcher.appendReplacement(sb, Matcher.quoteReplacement(fullMatcher.group()));
+                }
+            }
+            fullMatcher.appendTail(sb);
+            if (changed) {
+                String candidate = sb.toString()
+                        .replaceAll("\\s+,", ",")
+                        .replaceAll("^[,:\\-\\s]+", "")
+                        .replaceAll("\\s{2,}", " ")
+                        .trim();
+                if (candidate.length() >= 6) {
+                    trimmed = candidate;
+                }
+            }
         }
-        String cleaned = trimmed.substring(m.end()).trim();
-        return cleaned.length() >= 6 ? cleaned : trimmed;
+        return trimmed;
     }
 
     private static boolean containsAnyInventedNameInUserInputs(String matchedPrefix, String... userInputs) {

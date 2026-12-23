@@ -26,3 +26,15 @@ export interface TvcfOverlayProps {
   accentColor: string;
   beats: TvcfBeat[];
 }
+
+export interface EndingCardProps {
+  width: number;
+  height: number;
+  fps: number;
+  durationSec: number;
+  badge: string;
+  headline: string;
+  subline: string;
+  cta: string;
+  accentColor?: string;
+}

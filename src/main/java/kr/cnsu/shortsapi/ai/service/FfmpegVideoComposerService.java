@@ -100,18 +100,31 @@ public class FfmpegVideoComposerService {
     private final SubtitleSrtService subtitleSrtService;
     private final SubtitleAssGeneratorService subtitleAssGeneratorService;
     private final MediaStorageService storageService;
+    private final SfxLibraryService sfxLibraryService;
 
     @Autowired
     public FfmpegVideoComposerService(
             AiPipelineProperties aiProperties,
             SubtitleSrtService subtitleSrtService,
             SubtitleAssGeneratorService subtitleAssGeneratorService,
-            MediaStorageService storageService
+            MediaStorageService storageService,
+            SfxLibraryService sfxLibraryService
     ) {
         this.aiProperties = aiProperties;
         this.subtitleSrtService = subtitleSrtService;
         this.subtitleAssGeneratorService = subtitleAssGeneratorService;
         this.storageService = storageService;
+        this.sfxLibraryService = sfxLibraryService;
+    }
+
+    /** 단위 테스트 하위 호환용 4-인자 생성자. */
+    public FfmpegVideoComposerService(
+            AiPipelineProperties aiProperties,
+            SubtitleSrtService subtitleSrtService,
+            SubtitleAssGeneratorService subtitleAssGeneratorService,
+            MediaStorageService storageService
+    ) {
+        this(aiProperties, subtitleSrtService, subtitleAssGeneratorService, storageService, null);
     }
 
     /** 단위 테스트 하위 호환용 3-인자 생성자. */
@@ -120,7 +133,7 @@ public class FfmpegVideoComposerService {
             SubtitleSrtService subtitleSrtService,
             MediaStorageService storageService
     ) {
-        this(aiProperties, subtitleSrtService, new SubtitleAssGeneratorService(aiProperties, storageService), storageService);
+        this(aiProperties, subtitleSrtService, new SubtitleAssGeneratorService(aiProperties, storageService), storageService, null);
     }
 
     /**
@@ -766,6 +779,26 @@ public class FfmpegVideoComposerService {
             int fallbackHeight,
             int fallbackDurationSec
     ) {
+        return appendOfficialEndingCard(
+                mainVideoPath, outputPath, spec, showWatermark, watermarkFilePath,
+                fallbackWidth, fallbackHeight, fallbackDurationSec, null);
+    }
+
+    /**
+     * AI 생성 영상 뒤에 2.5초 공식 엔딩카드(Remotion 애니메이션 MP4 우선, 미가용 시 FFmpeg 브랜드 카드 폴백)와
+     * 따뜻한 브랜드 차임(CHIME) 오디오 꼬리를 결합해 엔딩 무음(2.5~3.2초 공백)을 원천 해소합니다 (v2.1).
+     */
+    public boolean appendOfficialEndingCard(
+            Path mainVideoPath,
+            Path outputPath,
+            EndingCardSpec spec,
+            boolean showWatermark,
+            Path watermarkFilePath,
+            int fallbackWidth,
+            int fallbackHeight,
+            int fallbackDurationSec,
+            Path animatedCardVideoPath
+    ) {
         if (mainVideoPath == null || outputPath == null || spec == null || !spec.enabled()
                 || !Files.isRegularFile(mainVideoPath) || !isFfmpegAvailable()) {
             return false;
@@ -778,6 +811,11 @@ public class FfmpegVideoComposerService {
         double cardDur = 2.5;
         double fadeDur = 0.35;
         double mainFadeStart = Math.max(0.5, mainDur - fadeDur);
+
+        boolean useAnimatedCard = animatedCardVideoPath != null && isRealMediaSize(animatedCardVideoPath);
+        Path chimeWav = (sfxLibraryService != null)
+                ? sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.CHIME) : null;
+        boolean useChimeAudio = chimeWav != null && isRealMediaSize(chimeWav);
 
         String baseName = outputPath.getFileName().toString();
         Path badgeFile = outputPath.resolveSibling(baseName + ".ec.badge.txt");
@@ -803,10 +841,12 @@ public class FfmpegVideoComposerService {
                 subline = wrapCardLineForWidth(subline, 18);
                 badge = wrapCardLineForWidth(badge, 20);
             }
-            Files.writeString(badgeFile, badge, StandardCharsets.UTF_8);
-            Files.writeString(headFile, headline, StandardCharsets.UTF_8);
-            Files.writeString(subFile, subline, StandardCharsets.UTF_8);
-            Files.writeString(ctaFile, cta, StandardCharsets.UTF_8);
+            if (!useAnimatedCard) {
+                Files.writeString(badgeFile, badge, StandardCharsets.UTF_8);
+                Files.writeString(headFile, headline, StandardCharsets.UTF_8);
+                Files.writeString(subFile, subline, StandardCharsets.UTF_8);
+                Files.writeString(ctaFile, cta, StandardCharsets.UTF_8);
+            }
 
             // 각 줄의 추정 em 폭을 프레임 내부 가용 폭(innerW)과 비교해 폰트 크기를 자동 축소
             int badgeSize = fitCardFontSize(badge, innerW, 13, Math.max(16, (int) Math.round(height * (portrait ? 0.021 : 0.030))));
@@ -816,19 +856,34 @@ public class FfmpegVideoComposerService {
             String fontArg = resolveFontArg();
 
             String nativeFps = formatFpsArg(probeVideoFps(mainVideoPath, 24.0));
-            String fc = buildEndingCardFilterComplex(
-                    width, height, mainDur, cardDur, fadeDur, mainFadeStart, hasAudio,
-                    padX, padY, barX, barW, barH, fontArg,
-                    badgeFile, headFile, subFile, ctaFile,
-                    badgeSize, headSize, subSize, ctaSize,
-                    showWatermark, watermarkFilePath, nativeFps);
-
             List<String> cmd = new ArrayList<>();
             cmd.add(ffmpegBinary());
             cmd.add("-nostdin");
             cmd.add("-y");
             cmd.add("-i");
             cmd.add(mainVideoPath.toString());
+            int nextIdx = 1;
+            int animatedCardIdx = -1;
+            if (useAnimatedCard) {
+                animatedCardIdx = nextIdx++;
+                cmd.add("-i");
+                cmd.add(animatedCardVideoPath.toString());
+            }
+            int chimeAudioIdx = -1;
+            if (useChimeAudio) {
+                chimeAudioIdx = nextIdx++;
+                cmd.add("-i");
+                cmd.add(chimeWav.toString());
+            }
+
+            String fc = buildEndingCardFilterComplex(
+                    width, height, mainDur, cardDur, fadeDur, mainFadeStart, hasAudio,
+                    padX, padY, barX, barW, barH, fontArg,
+                    badgeFile, headFile, subFile, ctaFile,
+                    badgeSize, headSize, subSize, ctaSize,
+                    showWatermark, watermarkFilePath, nativeFps,
+                    animatedCardIdx, chimeAudioIdx);
+
             cmd.add("-filter_complex");
             cmd.add(fc);
             cmd.add("-map");
@@ -883,6 +938,22 @@ public class FfmpegVideoComposerService {
             int badgeSize, int headSize, int subSize, int ctaSize,
             boolean showWatermark, Path watermarkFilePath, String nativeFps
     ) {
+        return buildEndingCardFilterComplex(
+                width, height, mainDur, cardDur, fadeDur, mainFadeStart, hasAudio,
+                padX, padY, barX, barW, barH, fontArg,
+                badgeFile, headFile, subFile, ctaFile,
+                badgeSize, headSize, subSize, ctaSize,
+                showWatermark, watermarkFilePath, nativeFps, -1, -1);
+    }
+
+    String buildEndingCardFilterComplex(
+            int width, int height, double mainDur, double cardDur, double fadeDur, double mainFadeStart,
+            boolean hasAudio, int padX, int padY, int barX, int barW, int barH, String fontArg,
+            Path badgeFile, Path headFile, Path subFile, Path ctaFile,
+            int badgeSize, int headSize, int subSize, int ctaSize,
+            boolean showWatermark, Path watermarkFilePath, String nativeFps,
+            int animatedCardIdx, int chimeAudioIdx
+    ) {
         String cardDurStr = String.format(java.util.Locale.US, "%.2f", cardDur);
         String fadeDurStr = String.format(java.util.Locale.US, "%.2f", fadeDur);
         String mainDurStr = String.format(java.util.Locale.US, "%.2f", mainDur);
@@ -890,36 +961,49 @@ public class FfmpegVideoComposerService {
         int wmSize = Math.max(18, (int) Math.round(height * 0.022));
 
         StringBuilder cardVf = new StringBuilder();
-        cardVf.append("color=c=#0F2744:s=").append(width).append("x").append(height)
-                .append(":r=").append(safeFps).append(":d=").append(cardDurStr)
-                .append(",format=yuv420p")
-                // 은은한 브랜드 프레임 + 중앙 상단 골드 포인트 바
-                .append(",drawbox=x=").append(padX).append(":y=").append(padY)
-                .append(":w=").append(width - padX * 2).append(":h=").append(height - padY * 2)
-                .append(":color=#D4AF37@0.35:t=2")
-                .append(",drawbox=x=").append(barX).append(":y=").append((int) Math.round(height * 0.31))
-                .append(":w=").append(barW).append(":h=").append(barH).append(":color=#D4AF37@0.95:t=fill")
-                .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(badgeFile))
-                .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.24))
-                .append(":fontsize=").append(badgeSize).append(":fontcolor=#E8D28A")
-                .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(headFile))
-                .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.40))
-                .append(":fontsize=").append(headSize).append(":fontcolor=white")
-                .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(subFile))
-                .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.56))
-                .append(":fontsize=").append(subSize).append(":fontcolor=#D6E4F5")
-                .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(ctaFile))
-                .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.72))
-                .append(":fontsize=").append(ctaSize).append(":fontcolor=white@0.95:box=1:boxcolor=#1D4ED8@0.75:boxborderw=12");
-        if (showWatermark && watermarkFilePath != null && Files.isRegularFile(watermarkFilePath)) {
-            cardVf.append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(watermarkFilePath))
-                    .append("':expansion=none:x=w-tw-24:y=24:fontsize=").append(wmSize)
-                    .append(":fontcolor=white@0.85:box=1:boxcolor=black@0.45:boxborderw=8");
+        if (animatedCardIdx >= 0) {
+            cardVf.append("[").append(animatedCardIdx).append(":v]scale=").append(width).append(":").append(height)
+                    .append(":force_original_aspect_ratio=decrease:flags=lanczos,pad=").append(width).append(":").append(height)
+                    .append(":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=").append(safeFps)
+                    .append(",trim=0:").append(cardDurStr).append(",format=yuv420p");
+            if (showWatermark && watermarkFilePath != null && Files.isRegularFile(watermarkFilePath)) {
+                cardVf.append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(watermarkFilePath))
+                        .append("':expansion=none:x=w-tw-24:y=24:fontsize=").append(wmSize)
+                        .append(":fontcolor=white@0.85:box=1:boxcolor=black@0.45:boxborderw=8");
+            }
+            cardVf.append(",setpts=PTS-STARTPTS[vcard];");
+        } else {
+            cardVf.append("color=c=#0F2744:s=").append(width).append("x").append(height)
+                    .append(":r=").append(safeFps).append(":d=").append(cardDurStr)
+                    .append(",format=yuv420p")
+                    // 은은한 브랜드 프레임 + 중앙 상단 골드 포인트 바
+                    .append(",drawbox=x=").append(padX).append(":y=").append(padY)
+                    .append(":w=").append(width - padX * 2).append(":h=").append(height - padY * 2)
+                    .append(":color=#D4AF37@0.35:t=2")
+                    .append(",drawbox=x=").append(barX).append(":y=").append((int) Math.round(height * 0.31))
+                    .append(":w=").append(barW).append(":h=").append(barH).append(":color=#D4AF37@0.95:t=fill")
+                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(badgeFile))
+                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.24))
+                    .append(":fontsize=").append(badgeSize).append(":fontcolor=#E8D28A")
+                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(headFile))
+                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.40))
+                    .append(":fontsize=").append(headSize).append(":fontcolor=white")
+                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(subFile))
+                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.56))
+                    .append(":fontsize=").append(subSize).append(":fontcolor=#D6E4F5")
+                    .append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(ctaFile))
+                    .append("':expansion=none:x=(w-tw)/2:y=").append((int) Math.round(height * 0.72))
+                    .append(":fontsize=").append(ctaSize).append(":fontcolor=white@0.95:box=1:boxcolor=#1D4ED8@0.75:boxborderw=12");
+            if (showWatermark && watermarkFilePath != null && Files.isRegularFile(watermarkFilePath)) {
+                cardVf.append(",drawtext=").append(fontArg).append("textfile='").append(escapeFilterPath(watermarkFilePath))
+                        .append("':expansion=none:x=w-tw-24:y=24:fontsize=").append(wmSize)
+                        .append(":fontcolor=white@0.85:box=1:boxcolor=black@0.45:boxborderw=8");
+            }
+            cardVf.append(",fade=t=in:st=0:d=").append(fadeDurStr)
+                    .append(",fade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", Math.max(0.2, cardDur - fadeDur)))
+                    .append(":d=").append(fadeDurStr)
+                    .append(",setpts=PTS-STARTPTS[vcard];");
         }
-        cardVf.append(",fade=t=in:st=0:d=").append(fadeDurStr)
-                .append(",fade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", Math.max(0.2, cardDur - fadeDur)))
-                .append(":d=").append(fadeDurStr)
-                .append(",setpts=PTS-STARTPTS[vcard];");
 
         StringBuilder fc = new StringBuilder();
         fc.append("[0:v]scale=").append(width).append(":").append(height)
@@ -931,15 +1015,28 @@ public class FfmpegVideoComposerService {
                 .append("[vmain];");
         fc.append(cardVf);
         fc.append("[vmain][vcard]concat=n=2:v=1:a=0[vout];");
+        String cardAudioExpr = (chimeAudioIdx >= 0)
+                ? "[" + chimeAudioIdx + ":a]" + AUDIO_NORM_FILTER
+                        + ",volume=0.45,apad=whole_dur=" + cardDurStr
+                        + ",atrim=0:" + cardDurStr
+                        + ",afade=t=out:st=" + String.format(java.util.Locale.US, "%.2f", Math.max(0.2, cardDur - 0.55))
+                        + ":d=0.55,asetpts=PTS-STARTPTS[acard];"
+                : "anullsrc=r=44100:cl=stereo,atrim=0:" + cardDurStr
+                        + ",asetpts=PTS-STARTPTS," + AUDIO_NORM_FILTER + "[acard];";
         if (hasAudio) {
             fc.append("[0:a]").append(AUDIO_NORM_FILTER)
                     .append(",apad=whole_dur=").append(mainDurStr)
                     .append(",atrim=0:").append(mainDurStr)
                     .append(",asetpts=PTS-STARTPTS")
-                    .append(",afade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", Math.max(0.2, mainDur - 0.8)))
-                    .append(":d=0.80[amain];")
-                    .append("anullsrc=r=44100:cl=stereo,atrim=0:").append(cardDurStr)
-                    .append(",asetpts=PTS-STARTPTS,").append(AUDIO_NORM_FILTER).append("[acard];")
+                    .append(",afade=t=out:st=").append(String.format(java.util.Locale.US, "%.2f", Math.max(0.2, mainDur - 0.65)))
+                    .append(":d=0.65[amain];")
+                    .append(cardAudioExpr)
+                    .append("[amain][acard]concat=n=2:v=0:a=1,")
+                    .append(AUDIO_SAFETY_LIMITER).append("[aout]");
+        } else if (chimeAudioIdx >= 0) {
+            fc.append("anullsrc=r=44100:cl=stereo,atrim=0:").append(mainDurStr)
+                    .append(",asetpts=PTS-STARTPTS,").append(AUDIO_NORM_FILTER).append("[amain];")
+                    .append(cardAudioExpr)
                     .append("[amain][acard]concat=n=2:v=0:a=1,")
                     .append(AUDIO_SAFETY_LIMITER).append("[aout]");
         } else {
@@ -1720,7 +1817,7 @@ public class FfmpegVideoComposerService {
             if (rendered && attachEndingCard) {
                 rendered = appendOfficialEndingCard(
                         targetPath, outPath, req.endingCard(), req.showWatermark(), activeWm,
-                        width, height, Math.max(5, req.fallbackDurationSec()));
+                        width, height, Math.max(5, req.fallbackDurationSec()), req.animatedEndingCardPath());
                 if (!rendered) {
                     Files.move(targetPath, outPath, StandardCopyOption.REPLACE_EXISTING);
                     rendered = Files.isRegularFile(outPath) && Files.size(outPath) > 0;
@@ -1928,8 +2025,21 @@ public class FfmpegVideoComposerService {
             EndingCardSpec endingCard,
             AspectRatioCode aspectRatio,
             VideoResolution resolution,
-            int fallbackDurationSec
-    ) {}
+            int fallbackDurationSec,
+            Path animatedEndingCardPath
+    ) {
+        public TvcfCompositeRequest(
+                Long requestId, int version, String rawMasterKey,
+                Path behindOverlayPath, Path matteVideoPath, Path frontOverlayPath,
+                SubtitleStyleCode subtitleStyle, boolean showWatermark, String watermarkText,
+                List<SubtitleCueDto> cues, List<SfxTrigger> sfxTriggers, EndingCardSpec endingCard,
+                AspectRatioCode aspectRatio, VideoResolution resolution, int fallbackDurationSec
+        ) {
+            this(requestId, version, rawMasterKey, behindOverlayPath, matteVideoPath, frontOverlayPath,
+                    subtitleStyle, showWatermark, watermarkText, cues, sfxTriggers, endingCard,
+                    aspectRatio, resolution, fallbackDurationSec, null);
+        }
+    }
 
     /** OS별 기본 한글 폰트 자동 탐색 후보 목록 (Windows 맑은 고딕 → Linux Noto/나눔 → macOS AppleSDGothicNeo) */
     private static final List<String> FALLBACK_CJK_FONT_CANDIDATES = List.of(
