@@ -7,8 +7,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
+import soundfile as sf
 import torch
-import torchaudio
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 
@@ -147,7 +147,8 @@ def generate_foley(
                     peak = float(audio.abs().max().item()) if audio.numel() > 0 else 0.0
                     if peak > 0.95:
                         audio = audio * (0.90 / peak)
-                    torchaudio.save(str(out_wav), audio, int(seq_cfg.sampling_rate))
+                    # soundfile expects [samples, channels] float32/PCM16
+                    sf.write(str(out_wav), audio.transpose(0, 1).numpy(), int(seq_cfg.sampling_rate), subtype="PCM_16")
 
                 wav_bytes = out_wav.read_bytes()
                 log.info(
