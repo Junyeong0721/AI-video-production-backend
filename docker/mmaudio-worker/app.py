@@ -1,0 +1,170 @@
+import gc
+import logging
+import os
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+import torch
+import torchaudio
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response
+
+from mmaudio.eval_utils import ModelConfig, all_model_cfg, generate, load_video
+from mmaudio.model.flow_matching import FlowMatching
+from mmaudio.model.networks import MMAudio, get_my_mmaudio
+from mmaudio.model.utils.features_utils import FeaturesUtils
+
+torch.backends.cuda.matmul.allow_tf32 = True
+torch.backends.cudnn.allow_tf32 = True
+
+logging.basicConfig(level=logging.INFO, format="[mmaudio-worker] %(levelname)s %(message)s")
+log = logging.getLogger("mmaudio-worker")
+
+VARIANT = os.environ.get("MMAUDIO_VARIANT", "small_44k").strip() or "small_44k"
+NUM_STEPS = int(os.environ.get("MMAUDIO_STEPS", "20"))
+CFG_STRENGTH = float(os.environ.get("MMAUDIO_CFG", "4.5"))
+DEFAULT_NEG_PROMPT = (
+    "speech, human voice, talking, shouting, singing, vocals, music, melody, "
+    "loud harsh noise, distortion, static, clipping, siren"
+)
+
+app = FastAPI(title="CNSU RTX 4090 MMAudio 44.1kHz Foley Worker (Phase 3C · $0)")
+
+_lock = threading.Lock()
+_net: Optional[MMAudio] = None
+_feature_utils: Optional[FeaturesUtils] = None
+_model_cfg: Optional[ModelConfig] = None
+_dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+
+
+def _ensure_loaded_on_cpu() -> tuple[MMAudio, FeaturesUtils, ModelConfig]:
+    """
+    가중치를 1회 다운로드·초기화해 시스템 RAM(CPU)에 상주시킵니다.
+    유휴 시 GPU VRAM 점유율 0 MiB를 유지해 Ollama(14B/7B-VL)·Whisper·RVM·MusicGen과 충돌하지 않습니다.
+    """
+    global _net, _feature_utils, _model_cfg
+    if _net is not None and _feature_utils is not None and _model_cfg is not None:
+        return _net, _feature_utils, _model_cfg
+
+    if VARIANT not in all_model_cfg:
+        raise RuntimeError(f"Unsupported MMAudio variant: {VARIANT}")
+    t0 = time.time()
+    cfg: ModelConfig = all_model_cfg[VARIANT]
+    cfg.download_if_needed()
+
+    net: MMAudio = get_my_mmaudio(cfg.model_name).to("cpu", _dtype).eval()
+    net.load_weights(torch.load(cfg.model_path, map_location="cpu", weights_only=True))
+
+    feature_utils = FeaturesUtils(
+        tod_vae_ckpt=cfg.vae_path,
+        synchformer_ckpt=cfg.synchformer_ckpt,
+        enable_conditions=True,
+        mode=cfg.mode,
+        bigvgan_vocoder_ckpt=cfg.bigvgan_16k_path,
+        need_vae_encoder=False,
+    ).to("cpu", _dtype).eval()
+
+    _net = net
+    _feature_utils = feature_utils
+    _model_cfg = cfg
+    log.info("Loaded MMAudio (%s) on CPU standby in %.1fs (0 MiB idle VRAM)", VARIANT, time.time() - t0)
+    return _net, _feature_utils, _model_cfg
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "service": "cnsu-mmaudio-foley-worker",
+        "variant": VARIANT,
+        "cuda": torch.cuda.is_available(),
+        "loaded_in_ram": _net is not None,
+    }
+
+
+@app.post("/foley")
+def generate_foley(
+    video: UploadFile = File(...),
+    prompt: str = Form("subtle natural ambient campus breeze, soft footsteps, gentle room tone"),
+    duration: float = Form(10.0),
+    negative_prompt: str = Form(DEFAULT_NEG_PROMPT),
+):
+    video_bytes = video.file.read()
+    if not video_bytes or len(video_bytes) < 512:
+        raise HTTPException(status_code=400, detail="Invalid or empty video payload")
+
+    target_dur = max(3.0, min(32.0, float(duration)))
+    safe_prompt = (prompt or "").strip()[:300] or "subtle natural ambient room tone and gentle campus breeze"
+    safe_neg = (negative_prompt or DEFAULT_NEG_PROMPT).strip()[:300]
+
+    with tempfile.TemporaryDirectory(prefix="cnsu-mmaudio-") as tmpdir:
+        in_path = Path(tmpdir) / "input.mp4"
+        out_wav = Path(tmpdir) / "foley.wav"
+        in_path.write_bytes(video_bytes)
+
+        with _lock:
+            t0 = time.time()
+            net, feature_utils, cfg = _ensure_loaded_on_cpu()
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            try:
+                net.to(device, _dtype)
+                feature_utils.to(device, _dtype)
+
+                with torch.inference_mode():
+                    video_info = load_video(in_path, target_dur)
+                    clip_frames = video_info.clip_frames.unsqueeze(0)
+                    sync_frames = video_info.sync_frames.unsqueeze(0)
+                    eff_dur = max(3.0, min(32.0, float(video_info.duration_sec)))
+
+                    seq_cfg = cfg.seq_cfg
+                    seq_cfg.duration = eff_dur
+                    net.update_seq_lengths(seq_cfg.latent_seq_len, seq_cfg.clip_seq_len, seq_cfg.sync_seq_len)
+
+                    rng = torch.Generator(device=device)
+                    rng.manual_seed(42)
+                    fm = FlowMatching(min_sigma=0, inference_mode="euler", num_steps=NUM_STEPS)
+
+                    audios = generate(
+                        clip_frames,
+                        sync_frames,
+                        [safe_prompt],
+                        negative_text=[safe_neg],
+                        feature_utils=feature_utils,
+                        net=net,
+                        fm=fm,
+                        rng=rng,
+                        cfg_strength=CFG_STRENGTH,
+                    )
+                    audio = audios.float().cpu()[0]
+                    if audio.ndim == 1:
+                        audio = audio.unsqueeze(0)
+                    # 스테레오 44.1kHz WAV 저장 (모노 출력일 경우 자연스럽게 2채널 복제)
+                    if audio.shape[0] == 1:
+                        audio = audio.repeat(2, 1)
+                    peak = float(audio.abs().max().item()) if audio.numel() > 0 else 0.0
+                    if peak > 0.95:
+                        audio = audio * (0.90 / peak)
+                    torchaudio.save(str(out_wav), audio, int(seq_cfg.sampling_rate))
+
+                wav_bytes = out_wav.read_bytes()
+                log.info(
+                    "Generated %.1fs 44.1kHz foley (%d bytes) in %.1fs on %s",
+                    eff_dur,
+                    len(wav_bytes),
+                    time.time() - t0,
+                    device,
+                )
+                return Response(content=wav_bytes, media_type="audio/wav")
+            except Exception as e:
+                log.exception("MMAudio foley generation failed")
+                raise HTTPException(status_code=500, detail=str(e))
+            finally:
+                # 추론 완료 즉시 CPU RAM으로 오프로드해 RTX 4090 VRAM 0 MiB 반환!
+                if device.type == "cuda":
+                    net.to("cpu")
+                    feature_utils.to("cpu")
+                    gc.collect()
+                    torch.cuda.empty_cache()
