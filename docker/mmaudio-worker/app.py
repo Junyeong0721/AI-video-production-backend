@@ -1,9 +1,11 @@
 import gc
+import json
 import logging
 import os
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -26,10 +28,46 @@ log = logging.getLogger("mmaudio-worker")
 VARIANT = os.environ.get("MMAUDIO_VARIANT", "small_44k").strip() or "small_44k"
 NUM_STEPS = int(os.environ.get("MMAUDIO_STEPS", "20"))
 CFG_STRENGTH = float(os.environ.get("MMAUDIO_CFG", "4.5"))
+OLLAMA_API_URL = os.environ.get("OLLAMA_API_URL", "http://ollama:11434").rstrip("/")
+MIN_FREE_VRAM_GB = float(os.environ.get("MMAUDIO_MIN_FREE_VRAM_GB", "5.5"))
 DEFAULT_NEG_PROMPT = (
     "speech, human voice, talking, shouting, singing, vocals, music, melody, "
     "loud harsh noise, distortion, static, clipping, siren"
 )
+
+
+def _free_ollama_vram_if_needed() -> None:
+    """RTX 4090 여유 VRAM이 부족할 때(<5.5GB) 유휴 상주 중인 Ollama 모델만 잠시 언로드해 OOM을 원천 차단합니다."""
+    if not torch.cuda.is_available() or not OLLAMA_API_URL:
+        return
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info()
+        if free_bytes >= MIN_FREE_VRAM_GB * (1024 ** 3):
+            return
+        req = urllib.request.Request(f"{OLLAMA_API_URL}/api/ps", method="GET")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for m in data.get("models", []):
+            name = m.get("name")
+            if not name:
+                continue
+            payload = json.dumps({"model": name, "keep_alive": 0}).encode("utf-8")
+            evict = urllib.request.Request(
+                f"{OLLAMA_API_URL}/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(evict, timeout=5):
+                    pass
+                log.info("Unloaded idle Ollama model %s to free VRAM for MMAudio", name)
+            except Exception as exc:
+                log.debug("Could not unload Ollama model %s: %s", name, exc)
+        time.sleep(0.6)
+        torch.cuda.empty_cache()
+    except Exception as exc:
+        log.debug("VRAM check / Ollama handshake skipped: %s", exc)
 
 app = FastAPI(title="CNSU RTX 4090 MMAudio 44.1kHz Foley Worker (Phase 3C · $0)")
 
@@ -110,6 +148,8 @@ def generate_foley(
             net, feature_utils, cfg = _ensure_loaded_on_cpu()
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             try:
+                if device.type == "cuda":
+                    _free_ollama_vram_if_needed()
                 net.to(device, _dtype)
                 feature_utils.to(device, _dtype)
 

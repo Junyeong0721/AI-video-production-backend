@@ -245,7 +245,7 @@ public class TvcfMotionOrchestratorService {
                     double bEnd = toDouble(beatMap.get("endSec"), Math.min(actualDur, bStart + 4.0));
                     double probeAt = Math.min(Math.max(0.2, actualDur - 0.3), bStart + Math.min(1.1, Math.max(0.3, (bEnd - bStart) * 0.35)));
                     double cover = composerService.probeMatteTopCenterCoverage(mattePath, probeAt);
-                    String placement = cover >= 0.16 ? "front_side" : "behind_top";
+                    String placement = cover >= 0.22 ? "front_side" : "behind_top";
                     beatMap.put("placement", placement);
                     if ("front_side".equals(placement)) {
                         log.info("RVM art-director: beat #{} top-center subject occlusion={}% at {}s -> adaptive front_side card",

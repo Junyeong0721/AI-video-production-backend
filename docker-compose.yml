@@ -139,6 +139,8 @@ services:
     environment:
       MMAUDIO_VARIANT: ${MMAUDIO_VARIANT:-small_44k}
       MMAUDIO_STEPS: ${MMAUDIO_STEPS:-20}
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      OLLAMA_API_URL: http://ollama:11434
     deploy:
       resources:
         reservations:
