@@ -11,8 +11,8 @@
 
 | 영역 | 저장소 / URL | 기술 스택 |
 | --- | --- | --- |
-| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V12`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `exaone3.5:7.8b`), GPU `whisper.cpp` CUDA(`0.27s`), GPU `MusicGen` CUDA(`4.2~7.9s`), `Kling 4.0 / 4.0 Flash` (연속 멀티샷 10~30초 · 네이티브 한국어 음성), `FFmpeg` (`171/171` 통과) |
-| **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`50/50` 통과) |
+| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V14`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `qwen2.5:14b` · 8GB VRAM 대안 `exaone3.5:7.8b`) + 로컬 VLM(`qwen2.5vl:7b` Vision QA), GPU `whisper.cpp` CUDA(`0.27s`), GPU `MusicGen` CUDA(`2.6~3.9s` + 방송 `sidechaincompress` 덕킹), GPU `RVM` 인물 분리, `Remotion` TVCF 모션그래픽·애니메이션 엔딩카드, `Kling 4.0 / 4.0 Flash` (연속 멀티샷 10~30초 · 네이티브 한국어 음성), `FFmpeg` (`191/191` 통과) |
+| **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`43/43` 통과) |
 | **Frontend 미리보기** | https://admission-shorts-studio.vercel.app | Vercel 자동 배포 |
 
 ---
@@ -21,6 +21,7 @@
 
 | 날짜 | 버전 / PR | 핵심 내용 |
 | --- | --- | --- |
+| 2026-12-24 | **`v2.2` (TVCF 스튜디오 품질 고도화)** | **방송급 TVCF 3-Layer 모션그래픽(`NeonPop`/`StudioFrame`/`RelayGame`/`CinemaTrailer`) + RTX 4090 로컬 `$0` AI 품질 파이프라인 완결 (`V1`~`V14`)** — ① `Ollama qwen2.5:14b`(24GB VRAM 권장) 업그레이드 + 2인 대화 남/여 화자 교대(`122Hz` 남 ↔ `210Hz` 여 실측) 및 A/B/C 시안 차별화·조사 짤림 자동 재작성 · ② FFmpeg `scdet` 시각 컷 전환 정밀 동기화 + `whisper.cpp` 프롬프트 조기종료 자동 복구 & 숫자 발음(`0원↔영원`) 정규화 · ③ RTX 4090 `RVM` 인물 분리 매트(4-연결 노이즈 제거·컷 리셋) + `Remotion` 4코너 안전영역(`NeonPop`/`StudioFrame`) 및 애니메이션 골드 엔딩카드·차임 · ④ `MusicGen` GPU HTTP/1.1 실연동(`2.6~3.9s`) + 방송 `sidechaincompress` 자동 덕킹(`-16 LUFS`) · ⑤ `qwen2.5vl:7b` 컷별 단독 Vision QA(`$0` · 온디맨드 재검수 + Video-Aware v2 수정 컨텍스트 자동 주입) · ⑥ 공식 실습실 사진(`cnsu-game-lab.jpg`) 책상 음료·잡동사니 완전 정제 및 조사 제거 TVCF 헤드라인 추출기 (**191/191 JUnit + 43/43 Vitest 통과**) |
 | 2026-12-22 | **`정식 v1.0`** | **정식 `v1.0` 릴리스 · 영상 내 깨진 텍스트·현수막 4계층 차단 · 기본 배경음악 `'배경음악 없음'`(Kling 네이티브 BGM) 전환 (`V1`~`V12` 무변경)** — 공식 실습실 사진 2종(`cnsu-iot-lab.jpg`, `cnsu-game-lab.jpg`) 현수막·스크린 텍스트 제거 + `stripForbiddenOnScreenText` 및 간판 유발 프롬프트 제거 + 화면 밖 나레이션 자동 인식 · 기본 `bgmPreset=NONE` 시 Kling `no background music` 제거(별도 분위기 선택 시에만 `MusicGen` 믹싱) + 5초 부분 재생성 `0.3s acrossfade`/`dynaudnorm` 평탄화 + Whisper/적응형 `-19dB` 자막 싱크 보강 (**171/171 JUnit + 50/50 Vitest = 221건 PASS**) |
 | 2026-12-22 | `BE v2.36 / FE v2.42` | **프롬프트 맞춤 AI 배경음악(`MusicGen` GPU `$0` 작곡 · 3단계 폴백) + `V11`~`V12` 프리셋별 맞춤 사진(최대 6장) 관리 구축 (`V1`~`V10` 무변경)** — 학교 RTX 4090 `cnsu-shorts-musicgen`(`docker/musicgen/`, `facebook/musicgen-small` FP16 · 15초 4.2초 / 30초 7.9초) 연동 + `BgmAssetResolver` 3단계 파이프라인(선택 분위기 유지 + `Ollama` 음악 디렉터 + `MusicGen` 고유 작곡 · SSRF/25MB 제한 · 18종 변주 폴백) · `V11`~`V12`(`preset_photos_json`) 및 `AdminScenarioPresetService` 프리셋별 사진 CRUD(공식 사진함+PC 업로드 · 고아 정리/삭제 보호) · 프론트 S08 사진 편집기·S03 프리셋 사진 분리 적용·진단 표시 (**171/171 JUnit + 50/50 Vitest = 221건 PASS**) |
 | 2026-12-22 | `BE v2.35 / FE v2.41` | **실무 중심 `S07 영상 보관 · 배포` 재정비 + 심층 보안·동시성·메모리 감사 완료 (`V1`~`V10` 무변경)** — 프론트엔드 `v2.41`에서 유튜브·SNS·공식 홈페이지 업로드용 MP4 · 자막(`.srt`) · AI 고지 포함 업로드 문구 보관함을 전면화하고 홈페이지 직접 삽입 링크/`<iframe>`는 선택 기능으로 분리 · 백엔드 `v2.35`(Whisper SSRF/BoundedHttpReader · 저메모리 스마트 썸네일 · 재비공개 서명 세대 · 유니코드 자막/화자 · 프리셋 원자 처리) 연동 유지 (**171/171 JUnit + 49/49 Vitest = 220건 PASS**) |
@@ -41,7 +42,7 @@
 | 2026-12-09 | `v2.13` ~ `v2.14` | Google TTS 영구 제거(`Kling` 네이티브 음성 단일화) · 10항목 다중 턴 AI 프롬프트 코치 · HMAC 서명 미디어 URL · 무손실 EXIF/GPS 자동 제거 · MP4 관리자 전용 통제 & `V2` 역할별 체크박스 권한 매트릭스 · S06 컷별 수정 프롬프트(`cutPrompts`) |
 | 2026-12-04 ~ 12-07 | `v2.0` ~ `v2.12` | S01~S08 전체 REST API 100% 완성 · `PipelineJobWorker` 비동기 워커 · D-n 자동 트리거/예약 배포 스케줄러 · PDF/DOCX/HWPX 텍스트 추출 · FFmpeg 클린 마스터(`-raw.mp4`) `$0` 자막 재합성 · Docker Compose 배포 패키지 |
 
-- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **171/171 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
+- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **191/191 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
 
 ---
 

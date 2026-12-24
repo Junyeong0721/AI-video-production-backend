@@ -666,11 +666,18 @@ public class TvcfMotionOrchestratorService {
 
     /**
      * 연출용 내부 컷 라벨("캠퍼스 드론 오프닝" 등) 대신 시청자에게 꽂히는 4~8자 내외 TVCF 핵심 광고 카피를 추출합니다.
+     *
+     * <p>조사("에서/으로/을/를")나 어색한 부사("정말/진짜")가 헤드라인 끝에 매달리지 않도록
+     * TVCF 키워드 우선 매칭 + 학과명 추출 + 한국어 조사 제거기를 적용합니다 (v2.2.2).</p>
      */
-    private static String extractTvcfAdHeadline(String narration, String sceneLabel, String fallback, int idx) {
+    static String extractTvcfAdHeadline(String narration, String sceneLabel, String fallback, int idx) {
         String text = narration == null ? "" : narration.trim();
+        boolean isQuestion = text.contains("?") || text.contains("되나요") || text.contains("인가요") || text.contains("할까요");
         if (text.contains("등록금") && (text.contains("0원") || text.contains("무료") || text.contains("제로"))) {
-            return "등록금 0원";
+            return isQuestion ? "등록금 0원?" : "등록금 0원";
+        }
+        if (text.contains("등록금") && text.contains("전액")) {
+            return isQuestion ? "등록금 전액?" : "등록금 0원";
         }
         if (text.contains("전액") && text.contains("장학")) {
             return "전액장학금";
@@ -684,9 +691,6 @@ public class TvcfMotionOrchestratorService {
         if (text.contains("최신") && (text.contains("장비") || text.contains("실습"))) {
             return "최신 실무실습";
         }
-        if (text.contains("미래") && text.contains("준비")) {
-            return "미래를 열다";
-        }
         if (text.contains("수시")) {
             return "2027 수시모집";
         }
@@ -699,27 +703,51 @@ public class TvcfMotionOrchestratorService {
         if (text.contains("취업") || text.contains("현장")) {
             return "현장 밀착 취업";
         }
-        // 대사에서 핵심 2어절 추출 (최대 8자)
+        // 학과명 직접 언급 시 조사("에서/의/과")를 제거한 깔끔한 학과명 우선 추출 ("컴퓨터공학과에서" -> "컴퓨터공학과")
+        java.util.regex.Matcher deptMatcher = Pattern.compile("([가-힣]{2,7}(?:학과|학부))").matcher(text);
+        if (deptMatcher.find()) {
+            String deptHit = deptMatcher.group(1);
+            if (deptHit.length() <= 8) {
+                return deptHit;
+            }
+        }
+        if (text.contains("미래") && (text.contains("향해") || text.contains("나아가"))) {
+            return "미래를 향해";
+        }
+        if (text.contains("미래") && (text.contains("준비") || text.contains("시작") || text.contains("열"))) {
+            return "미래를 열다";
+        }
+        // 대사에서 조사·부사를 정제한 핵심 1~2어절 추출 (최대 8자)
         if (!text.isEmpty()) {
             String cleaned = text.replaceAll("[!?.~,\"'()\\[\\]]+", " ").replaceAll("\\s+", " ").trim();
             String[] words = cleaned.split(" ");
-            StringBuilder sb = new StringBuilder();
-            for (String w : words) {
-                if (w.isEmpty() || w.equals("충남도립대") || w.equals("충남도립대학교") || w.equals("2027")) {
+            List<String> kept = new ArrayList<>();
+            int curLen = 0;
+            for (String rawWord : words) {
+                if (rawWord.isEmpty()) continue;
+                String w = stripTrailingKoreanParticle(rawWord);
+                if (w.length() < 2 || isFillerHeadlineToken(w)) {
                     continue;
                 }
-                if (sb.length() + w.length() + (sb.length() > 0 ? 1 : 0) <= 8) {
-                    if (sb.length() > 0) sb.append(' ');
-                    sb.append(w);
-                } else if (sb.length() == 0) {
-                    sb.append(w, 0, Math.min(8, w.length()));
+                int addLen = w.length() + (kept.isEmpty() ? 0 : 1);
+                if (curLen + addLen <= 8) {
+                    kept.add(w);
+                    curLen += addLen;
+                    if (kept.size() >= 2) break;
+                } else if (kept.isEmpty()) {
+                    kept.add(w.substring(0, Math.min(8, w.length())));
                     break;
                 } else {
                     break;
                 }
             }
-            if (sb.length() >= 2) {
-                return sb.toString();
+            // 끝에 부사("정말/진짜/지금/바로")가 단독으로 매달리는 경우 제거
+            while (kept.size() > 1 && isWeakTrailingWord(kept.get(kept.size() - 1))) {
+                kept.remove(kept.size() - 1);
+            }
+            String joined = String.join(" ", kept).trim();
+            if (joined.length() >= 2) {
+                return joined;
             }
         }
         // 최후 폴백 (내부 제작 용어 "오프닝/드론/컷" 제외)
@@ -731,6 +759,41 @@ public class TvcfMotionOrchestratorService {
         }
         String[] defaults = { "전액장학금", "실무중심 교육", "2027 수시모집" };
         return safeFallback.length() <= 8 && !safeFallback.isBlank() ? safeFallback : defaults[idx % defaults.length];
+    }
+
+    /** 어절 말미의 한국어 격조사·보조사를 안전하게 제거합니다 (예: "컴퓨터공학과에서" -> "컴퓨터공학과", "실습실에서" -> "실습실"). */
+    private static String stripTrailingKoreanParticle(String word) {
+        if (word == null || word.length() < 3) {
+            return word == null ? "" : word;
+        }
+        String[] twoCharParticles = { "에서", "으로", "에게", "부터", "까지", "처럼", "보다", "하고", "에는", "에도", "이나" };
+        for (String p : twoCharParticles) {
+            if (word.endsWith(p) && word.length() - p.length() >= 2) {
+                return word.substring(0, word.length() - p.length());
+            }
+        }
+        // 1음절 조사는 학과/미래/기숙사/장학금 등 핵심 명사 어미를 훼손하지 않도록 3글자 이상일 때만 보수적으로 제거
+        if (word.length() >= 3 && !word.endsWith("학과") && !word.endsWith("학부") && !word.endsWith("미래")) {
+            String[] oneCharParticles = { "은", "는", "을", "를", "의", "로", "에", "도", "만" };
+            for (String p : oneCharParticles) {
+                if (word.endsWith(p) && word.length() - 1 >= 2) {
+                    return word.substring(0, word.length() - 1);
+                }
+            }
+        }
+        return word;
+    }
+
+    private static boolean isFillerHeadlineToken(String w) {
+        return w.equals("충남도립대") || w.equals("충남도립대학교") || w.equals("2027") || w.equals("2027년")
+                || w.equals("2026") || w.equals("2026년") || w.equals("정말") || w.equals("진짜")
+                || w.equals("바로") || w.equals("지금") || w.equals("우리") || w.equals("함께")
+                || w.equals("여기") || w.equals("이제") || w.equals("모든") || w.equals("매우");
+    }
+
+    private static boolean isWeakTrailingWord(String w) {
+        return w.equals("정말") || w.equals("진짜") || w.equals("지금") || w.equals("바로")
+                || w.equals("함께") || w.equals("너무") || w.equals("가장") || w.equals("모두");
     }
 
     /** 하단 자막과 문장이 겹치지 않는 간결한 브랜드 보조 태그(12~18자)를 생성합니다. */

@@ -149,9 +149,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     private static final Pattern INVENTED_PAIR_NAME_PREFIX_PATTERN = Pattern.compile(
             "^(?:" + COMMON_INVENTED_NAMES + ")(?:이)?(?:와|과|랑|이랑|·|,)\\s*"
                     + "(?:" + COMMON_INVENTED_NAMES + ")(?:이|가|는|은|도)?\\s*[,:\\-]\\s*");
-    /** 문장이 조사·연결어미로 미완성 종료된 경우 탐지 (예: "캠퍼스 전경으로", "실습실에서") */
+    /** 문장이 조사·연결어미로 미완성 종료된 경우 탐지 (예: "캠퍼스 전경으로", "실습실에서" · 단 "학과/결과/효과/성과" 명사는 제외) */
     private static final Pattern DANGLING_PARTICLE_END_PATTERN = Pattern.compile(
-            "(?:으로|에서|에게|하고|하며|해서|인데|지만|로서|로써|까지|부터|[로의와과을를은는이가])$");
+            "(?:으로|에서|에게|하고|하며|해서|인데|지만|로서|로써|까지|부터|(?<!학|결|효|성)과|[로의와을를은는이가])$");
     /** 영문 연출 속 금지된 화면 텍스트·오버레이·현수막·간판 표기 제거 (대사 따옴표 외부 전용) */
     private static final Pattern FORBIDDEN_ONSCREEN_TEXT_PATTERN = Pattern.compile(
             "(?i)(?:,\\s*|\\s+and\\s+)?(?:with\\s+(?:a\\s+|an\\s+|the\\s+)?)?"

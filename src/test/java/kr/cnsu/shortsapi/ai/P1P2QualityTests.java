@@ -176,4 +176,57 @@ class P1P2QualityTests {
                 "최신 컴퓨터·게임 3D 실습실에서!", 21),
                 "느낌표가 붙어도 미완성 조사('에서!')로 끝나면 자동 재작성 대상이어야 함");
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void tvcfHeadlineExtractorStripsKoreanParticlesAndBuildsPunchyCopy() {
+        AiPipelineProperties props = new AiPipelineProperties();
+        FfmpegVideoComposerService composer = new FfmpegVideoComposerService(props, new SubtitleSrtService(), null);
+        var orch = new kr.cnsu.shortsapi.ai.service.TvcfMotionOrchestratorService(
+                props, composer, null, null, objectMapper);
+
+        // #30 패턴: "컴퓨터공학과에서 미래를 시작하세요." -> "컴퓨터공학과" (조사 '에서' 제거)
+        Map<String, Object> spec30 = orch.buildEffectiveMotionSpec(
+                TvcfTemplateCode.NEON_POP, Map.of(), "컴공 홍보", "컴퓨터공학과",
+                List.of(), List.of(), List.of(
+                        new SubtitleCueDto(1, 0, 5, "1컷", "컴퓨터공학과에서 미래를 시작하세요."),
+                        new SubtitleCueDto(2, 5, 10, "2컷", "등록금 0원으로 꿈을 키워요!")),
+                10);
+        List<Map<String, Object>> beats30 = (List<Map<String, Object>>) spec30.get("beats");
+        assertEquals("컴퓨터공학과", beats30.get(0).get("headline"));
+        assertEquals("등록금 0원", beats30.get(1).get("headline"));
+
+        // #31 패턴: "2027년 충남도립대, 미래를 향해 나아가요!" / "등록금 정말 전액 지원되나요?" / "네, 전액장학금이에요!"
+        Map<String, Object> spec31 = orch.buildEffectiveMotionSpec(
+                TvcfTemplateCode.STUDIO_FRAME, Map.of(), "수시 안내", "충남도립대학교",
+                List.of(), List.of(), List.of(
+                        new SubtitleCueDto(1, 0, 5, "1컷", "2027년 충남도립대, 미래를 향해 나아가요!"),
+                        new SubtitleCueDto(2, 5, 10, "2컷", "등록금 정말 전액 지원되나요?"),
+                        new SubtitleCueDto(3, 10, 15, "3컷", "네, 전액장학금이에요! 지금 지원하세요!")),
+                15);
+        List<Map<String, Object>> beats31 = (List<Map<String, Object>>) spec31.get("beats");
+        assertEquals("미래를 향해", beats31.get(0).get("headline"));
+        assertEquals("등록금 전액?", beats31.get(1).get("headline"));
+        assertEquals("전액장학금", beats31.get(2).get("headline"));
+    }
+
+    @Test
+    void whisperAlignMatchesSpokenKoreanZeroWonHomophoneTo0WonScript() throws Exception {
+        List<SubtitleCueDto> planned = List.of(
+                new SubtitleCueDto(1, 0, 5, "1컷", "컴퓨터공학과에서 미래를 시작하세요.", null),
+                new SubtitleCueDto(2, 5, 10, "2컷", "등록금 0원으로 꿈을 키워요!", null));
+        List<kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService.SpeechSegment> segs = List.of(
+                new kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService.SpeechSegment(0.1, 4.5, "컴퓨터 공학과에서 미래를 시작하세요."),
+                new kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService.SpeechSegment(5.1, 9.6, "등록금 영원으로 꿈을 키워요."));
+        var mAlign = kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService.class.getDeclaredMethod(
+                "alignCuesWithWhisperText", List.class, List.class, double.class, List.class, String.class);
+        mAlign.setAccessible(true);
+        Object outcome = mAlign.invoke(null, planned, segs, 10.0, List.of(5.0), "whisper-gpu");
+        var reportGetter = outcome.getClass().getDeclaredMethod("qaReport");
+        reportGetter.setAccessible(true);
+        var report = (kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService.SpeechQaReport) reportGetter.invoke(outcome);
+        assertEquals("OK", report.severity());
+        assertEquals(2, report.matchedCuts());
+        assertEquals(100, report.coveragePct());
+    }
 }

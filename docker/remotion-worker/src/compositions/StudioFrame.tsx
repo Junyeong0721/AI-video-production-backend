@@ -3,10 +3,11 @@ import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } fr
 import type { TvcfBeat, TvcfOverlayProps } from "../types";
 
 /**
- * NH TVCF '스튜디오 프레임 · 인물 뒤 헤드라인' 컴포지션.
+ * NH TVCF '스튜디오 프레임 · 인물 뒤 헤드라인' 컴포지션 (v2.2.2).
  *
- * - layer="behind": 인물 머리 뒤편 상단 30% 영역에서 부드럽게 솟아오르는 에디토리얼 대형 한글 타이포.
- * - layer="front": 라운드 스튜디오 액자 프레임 + 세련된 상단 브랜드 헤더 바.
+ * - layer="behind": 인물 정수리 상단 안전 존(y=9~24%)에 배치되어 3D 깊이감과 100% 가독성을 양립하는 대형 화이트 에디토리얼 타이포.
+ * - layer="front": 우상단 AI 표기 바(y=16~46)를 침범하지 않고 EndingCard와 정렬되는 라운드 스튜디오 프레임(top=54px) +
+ *                  좌상단 브랜드 필 & 고대비 반투명 서브라인 필(인물 머리 잘림·흰 배경 저대비 원천 해결).
  */
 export const StudioFrame: React.FC<TvcfOverlayProps> = ({
   layer,
@@ -34,7 +35,7 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
     const rise = spring({
       frame: localFrame,
       fps,
-      config: { damping: 18, stiffness: 120 },
+      config: { damping: 18, stiffness: 125 },
     });
     const outOpacity = interpolate(
       localFrame,
@@ -43,24 +44,26 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
       { extrapolateLeft: "clamp", extrapolateRight: "clamp" }
     );
     const charUnits = Math.max(4, activeBeat.headline.replace(/\s+/g, "").length + 0.6);
-    const baseHead = portrait ? Math.round(width * 0.14) : Math.round(height * 0.16);
-    const headSize = Math.max(42, Math.min(baseHead, Math.floor((width * 0.78) / charUnits)));
+    const baseHead = portrait ? Math.round(width * 0.132) : Math.round(height * 0.136);
+    const headSize = Math.max(42, Math.min(baseHead, Math.floor((width * (portrait ? 0.80 : 0.62)) / charUnits)));
 
     return (
       <AbsoluteFill
         style={{
           backgroundColor: "transparent",
+          justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.14) : Math.round(height * 0.11),
+          paddingTop: portrait ? Math.round(height * 0.12) : Math.round(height * 0.088),
+          paddingLeft: portrait ? 0 : Math.round(width * 0.04),
           opacity: outOpacity,
         }}
       >
         <div
           style={{
-            transform: `translateY(${interpolate(rise, [0, 1], [65, 0])}px)`,
+            transform: `translateY(${interpolate(rise, [0, 1], [48, 0])}px)`,
             opacity: rise,
             textAlign: "center",
-            padding: "0 60px",
+            padding: "0 48px",
           }}
         >
           <div
@@ -71,46 +74,56 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
               lineHeight: 1.04,
               letterSpacing: "-0.04em",
               color: "#FFFFFF",
-              textShadow: `0 10px 34px rgba(15, 39, 68, 0.55)`,
+              textShadow: `0 10px 36px rgba(10, 22, 44, 0.72), 0 2px 10px rgba(0, 0, 0, 0.45)`,
+              whiteSpace: "nowrap",
             }}
           >
             {activeBeat.headline}
           </div>
-          {activeBeat.subline ? (
-            <div
-              style={{
-                marginTop: 12,
-                fontFamily: "'Pretendard', sans-serif",
-                fontWeight: 700,
-                fontSize: Math.round(headSize * 0.28),
-                letterSpacing: "0.06em",
-                color: accent,
-                textShadow: "0 4px 16px rgba(0,0,0,0.45)",
-              }}
-            >
-              {activeBeat.subline}
-            </div>
-          ) : null}
         </div>
       </AbsoluteFill>
     );
   }
 
-  // layer === "front": 라운드 스튜디오 창틀 프레임 + 깔끔한 상단 브랜드 필
-  const inset = portrait ? 28 : 34;
+  // layer === "front": EndingCard(padY=54)와 정확히 정렬되어 AI 표기 바(y<=46)와 0% 겹침을 보장하는 라운드 창틀 + 브랜드·서브라인 스택
+  const topInset = portrait ? 78 : 54;
+  const sideInset = portrait ? 28 : 42;
+  const bottomInset = portrait ? 190 : 28;
   const enter = spring({ frame, fps, config: { damping: 20, stiffness: 100 } });
+
+  let subVisible = false;
+  let subOpacity = 0;
+  let subSlideX = 0;
+  if (activeBeat && activeBeat.subline && activeBeat.subline.trim().length > 0) {
+    const localFrame = Math.max(0, Math.round((sec - activeBeat.startSec) * fps));
+    const beatFrames = Math.max(12, Math.round((activeBeat.endSec - activeBeat.startSec) * fps));
+    subVisible = true;
+    const subSpring = spring({
+      frame: Math.max(0, localFrame - 3),
+      fps,
+      config: { damping: 16, stiffness: 160 },
+    });
+    const fadeOut = interpolate(
+      localFrame,
+      [Math.max(1, beatFrames - 9), beatFrames],
+      [1, 0],
+      { extrapolateLeft: "clamp", extrapolateRight: "clamp" }
+    );
+    subOpacity = subSpring * fadeOut;
+    subSlideX = interpolate(subSpring, [0, 1], [-16, 0]);
+  }
 
   return (
     <AbsoluteFill style={{ backgroundColor: "transparent", pointerEvents: "none" }}>
       <div
         style={{
           position: "absolute",
-          top: inset,
-          left: inset,
-          right: inset,
-          bottom: portrait ? 190 : inset,
-          borderRadius: 34,
-          border: `3px solid rgba(255, 255, 255, 0.65)`,
+          top: topInset,
+          left: sideInset,
+          right: sideInset,
+          bottom: bottomInset,
+          borderRadius: 26,
+          border: `2.5px solid rgba(255, 255, 255, 0.62)`,
           boxShadow: `inset 0 0 0 1px ${accent}55`,
           opacity: enter,
         }}
@@ -118,29 +131,71 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
       <div
         style={{
           position: "absolute",
-          top: inset + 18,
-          left: inset + 24,
+          top: topInset + 16,
+          left: sideInset + 20,
           display: "flex",
-          alignItems: "center",
-          gap: 10,
-          backgroundColor: "rgba(15, 39, 68, 0.82)",
-          padding: "8px 18px",
-          borderRadius: 999,
-          border: `1.5px solid ${accent}`,
-          opacity: enter,
+          flexDirection: "column",
+          alignItems: "flex-start",
+          gap: 8,
         }}
       >
-        <span
+        <div
           style={{
-            fontFamily: "'Pretendard', sans-serif",
-            fontWeight: 800,
-            fontSize: portrait ? 22 : 20,
-            color: "#FFFFFF",
-            letterSpacing: "0.02em",
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 10,
+            backgroundColor: "rgba(15, 39, 68, 0.86)",
+            padding: "8px 18px",
+            borderRadius: 999,
+            border: `1.5px solid ${accent}`,
+            boxShadow: "0 6px 20px rgba(0,0,0,0.32)",
+            opacity: enter,
           }}
         >
-          {deptBadge || brandTitle || "충남도립대학교"}
-        </span>
+          <span
+            style={{
+              fontFamily: "'Pretendard', sans-serif",
+              fontWeight: 800,
+              fontSize: portrait ? 22 : 19,
+              color: "#FFFFFF",
+              letterSpacing: "0.02em",
+            }}
+          >
+            {deptBadge || brandTitle || "충남도립대학교"}
+          </span>
+        </div>
+
+        {subVisible && activeBeat?.subline ? (
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              padding: portrait ? "6px 15px" : "5px 14px",
+              borderRadius: 10,
+              backgroundColor: "rgba(12, 24, 44, 0.82)",
+              borderLeft: `3.5px solid ${accent}`,
+              boxShadow: "0 6px 18px rgba(0,0,0,0.34)",
+              transform: `translateX(${subSlideX}px)`,
+              opacity: subOpacity,
+              maxWidth: portrait ? width - sideInset * 2 - 40 : Math.round(width * 0.30),
+            }}
+          >
+            <span
+              style={{
+                fontFamily: "'Pretendard', sans-serif",
+                fontWeight: 700,
+                fontSize: portrait ? 18 : 15,
+                color: "#E0F2FE",
+                letterSpacing: "0.01em",
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+              }}
+            >
+              {activeBeat.subline}
+            </span>
+          </div>
+        ) : null}
       </div>
     </AbsoluteFill>
   );

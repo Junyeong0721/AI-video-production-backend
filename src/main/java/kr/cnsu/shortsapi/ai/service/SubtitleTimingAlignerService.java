@@ -541,7 +541,7 @@ public class SubtitleTimingAlignerService {
     ) {
         // Tier 1a: 로컬/Docker GPU whisper-server HTTP API (APP_WHISPER_API_URL 설정·응답 시, Linux Docker 4090 권장)
         if (isWhisperApiReady()) {
-            List<SpeechSegment> apiSegments = runWhisperHttpApi(audioSource);
+            List<SpeechSegment> apiSegments = runWhisperHttpApi(audioSource, totalActualSec, plannedCues.size());
             if (!apiSegments.isEmpty()) {
                 String mode = aiProperties.getFfmpeg().isWhisperUseGpu() ? "whisper-gpu" : "whisper-cpu";
                 WhisperAlignOutcome outcome = alignCuesWithWhisperText(plannedCues, apiSegments, totalActualSec, visualCuts, mode);
@@ -594,7 +594,7 @@ public class SubtitleTimingAlignerService {
      * <p>FFmpeg 버전(4.4.2 포함)과 무관하게 동작하며, 학교 서버 RTX 4090 GPU 컨테이너에서 30초 오디오를
      * 약 1초 내외($0)로 정밀 분석합니다. 실패 시 빈 리스트를 반환해 Tier 1b/Tier 2로 자동 폴백합니다.</p>
      */
-    private List<SpeechSegment> runWhisperHttpApi(Path audioSource) {
+    private List<SpeechSegment> runWhisperHttpApi(Path audioSource, double expectedDurationSec, int expectedCueCount) {
         URI apiUri = resolveSafeWhisperApiUri();
         if (apiUri == null || audioSource == null || !Files.isRegularFile(audioSource)) {
             return List.of();
@@ -625,33 +625,33 @@ public class SubtitleTimingAlignerService {
                 return List.of();
             }
             byte[] wavBytes = Files.readAllBytes(wavToSend);
-            String boundary = "----CnsuWhisper" + UUID.randomUUID().toString().replace("-", "");
-            ByteArrayOutputStream body = new ByteArrayOutputStream(wavBytes.length + 1024);
-            appendMultipartText(body, boundary, "response_format", "verbose_json");
-            appendMultipartText(body, boundary, "timestamp_granularities[]", "word");
-            appendMultipartText(body, boundary, "timestamp_granularities[]", "segment");
-            appendMultipartText(body, boundary, "language", "ko");
-            appendMultipartText(body, boundary, "temperature", "0.0");
-            appendMultipartText(body, boundary, "prompt", WHISPER_INITIAL_PROMPT);
-            body.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
-            body.write("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".getBytes(StandardCharsets.UTF_8));
-            body.write("Content-Type: audio/wav\r\n\r\n".getBytes(StandardCharsets.UTF_8));
-            body.write(wavBytes);
-            body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
-
-            HttpRequest req = HttpRequest.newBuilder(apiUri)
-                    .timeout(Duration.ofSeconds(45))
-                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
-                    .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
-                    .build();
-            BoundedHttpReader.BoundedResponse resp =
-                    BoundedHttpReader.sendBytes(WHISPER_HTTP_CLIENT, req, MAX_WHISPER_RESPONSE_BYTES);
-            String respBody = resp.bodyAsString();
-            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || respBody.isBlank()) {
-                log.warn("Whisper HTTP API returned status={}, falling back to next tier", resp.statusCode());
-                return List.of();
+            List<SpeechSegment> withPrompt = callWhisperInference(apiUri, wavBytes, true);
+            double maxEnd = withPrompt.stream().mapToDouble(SpeechSegment::endSec).max().orElse(0.0);
+            boolean tailTruncated = expectedDurationSec >= 6.0 && maxEnd < expectedDurationSec - 2.8;
+            boolean underSegmented = expectedCueCount > 1 && withPrompt.size() < expectedCueCount;
+            // whisper.cpp는 긴 initial prompt 지정 시 첫 컷 경계에서 조기 종료(<|endoftext|>)할 수 있으므로
+            // 후반부 미탐지 의심 시 프롬프트 없는 무편향 재추론(RTX 4090 ~0.15초)으로 누락 세그먼트를 자동 병합합니다 (v2.2.2).
+            if (withPrompt.isEmpty() || tailTruncated || underSegmented) {
+                List<SpeechSegment> plain = callWhisperInference(apiUri, wavBytes, false);
+                if (!plain.isEmpty()) {
+                    if (withPrompt.isEmpty()) {
+                        return plain;
+                    }
+                    double plainMaxEnd = plain.stream().mapToDouble(SpeechSegment::endSec).max().orElse(0.0);
+                    if (plainMaxEnd > maxEnd + 1.2 || plain.size() > withPrompt.size()) {
+                        List<SpeechSegment> merged = new ArrayList<>(withPrompt);
+                        for (SpeechSegment seg : plain) {
+                            if (seg.startSec() >= maxEnd - 0.15) {
+                                merged.add(seg);
+                            }
+                        }
+                        log.info("Whisper prompt-free tail recovery merged {} -> {} segments (maxEnd {}s -> {}s)",
+                                withPrompt.size(), merged.size(), round1(maxEnd), round1(plainMaxEnd));
+                        return merged;
+                    }
+                }
             }
-            return parseWhisperJsonSegments(respBody);
+            return withPrompt;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return List.of();
@@ -667,6 +667,39 @@ public class SubtitleTimingAlignerService {
                 }
             }
         }
+    }
+
+    private List<SpeechSegment> callWhisperInference(URI apiUri, byte[] wavBytes, boolean includePrompt)
+            throws java.io.IOException, InterruptedException {
+        String boundary = "----CnsuWhisper" + UUID.randomUUID().toString().replace("-", "");
+        ByteArrayOutputStream body = new ByteArrayOutputStream(wavBytes.length + 1024);
+        appendMultipartText(body, boundary, "response_format", "verbose_json");
+        appendMultipartText(body, boundary, "timestamp_granularities[]", "word");
+        appendMultipartText(body, boundary, "timestamp_granularities[]", "segment");
+        appendMultipartText(body, boundary, "language", "ko");
+        appendMultipartText(body, boundary, "temperature", "0.0");
+        if (includePrompt) {
+            appendMultipartText(body, boundary, "prompt", WHISPER_INITIAL_PROMPT);
+        }
+        body.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+        body.write("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".getBytes(StandardCharsets.UTF_8));
+        body.write("Content-Type: audio/wav\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+        body.write(wavBytes);
+        body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+
+        HttpRequest req = HttpRequest.newBuilder(apiUri)
+                .timeout(Duration.ofSeconds(45))
+                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
+                .build();
+        BoundedHttpReader.BoundedResponse resp =
+                BoundedHttpReader.sendBytes(WHISPER_HTTP_CLIENT, req, MAX_WHISPER_RESPONSE_BYTES);
+        String respBody = resp.bodyAsString();
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300 || respBody.isBlank()) {
+            log.warn("Whisper HTTP API returned status={}, falling back to next tier", resp.statusCode());
+            return List.of();
+        }
+        return parseWhisperJsonSegments(respBody);
     }
 
     private static void appendMultipartText(ByteArrayOutputStream out, String boundary, String name, String value)
@@ -1339,12 +1372,18 @@ public class SubtitleTimingAlignerService {
         return enforceMonotonicNonOverlapping(adjusted, totalActualSec, false);
     }
 
-    /** 띄어쓰기·구두점 차이에 흔들리지 않도록 한글·영문·숫자만 소문자로 정규화합니다. */
+    /** 띄어쓰기·구두점 및 숫자-한글 발음 표기 차이("0원" <-> "영원", "1차" <-> "일차")에 흔들리지 않도록 정규화합니다. */
     private static String normalizeHangulForMatch(String s) {
         if (s == null) {
             return "";
         }
-        return s.toLowerCase(Locale.ROOT).replaceAll("[^가-힣a-z0-9]", "");
+        String compact = s.toLowerCase(Locale.ROOT).replaceAll("[^가-힣a-z0-9]", "");
+        return compact
+                .replace("0원", "영원")
+                .replace("1차", "일차")
+                .replace("2차", "이차")
+                .replace("이천이십칠", "2027")
+                .replace("이천이십육", "2026");
     }
 
     /**
