@@ -32,7 +32,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
   );
 
   if (layer === "behind") {
-    if (!activeBeat) {
+    if (!activeBeat || activeBeat.placement === "front_side") {
       return <AbsoluteFill style={{ backgroundColor: "transparent" }} />;
     }
     const localFrame = Math.max(0, Math.round((sec - activeBeat.startSec) * fps));
@@ -156,11 +156,67 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
     }
   }
   const showHookChip = subVisible && isQuestionHook(activeBeat?.headline);
+  let sideCardVisible = false;
+  let sideCardOpacity = 0;
+  let sideCardSlide = 0;
+  let sideCardScale = 1;
+  let sideCardText = "";
+  let sideCardHit = 0;
+  if (activeBeat && activeBeat.placement === "front_side") {
+    const localFrame = Math.max(0, Math.round((sec - activeBeat.startSec) * fps));
+    const beatFrames = Math.max(12, Math.round((activeBeat.endSec - activeBeat.startSec) * fps));
+    const visFrames = Math.min(Math.max(12, beatFrames - 3), Math.round(fps * 3.0));
+    if (localFrame < visFrames) {
+      sideCardVisible = true;
+      const enterSp = spring({ frame: localFrame, fps, config: { damping: 14, stiffness: 190 } });
+      const fadeOut = interpolate(localFrame, [Math.max(1, visFrames - 7), visFrames], [1, 0], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      });
+      const kin = formatKineticHeadline(activeBeat.headline, localFrame, fps);
+      sideCardOpacity = enterSp * fadeOut;
+      sideCardSlide = interpolate(enterSp, [0, 1], [24 * s, 0]);
+      sideCardScale = 1 + kin.hitBoost * 0.08;
+      sideCardText = kin.text;
+      sideCardHit = kin.hitBoost;
+    }
+  }
 
   return (
     <AbsoluteFill style={{ backgroundColor: "transparent", pointerEvents: "none" }}>
       {/* scdet 컷 경계 0.16초 시네마 라이트리크 전환 */}
       <CinemaLightLeakLayer cutPointsSec={cutPointsSec} accentColor={neon} />
+
+      {sideCardVisible && sideCardText ? (
+        <div
+          style={{
+            position: "absolute",
+            top: portrait ? padY + Math.round(62 * s) : padY + Math.round(52 * s),
+            right: padX,
+            padding: `${Math.round(10 * s)}px ${Math.round(20 * s)}px`,
+            borderRadius: Math.round(16 * s),
+            backgroundColor: "rgba(10, 15, 28, 0.86)",
+            border: `${Math.max(1.5, Math.round(2 * s))}px solid ${neon}`,
+            boxShadow: `0 ${Math.round(10 * s)}px ${Math.round(28 * s)}px rgba(0,0,0,0.46), 0 0 ${Math.round((14 + sideCardHit * 20) * s)}px ${neon}66`,
+            transform: `rotate(-1.5deg) translateX(${sideCardSlide}px) scale(${sideCardScale})`,
+            opacity: sideCardOpacity,
+          }}
+        >
+          <span
+            style={{
+              fontFamily: "'Black Han Sans', 'Pretendard', sans-serif",
+              fontSize: Math.round((portrait ? 38 : 42) * s),
+              lineHeight: 1.04,
+              letterSpacing: "-0.02em",
+              color: sideCardHit > 0.35 ? "#FFFFFF" : neon,
+              whiteSpace: "nowrap",
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            {sideCardText}
+          </span>
+        </div>
+      ) : null}
 
       {/* 좌상단 공식 네온 브랜드 뱃지 + 전면 서브라인 보조 태그 스택 */}
       <div

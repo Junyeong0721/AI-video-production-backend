@@ -115,4 +115,25 @@ class V30CinemaMasteringTests {
         assertThat(orch.resolveEffectiveColorLook(TvcfTemplateCode.NEON_POP, Map.of("colorLook", "none")))
                 .isEqualTo(CinemaColorLook.NONE);
     }
+
+    @Test
+    void sceneCutDetectorPreservesExactDynamic3sVisualCutsAndParsesShowinfoMatteCoverage() {
+        // v3.1: #36 실측 패턴 — FFmpeg가 정확히 2개의 가변 컷([3.00, 9.08])을 감지했을 때 5.01로 덮어쓰지 않고 3.00을 그대로 보존!
+        List<Double> aligned = SceneCutDetectorService.alignRawCutsToExpectedBoundaries(
+                List.of(3.00, 9.08), 15.04, 3);
+        assertThat(aligned).containsExactly(3.00, 9.08);
+
+        // 후보가 3개 이상일 때도 v3.0 동적 기준점(3.0s, 9.0s)으로 스냅
+        List<Double> alignedMulti = SceneCutDetectorService.alignRawCutsToExpectedBoundaries(
+                List.of(2.96, 6.40, 9.12), 15.0, 3);
+        assertThat(alignedMulti).containsExactly(2.96, 9.12);
+
+        // RVM 매트 상단 중앙 가림률 파싱 (mean:[68 128 128] -> 68/255 ≈ 0.266 >= 0.16 -> front_side 전환 대상)
+        double coverCloseUp = FfmpegVideoComposerService.parseShowinfoMeanY(
+                "[Parsed_showinfo_1] n:0 pts:0 mean:[68 128 128] stdev:[90.2 0 0]");
+        double coverWide = FfmpegVideoComposerService.parseShowinfoMeanY(
+                "[Parsed_showinfo_1] n:0 pts:0 mean:[8 128 128] stdev:[12.1 0 0]");
+        assertThat(coverCloseUp).isGreaterThan(0.20);
+        assertThat(coverWide).isLessThan(0.05);
+    }
 }

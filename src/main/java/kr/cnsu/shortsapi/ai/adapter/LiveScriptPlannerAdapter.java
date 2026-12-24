@@ -570,7 +570,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 필수 규칙:
                 1) 반드시 proposals 배열에 code가 "A", "B", "C"인 서로 다른 3개 시안을 모두 작성하세요(1~2개만 출력 금지!).
                    - A안: 핵심 혜택·강점 직구형 (1번 컷은 사람 없이 캠퍼스 전경 3초 고속 펀치인 → 등록금 0원·취업률 팩트 직구)
-                   - B안: 스토리 공감·첫 2초 바이럴 훅형 (1번 컷 0초부터 밝고 친근한 대학생 정면 클로즈업이 수험생 고민/질문 훅을 직접 던지며 시작[speaker="A"] → 실습실 체험/선배 해답 → 확신과 초대)
+                   - B안: 스토리 공감·첫 2초 바이럴 훅형 (1번 컷 0초부터 밝고 친근한 대학생 바스트/미디엄 샷이 상단 32%% 여백을 두고 수험생 고민/질문 훅을 직접 던지며 시작[speaker="A"] → 실습실 체험/선배 해답 → 확신과 초대)
                    - C안: 시네마틱 현장·미래비전형 (1번 컷부터 학과의 가장 멋진 첨단 실습/현장 하이라이트를 선공개하는 결과 우선 훅 → 전문성·성장 다큐 톤)
                    각 시안은 정확히 %d개의 구간(scenes)을 포함하며, A·B·C안의 오프닝 방식·대사·장면 연출이 서로 완전히 다르게 작성되어야 합니다.
                    - %s
@@ -901,6 +901,10 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                     if (!lv.contains("shallow depth of field")) {
                         safeVisual = safeVisual.replaceAll("[.\\s]+$", "") + ", shallow depth of field";
                     }
+                    if (!lv.contains("monitor") && !lv.contains("screen")) {
+                        safeVisual = safeVisual.replaceAll("[.\\s]+$", "")
+                                + ", powered-on computer monitors softly displaying clean colorful abstract 3D graphics with zero readable text";
+                    }
                 }
 
                 scenes.add(new ProposalSceneDto(
@@ -1117,6 +1121,10 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                     }
                     if (!lv.contains("shallow depth of field")) {
                         safeVisual = safeVisual.replaceAll("[.\\s]+$", "") + ", shallow depth of field";
+                    }
+                    if (!lv.contains("monitor") && !lv.contains("screen")) {
+                        safeVisual = safeVisual.replaceAll("[.\\s]+$", "")
+                                + ", powered-on computer monitors softly displaying clean colorful abstract 3D graphics with zero readable text";
                     }
                 }
                 revised.add(new ProposalSceneDto(

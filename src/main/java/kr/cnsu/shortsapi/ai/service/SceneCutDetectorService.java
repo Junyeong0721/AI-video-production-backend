@@ -34,8 +34,8 @@ public class SceneCutDetectorService {
             Pattern.compile("pts_time:\\s*([0-9]+(?:\\.[0-9]+)?)");
     /** 인접한 플래시/연속 프레임 중복 감지를 하나의 컷으로 병합할 최소 간격(초) */
     private static final double MIN_CUT_SPACING_SEC = 1.2;
-    /** 계획된 컷 경계(예: 5.0초, 10.0초) 주변에서 실제 시각 컷으로 스냅할 허용 반경(초) */
-    private static final double SNAP_WINDOW_SEC = 1.75;
+    /** 계획된 컷 경계(가변 3.0초 훅 포함) 주변에서 실제 시각 컷으로 스냅할 허용 반경(초) */
+    private static final double SNAP_WINDOW_SEC = 2.55;
 
     private final AiPipelineProperties aiProperties;
 
@@ -115,8 +115,12 @@ public class SceneCutDetectorService {
     }
 
     /**
-     * 검출된 원시 시각 컷 후보들을 계획된 균등 경계({@code k * step})에 단조 증가 형태로 매핑합니다.
-     * 해당 경계 반경 {@value #SNAP_WINDOW_SEC}초 내에 실제 컷이 없으면 계획 경계를 그대로 유지합니다.
+     * 검출된 원시 시각 컷 후보들을 실제 가변 TVCF 컷 경계에 단조 증가 형태로 매핑합니다 (v3.1).
+     *
+     * <p><b>핵심 개선(v3.1):</b> FFmpeg가 정확히 기대 개수({@code expectedCutCount - 1})만큼 뚜렷한 시각 컷을 감지했고
+     * 모든 컷이 영상 안전 구간({@code [1.2s, dur - 1.0s]}) 안에 있으면, 균등 5초 격자로 강제 덮어쓰지 않고
+     * <b>실측된 가변 컷 경계(예: 3.0s, 9.08s)를 100% 신뢰</b>합니다.
+     * 후보가 많거나 적을 때도 v3.0 가변 상업 리듬 기준점(3.0초 훅 등)과 확장된 2.55초 스냅 반경으로 정밀 정렬합니다.</p>
      */
     static List<Double> alignRawCutsToExpectedBoundaries(
             List<Double> rawCuts,
@@ -127,22 +131,42 @@ public class SceneCutDetectorService {
         if (needed <= 0) {
             return List.of();
         }
-        double step = actualDurationSec / expectedCutCount;
+        // v3.1: FFmpeg가 정확히 needed개의 뚜렷한 시각 컷을 찾았고 안전 간격을 만족하면 실측값을 그대로 채택!
+        if (rawCuts != null && rawCuts.size() == needed) {
+            boolean allClean = true;
+            double prev = 0.0;
+            for (double c : rawCuts) {
+                if (!Double.isFinite(c) || c < 1.2 || c > actualDurationSec - 1.0
+                        || (prev > 0.0 && (c - prev) < MIN_CUT_SPACING_SEC)) {
+                    allClean = false;
+                    break;
+                }
+                prev = c;
+            }
+            if (allClean) {
+                return rawCuts.stream().map(SceneCutDetectorService::round2).toList();
+            }
+        }
+
+        double[] anchors = resolveDynamicAnchors(actualDurationSec, expectedCutCount);
         List<Double> result = new ArrayList<>(needed);
         double minAllowed = 1.0;
-        for (int k = 1; k <= needed; k++) {
-            double planned = round2(k * step);
-            double maxAllowed = Math.min(actualDurationSec - 0.8, (k + 0.7) * step);
+        for (int k = 0; k < needed; k++) {
+            double planned = anchors[k];
+            double nextBound = (k + 1 < needed) ? anchors[k + 1] : actualDurationSec;
+            double maxAllowed = Math.min(actualDurationSec - 0.8, nextBound - 0.4);
             Double best = null;
             double bestDist = SNAP_WINDOW_SEC + 0.001;
-            for (double cand : rawCuts) {
-                if (cand < minAllowed || cand > maxAllowed) {
-                    continue;
-                }
-                double dist = Math.abs(cand - planned);
-                if (dist < bestDist) {
-                    bestDist = dist;
-                    best = cand;
+            if (rawCuts != null) {
+                for (double cand : rawCuts) {
+                    if (cand < minAllowed || cand > maxAllowed) {
+                        continue;
+                    }
+                    double dist = Math.abs(cand - planned);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = cand;
+                    }
                 }
             }
             double chosen = best != null ? best : planned;
@@ -153,6 +177,31 @@ public class SceneCutDetectorService {
             minAllowed = chosen + MIN_CUT_SPACING_SEC;
         }
         return result;
+    }
+
+    /** v3.0 가변 상업 리듬 기준 컷 경계(예: 15s→[3.0, 9.0], 10s→[3.2])를 실측 길이에 비례 스케일해 반환합니다. */
+    private static double[] resolveDynamicAnchors(double actualDurationSec, int expectedCutCount) {
+        int needed = expectedCutCount - 1;
+        double[] baseRatios = switch (expectedCutCount) {
+            case 2 -> new double[] { 0.32 };
+            case 3 -> new double[] { 0.20, 0.60 };
+            case 4 -> new double[] { 0.15, 0.40, 0.70 };
+            case 5 -> new double[] { 0.12, 0.32, 0.54, 0.78 };
+            case 6 -> new double[] { 0.10, 0.267, 0.45, 0.65, 0.833 };
+            default -> null;
+        };
+        double[] anchors = new double[needed];
+        if (baseRatios != null) {
+            for (int i = 0; i < needed; i++) {
+                anchors[i] = round2(actualDurationSec * baseRatios[i]);
+            }
+        } else {
+            double step = actualDurationSec / expectedCutCount;
+            for (int i = 0; i < needed; i++) {
+                anchors[i] = round2((i + 1) * step);
+            }
+        }
+        return anchors;
     }
 
     private List<Double> runSceneDetectPass(Path videoPath, double threshold, double actualDurationSec) {

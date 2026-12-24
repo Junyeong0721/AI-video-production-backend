@@ -32,7 +32,7 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
   );
 
   if (layer === "behind") {
-    if (!activeBeat) {
+    if (!activeBeat || activeBeat.placement === "front_side") {
       return <AbsoluteFill style={{ backgroundColor: "transparent" }} />;
     }
     const localFrame = Math.max(0, Math.round((sec - activeBeat.startSec) * fps));
@@ -125,6 +125,32 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
     subSlideX = interpolate(subSpring, [0, 1], [-16 * s, 0]);
   }
   const showHookChip = subVisible && isQuestionHook(activeBeat?.headline);
+  // v3.1 RVM 아트디렉터 적응형 배치: 클로즈업 샷에서 머리가 상단 중앙을 가릴 때 우상단(AI 워터마크 아래)에 K-TVCF 플로팅 헤드라인 카드 노출
+  let sideCardVisible = false;
+  let sideCardOpacity = 0;
+  let sideCardSlide = 0;
+  let sideCardScale = 1;
+  let sideCardText = "";
+  let sideCardHit = 0;
+  if (activeBeat && activeBeat.placement === "front_side") {
+    const localFrame = Math.max(0, Math.round((sec - activeBeat.startSec) * fps));
+    const beatFrames = Math.max(12, Math.round((activeBeat.endSec - activeBeat.startSec) * fps));
+    const visFrames = Math.min(Math.max(12, beatFrames - 3), Math.round(fps * 2.9));
+    if (localFrame < visFrames) {
+      sideCardVisible = true;
+      const enterSp = spring({ frame: localFrame, fps, config: { damping: 15, stiffness: 175 } });
+      const fadeOut = interpolate(localFrame, [Math.max(1, visFrames - 7), visFrames], [1, 0], {
+        extrapolateLeft: "clamp",
+        extrapolateRight: "clamp",
+      });
+      const kin = formatKineticHeadline(activeBeat.headline, localFrame, fps);
+      sideCardOpacity = enterSp * fadeOut;
+      sideCardSlide = interpolate(enterSp, [0, 1], [24 * s, 0]);
+      sideCardScale = 1 + kin.hitBoost * 0.07;
+      sideCardText = kin.text;
+      sideCardHit = kin.hitBoost;
+    }
+  }
 
   return (
     <AbsoluteFill style={{ backgroundColor: "transparent", pointerEvents: "none" }}>
@@ -144,6 +170,42 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
           opacity: enter,
         }}
       />
+      {sideCardVisible && sideCardText ? (
+        <div
+          style={{
+            position: "absolute",
+            top: topInset + Math.round(16 * s),
+            right: sideInset + Math.round(20 * s),
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "flex-end",
+            padding: `${Math.round(11 * s)}px ${Math.round(20 * s)}px`,
+            borderRadius: Math.round(16 * s),
+            backgroundColor: "rgba(10, 24, 48, 0.84)",
+            border: `${Math.max(1.5, Math.round(2 * s))}px solid ${accent}`,
+            boxShadow: `0 ${Math.round(10 * s)}px ${Math.round(28 * s)}px rgba(0,0,0,0.45), 0 0 ${Math.round((12 + sideCardHit * 20) * s)}px ${accent}55`,
+            transform: `translateX(${sideCardSlide}px) scale(${sideCardScale})`,
+            opacity: sideCardOpacity,
+            maxWidth: portrait ? Math.round(width * 0.56) : Math.round(width * 0.31),
+          }}
+        >
+          <span
+            style={{
+              fontFamily: "'Pretendard', sans-serif",
+              fontWeight: 900,
+              fontSize: Math.round((portrait ? 34 : 38) * s),
+              lineHeight: 1.08,
+              letterSpacing: "-0.03em",
+              color: "#FFFFFF",
+              whiteSpace: "nowrap",
+              fontVariantNumeric: "tabular-nums",
+              textShadow: `0 0 ${Math.round(14 * s)}px ${accent}66`,
+            }}
+          >
+            {sideCardText}
+          </span>
+        </div>
+      ) : null}
       <div
         style={{
           position: "absolute",

@@ -12,6 +12,8 @@ export interface TvcfBeat {
   headline: string;
   subline?: string;
   accentWord?: string;
+  /** v3.1 RVM 아트디렉터 자동 배치: behind_top(기본 인물 뒤 3D 타이포) | front_side(클로즈업 머리 가림 회피 우상단 카드) */
+  placement?: "behind_top" | "front_side";
 }
 
 export interface TvcfOverlayProps {

@@ -2287,6 +2287,50 @@ public class FfmpegVideoComposerService {
         }
     }
 
+    private static final Pattern SHOWINFO_MEAN_PATTERN = Pattern.compile("mean:\\[\\s*([0-9]+(?:\\.[0-9]+)?)");
+
+    /**
+     * v3.1 RVM 아트디렉터 상단 헤드라인 영역 인물 가림률 측정 ($0 FFmpeg · ~0.04초):
+     * RVM 알파 매트({@code -matte.mp4})의 상단 중앙 헤드라인 존({@code x=27..73%, y=7..25%}) 평균 밝기(0.0~1.0)를
+     * 측정해 타이트한 클로즈업 샷에서 인물 머리가 뒤 타이포를 가리는 사고를 자동 감지·회피합니다.
+     */
+    public double probeMatteTopCenterCoverage(Path matteVideoPath, double sampleSec) {
+        if (matteVideoPath == null || !isRealMediaSize(matteVideoPath) || !isFfmpegAvailable()) {
+            return 0.0;
+        }
+        String ss = String.format(Locale.US, "%.2f", Math.max(0.0, sampleSec));
+        ProcessResult res = runProcessCapture(List.of(
+                ffmpegBinary(), "-nostdin", "-hide_banner",
+                "-ss", ss,
+                "-i", matteVideoPath.toAbsolutePath().toString(),
+                "-vframes", "1",
+                "-vf", "crop=iw*0.46:ih*0.18:iw*0.27:ih*0.07,showinfo",
+                "-f", "null", "-"
+        ), 8L, 16_384);
+        if (!res.completed() || res.output() == null) {
+            return 0.0;
+        }
+        return parseShowinfoMeanY(res.output());
+    }
+
+    /** FFmpeg {@code showinfo} 출력에서 첫 번째 평면(Y) 평균 밝기 비율({@code 0.0~1.0})을 파싱합니다. */
+    static double parseShowinfoMeanY(String output) {
+        if (output == null || output.isBlank()) {
+            return 0.0;
+        }
+        Matcher m = SHOWINFO_MEAN_PATTERN.matcher(output);
+        if (m.find()) {
+            try {
+                double y = Double.parseDouble(m.group(1));
+                if (Double.isFinite(y)) {
+                    return Math.max(0.0, Math.min(1.0, y / 255.0));
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return 0.0;
+    }
+
     /** 타임스탬프 기반 효과음(SFX) 믹싱 트리거 레코드. */
     public record SfxTrigger(Path wavPath, double atSec, double gain) {}
 

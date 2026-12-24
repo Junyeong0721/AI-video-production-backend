@@ -234,6 +234,26 @@ public class TvcfMotionOrchestratorService {
                 mattePath = storageService.resolveManagedPath(generatedMatteKey);
             }
         }
+        // v3.1 RVM 아트디렉터 자동 배치: 매트의 상단 중앙(y=7..25%)에 인물 머리가 >=16% 걸치는 클로즈업 컷은
+        // 머리에 글자가 먹히지 않도록 자동으로 우상단 에디토리얼 플로팅 카드(front_side)로 전환!
+        if (template.usesBehindSubjectLayer() && mattePath != null && spec.get("beats") instanceof List<?> rawBeatList) {
+            for (int bi = 0; bi < rawBeatList.size(); bi++) {
+                if (rawBeatList.get(bi) instanceof Map<?, ?> bm) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> beatMap = (Map<String, Object>) bm;
+                    double bStart = toDouble(beatMap.get("startSec"), bi * 3.0);
+                    double bEnd = toDouble(beatMap.get("endSec"), Math.min(actualDur, bStart + 4.0));
+                    double probeAt = Math.min(Math.max(0.2, actualDur - 0.3), bStart + Math.min(1.1, Math.max(0.3, (bEnd - bStart) * 0.35)));
+                    double cover = composerService.probeMatteTopCenterCoverage(mattePath, probeAt);
+                    String placement = cover >= 0.16 ? "front_side" : "behind_top";
+                    beatMap.put("placement", placement);
+                    if ("front_side".equals(placement)) {
+                        log.info("RVM art-director: beat #{} top-center subject occlusion={}% at {}s -> adaptive front_side card",
+                                bi + 1, Math.round(cover * 100), String.format(Locale.US, "%.2f", probeAt));
+                    }
+                }
+            }
+        }
 
         // 2) v3.0: 오디오 RMS 에너지 곡선(10Hz) 추출 + Remotion 투명 알파 오버레이(behind / front · 숫자 카운트업 · 라이트리크 전환) + 엔딩카드
         List<Double> audioEnvelope = composerService.extractAudioEnergyEnvelope(rawPath, 10);

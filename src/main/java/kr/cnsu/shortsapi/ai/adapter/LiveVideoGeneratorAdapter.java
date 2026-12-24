@@ -639,14 +639,14 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (idx == 0) {
                 prefix.append("Shot 1 (").append(rangeLabel)
                         .append(openingPersonHook
-                                ? ", punchy 3s opening close-up hook — start speaking immediately at 0.2s): "
+                                ? ", punchy 3s opening hook — medium chest-up framing with generous clean top 32% headroom above head, start speaking warmly at 0.2s): "
                                 : ", punchy 3s kinetic opening hook): ");
             } else if (anyTwoPerson && prevSpeakerKey != null && spkKey != null && !prevSpeakerKey.equals(spkKey) && !"VO".equals(spkKey)) {
                 prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
-                        .append(", smooth reverse OTS cut, crisp 0.35s beat then speak immediately): ");
+                        .append(", smooth reverse OTS cut, already facing camera from frame 1, crisp 0.35s beat then speak immediately): ");
             } else {
                 prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
-                        .append(", seamless optical match-cut, unbroken L-cut audio flow, speak immediately without stall): ");
+                        .append(", seamless optical match-cut, subject already facing camera smiling from frame 1 and begins speaking within 0.4s with unbroken L-cut audio flow): ");
             }
             if (mappedRef != null && !cleanVisual.contains("@" + mappedRef)) {
                 prefix.append("@").append(mappedRef).append(" ");
