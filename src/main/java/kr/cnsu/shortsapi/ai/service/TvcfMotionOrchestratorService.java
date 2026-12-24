@@ -311,15 +311,19 @@ public class TvcfMotionOrchestratorService {
                     log.info("Resolved $0 TVCF MusicGen sidechain BGM ({}) -> {}", req.bgmPresetOverride().getCode(), tvcfBgmPath.getFileName());
                 }
             }
-            boolean allowFoley = resolveEffectiveFoleyEnabled(spec);
+            boolean hasSpokenCues = visualClampedCues != null && visualClampedCues.stream()
+                    .anyMatch(c -> c != null && c.text() != null && !c.text().isBlank());
+            boolean allowFoley = shouldApplyMmaudioFoley(spec, hasSpokenCues);
             if (allowFoley) {
-                boolean hasSpokenCues = visualClampedCues != null && visualClampedCues.stream()
-                        .anyMatch(c -> c != null && c.text() != null && !c.text().isBlank());
-                foleyTmp = requestMmaudioFoley(rawPath, req.dept(), req.title(), actualDur, !hasSpokenCues);
+                boolean visualSyncMode = !hasSpokenCues;
+                foleyTmp = requestMmaudioFoley(rawPath, req.dept(), req.title(), actualDur, visualSyncMode);
                 if (foleyTmp != null) {
                     spec.put("foleyApplied", true);
-                    spec.put("foleyMode", hasSpokenCues ? "ambient" : "visual");
+                    spec.put("foleyMode", visualSyncMode ? "visual" : "ambient");
                 }
+            } else if (hasSpokenCues) {
+                spec.put("foleyApplied", false);
+                spec.put("foleyMode", "skipped_talking_clean");
             }
 
             // 4) 단일 패스 FFmpeg v3.0 시네마 마스터링 (1080p CAS + 시네마 LUT/그레인 + 3-Layer + ASS + SFX + BGM + Foley + 엔딩카드)
@@ -565,11 +569,22 @@ public class TvcfMotionOrchestratorService {
         return aiProperties != null && aiProperties.getTvcf() != null && aiProperties.getTvcf().isUpscaleTo1080p();
     }
 
-    private boolean resolveEffectiveFoleyEnabled(Map<String, Object> spec) {
-        if (spec != null && spec.get("foleyEnabled") instanceof Boolean b) {
-            return b;
+    /**
+     * v3.1.2 스마트 Foley 게이팅:
+     * <ul>
+     *   <li>사용자가 {@code motionSpec.foleyEnabled}를 명시({@code true/false})하면 그 설정을 최우선 따릅니다.</li>
+     *   <li>자동 모드에서는 <b>대사가 없는 B-roll/캠퍼스 투어/시설 쇼케이스 영상({@code !hasSpokenCues})</b>에만
+     *       RTX 4090 MMAudio {@code mode=visual} 프레임 동기화 폴리를 자동 입힙니다.</li>
+     *   <li>대사가 있는 토킹 TVCF는 Kling 4.0 네이티브 통합 오디오 + 방송 성우 EQ + 실키 핑크 라이저 조합이
+     *       배경 바람 히스(hiss) 없이 압도적으로 선명하므로 기본적으로 MMAudio를 생략합니다.</li>
+     * </ul>
+     */
+    boolean shouldApplyMmaudioFoley(Map<String, Object> spec, boolean hasSpokenCues) {
+        if (spec != null && spec.get("foleyEnabled") instanceof Boolean explicit) {
+            return explicit;
         }
-        return aiProperties != null && aiProperties.getTvcf() != null && aiProperties.getTvcf().isFoleyEnabled();
+        boolean globallyEnabled = aiProperties != null && aiProperties.getTvcf() != null && aiProperties.getTvcf().isFoleyEnabled();
+        return globallyEnabled && !hasSpokenCues;
     }
 
     /**
@@ -632,19 +647,19 @@ public class TvcfMotionOrchestratorService {
 
     private static String buildFoleyScenePrompt(String dept, String title, boolean visualSyncMode) {
         if (!visualSyncMode) {
-            return "gentle warm spring campus breeze through trees, very distant soft birdsong, calm clean studio air room tone";
+            return "very faint distant morning birdsong in a sunny quiet courtyard, crystal clear acoustic space, zero wind, zero hiss";
         }
         String d = (dept == null ? "" : dept) + " " + (title == null ? "" : title);
         if (d.contains("컴퓨터") || d.contains("AI") || d.contains("게임") || d.contains("소프트웨어")) {
-            return "gentle spring campus breeze, soft mechanical keyboard typing and mouse clicks in quiet modern computer lab";
+            return "crisp mechanical keyboard typing, subtle mouse clicks, soft footsteps in a clean modern tech studio, zero wind noise";
         }
         if (d.contains("조리") || d.contains("제빵") || d.contains("호텔")) {
-            return "subtle culinary kitchen oven warmth, crisp baking tray clink, gentle outdoor breeze";
+            return "crisp culinary kitchen pan sizzle, gentle baking tray clink, soft footsteps on tile floor, zero wind noise";
         }
         if (d.contains("소방") || d.contains("경찰") || d.contains("자치")) {
-            return "gentle sunny campus breeze, soft footsteps on campus stone path, quiet lecture hall air";
+            return "clear crisp footsteps on stone walkway, subtle distant morning birdsong, clean outdoor acoustic realism, zero wind noise";
         }
-        return "gentle sunny spring campus outdoor breeze, soft distant birdsong, calm clean indoor studio room tone";
+        return "crisp light footsteps on sunny campus walkway, faint distant morning birdsong, clean realistic foley, zero wind noise";
     }
 
     private String requestRvmMatte(Path rawVideoPath) {

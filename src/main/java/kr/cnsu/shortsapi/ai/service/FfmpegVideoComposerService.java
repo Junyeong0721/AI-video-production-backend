@@ -2143,13 +2143,15 @@ public class FfmpegVideoComposerService {
             }
 
             if (mixFoley) {
-                // Phase 3C MMAudio 44.1kHz 현장 앰비언스/Foley 레이어:
-                // 대사 명료도와 네이티브 BGM을 절대 방해하지 않도록 부드러운 대역 제한(180Hz~5.5kHz) + 저게인(volume=0.10)으로 공간 공기감만 은은히 보강
+                // Phase 3C MMAudio 44.1kHz 현장 Foley 레이어 (v3.1.2):
+                // 무음 B-roll(!hasAudio)에서는 현장감을 살리는 volume=0.22로, 원음 존재 시에는 극도로 절제된 volume=0.07로 믹싱해 바람 히스 차단
                 double foleyFadeStart = Math.max(0.8, rawDur - 0.50);
+                String foleyVol = hasAudio ? "0.07" : "0.22";
                 fc.append('[').append(foleyIdx).append(":a]").append(AUDIO_NORM_FILTER)
                         .append(",highpass=f=180,lowpass=f=5500,apad=whole_dur=").append(rawDurStr)
                         .append(",atrim=0:").append(rawDurStr)
-                        .append(",asetpts=PTS-STARTPTS,volume=0.10,afade=t=in:st=0:d=0.35,afade=t=out:st=")
+                        .append(",asetpts=PTS-STARTPTS,volume=").append(foleyVol)
+                        .append(",afade=t=in:st=0:d=0.35,afade=t=out:st=")
                         .append(String.format(Locale.US, "%.2f", foleyFadeStart))
                         .append(":d=0.50:curve=qsin[afoley];");
                 mixInputs.append("[afoley]");

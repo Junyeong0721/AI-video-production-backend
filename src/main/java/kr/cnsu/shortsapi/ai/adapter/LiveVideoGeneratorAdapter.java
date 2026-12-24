@@ -511,7 +511,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 roles.append("@").append(ref.refId()).append("=");
                 switch (tag) {
                     case "CAMPUS_AERIAL" -> roles.append("CNSU Cheongyang red-brick campus aerial(use architecture & hillside scenery only, clean text-free sky/ground");
-                    case "CLASSROOM_LAB" -> roles.append("CNSU lab architecture only(relight cinematically, pristine clutter-free desks with ZERO drink bottles/cans/cups/bags/cables/banners/readable monitor text, slow dolly-in, shallow 85mm DoF");
+                    case "CLASSROOM_LAB" -> roles.append("CNSU lab architecture only(relight cinematically, desktop monitors powered ON glowing with vibrant abstract 3D/code graphics and zero readable text — NEVER blank black powered-off screens, pristine clutter-free desks with ZERO drink bottles/cans/cups/bags/cables/banners, slow dolly-in, shallow 85mm DoF");
                     case "CHARACTER" -> roles.append("Korean university student character reference(keep exact face & hair; keep clothes unless outfit change specified");
                     case "FACILITY" -> roles.append("CNSU facility architecture only(pristine clutter-free interior, blank unprinted walls, zero bottles/bags/banners/signs, soft cinematic natural light");
                     case "EVENT" -> roles.append("CNSU campus atmosphere reference(clean background, zero hanging banners/placards/signs, shallow cinematic DoF");

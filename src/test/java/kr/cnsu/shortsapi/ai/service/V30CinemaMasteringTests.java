@@ -70,9 +70,9 @@ class V30CinemaMasteringTests {
         assertThat(gradePos).isGreaterThan(casPos);
         assertThat(splitPos).isGreaterThan(gradePos);
 
-        // 2) Phase 3C MMAudio Foley 트랙이 volume=0.10 + highpass=180/lowpass=5500 + 부드러운 페이드로 믹싱됨
+        // 2) Phase 3C MMAudio Foley 트랙이 원음 존재 시 극도로 절제된 volume=0.07 + highpass=180/lowpass=5500 + 부드러운 페이드로 믹싱됨
         assertThat(fc).contains("highpass=f=180,lowpass=f=5500");
-        assertThat(fc).contains("volume=0.10");
+        assertThat(fc).contains("volume=0.07");
         assertThat(fc).contains("[afoley]");
         assertThat(fc).contains("amix=inputs=2");
     }
@@ -114,6 +114,25 @@ class V30CinemaMasteringTests {
                 .isEqualTo(CinemaColorLook.WARM_GOLDEN);
         assertThat(orch.resolveEffectiveColorLook(TvcfTemplateCode.NEON_POP, Map.of("colorLook", "none")))
                 .isEqualTo(CinemaColorLook.NONE);
+    }
+
+    @Test
+    void smartFoleyGatingSkipsTalkingCommercialsByDefaultAndEnablesBrollOrExplicitOptIn() {
+        AiPipelineProperties props = new AiPipelineProperties();
+        props.getTvcf().setFoleyEnabled(true);
+        MediaStorageService storage = new LocalFileStorageService(tempDir.toString());
+        FfmpegVideoComposerService composer = new FfmpegVideoComposerService(
+                props, new SubtitleSrtService(), new SubtitleAssGeneratorService(props, storage), storage, null);
+        TvcfMotionOrchestratorService orch = new TvcfMotionOrchestratorService(
+                props, composer, new SfxLibraryService(props, storage), storage, new ObjectMapper());
+
+        // 토킹 TVCF(hasSpokenCues=true)에서는 기본 자동 생략 → 스튜디오 클린 음성 + 0% 바람 히스 보존!
+        assertThat(orch.shouldApplyMmaudioFoley(Map.of(), true)).isFalse();
+        // 비발화 B-roll(hasSpokenCues=false)에서는 RTX 4090 MMAudio mode=visual 자동 활성화!
+        assertThat(orch.shouldApplyMmaudioFoley(Map.of(), false)).isTrue();
+        // 명시적 사용자 오버라이드(foleyEnabled=true/false)는 최우선 존중!
+        assertThat(orch.shouldApplyMmaudioFoley(Map.of("foleyEnabled", true), true)).isTrue();
+        assertThat(orch.shouldApplyMmaudioFoley(Map.of("foleyEnabled", false), false)).isFalse();
     }
 
     @Test

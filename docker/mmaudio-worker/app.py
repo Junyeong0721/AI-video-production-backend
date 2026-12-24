@@ -33,7 +33,7 @@ MIN_FREE_VRAM_GB = float(os.environ.get("MMAUDIO_MIN_FREE_VRAM_GB", "5.5"))
 DEFAULT_NEG_PROMPT = (
     "speech, human voice, talking, whispering, chatter, crowd voices, mouth sounds, "
     "shouting, singing, vocals, music, melody, instruments, "
-    "loud harsh noise, distortion, static, clipping, siren"
+    "wind roar, wind hiss, white noise, air hiss, loud harsh noise, distortion, static, clipping, siren"
 )
 
 
@@ -127,7 +127,7 @@ def health():
 @app.post("/foley")
 def generate_foley(
     video: UploadFile = File(...),
-    prompt: str = Form("gentle sunny outdoor breeze, distant quiet nature air, soft warm room tone"),
+    prompt: str = Form("crisp light footsteps on sunny campus walkway, faint distant morning birdsong, clean realistic foley"),
     duration: float = Form(10.0),
     negative_prompt: str = Form(DEFAULT_NEG_PROMPT),
     mode: str = Form("ambient"),
@@ -137,7 +137,7 @@ def generate_foley(
         raise HTTPException(status_code=400, detail="Invalid or empty video payload")
 
     target_dur = max(3.0, min(32.0, float(duration)))
-    safe_prompt = (prompt or "").strip()[:300] or "gentle sunny outdoor breeze, soft warm room tone"
+    safe_prompt = (prompt or "").strip()[:300] or "crisp light footsteps on sunny campus walkway, faint distant morning birdsong"
     safe_neg = (negative_prompt or DEFAULT_NEG_PROMPT).strip()[:300]
     visual_sync = (mode or "ambient").strip().lower() == "visual"
 
