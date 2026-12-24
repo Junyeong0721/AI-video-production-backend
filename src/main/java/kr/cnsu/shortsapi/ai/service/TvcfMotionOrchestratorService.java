@@ -234,8 +234,8 @@ public class TvcfMotionOrchestratorService {
                 mattePath = storageService.resolveManagedPath(generatedMatteKey);
             }
         }
-        // v3.1 RVM 아트디렉터 자동 배치: 매트의 상단 중앙(y=7..25%)에 인물 머리가 >=16% 걸치는 클로즈업 컷은
-        // 머리에 글자가 먹히지 않도록 자동으로 우상단 에디토리얼 플로팅 카드(front_side)로 전환!
+        // v3.1.3 RVM 아트디렉터 자동 배치: 매트의 상단 중앙(y=7..25%)에 인물 머리가 >=13% 걸치는 클로즈업/미디엄 컷은
+        // 머리카락에 글자가 1픽셀도 먹히지 않도록 자동으로 우상단 에디토리얼 플로팅 카드(front_side)로 전환!
         if (template.usesBehindSubjectLayer() && mattePath != null && spec.get("beats") instanceof List<?> rawBeatList) {
             for (int bi = 0; bi < rawBeatList.size(); bi++) {
                 if (rawBeatList.get(bi) instanceof Map<?, ?> bm) {
@@ -245,7 +245,7 @@ public class TvcfMotionOrchestratorService {
                     double bEnd = toDouble(beatMap.get("endSec"), Math.min(actualDur, bStart + 4.0));
                     double probeAt = Math.min(Math.max(0.2, actualDur - 0.3), bStart + Math.min(1.1, Math.max(0.3, (bEnd - bStart) * 0.35)));
                     double cover = composerService.probeMatteTopCenterCoverage(mattePath, probeAt);
-                    String placement = cover >= 0.22 ? "front_side" : "behind_top";
+                    String placement = cover >= 0.13 ? "front_side" : "behind_top";
                     beatMap.put("placement", placement);
                     if ("front_side".equals(placement)) {
                         log.info("RVM art-director: beat #{} top-center subject occlusion={}% at {}s -> adaptive front_side card",

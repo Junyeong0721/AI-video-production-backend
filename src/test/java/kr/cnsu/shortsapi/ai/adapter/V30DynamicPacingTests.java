@@ -43,6 +43,10 @@ class V30DynamicPacingTests {
         assertThat(prompt).contains("smiling young Korean female university student");
         assertThat(prompt).doesNotContain("empty campus scenery only");
         assertThat(prompt).contains("1 shot = 1 deliberate camera move");
+        // v3.1.3: Kling 발음 전용 한국어 숫자 보정 ("2027"->"이천이십칠", "0원"->"영원") + 가슴 로고/자수 차단
+        assertThat(prompt).contains("이천이십칠 수시");
+        assertThat(prompt).contains("등록금 영원");
+        assertThat(prompt).contains("ZERO chest logos, patches, name tags, or pocket embroidery");
     }
 
     @Test

@@ -578,7 +578,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String bgmTail = command.allowNativeBgm()
                 ? "one continuous cohesive warm Korean TV commercial instrumental underscore flowing smoothly from 0s to " + clampedDurationSec + "s with natural musical phrasing and gentle swells across transitions, always kept soft beneath crystal-clear Korean speech."
                 : "no background music.";
-        String tailGuard = "Pristine clutter-free cinematic set (strictly zero soda bottles, plastic bottles, drink cans, paper cups, messy cables, cluttered backpacks, or stray desk junk); clean blank unprinted walls; strictly zero on-screen text, zero floating captions, zero banners, zero placards, zero posters, zero signs, zero logos, zero watermarks, no high school uniforms, " + bgmTail;
+        String tailGuard = "Pristine clutter-free cinematic set (strictly zero soda bottles, plastic bottles, drink cans, paper cups, messy cables, cluttered backpacks, or stray desk junk); clean blank unprinted walls; plain unbranded casual outfits with ZERO chest logos, patches, name tags, or pocket embroidery; strictly zero on-screen text, zero floating captions, zero banners, zero placards, zero posters, zero signs, zero logos, zero watermarks, no high school uniforms, " + bgmTail;
         int maxBodyChars = maxPromptChars - tailGuard.length() - 2;
         String header = (roles.toString() + intro + voiceHeader).trim();
 
@@ -665,20 +665,23 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 narration = narration.substring(0, MAX_CONTINUOUS_CUT_NARRATION_CHARS)
                         .replaceAll("\\s+\\S*$", "").trim();
             }
-            if (command.anyTalkingScene() && !narration.isBlank()
+            // v3.1.3: Kling 발음 전용 한국어 숫자 표기 보정 ("2027"->"이천이십칠", "0원"->"영원")
+            // 하단 ASS 자막과 Remotion 타이포는 "2027"·"0원" 원문을 유지하고, Kling 음성 발음만 정확히 교정해 "이켄 27" 오발음 원천 차단!
+            String spokenNarration = normalizeKoreanSpeechNumbersForKling(narration);
+            if (command.anyTalkingScene() && !spokenNarration.isBlank()
                     && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
                 if ("VO".equals(spkKey)) {
                     speech.append(anyTwoPerson ? " [Opening VO:\"" : " [Same speaker VO:\"")
-                            .append(narration).append("\"]");
+                            .append(spokenNarration).append("\"]");
                 } else if (openingPersonHook) {
-                    speech.append(" [Opening Hook — faces camera warmly and speaks immediately:\"").append(narration).append("\"]");
+                    speech.append(" [Opening Hook — faces camera warmly and speaks immediately:\"").append(spokenNarration).append("\"]");
                 } else if (anyTwoPerson) {
                     String who = "B".equals(spkKey) ? "Speaker B" : "Speaker A";
                     speech.append(" [Camera faces ").append(who)
                             .append("'s face directly from behind listener's blurred shoulder; ")
-                            .append(who).append(" speaks solo immediately, listener silent:\"").append(narration).append("\"]");
+                            .append(who).append(" speaks solo immediately, listener silent:\"").append(spokenNarration).append("\"]");
                 } else {
-                    speech.append(" [Same speaker continues naturally on camera:\"").append(narration).append("\"]");
+                    speech.append(" [Same speaker continues naturally on camera:\"").append(spokenNarration).append("\"]");
                 }
             }
             prevSpeakerKey = spkKey;
@@ -772,6 +775,24 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             return String.valueOf((int) Math.rint(sec));
         }
         return String.format(Locale.US, "%.1f", sec);
+    }
+
+    /**
+     * v3.1.3 Kling 한국어 발음 전용 숫자 정규화:
+     * Kling 네이티브 음성이 아라비아 숫자 {@code 2027}을 {@code "이켄 27"} 등으로 영문 혼용 오발음하는 현상을
+     * 원천 차단하기 위해 Kling 발화 프롬프트 내부에서만 한국어 음독 표기로 변환합니다.
+     * (화면 하단 ASS 자막과 Remotion 타이포그래피는 원본 {@code 2027}·{@code 0원} 표기를 그대로 유지합니다.)
+     */
+    static String normalizeKoreanSpeechNumbersForKling(String text) {
+        if (text == null || text.isBlank()) {
+            return text == null ? "" : text;
+        }
+        return text
+                .replaceAll("(?<!\\d)2026(?!\\d)", "이천이십육")
+                .replaceAll("(?<!\\d)2027(?!\\d)", "이천이십칠")
+                .replaceAll("(?<!\\d)2028(?!\\d)", "이천이십팔")
+                .replaceAll("(?<!\\d)2029(?!\\d)", "이천이십구")
+                .replaceAll("(?<!\\d)0원", "영원");
     }
 
     // ==========================================================================
