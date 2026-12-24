@@ -994,7 +994,29 @@ public class SubtitleTimingAlignerService {
                 double s = (!r.alreadySec() && batchInMillis) ? r.start() / 1000.0 : r.start();
                 double e = (!r.alreadySec() && batchInMillis) ? r.end() / 1000.0 : r.end();
                 if (s >= 0.0 && e > s + 0.08 && !isWhisperHallucination(r.text())) {
-                    out.add(new SpeechSegment(s, e, r.text()));
+                    // whisper.cpp가 대화형 2개 발화를 "- 발화1 - 발화2" 단일 세그먼트로 묶는 경우 비례 분할해 전 컷 매칭 정확도 확보 (v2.3.2)
+                    String cleanedSeg = r.text().trim().replaceFirst("^[-–—]\\s+", "");
+                    String[] parts = cleanedSeg.split("\\s+[-–—]\\s+");
+                    if (parts.length > 1 && (e - s) >= 1.2) {
+                        int totalChars = 0;
+                        for (String p : parts) {
+                            totalChars += Math.max(1, p.trim().length());
+                        }
+                        double cursor = s;
+                        for (int k = 0; k < parts.length; k++) {
+                            String pt = parts[k].trim();
+                            double slice = (k == parts.length - 1)
+                                    ? Math.max(0.1, e - cursor)
+                                    : Math.max(0.1, (e - s) * (Math.max(1, pt.length()) / (double) totalChars));
+                            double segEnd = Math.min(e, cursor + slice);
+                            if (!pt.isEmpty() && !isWhisperHallucination(pt) && segEnd > cursor + 0.08) {
+                                out.add(new SpeechSegment(cursor, segEnd, pt));
+                            }
+                            cursor = segEnd;
+                        }
+                    } else {
+                        out.add(new SpeechSegment(s, e, cleanedSeg));
+                    }
                 }
             }
             return out;

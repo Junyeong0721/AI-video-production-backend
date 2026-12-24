@@ -264,5 +264,13 @@ class P1P2QualityTests {
                 null, List.of(), bgm, 1280, 720, out));
         assertTrue(joined.contains("afade=t=out:") && joined.contains("curve=qsin"),
                 "엔딩카드 직전 BGM 뚝 끊김 방지를 위해 부드러운 afade=t=out이 적용되어야 함: " + joined);
+
+        assertEquals("네, 지원해보세요!",
+                kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.stripSpeakerRolePrefix("응, 지원해보세요!"));
+
+        var aligner = new kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService(props, composer, objectMapper);
+        String dashJson = "{\"segments\":[{\"start\":0.0,\"end\":9.5,\"text\":\"- 2027년 충남도립대 수시모집 안내 - 등록금 영원 전액 장학금 받을 수 있어요?\"}]}";
+        var parsed = aligner.parseWhisperJsonSegments(dashJson);
+        assertEquals(2, parsed.size(), "하이픈 구분 2발화 세그먼트는 2개로 분할되어야 함: " + parsed);
     }
 }

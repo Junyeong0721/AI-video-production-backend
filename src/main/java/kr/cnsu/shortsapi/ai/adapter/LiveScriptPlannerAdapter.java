@@ -1817,6 +1817,10 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             }
             s = next;
         }
+        // 반말 감탄사("응, 지원해보세요!")가 존댓말 어미와 섞이지 않도록 공식 입시 톤("네, ...")으로 통일 (v2.3.2)
+        if (s.matches("^(?:응|어)[,\\s]+.+(?:요|세요|니다|까요)[.!?]?$")) {
+            s = s.replaceFirst("^(?:응|어)([,\\s]+)", "네$1");
+        }
         return s;
     }
 
