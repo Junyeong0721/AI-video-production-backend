@@ -449,9 +449,14 @@ public class TvcfMotionOrchestratorService {
         if (cues != null && !cues.isEmpty()) {
             int count = Math.min(6, cues.size());
             boolean hasExactVisualCuts = visualCuts != null && visualCuts.size() == count - 1;
+            String prevHeadline = null;
             for (int i = 0; i < count; i++) {
                 SubtitleCueDto c = cues.get(i);
                 String headline = extractTvcfAdHeadline(c.text(), c.sceneLabel(), i == 0 ? title : cleanDept, i);
+                if (prevHeadline != null && prevHeadline.equals(headline)) {
+                    headline = deduplicateBeatHeadline(headline, cleanDept, i);
+                }
+                prevHeadline = headline;
                 String subline = buildComplementarySubline(headline, cleanDept, c.sceneLabel(), i);
                 // v2.1: FFmpeg scdet 시각 컷 전환 경계가 감지되면 타이포·Whoosh가 화면 전환 프레임에 정확히 꽂히도록 동기화!
                 double startSec = hasExactVisualCuts
@@ -886,8 +891,11 @@ public class TvcfMotionOrchestratorService {
         if (text.contains("올인")) {
             return "내 꿈에 올인";
         }
-        if (text.contains("셰프") || text.contains("키친") || text.contains("조리")) {
-            return "호텔급 셰프";
+        if (text.contains("셰프")) {
+            return "셰프 실전 수업";
+        }
+        if (text.contains("키친") || text.contains("조리") || text.contains("제빵")) {
+            return "호텔급 키친";
         }
         if (text.contains("소방") || text.contains("방재") || (text.contains("스무 살") && text.contains("지키"))) {
             return "내일을 지키다";
@@ -1014,6 +1022,16 @@ public class TvcfMotionOrchestratorService {
         return w.equals("정말") || w.equals("진짜") || w.equals("지금") || w.equals("바로")
                 || w.equals("함께") || w.equals("너무") || w.equals("가장") || w.equals("모두")
                 || w.equals("가면") || w.equals("하면") || w.equals("되면") || w.equals("라면");
+    }
+
+    /** 연속 두 컷에 동일한 헤드라인이 중복 배정되는 현상을 방지합니다 (v4.0.2). */
+    private static String deduplicateBeatHeadline(String dup, String cleanDept, int idx) {
+        if ("호텔급 키친".equals(dup)) return "셰프 실전 수업";
+        if ("셰프 실전 수업".equals(dup)) return "현장 밀착 실습";
+        if ("등록금 0원".equals(dup)) return "전액장학금";
+        String[] alts = { "실무 중심 교육", "현장 밀착 성장", "2027 수시모집" };
+        String candidate = alts[idx % alts.length];
+        return candidate.equals(dup) ? cleanDept : candidate;
     }
 
     /** 하단 자막과 문장이 겹치지 않는 간결한 브랜드 보조 태그(12~18자)를 생성합니다. */

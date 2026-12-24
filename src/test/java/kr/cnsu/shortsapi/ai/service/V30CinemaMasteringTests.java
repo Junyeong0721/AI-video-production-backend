@@ -133,6 +133,18 @@ class V30CinemaMasteringTests {
         // 명시적 사용자 오버라이드(foleyEnabled=true/false)는 최우선 존중!
         assertThat(orch.shouldApplyMmaudioFoley(Map.of("foleyEnabled", true), true)).isTrue();
         assertThat(orch.shouldApplyMmaudioFoley(Map.of("foleyEnabled", false), false)).isFalse();
+
+        // v4.0.2 공모전 헤드라인 추출기 — 미완성 조건절('대학 가면') 차단 & 조리/셰프 연속 중복 분리
+        assertThat(TvcfMotionOrchestratorService.extractTvcfAdHeadline("대학 가면 알바만 할 줄 알았죠?", null, "컴공", 0))
+                .isEqualTo("등록금 걱정?");
+        assertThat(TvcfMotionOrchestratorService.extractTvcfAdHeadline("내 3D 게임에 올인!", null, "컴공", 2))
+                .isEqualTo("3D 게임 올인");
+        assertThat(TvcfMotionOrchestratorService.extractTvcfAdHeadline("내신 때문에 꿈을 접을 뻔했죠?", null, "호텔조리", 0))
+                .isEqualTo("면접 80% 선발");
+        assertThat(TvcfMotionOrchestratorService.extractTvcfAdHeadline("등록금 0원, 호텔 키친에서 실습해요!", null, "호텔조리", 1))
+                .isEqualTo("호텔급 키친");
+        assertThat(TvcfMotionOrchestratorService.extractTvcfAdHeadline("매일 셰프와 함께요!", null, "호텔조리", 2))
+                .isEqualTo("셰프 실전 수업");
     }
 
     @Test
