@@ -428,15 +428,15 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         String prompt = (String) method.invoke(null, cmd, refs, 30);
 
         assertThat(prompt.length()).isLessThanOrEqualTo(7600);
-        // 1컷~6컷 전체 타임스탬프·6컷 봄 캠퍼스(@ref_2)·6컷 한국어 대사·목소리 헤더가 단 한 글자도 잘리지 않아야 함
+        // 1컷~6컷 가변 TVCF 타임스탬프·6컷 봄 캠퍼스(@ref_2)·6컷 한국어 대사·목소리 헤더가 단 한 글자도 잘리지 않아야 함 (v3.0)
         assertThat(prompt)
                 .contains("[Asset Roles]")
                 .contains("[Voice Cast]")
-                .contains("0-5s")
-                .contains("5-10s")
-                .contains("10-15s")
-                .contains("15-20s")
-                .contains("20-25s")
+                .contains("0-3s")
+                .contains("3-8s")
+                .contains("8-13.5s")
+                .contains("13.5-19.5s")
+                .contains("19.5-25s")
                 .contains("25-30s")
                 .contains("@ref_2")
                 .contains("2027 수시, 충남도립대 봄 캠퍼스에서 만나요!")

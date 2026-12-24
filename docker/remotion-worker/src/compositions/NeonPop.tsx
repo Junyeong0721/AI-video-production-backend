@@ -1,13 +1,14 @@
 import React from "react";
 import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import type { TvcfBeat, TvcfOverlayProps } from "../types";
+import { formatKineticHeadline, isQuestionHook, sampleAudioEnergy } from "../utils/kineticMotion";
+import { AudioPulseBars, CinemaLightLeakLayer } from "../components/CinemaLightLeakLayer";
 
 /**
- * UNICON '네온 팝 · 인물 뒤 타이포' TVCF 컴포지션 (v2.1).
+ * UNICON '네온 팝 · 인물 뒤 타이포' TVCF 컴포지션 (v3.0).
  *
- * - layer="behind": 상단 배경 존(y=10~36%)에 배치되는 초대형 네온 한글 타이포그래피.
- *   인물 정수리 끝 15~20%만 살짝 겹치도록 상단 정렬해 깊이감과 한글 100% 가독성을 동시에 확보합니다.
- * - layer="front": 좌상단 브랜드 필, 그 아래 비트 연동 서브라인 뱃지(몸통 잘림 원천 차단), 코너 브래킷.
+ * - layer="behind": 상단 배경 존(y=10~36%) 초대형 네온 한글 타이포그래피 + 숫자 카운트다운/업 + 오디오 에너지 글로우 펄스.
+ * - layer="front": 720p/1080p 비례 스케일 좌상단 브랜드 필(+실시간 보이스 바), 질문 훅 칩, 서브라인 필, 코너 브래킷, scdet 광학 라이트리크.
  */
 export const NeonPop: React.FC<TvcfOverlayProps> = ({
   layer,
@@ -15,12 +16,16 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
   brandTitle,
   accentColor,
   beats,
+  audioEnvelope,
+  cutPointsSec,
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
   const sec = frame / fps;
   const portrait = height > width;
+  const s = Math.max(0.85, (portrait ? width : height) / 720);
   const neon = accentColor || "#B4FF00";
+  const energy = sampleAudioEnergy(audioEnvelope, sec);
 
   const activeBeat: TvcfBeat | undefined = beats.find(
     (b) => sec >= b.startSec && sec < b.endSec
@@ -32,7 +37,6 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
     }
     const localFrame = Math.max(0, Math.round((sec - activeBeat.startSec) * fps));
     const beatFrames = Math.max(12, Math.round((activeBeat.endSec - activeBeat.startSec) * fps));
-    // 각 컷의 초반 3.1초 동안 임팩트 있게 펀치인하고 다음 컷 0.2초 전에는 깨끗하게 페이드아웃
     const visibleFrames = Math.min(Math.max(12, beatFrames - 4), Math.round(fps * 3.1));
     if (localFrame >= visibleFrames) {
       return <AbsoluteFill style={{ backgroundColor: "transparent" }} />;
@@ -48,15 +52,17 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
       [1, 0],
       { extrapolateLeft: "clamp", extrapolateRight: "clamp" }
     );
-    const scale = interpolate(slam, [0, 1], [1.22, 1]);
-    const translateY = interpolate(slam, [0, 1], [28, 0]);
-    const kineticShift = interpolate(localFrame, [0, visibleFrames], [-12, 12]);
-    // 글자 수에 비례해 자동 축소 + 16:9 가로형에서 좌상단 뱃지(x<=300)와 우상단 AI 표기 바(y<=56) 모두 0% 겹침 보장
+    const kinetic = formatKineticHeadline(activeBeat.headline, localFrame, fps);
+    const hitScale = 1 + kinetic.hitBoost * 0.08 + energy * 0.015;
+    const scale = interpolate(slam, [0, 1], [1.22, 1]) * hitScale;
+    const translateY = interpolate(slam, [0, 1], [Math.round(28 * s), 0]);
+    const kineticShift = interpolate(localFrame, [0, visibleFrames], [-12 * s, 12 * s]);
     const charUnits = Math.max(4, activeBeat.headline.replace(/\s+/g, "").length + 0.6);
     const maxFitPx = Math.floor((width * (portrait ? 0.82 : 0.56)) / charUnits);
     const baseGiant = portrait ? Math.round(width * 0.168) : Math.round(height * 0.155);
-    const giantSize = Math.max(portrait ? 46 : 52, Math.min(baseGiant, maxFitPx));
+    const giantSize = Math.max(Math.round((portrait ? 46 : 52) * s), Math.min(baseGiant, maxFitPx));
     const repeatWord = (activeBeat.accentWord || activeBeat.headline || brandTitle).trim();
+    const glowPx = Math.round((24 + energy * 16 + kinetic.hitBoost * 18) * s);
 
     return (
       <AbsoluteFill
@@ -70,15 +76,13 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
           opacity: outOpacity,
         }}
       >
-        {/* v2.2.1: 한글 메인 헤드라인을 안전 상단 존(y=10~25%, 좌상단 뱃지·우상단 AI 표기 회피)에 우선 배치하고,
-            반투명 영문 아웃라인을 하단 보조 레이어로 깔아 4면 여백과 인물 뒤 깊이감을 동시에 완성 */}
         <div
           style={{
             transform: `rotate(-2.0deg) scale(${scale}) translateY(${translateY}px)`,
             display: "flex",
             flexDirection: "column",
             alignItems: "center",
-            gap: portrait ? 6 : 2,
+            gap: Math.round((portrait ? 6 : 2) * s),
             width: "116%",
           }}
         >
@@ -88,13 +92,14 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
               fontSize: giantSize,
               lineHeight: 0.96,
               letterSpacing: "-0.03em",
-              color: neon,
-              textShadow: `0 10px 32px rgba(0, 0, 0, 0.54), 0 0 26px ${neon}66`,
+              color: kinetic.hitBoost > 0.35 ? "#FFFFFF" : neon,
+              textShadow: `0 ${Math.round(10 * s)}px ${Math.round(32 * s)}px rgba(0, 0, 0, 0.56), 0 0 ${glowPx}px ${neon}88`,
               transform: `translateX(${kineticShift * 0.45}px)`,
               whiteSpace: "nowrap",
+              fontVariantNumeric: "tabular-nums",
             }}
           >
-            {activeBeat.headline}
+            {kinetic.text}
           </div>
           <div
             style={{
@@ -103,7 +108,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
               lineHeight: 0.92,
               letterSpacing: "0.06em",
               color: "transparent",
-              WebkitTextStroke: `2px rgba(255,255,255,0.36)`,
+              WebkitTextStroke: `${Math.max(1.5, Math.round(2 * s))}px rgba(255,255,255,0.36)`,
               transform: `translateX(${-kineticShift}px)`,
               whiteSpace: "nowrap",
               textTransform: "uppercase",
@@ -117,14 +122,14 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
     );
   }
 
-  // layer === "front": 좌상단 공식 네온 브랜드 뱃지 + 전면 보조 서브라인 필(인물 몸통 잘림 원천 방지)
+  // layer === "front": 비례 스케일 좌상단 공식 네온 브랜드 뱃지 + 보이스 바 + 질문 훅 칩 + 서브라인 + 라이트리크
   const badgeEnter = spring({
     frame,
     fps,
     config: { damping: 16, stiffness: 140 },
   });
-  const padX = portrait ? 42 : 52;
-  const padY = portrait ? 64 : 38;
+  const padX = Math.round((portrait ? 42 : 52) * s);
+  const padY = Math.round((portrait ? 64 : 38) * s);
 
   let subVisible = false;
   let subOpacity = 0;
@@ -147,12 +152,16 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
         { extrapolateLeft: "clamp", extrapolateRight: "clamp" }
       );
       subOpacity = subSpring * fadeOut;
-      subTranslateX = interpolate(subSpring, [0, 1], [-18, 0]);
+      subTranslateX = interpolate(subSpring, [0, 1], [-18 * s, 0]);
     }
   }
+  const showHookChip = subVisible && isQuestionHook(activeBeat?.headline);
 
   return (
     <AbsoluteFill style={{ backgroundColor: "transparent", pointerEvents: "none" }}>
+      {/* scdet 컷 경계 0.16초 시네마 라이트리크 전환 */}
+      <CinemaLightLeakLayer cutPointsSec={cutPointsSec} accentColor={neon} />
+
       {/* 좌상단 공식 네온 브랜드 뱃지 + 전면 서브라인 보조 태그 스택 */}
       <div
         style={{
@@ -162,43 +171,46 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
           display: "flex",
           flexDirection: "column",
           alignItems: "flex-start",
-          gap: 10,
+          gap: Math.round(10 * s),
         }}
       >
         <div
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 11,
-            padding: portrait ? "11px 20px" : "9px 18px",
+            gap: Math.round(11 * s),
+            padding: portrait
+              ? `${Math.round(11 * s)}px ${Math.round(20 * s)}px`
+              : `${Math.round(9 * s)}px ${Math.round(18 * s)}px`,
             borderRadius: 999,
-            backgroundColor: "rgba(10, 15, 28, 0.78)",
-            border: `2px solid ${neon}`,
-            boxShadow: `0 8px 24px rgba(0,0,0,0.34)`,
-            transform: `translateY(${interpolate(badgeEnter, [0, 1], [-22, 0])}px)`,
+            backgroundColor: "rgba(10, 15, 28, 0.80)",
+            border: `${Math.max(1.5, Math.round(2 * s))}px solid ${neon}`,
+            boxShadow: `0 ${Math.round(8 * s)}px ${Math.round(24 * s)}px rgba(0,0,0,0.34), 0 0 ${Math.round((8 + energy * 14) * s)}px ${neon}44`,
+            transform: `translateY(${interpolate(badgeEnter, [0, 1], [-22 * s, 0])}px)`,
             opacity: badgeEnter,
           }}
         >
           <div
             style={{
-              width: 10,
-              height: 10,
+              width: Math.round(10 * s),
+              height: Math.round(10 * s),
               borderRadius: "50%",
               backgroundColor: neon,
-              boxShadow: `0 0 12px ${neon}`,
+              boxShadow: `0 0 ${Math.round(12 * s)}px ${neon}`,
             }}
           />
           <span
             style={{
               fontFamily: "'Pretendard', sans-serif",
               fontWeight: 800,
-              fontSize: portrait ? 23 : 20,
+              fontSize: Math.round((portrait ? 23 : 20) * s),
               color: "#FFFFFF",
               letterSpacing: "-0.01em",
             }}
           >
             {deptBadge || "충남도립대학교"}
           </span>
+          <AudioPulseBars energy={energy} color={neon} scale={s} />
         </div>
 
         {subVisible && activeBeat?.subline ? (
@@ -206,22 +218,41 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
             style={{
               display: "inline-flex",
               alignItems: "center",
-              gap: 8,
-              padding: portrait ? "7px 16px" : "6px 14px",
-              borderRadius: 11,
-              backgroundColor: "rgba(15, 23, 42, 0.82)",
-              borderLeft: `4px solid ${neon}`,
-              boxShadow: "0 6px 20px rgba(0,0,0,0.32)",
+              gap: Math.round(8 * s),
+              padding: portrait
+                ? `${Math.round(7 * s)}px ${Math.round(16 * s)}px`
+                : `${Math.round(6 * s)}px ${Math.round(14 * s)}px`,
+              borderRadius: Math.round(11 * s),
+              backgroundColor: "rgba(15, 23, 42, 0.84)",
+              borderLeft: `${Math.round(4 * s)}px solid ${neon}`,
+              boxShadow: `0 ${Math.round(6 * s)}px ${Math.round(20 * s)}px rgba(0,0,0,0.34)`,
               transform: `translateX(${subTranslateX}px)`,
               opacity: subOpacity,
               maxWidth: portrait ? width - padX * 2 : Math.round(width * 0.34),
             }}
           >
+            {showHookChip ? (
+              <span
+                style={{
+                  fontFamily: "'Pretendard', sans-serif",
+                  fontWeight: 900,
+                  fontSize: Math.round(12 * s),
+                  padding: `${Math.round(2 * s)}px ${Math.round(7 * s)}px`,
+                  borderRadius: Math.round(6 * s),
+                  backgroundColor: neon,
+                  color: "#0A0F1C",
+                  letterSpacing: "0.04em",
+                  flexShrink: 0,
+                }}
+              >
+                CHECK
+              </span>
+            ) : null}
             <span
               style={{
                 fontFamily: "'Pretendard', sans-serif",
                 fontWeight: 700,
-                fontSize: portrait ? 19 : 16,
+                fontSize: Math.round((portrait ? 19 : 16) * s),
                 color: "#F8FAFC",
                 letterSpacing: "0.01em",
                 whiteSpace: "nowrap",
@@ -239,27 +270,27 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
       <div
         style={{
           position: "absolute",
-          top: portrait ? padY + 56 : padY + 46,
-          right: padX - 8,
-          width: 28,
-          height: 28,
-          borderTop: `3.5px solid ${neon}`,
-          borderRight: `3.5px solid ${neon}`,
-          borderTopRightRadius: 8,
-          opacity: 0.78,
+          top: portrait ? padY + Math.round(56 * s) : padY + Math.round(46 * s),
+          right: padX - Math.round(8 * s),
+          width: Math.round(28 * s),
+          height: Math.round(28 * s),
+          borderTop: `${Math.max(2, Math.round(3.5 * s))}px solid ${neon}`,
+          borderRight: `${Math.max(2, Math.round(3.5 * s))}px solid ${neon}`,
+          borderTopRightRadius: Math.round(8 * s),
+          opacity: 0.72 + energy * 0.24,
         }}
       />
       <div
         style={{
           position: "absolute",
-          bottom: portrait ? 240 : 40,
-          left: padX - 8,
-          width: 32,
-          height: 32,
-          borderBottom: `4px solid ${neon}`,
-          borderLeft: `4px solid ${neon}`,
-          borderBottomLeftRadius: 8,
-          opacity: 0.85,
+          bottom: Math.round((portrait ? 240 : 40) * s),
+          left: padX - Math.round(8 * s),
+          width: Math.round(32 * s),
+          height: Math.round(32 * s),
+          borderBottom: `${Math.max(2, Math.round(4 * s))}px solid ${neon}`,
+          borderLeft: `${Math.max(2, Math.round(4 * s))}px solid ${neon}`,
+          borderBottomLeftRadius: Math.round(8 * s),
+          opacity: 0.76 + energy * 0.22,
         }}
       />
     </AbsoluteFill>

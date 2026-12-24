@@ -159,12 +159,17 @@ app:
       api-url: ${APP_BGM_API_URL:}
       timeout-seconds: ${APP_BGM_TIMEOUT_SECONDS:90}
 
-    # [TVCF Motion Engine] Remotion 키네틱 타이포그래피 + 학교 RTX 4090 RobustVideoMatting 인물 분리 + SFX ($0 무료 로컬)
+    # [TVCF Motion Engine] Remotion 키네틱 타이포그래피 + 학교 RTX 4090 RobustVideoMatting 인물 분리 + SFX + v3.0 시네마 마스터링 ($0 무료 로컬)
     tvcf:
       remotion-api-url: ${APP_REMOTION_API_URL:}
       rvm-api-url: ${APP_RVM_API_URL:}
+      foley-api-url: ${APP_FOLEY_API_URL:}
       timeout-seconds: ${APP_TVCF_TIMEOUT_SECONDS:180}
       sfx-enabled: ${APP_TVCF_SFX_ENABLED:true}
+      default-color-look: ${APP_TVCF_COLOR_LOOK:auto}
+      voice-mastering-enabled: ${APP_TVCF_VOICE_MASTERING:true}
+      upscale-to-1080p: ${APP_TVCF_UPSCALE_1080P:true}
+      foley-enabled: ${APP_TVCF_FOLEY_ENABLED:true}
 
   # ----------------------------------------------------------------------------
   # 3-3. API 요청 속도 제한(Rate Limit) — 분당 클라이언트 IP별 허용 횟수

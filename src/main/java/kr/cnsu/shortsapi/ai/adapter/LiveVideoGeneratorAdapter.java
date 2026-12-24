@@ -562,16 +562,17 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String protagonistContract = anyTwoPerson
                 ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, outfits, and shot-reverse-shot over-the-shoulder framing; NEVER let both speak at once, crisp 0.35s natural reaction beat between turns, zero 2-second dead silence stalls)"
                 : "consistent Korean university protagonist, natural lively commercial acting & warm continuous directional lighting";
+        String cinemaGrammar = "Cinematography rule: 1 shot = 1 deliberate camera move (slow dolly-in, smooth gimbal glide, or gentle rack-focus), unified warm directional key light from camera left, authentic 35mm/50mm optical bokeh, zero jittery hyper-zoom, fluid optical match-cuts and L-cut audio bridges";
         String intro = command.storyScenarioMode()
-                ? "[Single Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Direct as ONE seamless unbroken short film (NOT disconnected 5-second clips); fluid editorial pacing, natural L-cut audio flow with crisp 0.3s breathing rhythm and zero dead silent stalls, " + protagonistContract + ". "
-                : "[Single Continuous Commercial Film — " + clampedDurationSec + "s, 24fps, cinematic TVCF grade] Direct as ONE cohesive seamless commercial (NOT stiff 5-second stitched clips); smooth editorial flow, natural conversational rhythm with zero awkward 2-second pauses between shots, " + protagonistContract + ". ";
+                ? "[Single Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Direct as ONE seamless unbroken short film with dynamic commercial pacing (fast 3-second opening hook -> immersive story beats -> warm resolution; NOT flat disconnected 5-second clips); " + cinemaGrammar + ", " + protagonistContract + ". "
+                : "[Single Continuous Commercial Film — " + clampedDurationSec + "s, 24fps, cinematic TVCF grade] Direct as ONE cohesive seamless commercial with dynamic TVCF pacing (punchy 3-second opening hook -> rich visual proof -> warm smile CTA; NOT flat stitched 5-second slides); " + cinemaGrammar + ", " + protagonistContract + ". ";
         String voiceHeader = "";
         if (command.anyTalkingScene() && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
             voiceHeader = anyTwoPerson
                     ? "[Voice Cast] Speaker A: " + primaryVoice + " | Speaker B: " + secondaryVoice
                             + " | STRICT TURN-TAKING: only the active speaker moves lips while the listener listens silently with closed lips; keep natural conversational timing (0.35s beat between speaker turns, NO long silent gap before speaking), zero gibberish filler after line finishes. "
                     : "[Single Voice Lock] ONE identical speaker voice from 0s to " + clampedDurationSec + "s: " + primaryVoice
-                            + " (keep exact same gender, timbre, pitch, and warm close-mic clarity across ALL shots; opening voiceover glides seamlessly into on-camera speech of the exact same person with natural conversational intonation and crisp 0.3s rhythm, NEVER switch voice gender or reset vocal tone at shot cuts, zero filler mumbling). ";
+                            + " (keep exact same gender, timbre, pitch, and warm close-mic clarity across ALL shots; opening voiceover or hook speech glides seamlessly into on-camera speech of the exact same person with natural conversational intonation and crisp 0.3s rhythm, NEVER switch voice gender or reset vocal tone at shot cuts, zero filler mumbling). ";
         }
 
         String bgmTail = command.allowNativeBgm()
@@ -586,22 +587,24 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
         record CutParts(String prefix, String visual, String speechSuffix) {}
         List<CutParts> cutPartsList = new ArrayList<>(scenes.size());
-        int elapsed = 0;
+        double[] dynamicEnds = computeDynamicCutEndSeconds(scenes, clampedDurationSec);
+        double elapsedSec = 0.0;
         int fixedTimelineChars = 0;
         String prevSpeakerKey = null;
 
         for (int idx = 0; idx < scenes.size(); idx++) {
             ProposalSceneDto sc = scenes.get(idx);
-            int beatDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 12) : 5;
-            int start = elapsed;
-            int end = Math.min(clampedDurationSec, elapsed + beatDur);
-            if (idx == scenes.size() - 1) {
-                end = clampedDurationSec;
-            }
-            elapsed = end;
+            double start = elapsedSec;
+            double end = (idx < dynamicEnds.length) ? dynamicEnds[idx] : clampedDurationSec;
+            elapsedSec = end;
+            String rangeLabel = formatBeatSec(start) + "-" + formatBeatSec(end) + "s";
 
             String rawVisual = sc.visualPromptEn() == null ? "" : sc.visualPromptEn().trim();
-            if (sc.sceneNo() <= 1) {
+            // v3.0: 1컷이 '사람·질문 직구 클로즈업 훅'(speaker="A"/"B")이면 인물을 보존하고,
+            // 빈 캠퍼스 항공 오프닝(NARRATOR 또는 미지정)일 때만 전경 인물 제거 가드 적용!
+            String explicitSpk = sc.speaker() == null ? "" : sc.speaker().trim().toUpperCase(Locale.ROOT);
+            boolean openingPersonHook = sc.sceneNo() <= 1 && ("A".equals(explicitSpk) || "B".equals(explicitSpk));
+            if (sc.sceneNo() <= 1 && !openingPersonHook) {
                 rawVisual = enforceOpeningCampusOnly(rawVisual, sc.sceneNo());
             }
             rawVisual = LiveScriptPlannerAdapter.stripForbiddenOnScreenText(rawVisual);
@@ -631,23 +634,26 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (mappedRef != null && !availableRefIds.contains(mappedRef)) {
                 mappedRef = null;
             }
-            String spkKey = resolveStructuredSpeakerKey(sc, rawVisual, anyTwoPerson);
+            String spkKey = openingPersonHook ? explicitSpk : resolveStructuredSpeakerKey(sc, rawVisual, anyTwoPerson);
             StringBuilder prefix = new StringBuilder();
             if (idx == 0) {
-                prefix.append("Shot 1 (").append(start).append("-").append(end).append("s, seamless opening): ");
+                prefix.append("Shot 1 (").append(rangeLabel)
+                        .append(openingPersonHook
+                                ? ", punchy 3s opening close-up hook — start speaking immediately at 0.2s): "
+                                : ", punchy 3s kinetic opening hook): ");
             } else if (anyTwoPerson && prevSpeakerKey != null && spkKey != null && !prevSpeakerKey.equals(spkKey) && !"VO".equals(spkKey)) {
-                prefix.append("-> Shot ").append(idx + 1).append(" (").append(start).append("-").append(end)
-                        .append("s, smooth reverse OTS cut, crisp 0.35s beat then speak immediately): ");
+                prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
+                        .append(", smooth reverse OTS cut, crisp 0.35s beat then speak immediately): ");
             } else {
-                prefix.append("-> Shot ").append(idx + 1).append(" (").append(start).append("-").append(end)
-                        .append("s, seamless match-cut, unbroken audio flow, speak immediately without long stall): ");
+                prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
+                        .append(", seamless optical match-cut, unbroken L-cut audio flow, speak immediately without stall): ");
             }
             if (mappedRef != null && !cleanVisual.contains("@" + mappedRef)) {
                 prefix.append("@").append(mappedRef).append(" ");
             }
-            // BUG-2 수정: 2인 대화에서 단일 주인공 @ref를 Speaker B 컷에 강제 덮어쓰지 않음
+            // BUG-2 수정: 2인 대화에서 단일 주인공 @ref를 Speaker B 컷에 강제 덮어쓰지 않음 (오프닝 훅 인물 컷은 허용)
             boolean allowCharRef = !anyTwoPerson || "A".equals(spkKey);
-            if (allowCharRef && sc.sceneNo() > 1 && charRefId != null && !charRefId.equals(mappedRef)
+            if (allowCharRef && (sc.sceneNo() > 1 || openingPersonHook) && charRefId != null && !charRefId.equals(mappedRef)
                     && !cleanVisual.contains("@" + charRefId)) {
                 prefix.append("@").append(charRefId).append(" ");
             }
@@ -664,6 +670,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 if ("VO".equals(spkKey)) {
                     speech.append(anyTwoPerson ? " [Opening VO:\"" : " [Same speaker VO:\"")
                             .append(narration).append("\"]");
+                } else if (openingPersonHook) {
+                    speech.append(" [Opening Hook — faces camera warmly and speaks immediately:\"").append(narration).append("\"]");
                 } else if (anyTwoPerson) {
                     String who = "B".equals(spkKey) ? "Speaker B" : "Speaker A";
                     speech.append(" [Camera faces ").append(who)
@@ -717,6 +725,53 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             }
         }
         return (body + " " + tailGuard).trim();
+    }
+
+    /**
+     * v3.0 상업 TVCF 가변 비트 디렉터 (게리 프로보스트 리듬 · 5초 메트로놈 탈출):
+     * 균등 5초-5초-5초 슬라이드쇼 대신 첫 3초 초고속 훅 → 중반 몰입 클라이맥스 → 마무리 CTA의
+     * 유기적인 시간 배분(예: 10초=3.2/6.8s, 15초=3.0/6.0/6.0s, 30초=3.0/5.0/5.5/6.0/5.5/5.0s)을 계산합니다.
+     */
+    static double[] computeDynamicCutEndSeconds(List<ProposalSceneDto> scenes, int clampedDurationSec) {
+        if (scenes == null || scenes.isEmpty()) {
+            return new double[0];
+        }
+        int n = scenes.size();
+        boolean uniformFiveSec = n >= 2 && clampedDurationSec >= 10
+                && scenes.stream().allMatch(s -> s.durationSec() == null || s.durationSec() == 5);
+        if (uniformFiveSec) {
+            if (n == 2 && clampedDurationSec == 10) {
+                return new double[] { 3.2, 10.0 };
+            }
+            if (n == 3 && clampedDurationSec == 15) {
+                return new double[] { 3.0, 9.0, 15.0 };
+            }
+            if (n == 4 && clampedDurationSec == 20) {
+                return new double[] { 3.0, 8.0, 14.0, 20.0 };
+            }
+            if (n == 5 && clampedDurationSec == 25) {
+                return new double[] { 3.0, 8.0, 13.5, 19.5, 25.0 };
+            }
+            if (n == 6 && clampedDurationSec == 30) {
+                return new double[] { 3.0, 8.0, 13.5, 19.5, 25.0, 30.0 };
+            }
+        }
+        double[] ends = new double[n];
+        double elapsed = 0.0;
+        for (int i = 0; i < n; i++) {
+            ProposalSceneDto sc = scenes.get(i);
+            double d = (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 12) : 5.0;
+            elapsed = (i == n - 1) ? clampedDurationSec : Math.min(clampedDurationSec, elapsed + d);
+            ends[i] = elapsed;
+        }
+        return ends;
+    }
+
+    private static String formatBeatSec(double sec) {
+        if (Math.abs(sec - Math.rint(sec)) < 0.05) {
+            return String.valueOf((int) Math.rint(sec));
+        }
+        return String.format(Locale.US, "%.1f", sec);
     }
 
     // ==========================================================================

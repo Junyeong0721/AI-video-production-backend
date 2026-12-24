@@ -20,6 +20,7 @@ import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
+import kr.cnsu.shortsapi.common.enums.CinemaColorLook;
 import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
@@ -68,6 +69,15 @@ public class FfmpegVideoComposerService {
     private static final long FFMPEG_TIMEOUT_SECONDS = 180L;
     /** 모든 오디오 브랜치(클립·TTS·BGM·무음 소스)를 동일 규격으로 통일해 acrossfade/amix 불일치 오류를 막는 필터 체인 */
     private static final String AUDIO_NORM_FILTER = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo";
+    /**
+     * v3.0 방송 성우 보이스 마스터링 EQ·디에서·컴프레서 체인 ($0 FFmpeg):
+     * 85Hz 이하 럼블 정리, 280Hz 먹먹한 공진 감쇄(-1.2dB), 2.8kHz 한국어 자음 명료도 부스트(+2.0dB),
+     * 6.8kHz 치찰음(ㅅ/ㅆ/ㅊ) 완화(-1.8dB), 부드러운 2.2:1 글루 컴프레서로 스튜디오 콘덴서 마이크 질감을 구현합니다.
+     */
+    static final String BROADCAST_VOICE_EQ_FILTER =
+            "highpass=f=85,equalizer=f=280:t=q:w=1.2:g=-1.2,equalizer=f=2800:t=q:w=1.4:g=2.0,"
+                    + "equalizer=f=6800:t=q:w=2.0:g=-1.8,"
+                    + "acompressor=threshold=-18dB:ratio=2.2:attack=12:release=140:makeup=1.0";
     /**
      * 최종 오디오 마스터링 체인 (v1.0.1):
      * Kling 원본이 -12 LUFS / -0.1 dBFS로 과도하게 크게 마스터링되어 AAC 재인코딩 시 치찰음·클리핑이 발생하는 문제를 해소하기 위해
@@ -216,7 +226,8 @@ public class FfmpegVideoComposerService {
                 try {
                     List<String> burnCmd = buildSubtitleOnlyRecomposeCommand(
                             rawMasterPath, activeAssPath, req.subtitleStyle(),
-                            req.showAiWatermark(), req.aiWatermarkText(), wmPath, burnTargetPath, fallbackDims[1]);
+                            req.showAiWatermark(), req.aiWatermarkText(), wmPath, burnTargetPath,
+                            fallbackDims[1], resolveDefaultPlainColorLook());
                     boolean ok = executeFfmpeg(burnCmd)
                             && Files.isRegularFile(burnTargetPath) && Files.size(burnTargetPath) > 0;
                     if (ok && attachEndingCard) {
@@ -303,14 +314,14 @@ public class FfmpegVideoComposerService {
             int[] srcDims = probeVideoDimensions(clips.get(0).clipPath(), 0, 0);
             if (srcDims[0] == targetDims[0] && srcDims[1] == targetDims[1]
                     && req.bgmPreset() == BgmPresetCode.NONE && req.ttsAudioPath() == null) {
-                // 단일 연속 멀티샷 Kling 원본이 목표 해상도와 일치하면 비디오 재인코딩 없이(-c:v copy) 오디오만 -16 LUFS 마스터링해 세대 손실 0% 달성!
+                // 단일 연속 멀티샷 Kling 원본이 목표 해상도와 일치하면 비디오 재인코딩 없이(-c:v copy) 오디오만 성우 EQ + -16 LUFS 마스터링해 세대 손실 0% 달성!
                 Path src = clips.get(0).clipPath();
                 if (clipHasAudioStream(src)) {
                     return List.of(
                             ffmpegBinary(), "-nostdin", "-y",
                             "-i", src.toString(),
                             "-c:v", "copy",
-                            "-af", AUDIO_NORM_FILTER + "," + AUDIO_MASTER_FILTER,
+                            "-af", AUDIO_NORM_FILTER + "," + resolveVoiceMasteringPrefix() + AUDIO_MASTER_FILTER,
                             "-c:a", "aac", "-b:a", AUDIO_BITRATE,
                             "-movflags", "+faststart",
                             outputPath.toString()
@@ -455,19 +466,18 @@ public class FfmpegVideoComposerService {
                             .append("[a").append(i).append("];");
                 }
             }
+            String voiceMasterChain = isVoiceMasteringEnabled() ? BROADCAST_VOICE_EQ_FILTER : "anull";
             if (clips.size() == 1) {
-                filter.append("[a0]anull[avoice]");
+                filter.append("[a0]").append(voiceMasterChain).append("[avoice]");
             } else {
                 String prevAudio = "[a0]";
                 for (int i = 1; i < clips.size(); i++) {
-                    String outAudio = (i == clips.size() - 1) ? "[avoice]" : "[ax" + i + "]";
+                    String outAudio = (i == clips.size() - 1) ? "[avoice_raw]" : "[ax" + i + "]";
                     filter.append(prevAudio).append("[a").append(i)
-                            .append("]acrossfade=d=0.3:c1=tri:c2=tri").append(outAudio);
-                    if (i < clips.size() - 1) {
-                        filter.append(";");
-                    }
+                            .append("]acrossfade=d=0.3:c1=tri:c2=tri").append(outAudio).append(";");
                     prevAudio = outAudio;
                 }
+                filter.append("[avoice_raw]").append(voiceMasterChain).append("[avoice]");
             }
             // TTS/BGM 믹싱 (v2.3 방송용 sidechaincompress 자동 덕킹 + 0.85초 자연 페이드아웃):
             // - 대사/음성이 없는 오프닝·컷 전환에서는 BGM이 자연스럽게(volume=0.30) 살아나고,
@@ -568,9 +578,27 @@ public class FfmpegVideoComposerService {
             Path outputPath,
             int videoHeightHint
     ) {
+        return buildSubtitleOnlyRecomposeCommand(
+                sourceVideo, subtitlePath, style, showWatermark, watermarkText, watermarkFilePath,
+                outputPath, videoHeightHint, null);
+    }
+
+    /** v3.0: 일반(비-TVCF) 영상 재합성 시에도 원본 영상에만 시네마 컬러 룩을 적용한 뒤 자막·워터마크를 선명하게 소각합니다. */
+    public List<String> buildSubtitleOnlyRecomposeCommand(
+            Path sourceVideo,
+            Path subtitlePath,
+            SubtitleStyleCode style,
+            boolean showWatermark,
+            String watermarkText,
+            Path watermarkFilePath,
+            Path outputPath,
+            int videoHeightHint,
+            CinemaColorLook colorLook
+    ) {
         boolean burnSubtitles = style != SubtitleStyleCode.NONE && subtitlePath != null;
         boolean burnWatermark = showWatermark && watermarkText != null && !watermarkText.isBlank() && watermarkFilePath != null;
-        if (!burnSubtitles && !burnWatermark) {
+        boolean applyGrade = colorLook != null && colorLook.isActive();
+        if (!burnSubtitles && !burnWatermark && !applyGrade) {
             return List.of(
                     ffmpegBinary(), "-nostdin", "-y",
                     "-i", sourceVideo.toString(),
@@ -581,6 +609,9 @@ public class FfmpegVideoComposerService {
             );
         }
         List<String> vfParts = new ArrayList<>();
+        if (applyGrade) {
+            vfParts.add(colorLook.getFfmpegFilter());
+        }
         if (burnSubtitles) {
             vfParts.add(buildSubtitleFilterExpr(subtitlePath, style));
         }
@@ -602,6 +633,27 @@ public class FfmpegVideoComposerService {
         cmd.add("+faststart");
         cmd.add(outputPath.toString());
         return cmd;
+    }
+
+    private boolean isVoiceMasteringEnabled() {
+        return aiProperties != null && aiProperties.getTvcf() != null
+                && aiProperties.getTvcf().isVoiceMasteringEnabled();
+    }
+
+    private String resolveVoiceMasteringPrefix() {
+        return isVoiceMasteringEnabled() ? BROADCAST_VOICE_EQ_FILTER + "," : "";
+    }
+
+    private CinemaColorLook resolveDefaultPlainColorLook() {
+        if (aiProperties == null || aiProperties.getTvcf() == null) {
+            return CinemaColorLook.CLEAN_CAMPUS;
+        }
+        String raw = aiProperties.getTvcf().getDefaultColorLook();
+        if (raw == null || raw.isBlank() || "auto".equalsIgnoreCase(raw.trim())) {
+            return CinemaColorLook.CLEAN_CAMPUS;
+        }
+        CinemaColorLook parsed = CinemaColorLook.from(raw);
+        return parsed != null ? parsed : CinemaColorLook.CLEAN_CAMPUS;
     }
 
     /** 엔딩카드 없이 자막·워터마크만 재합성하는 하위 호환 오버로드. */
@@ -700,7 +752,8 @@ public class FfmpegVideoComposerService {
                 Files.writeString(wmPath, safeWatermark, StandardCharsets.UTF_8);
             }
             List<String> cmd = buildSubtitleOnlyRecomposeCommand(
-                    sourcePath, activeAssPath, style, showWatermark, watermarkText, wmPath, burnTargetPath, probedDims[1]);
+                    sourcePath, activeAssPath, style, showWatermark, watermarkText, wmPath,
+                    burnTargetPath, probedDims[1], resolveDefaultPlainColorLook());
             boolean ok = executeFfmpeg(cmd) && Files.isRegularFile(burnTargetPath) && Files.size(burnTargetPath) > 0;
             if (ok && attachEndingCard) {
                 int safeDur = Math.max(5, fallbackDurationSec);
@@ -1805,8 +1858,17 @@ public class FfmpegVideoComposerService {
             Files.createDirectories(outPath.getParent());
             int[] fallbackDims = dimensionsFor(req.aspectRatio(), req.resolution());
             int[] dims = probeVideoDimensions(rawPath, fallbackDims[0], fallbackDims[1]);
-            int width = dims[0];
-            int height = dims[1];
+            boolean applyUpscale = req.upscaleTo1080p() && Math.max(dims[0], dims[1]) < 1920;
+            int width;
+            int height;
+            if (applyUpscale) {
+                boolean portrait = dims[1] > dims[0];
+                width = portrait ? 1080 : 1920;
+                height = portrait ? 1920 : 1080;
+            } else {
+                width = dims[0];
+                height = dims[1];
+            }
 
             Path activeAss = null;
             if (req.subtitleStyle() != SubtitleStyleCode.NONE && req.cues() != null && !req.cues().isEmpty()) {
@@ -1825,7 +1887,7 @@ public class FfmpegVideoComposerService {
             List<String> cmd = buildTvcfLayerCompositeCommand(
                     rawPath, req.behindOverlayPath(), req.matteVideoPath(), req.frontOverlayPath(),
                     activeAss, req.subtitleStyle(), activeWm, req.sfxTriggers(),
-                    req.tvcfBgmPath(),
+                    req.tvcfBgmPath(), req.colorLook(), applyUpscale, req.foleyAudioPath(),
                     width, height, targetPath);
             boolean rendered = executeFfmpeg(cmd) && Files.isRegularFile(targetPath) && Files.size(targetPath) > 0;
             if (rendered && attachEndingCard) {
@@ -1886,7 +1948,7 @@ public class FfmpegVideoComposerService {
                 null, width, height, outputPath);
     }
 
-    /** TVCF 3-Layer + ASS 자막 + SFX + RTX 4090 MusicGen 사이드체인 덕킹 BGM 단일 패스 FFmpeg 명령을 조립합니다 (v2.1). */
+    /** TVCF 3-Layer + ASS 자막 + SFX + RTX 4090 MusicGen 사이드체인 덕킹 BGM 단일 패스 FFmpeg 명령을 조립합니다 (v2.1 하위 호환 오버로드). */
     public List<String> buildTvcfLayerCompositeCommand(
             Path rawVideoPath,
             Path behindOverlayPath,
@@ -1897,6 +1959,35 @@ public class FfmpegVideoComposerService {
             Path watermarkFilePath,
             List<SfxTrigger> sfxTriggers,
             Path tvcfBgmPath,
+            int width,
+            int height,
+            Path outputPath
+    ) {
+        return buildTvcfLayerCompositeCommand(
+                rawVideoPath, behindOverlayPath, matteVideoPath, frontOverlayPath,
+                assSubtitlePath, subtitleStyle, watermarkFilePath, sfxTriggers,
+                tvcfBgmPath, null, false, null, width, height, outputPath);
+    }
+
+    /**
+     * v3.0 TVCF 시네마 마스터 단일 패스 FFmpeg 명령 조립기:
+     * - [0:v] 원본 영상에만 Lanczos 1080p + CAS 샤프닝 + 원패스 시네마 컬러 룩(LUT/색보정/35mm 그레인)을 선적용해
+     *   배경과 RVM 전경 인물의 톤을 완벽 통일하고, Remotion 타이포·ASS 자막은 색 틀어짐 없이 선명하게 합성합니다.
+     * - 오디오는 대사/네이티브 + MusicGen 덕킹 BGM + 방송 SFX + 선택적 MMAudio 44.1kHz 현장 Foley 4계층을 한 번에 마스터링합니다.
+     */
+    public List<String> buildTvcfLayerCompositeCommand(
+            Path rawVideoPath,
+            Path behindOverlayPath,
+            Path matteVideoPath,
+            Path frontOverlayPath,
+            Path assSubtitlePath,
+            SubtitleStyleCode subtitleStyle,
+            Path watermarkFilePath,
+            List<SfxTrigger> sfxTriggers,
+            Path tvcfBgmPath,
+            CinemaColorLook colorLook,
+            boolean applyCasUpscale,
+            Path foleyAudioPath,
             int width,
             int height,
             Path outputPath
@@ -1956,10 +2047,23 @@ public class FfmpegVideoComposerService {
             cmd.add("-i");
             cmd.add(tvcfBgmPath.toString());
         }
+        int foleyIdx = -1;
+        if (foleyAudioPath != null && isRealMediaSize(foleyAudioPath)) {
+            foleyIdx = nextIdx++;
+            cmd.add("-i");
+            cmd.add(foleyAudioPath.toString());
+        }
 
         StringBuilder fc = new StringBuilder();
         fc.append("[0:v]scale=").append(width).append(':').append(height)
-                .append(":flags=lanczos,setsar=1,format=rgba");
+                .append(":flags=lanczos,setsar=1");
+        if (applyCasUpscale) {
+            fc.append(",cas=strength=0.30");
+        }
+        if (colorLook != null && colorLook.isActive()) {
+            fc.append(',').append(colorLook.getFfmpegFilter());
+        }
+        fc.append(",format=rgba");
         if (matteIdx >= 0) {
             fc.append(",split=2[vbg][vfgsrc];");
         } else {
@@ -1974,7 +2078,7 @@ public class FfmpegVideoComposerService {
             curLabel = "[vcomp1]";
         }
         if (matteIdx >= 0) {
-            // 학교 RTX 4090 RVM 알파 매트(흑백)를 원본 전경 인물에 합성해 인물이 대형 타이포 앞을 걸어가도록 레이어 샌드위치!
+            // 학교 RTX 4090 RVM 알파 매트(흑백)를 시네마 색보정이 끝난 전경 인물에 합성해 인물이 대형 타이포 앞을 걸어가도록 레이어 샌드위치!
             fc.append('[').append(matteIdx).append(":v]scale=").append(width).append(':').append(height)
                     .append(":flags=lanczos,format=gray[vmask];")
                     .append("[vfgsrc][vmask]alphamerge[vsubject];")
@@ -2001,7 +2105,8 @@ public class FfmpegVideoComposerService {
         boolean hasAudio = clipHasAudioStream(rawVideoPath);
         boolean mixSfx = hasAudio && !validSfx.isEmpty();
         boolean mixBgm = bgmIdx >= 0;
-        boolean reencodeAudio = mixSfx || mixBgm;
+        boolean mixFoley = foleyIdx >= 0;
+        boolean reencodeAudio = mixSfx || mixBgm || mixFoley;
         if (reencodeAudio) {
             double rawDur = probeClipDurationSec(rawVideoPath, 10);
             String rawDurStr = String.format(Locale.US, "%.2f", rawDur);
@@ -2034,6 +2139,19 @@ public class FfmpegVideoComposerService {
                         .append(",atrim=0:").append(rawDurStr)
                         .append(",asetpts=PTS-STARTPTS,volume=0.36,afade=t=in:st=0:d=0.35").append(bgmFadeOutExpr).append("[abgm];");
                 mixInputs.append("[abgm]");
+                mixCount += 1;
+            }
+
+            if (mixFoley) {
+                // Phase 3C MMAudio 44.1kHz 현장 Foley 레이어: 대사·네이티브 BGM을 가리지 않게 은은한 공간감(volume=0.20, 고역 정리)으로 블렌딩
+                double foleyFadeStart = Math.max(0.8, rawDur - 0.50);
+                fc.append('[').append(foleyIdx).append(":a]").append(AUDIO_NORM_FILTER)
+                        .append(",highpass=f=120,lowpass=f=9000,apad=whole_dur=").append(rawDurStr)
+                        .append(",atrim=0:").append(rawDurStr)
+                        .append(",asetpts=PTS-STARTPTS,volume=0.20,afade=t=in:st=0:d=0.25,afade=t=out:st=")
+                        .append(String.format(Locale.US, "%.2f", foleyFadeStart))
+                        .append(":d=0.50:curve=qsin[afoley];");
+                mixInputs.append("[afoley]");
                 mixCount += 1;
             }
 
@@ -2091,10 +2209,88 @@ public class FfmpegVideoComposerService {
         return cmd;
     }
 
+    /**
+     * v3.0 오디오 에너지 엔벨로프 추출기 ($0 FFmpeg · ~0.1초):
+     * 영상 오디오를 8kHz 모노 PCM으로 디코딩해 초당 {@code samplesPerSec}(기본 10Hz) 단위의
+     * 정규화 RMS 에너지 곡선({@code 0.00..1.00})을 반환합니다. Remotion 모션이 음성·음악 비트에 실시간 반응합니다.
+     */
+    public List<Double> extractAudioEnergyEnvelope(Path mediaPath, int samplesPerSec) {
+        int rate = Math.max(4, Math.min(20, samplesPerSec));
+        if (mediaPath == null || !isRealMediaSize(mediaPath) || !isFfmpegAvailable() || !clipHasAudioStream(mediaPath)) {
+            return List.of();
+        }
+        Process p = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(
+                    ffmpegBinary(), "-nostdin", "-v", "error",
+                    "-i", mediaPath.toAbsolutePath().toString(),
+                    "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"
+            );
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            p = pb.start();
+            try {
+                p.getOutputStream().close();
+            } catch (IOException ignored) {
+            }
+            // 최대 1.6MB (약 100초 분량 8kHz mono s16le) 제한으로 OOM 안전 보장
+            int maxBytes = 1_600_000;
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(65536);
+            byte[] buf = new byte[8192];
+            try (InputStream in = p.getInputStream()) {
+                int n;
+                while ((n = in.read(buf)) != -1 && baos.size() < maxBytes) {
+                    baos.write(buf, 0, Math.min(n, maxBytes - baos.size()));
+                }
+            }
+            boolean finished = p.waitFor(10L, TimeUnit.SECONDS);
+            if (!finished || p.exitValue() != 0) {
+                destroyProcessTreeQuietly(p, null);
+                return List.of();
+            }
+            byte[] pcm = baos.toByteArray();
+            int totalSamples = pcm.length / 2;
+            int windowSamples = 8000 / rate;
+            if (totalSamples < windowSamples || windowSamples <= 0) {
+                return List.of();
+            }
+            int buckets = Math.min(600, totalSamples / windowSamples);
+            double[] rawRms = new double[buckets];
+            for (int b = 0; b < buckets; b++) {
+                double sumSq = 0.0;
+                int base = b * windowSamples;
+                for (int s = 0; s < windowSamples; s++) {
+                    int idx = (base + s) * 2;
+                    short sample = (short) ((pcm[idx] & 0xFF) | (pcm[idx + 1] << 8));
+                    double norm = sample / 32768.0;
+                    sumSq += norm * norm;
+                }
+                rawRms[b] = Math.sqrt(sumSq / windowSamples);
+            }
+            // 95퍼센타일 피크로 정규화해 1회성 팝/임팩트에 전체 곡선이 눌리지 않게 보정
+            double[] sorted = java.util.Arrays.copyOf(rawRms, rawRms.length);
+            java.util.Arrays.sort(sorted);
+            double peakRef = Math.max(0.02, sorted[(int) Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))]);
+            List<Double> result = new ArrayList<>(buckets);
+            for (double v : rawRms) {
+                double norm = Math.max(0.0, Math.min(1.0, v / peakRef));
+                result.add(Math.round(norm * 100.0) / 100.0);
+            }
+            return result;
+        } catch (InterruptedException e) {
+            destroyProcessTreeQuietly(p, null);
+            Thread.currentThread().interrupt();
+            return List.of();
+        } catch (Exception e) {
+            destroyProcessTreeQuietly(p, null);
+            log.debug("Audio energy envelope extraction skipped: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
     /** 타임스탬프 기반 효과음(SFX) 믹싱 트리거 레코드. */
     public record SfxTrigger(Path wavPath, double atSec, double gain) {}
 
-    /** TVCF 3-Layer + ASS 자막 + SFX + 선택적 MusicGen 사이드체인 덕킹 BGM 단일 패스 합성 요청 레코드. */
+    /** TVCF 3-Layer + 시네마 색보정(v3.0) + 1080p CAS 업스케일 + ASS 자막 + SFX + MusicGen 덕킹 BGM + MMAudio Foley 단일 패스 합성 요청 레코드. */
     public record TvcfCompositeRequest(
             Long requestId,
             int version,
@@ -2112,7 +2308,10 @@ public class FfmpegVideoComposerService {
             VideoResolution resolution,
             int fallbackDurationSec,
             Path animatedEndingCardPath,
-            Path tvcfBgmPath
+            Path tvcfBgmPath,
+            CinemaColorLook colorLook,
+            boolean upscaleTo1080p,
+            Path foleyAudioPath
     ) {
         public TvcfCompositeRequest(
                 Long requestId, int version, String rawMasterKey,
@@ -2123,7 +2322,7 @@ public class FfmpegVideoComposerService {
         ) {
             this(requestId, version, rawMasterKey, behindOverlayPath, matteVideoPath, frontOverlayPath,
                     subtitleStyle, showWatermark, watermarkText, cues, sfxTriggers, endingCard,
-                    aspectRatio, resolution, fallbackDurationSec, null, null);
+                    aspectRatio, resolution, fallbackDurationSec, null, null, null, false, null);
         }
 
         public TvcfCompositeRequest(
@@ -2136,7 +2335,20 @@ public class FfmpegVideoComposerService {
         ) {
             this(requestId, version, rawMasterKey, behindOverlayPath, matteVideoPath, frontOverlayPath,
                     subtitleStyle, showWatermark, watermarkText, cues, sfxTriggers, endingCard,
-                    aspectRatio, resolution, fallbackDurationSec, animatedEndingCardPath, null);
+                    aspectRatio, resolution, fallbackDurationSec, animatedEndingCardPath, null, null, false, null);
+        }
+
+        public TvcfCompositeRequest(
+                Long requestId, int version, String rawMasterKey,
+                Path behindOverlayPath, Path matteVideoPath, Path frontOverlayPath,
+                SubtitleStyleCode subtitleStyle, boolean showWatermark, String watermarkText,
+                List<SubtitleCueDto> cues, List<SfxTrigger> sfxTriggers, EndingCardSpec endingCard,
+                AspectRatioCode aspectRatio, VideoResolution resolution, int fallbackDurationSec,
+                Path animatedEndingCardPath, Path tvcfBgmPath
+        ) {
+            this(requestId, version, rawMasterKey, behindOverlayPath, matteVideoPath, frontOverlayPath,
+                    subtitleStyle, showWatermark, watermarkText, cues, sfxTriggers, endingCard,
+                    aspectRatio, resolution, fallbackDurationSec, animatedEndingCardPath, tvcfBgmPath, null, false, null);
         }
     }
 

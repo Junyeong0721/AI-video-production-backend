@@ -251,5 +251,15 @@ public class AiPipelineProperties {
         private int timeoutSeconds = 180;
         /** TVCF 타이포·컷 전환 시 내장 CC0 방송 효과음(Whoosh/Pop/Impact) 자동 믹싱 여부 */
         private boolean sfxEnabled = true;
+        /** v3.0 원패스 시네마 컬러 그레이딩 기본 룩 (auto | clean_campus | warm_golden | cinema_2383 | vibrant_pop | none) */
+        private String defaultColorLook = "auto";
+        /** v3.0 방송 성우 보이스 EQ·디에서·컴프레서 자동 마스터링 여부 ($0 FFmpeg) */
+        private boolean voiceMasteringEnabled = true;
+        /** v3.0 720p Kling 생성본을 최종 마스터링 시 Lanczos + CAS로 1080p 고선명 업스케일링 여부 ($0 · 크레딧 절감 + 1080p 타이포) */
+        private boolean upscaleTo1080p = true;
+        /** v3.0 Phase 3C: 학교 RTX 4090 로컬 MMAudio 44.1kHz Video-to-Audio 현장 Foley 사이드카 HTTP 엔드포인트 ($0) */
+        private String foleyApiUrl = "";
+        /** v3.0 Phase 3C: MMAudio 현장 Foley 자동 믹싱 활성화 여부 */
+        private boolean foleyEnabled = true;
     }
 }

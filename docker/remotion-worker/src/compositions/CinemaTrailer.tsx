@@ -1,23 +1,24 @@
 import React from "react";
 import { AbsoluteFill, interpolate, useCurrentFrame, useVideoConfig } from "remotion";
 import type { TvcfBeat, TvcfOverlayProps } from "../types";
+import { CinemaLightLeakLayer } from "../components/CinemaLightLeakLayer";
 
 /**
- * 살목지 영화 예고편 스타일 '시네마 트레일러' 컴포지션.
- *
- * - layer="behind": 은은한 명조(Gowun Batang) 워터마크 타이틀이 공간 뒤로 천천히 트래킹.
- * - layer="front": 2.39:1 시네마 레터박스 바(16:9 전용) + 골드 헤어라인 + 품격 있는 명조 후킹 타이틀.
+ * 살목지 영화 예고편 스타일 '시네마 트레일러' 컴포지션 (v3.0).
+ * 720p/1080p 비례 스케일 + 2.39:1 시네마 레터박스 + 골드 명조 훅 타이틀 + scdet 골드 라이트리크.
  */
 export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
   layer,
   deptBadge,
   accentColor,
   beats,
+  cutPointsSec,
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
   const sec = frame / fps;
   const portrait = height > width;
+  const s = Math.max(0.85, (portrait ? width : height) / 720);
   const gold = accentColor || "#E8D28A";
 
   const activeBeat: TvcfBeat | undefined = beats.find(
@@ -40,7 +41,7 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
 
     const charUnits = Math.max(4, activeBeat.headline.replace(/\s+/g, "").length + 1);
     const baseTrailer = portrait ? Math.round(width * 0.11) : Math.round(height * 0.13);
-    const trailerSize = Math.max(38, Math.min(baseTrailer, Math.floor((width * 0.74) / charUnits)));
+    const trailerSize = Math.max(Math.round(38 * s), Math.min(baseTrailer, Math.floor((width * 0.74) / charUnits)));
 
     return (
       <AbsoluteFill
@@ -58,7 +59,7 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
             fontSize: trailerSize,
             color: "#F8FAFC",
             letterSpacing: `${tracking}em`,
-            textShadow: "0 8px 32px rgba(0,0,0,0.65)",
+            textShadow: `0 ${Math.round(8 * s)}px ${Math.round(32 * s)}px rgba(0,0,0,0.65)`,
             whiteSpace: "nowrap",
           }}
         >
@@ -68,10 +69,9 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
     );
   }
 
-  // layer === "front": 상·하단 시네마 레터박스(16:9에서 품격 있는 52px 시네마 바) + 오프닝 훅 명조 타이틀
   const letterboxH = portrait ? 0 : Math.round(height * 0.058);
-  const openingVisible = sec < 3.6;
-  const openOpacity = interpolate(sec, [0.2, 0.9, 2.8, 3.6], [0, 1, 1, 0], {
+  const openingVisible = sec < 3.0;
+  const openOpacity = interpolate(sec, [0.15, 0.75, 2.35, 3.0], [0, 1, 1, 0], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
   });
@@ -79,6 +79,8 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
 
   return (
     <AbsoluteFill style={{ backgroundColor: "transparent", pointerEvents: "none" }}>
+      <CinemaLightLeakLayer cutPointsSec={cutPointsSec} accentColor={gold} />
+
       {letterboxH > 0 ? (
         <>
           <div
@@ -104,15 +106,14 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
         </>
       ) : null}
 
-      {/* 상단 절제된 크레딧 라벨 */}
       <div
         style={{
           position: "absolute",
-          top: letterboxH > 0 ? Math.round(letterboxH * 0.28) : 56,
-          left: portrait ? 40 : 56,
+          top: letterboxH > 0 ? Math.round(letterboxH * 0.28) : Math.round(56 * s),
+          left: Math.round((portrait ? 40 : 56) * s),
           fontFamily: "'Pretendard', sans-serif",
           fontWeight: 600,
-          fontSize: portrait ? 20 : 17,
+          fontSize: Math.round((portrait ? 20 : 17) * s),
           letterSpacing: "0.22em",
           color: gold,
           opacity: 0.9,
@@ -121,7 +122,6 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
         CHUNGNAM STATE UNIVERSITY · {deptBadge || "OFFICIAL FILM"}
       </div>
 
-      {/* 오프닝 시네마 명조 훅 타이틀 */}
       {openingVisible ? (
         <div
           style={{
@@ -132,15 +132,15 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
             justifyContent: "center",
             alignItems: "center",
             opacity: openOpacity,
-            padding: "0 80px",
+            padding: `0 ${Math.round(80 * s)}px`,
           }}
         >
           <div
             style={{
-              width: 72,
-              height: 2,
+              width: Math.round(72 * s),
+              height: Math.max(2, Math.round(2 * s)),
               backgroundColor: gold,
-              marginBottom: 22,
+              marginBottom: Math.round(22 * s),
               opacity: 0.85,
             }}
           />
@@ -148,21 +148,21 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
             style={{
               fontFamily: "'Gowun Batang', serif",
               fontWeight: 700,
-              fontSize: portrait ? 54 : 62,
+              fontSize: Math.round((portrait ? 54 : 62) * s),
               letterSpacing: "0.14em",
               color: "#F8FAFC",
               textAlign: "center",
-              textShadow: "0 6px 28px rgba(0,0,0,0.75)",
+              textShadow: `0 ${Math.round(6 * s)}px ${Math.round(28 * s)}px rgba(0,0,0,0.75)`,
             }}
           >
             {firstHeadline}
           </div>
           <div
             style={{
-              width: 72,
-              height: 2,
+              width: Math.round(72 * s),
+              height: Math.max(2, Math.round(2 * s)),
               backgroundColor: gold,
-              marginTop: 22,
+              marginTop: Math.round(22 * s),
               opacity: 0.85,
             }}
           />

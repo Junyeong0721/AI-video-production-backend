@@ -569,10 +569,10 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
 
                 필수 규칙:
                 1) 반드시 proposals 배열에 code가 "A", "B", "C"인 서로 다른 3개 시안을 모두 작성하세요(1~2개만 출력 금지!).
-                   - A안: 핵심 혜택·강점 직구형 (등록금·장학금·취업률 등 팩트 중심)
-                   - B안: 스토리 시나리오·캠퍼스 드라마형 (동일 주인공이 고민→캠퍼스·실습실 체험→선배와의 공감→확신으로 이어지는 기승전결 연속 스토리)
-                   - C안: 시네마틱 미래비전형 (현장감·전문성·성장 다큐 톤)
-                   각 시안은 정확히 %d개의 5초 구간(scenes)을 포함하며, A·B·C안의 대사와 장면 연출이 서로 다르게 작성되어야 합니다.
+                   - A안: 핵심 혜택·강점 직구형 (1번 컷은 사람 없이 캠퍼스 전경 3초 고속 펀치인 → 등록금 0원·취업률 팩트 직구)
+                   - B안: 스토리 공감·첫 2초 바이럴 훅형 (1번 컷 0초부터 밝고 친근한 대학생 정면 클로즈업이 수험생 고민/질문 훅을 직접 던지며 시작[speaker="A"] → 실습실 체험/선배 해답 → 확신과 초대)
+                   - C안: 시네마틱 현장·미래비전형 (1번 컷부터 학과의 가장 멋진 첨단 실습/현장 하이라이트를 선공개하는 결과 우선 훅 → 전문성·성장 다큐 톤)
+                   각 시안은 정확히 %d개의 구간(scenes)을 포함하며, A·B·C안의 오프닝 방식·대사·장면 연출이 서로 완전히 다르게 작성되어야 합니다.
                    - %s
                 2) name(시안명), tone(톤 설명), label(장면명 4~10자), narrationKo(한국어 대사)는 반드시 자연스러운 한국어로 작성하세요. 영어 대문자 제목이나 단어 파편(예: "실습실에서")은 절대 금지합니다!
                 3) narrationKo는 각 컷마다 공백 제외 12~%d자 이내의 **짧고 완결된 구어체 한 문장**(두 문장 이상·21자 초과 금지!)으로 작성하고, 반드시 <user_request>의 학과명·전달할 핵심 내용·마무리 CTA를 반영하세요(예시의 학과명/내용을 복사하지 마세요!).
@@ -588,7 +588,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                    - **TVCF 상단 여백(Clean Headroom)**: 인물 컷은 화면 상단 30%%에 깨끗한 배경 여백(generous clean upper headroom above the subject for broadcast graphics)이 남는 미디엄 샷/바스트 샷으로 연출하세요.
                    - <user_request>에 [첨부된 실제 캠퍼스·강의실 사진]이 있으면 가장 어울리는 사진 id를 scenes[].photoId에 지정하고, 강의실·실습실 컷에는 push-in zoom과 shallow depth of field를 포함하세요.
                    - 책상 위 음료수병·캔·종이컵·가방·어지러운 전선 등 잡동사니 없는 정돈된 공간(pristine clutter-free desks, clean blank walls)을 유지하고, 대학생 사복/과잠(비실험 학과 lab coat 금지), 화면에 글자·텍스트 오버레이·현수막·간판(예: text overlay '...', banner, sign)은 절대 쓰지 마세요.
-                   - 1번 컷은 사람 없이 캠퍼스 전경만(no people in the foreground, speaker="NARRATOR"), 2번 컷부터는 말하는 영상이면 인물이 첫 1초부터 말하고 화면 밖 나레이션 전용이면 인물은 입을 열지 않고 자연스럽게 행동(without speaking)하게 작성하세요.
+                   - **1컷 첫 3초 훅(초고속 임팩트)**: 1컷은 시청자가 스크롤을 멈추는 첫 3초입니다! 1컷 narrationKo는 공백 제외 8~15자 이내의 짧고 강렬한 훅 문장(예: "등록금 0원, 진짜일까?", "충남도립대 전액장학금!")으로 써서 3초 안에 강렬히 꽂히게 하세요.
+                   - **A안 1번 컷은 사람 없이 캠퍼스 전경만**(no people in the foreground, speaker="NARRATOR")으로 유지하되, **B안 1번 컷은 말하는 영상일 때 친근한 대학생 정면 클로즈업 훅**(speaker="A", 0초부터 직접 질문/공감 발화)으로 자유롭게 시작하세요! 2번 컷부터는 말하는 영상이면 인물이 첫 1초부터 말하고 화면 밖 나레이션 전용이면 인물은 입을 열지 않고 자연스럽게 행동(without speaking)하게 작성하세요.
                    - 말하는 영상(%s)이면 2번 컷 이후 대사 씬에 Kling 네이티브 음성(%s speaks clearly in Korean with a %s: "narrationKo")을 포함하고, **화면에 등장하는 인물의 성별과 괄호 안 voice 성별이 100%% 일치**하게 작성하며, 각 씬 JSON에 "speaker"("NARRATOR"|"A"|"B")와 "speakerLabel"("수험생"|"선배"|"교수님"|null)을 함께 출력하세요.
                 5) 특정 모델 ID 문자열을 프롬프트에 하드코딩하지 마세요.
                 6) 반드시 순수 JSON 객체만 출력하세요.
@@ -791,45 +792,54 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 String rawVisual = (sc != null && !sc.path("visualPromptEn").asText("").isBlank())
                         ? sc.path("visualPromptEn").asText().trim()
                         : "Cinematic shot of Korean university campus in golden hour";
-                // 1컷은 캠퍼스 전경(무발화), 2컷 이후는 발화 설정에 따라 Kling 네이티브 음성 주입
-                // 화면 밖 나레이션 전용(isOffScreenVo)이면 인물이 입을 열지 않도록 오프스크린 내레이션 지시만 부여
-                boolean injectNativeSpeech = isTalking && sceneNo > 1;
+                // v3.0: A안 1컷은 공식 캠퍼스 전경(무발화 NARRATOR) 유지, B안(또는 반전 스토리) 1컷은 첫 2초 사람·질문 직구 클로즈업 훅(speaker="A") 해금!
                 String rawSpeaker = sc != null ? sc.path("speaker").asText("").trim().toUpperCase(Locale.ROOT) : "";
                 String rawSpeakerLabel = sc != null && !sc.path("speakerLabel").isNull()
                         ? sc.path("speakerLabel").asText("").trim() : "";
-                // v2.1: 컷의 시각적 주어 성별(female/male student, 여학생/남학생)을 짝/홀수 패리티보다 최우선해 성별↔목소리 역전 원천 차단!
                 String visualGender = resolveVisualGenderOverride(rawVisual, label, rawSpeakerLabel);
+                boolean allowOpeningPersonHook = sceneNo == 1
+                        && (code == ProposalCode.B || isTwistRequest)
+                        && isTalking && !isNoCharacter && !isOffScreenVo
+                        && ("A".equals(rawSpeaker) || visualGender != null);
+                boolean injectNativeSpeech = isTalking && (sceneNo > 1 || allowOpeningPersonHook);
                 String resolvedSpeaker;
                 String resolvedSpeakerLabel;
-                if (sceneNo <= 1 || isOffScreenVo || !isTalking) {
+                if ((sceneNo <= 1 && !allowOpeningPersonHook) || isOffScreenVo || !isTalking) {
                     resolvedSpeaker = "NARRATOR";
                     resolvedSpeakerLabel = null;
                 } else if (isTwoPerson) {
-                    if ("F".equals(visualGender)) {
-                        resolvedSpeaker = isMale ? "B" : "A";
-                    } else if ("M".equals(visualGender)) {
-                        resolvedSpeaker = isMale ? "A" : "B";
-                    } else if (prevDialogueSpeaker != null) {
-                        // 시각 성별 단서가 비어 있으면 직전 화자와 반드시 교대(A↔B)해 2인 대화 한쪽 쏠림 원천 차단
-                        resolvedSpeaker = "A".equals(prevDialogueSpeaker) ? "B" : "A";
-                    } else if ("A".equals(rawSpeaker) || "B".equals(rawSpeaker)) {
-                        resolvedSpeaker = rawSpeaker;
+                    if (allowOpeningPersonHook) {
+                        resolvedSpeaker = "A";
+                        prevDialogueSpeaker = "A";
+                        resolvedSpeakerLabel = (!rawSpeakerLabel.isBlank() && !"null".equalsIgnoreCase(rawSpeakerLabel))
+                                ? rawSpeakerLabel : "수험생";
                     } else {
-                        resolvedSpeaker = (sceneNo % 2 == 1) ? "B" : "A";
+                        if ("F".equals(visualGender)) {
+                            resolvedSpeaker = isMale ? "B" : "A";
+                        } else if ("M".equals(visualGender)) {
+                            resolvedSpeaker = isMale ? "A" : "B";
+                        } else if (prevDialogueSpeaker != null) {
+                            // 시각 성별 단서가 비어 있으면 직전 화자와 반드시 교대(A↔B)해 2인 대화 한쪽 쏠림 원천 차단
+                            resolvedSpeaker = "A".equals(prevDialogueSpeaker) ? "B" : "A";
+                        } else if ("A".equals(rawSpeaker) || "B".equals(rawSpeaker)) {
+                            resolvedSpeaker = rawSpeaker;
+                        } else {
+                            resolvedSpeaker = (sceneNo % 2 == 1) ? "B" : "A";
+                        }
+                        // 두 컷 연속 같은 화자로 몰렸고 시각 성별도 모호했다면 교대 보정
+                        if (prevDialogueSpeaker != null && prevDialogueSpeaker.equals(resolvedSpeaker) && visualGender == null) {
+                            resolvedSpeaker = "A".equals(prevDialogueSpeaker) ? "B" : "A";
+                        }
+                        prevDialogueSpeaker = resolvedSpeaker;
+                        String defaultRole = "B".equals(resolvedSpeaker) ? "선배" : "수험생";
+                        boolean labelContradictsRole = ("B".equals(resolvedSpeaker) && rawSpeakerLabel.contains("수험생"))
+                                || ("A".equals(resolvedSpeaker) && rawSpeakerLabel.contains("선배"));
+                        resolvedSpeakerLabel = (!rawSpeakerLabel.isBlank()
+                                && !"null".equalsIgnoreCase(rawSpeakerLabel)
+                                && !labelContradictsRole)
+                                ? rawSpeakerLabel
+                                : defaultRole;
                     }
-                    // 두 컷 연속 같은 화자로 몰렸고 시각 성별도 모호했다면 교대 보정
-                    if (prevDialogueSpeaker != null && prevDialogueSpeaker.equals(resolvedSpeaker) && visualGender == null) {
-                        resolvedSpeaker = "A".equals(prevDialogueSpeaker) ? "B" : "A";
-                    }
-                    prevDialogueSpeaker = resolvedSpeaker;
-                    String defaultRole = "B".equals(resolvedSpeaker) ? "선배" : "수험생";
-                    boolean labelContradictsRole = ("B".equals(resolvedSpeaker) && rawSpeakerLabel.contains("수험생"))
-                            || ("A".equals(resolvedSpeaker) && rawSpeakerLabel.contains("선배"));
-                    resolvedSpeakerLabel = (!rawSpeakerLabel.isBlank()
-                            && !"null".equalsIgnoreCase(rawSpeakerLabel)
-                            && !labelContradictsRole)
-                            ? rawSpeakerLabel
-                            : defaultRole;
                 } else {
                     resolvedSpeaker = "A";
                     // 1인 독백 영상에는 LLM이 예시에서 베낀 "수험생" 라벨을 강제로 붙이지 않음
@@ -852,7 +862,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         ? (isMale ? voiceProfile : secondVoiceProfile)
                         : (isMale ? secondVoiceProfile : voiceProfile);
                 String safeVisual = enforceVisualPromptSafety(
-                        rawVisual, ratio, sceneNo > 1 && !isNoCharacter,
+                        rawVisual, ratio, (sceneNo > 1 || allowOpeningPersonHook) && !isNoCharacter,
                         injectNativeSpeech, cutPronoun, cutVoice, narration);
                 if (isOffScreenVo && sceneNo > 1) {
                     String lv = safeVisual.toLowerCase(Locale.ROOT);

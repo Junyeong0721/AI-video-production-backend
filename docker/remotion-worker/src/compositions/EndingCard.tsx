@@ -3,11 +3,7 @@ import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } fr
 import type { EndingCardProps } from "../types";
 
 /**
- * 충남도립대학교 공식 애니메이션 모션 엔딩카드 컴포지션 (v2.1 · $0).
- *
- * <p>기존 FFmpeg 정적 단색 판(color=#0F2744) 대신 브랜드 네이비 시네마 그라데이션,
- * 골드 광원 스윕, 골드 라인 드로잉, Pretendard 스프링 타이틀, CTA 알약 팝인으로
- * 방송 TVCF 마무리에 걸맞은 품격 있는 2.5초 엔딩을 렌더링합니다.</p>
+ * 충남도립대학교 공식 애니메이션 모션 엔딩카드 컴포지션 (v3.0 · 720p/1080p 비례 스케일 · $0).
  */
 export const EndingCard: React.FC<EndingCardProps> = ({
   badge,
@@ -19,6 +15,7 @@ export const EndingCard: React.FC<EndingCardProps> = ({
   const frame = useCurrentFrame();
   const { fps, width, height, durationInFrames } = useVideoConfig();
   const portrait = height > width;
+  const s = Math.max(0.85, (portrait ? width : height) / 720);
   const gold = accentColor || "#E8D28A";
 
   const frameEnter = spring({ frame, fps, config: { damping: 18, stiffness: 120 } });
@@ -35,18 +32,18 @@ export const EndingCard: React.FC<EndingCardProps> = ({
   );
 
   const sweepX = interpolate(frame, [0, durationInFrames], [-35, 115]);
-  const padX = portrait ? 48 : 72;
-  const padY = portrait ? 88 : 54;
+  const padX = Math.round((portrait ? 48 : 72) * s);
+  const padY = Math.round((portrait ? 88 : 54) * s);
 
   const headUnits = Math.max(6, (headline || "충남도립대학교").length);
-  const maxHeadPx = Math.floor(((width - padX * 2 - 48) * 0.92) / headUnits);
+  const maxHeadPx = Math.floor(((width - padX * 2 - Math.round(48 * s)) * 0.92) / headUnits);
   const headSize = Math.max(
-    portrait ? 40 : 46,
-    Math.min(portrait ? 62 : 70, maxHeadPx)
+    Math.round((portrait ? 40 : 46) * s),
+    Math.min(Math.round((portrait ? 62 : 70) * s), maxHeadPx)
   );
-  const badgeSize = portrait ? 26 : 24;
-  const subSize = portrait ? 27 : 26;
-  const ctaSize = portrait ? 24 : 22;
+  const badgeSize = Math.round((portrait ? 26 : 24) * s);
+  const subSize = Math.round((portrait ? 27 : 26) * s);
+  const ctaSize = Math.round((portrait ? 24 : 22) * s);
 
   return (
     <AbsoluteFill
@@ -78,8 +75,8 @@ export const EndingCard: React.FC<EndingCardProps> = ({
           left: padX,
           right: padX,
           bottom: padY,
-          borderRadius: 24,
-          border: `2px solid rgba(232, 210, 138, 0.36)`,
+          borderRadius: Math.round(24 * s),
+          border: `${Math.max(1.5, Math.round(2 * s))}px solid rgba(232, 210, 138, 0.36)`,
           boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.08)",
           transform: `scale(${interpolate(frameEnter, [0, 1], [1.04, 1])})`,
           opacity: frameEnter,
@@ -91,7 +88,7 @@ export const EndingCard: React.FC<EndingCardProps> = ({
         style={{
           justifyContent: "center",
           alignItems: "center",
-          padding: `${padY + 32}px ${padX + 40}px`,
+          padding: `${padY + Math.round(32 * s)}px ${padX + Math.round(40 * s)}px`,
         }}
       >
         <div
@@ -103,7 +100,6 @@ export const EndingCard: React.FC<EndingCardProps> = ({
             maxWidth: "100%",
           }}
         >
-          {/* 상단 브랜드 아이브로우 */}
           <div
             style={{
               fontFamily: "'Pretendard', sans-serif",
@@ -111,27 +107,25 @@ export const EndingCard: React.FC<EndingCardProps> = ({
               fontSize: badgeSize,
               letterSpacing: "0.14em",
               color: gold,
-              transform: `translateY(${interpolate(frameEnter, [0, 1], [18, 0])}px)`,
+              transform: `translateY(${interpolate(frameEnter, [0, 1], [Math.round(18 * s), 0])}px)`,
               opacity: frameEnter,
             }}
           >
             {badge || "충남도립대학교"}
           </div>
 
-          {/* 골드 액센트 드로잉 라인 */}
           <div
             style={{
-              marginTop: 18,
-              marginBottom: 26,
-              height: 4,
-              width: Math.round(interpolate(lineSpring, [0, 1], [0, portrait ? 132 : 168])),
+              marginTop: Math.round(18 * s),
+              marginBottom: Math.round(26 * s),
+              height: Math.round(4 * s),
+              width: Math.round(interpolate(lineSpring, [0, 1], [0, Math.round((portrait ? 132 : 168) * s)])),
               borderRadius: 999,
               background: `linear-gradient(90deg, #38BDF8 0%, ${gold} 100%)`,
-              boxShadow: `0 0 18px ${gold}66`,
+              boxShadow: `0 0 ${Math.round(18 * s)}px ${gold}66`,
             }}
           />
 
-          {/* 메인 헤드라인 */}
           <div
             style={{
               fontFamily: "'Pretendard', sans-serif",
@@ -140,8 +134,8 @@ export const EndingCard: React.FC<EndingCardProps> = ({
               lineHeight: 1.16,
               letterSpacing: "-0.03em",
               color: "#FFFFFF",
-              textShadow: "0 10px 30px rgba(0, 0, 0, 0.42)",
-              transform: `translateY(${interpolate(headSpring, [0, 1], [28, 0])}px) scale(${interpolate(headSpring, [0, 1], [0.95, 1])})`,
+              textShadow: `0 ${Math.round(10 * s)}px ${Math.round(30 * s)}px rgba(0, 0, 0, 0.42)`,
+              transform: `translateY(${interpolate(headSpring, [0, 1], [Math.round(28 * s), 0])}px) scale(${interpolate(headSpring, [0, 1], [0.95, 1])})`,
               opacity: headSpring,
               wordBreak: "keep-all",
             }}
@@ -149,18 +143,17 @@ export const EndingCard: React.FC<EndingCardProps> = ({
             {headline || "충남도립대학교"}
           </div>
 
-          {/* 서브라인 핵심 혜택 */}
           {subline ? (
             <div
               style={{
-                marginTop: 18,
+                marginTop: Math.round(18 * s),
                 fontFamily: "'Pretendard', sans-serif",
                 fontWeight: 600,
                 fontSize: subSize,
                 lineHeight: 1.35,
                 color: "#D6E4F5",
                 letterSpacing: "-0.01em",
-                transform: `translateY(${interpolate(subSpring, [0, 1], [20, 0])}px)`,
+                transform: `translateY(${interpolate(subSpring, [0, 1], [Math.round(20 * s), 0])}px)`,
                 opacity: subSpring,
                 wordBreak: "keep-all",
               }}
@@ -169,17 +162,18 @@ export const EndingCard: React.FC<EndingCardProps> = ({
             </div>
           ) : null}
 
-          {/* 하단 CTA 알약 버튼 */}
           {cta ? (
             <div
               style={{
-                marginTop: 34,
-                padding: portrait ? "14px 34px" : "12px 32px",
+                marginTop: Math.round(34 * s),
+                padding: portrait
+                  ? `${Math.round(14 * s)}px ${Math.round(34 * s)}px`
+                  : `${Math.round(12 * s)}px ${Math.round(32 * s)}px`,
                 borderRadius: 999,
                 background: "linear-gradient(135deg, #2563EB 0%, #1D4ED8 60%, #0EA5E9 100%)",
-                border: `2px solid rgba(255, 255, 255, 0.35)`,
-                boxShadow: "0 12px 32px rgba(29, 78, 216, 0.48)",
-                transform: `translateY(${interpolate(ctaSpring, [0, 1], [22, 0])}px) scale(${interpolate(ctaSpring, [0, 1], [0.88, 1])})`,
+                border: `${Math.max(1.5, Math.round(2 * s))}px solid rgba(255, 255, 255, 0.35)`,
+                boxShadow: `0 ${Math.round(12 * s)}px ${Math.round(32 * s)}px rgba(29, 78, 216, 0.48)`,
+                transform: `translateY(${interpolate(ctaSpring, [0, 1], [Math.round(22 * s), 0])}px) scale(${interpolate(ctaSpring, [0, 1], [0.88, 1])})`,
                 opacity: ctaSpring,
               }}
             >

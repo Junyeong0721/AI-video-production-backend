@@ -23,6 +23,7 @@ import kr.cnsu.shortsapi.ai.adapter.BoundedHttpReader;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
+import kr.cnsu.shortsapi.common.enums.CinemaColorLook;
 import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
 import kr.cnsu.shortsapi.common.enums.TvcfTemplateCode;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
@@ -199,6 +200,15 @@ public class TvcfMotionOrchestratorService {
         Map<String, Object> spec = buildEffectiveMotionSpec(
                 template, req.motionSpecOverride(), req.title(), req.dept(),
                 req.selectedFacts(), req.scenes(), visualClampedCues, req.durationSec(), visualCuts, actualDur);
+        CinemaColorLook resolvedColorLook = resolveEffectiveColorLook(template, spec);
+        boolean upscaleTo1080p = resolveEffectiveUpscale1080p(req.resolution(), spec);
+        spec.put("colorLook", resolvedColorLook.getCode());
+        spec.put("upscaleTo1080p", upscaleTo1080p);
+
+        // v3.0: 720p Kling 생성본을 1080p Lanczos+CAS로 마스터링할 때는 Remotion 타이포·엔딩카드도 네이티브 1080p로 렌더링!
+        int[] targetDims = upscaleTo1080p
+                ? (req.aspectRatio() == AspectRatioCode.PORTRAIT_9_16 ? new int[] { 1080, 1920 } : new int[] { 1920, 1080 })
+                : fallbackDims;
 
         // 템플릿이 NONE이면 일반 ASS 자막·엔딩카드 재합성으로 깔끔히 처리
         if (template == TvcfTemplateCode.NONE) {
@@ -225,18 +235,26 @@ public class TvcfMotionOrchestratorService {
             }
         }
 
-        // 2) Remotion 투명 알파 오버레이(behind / front) + 애니메이션 공식 엔딩카드 렌더링
+        // 2) v3.0: 오디오 RMS 에너지 곡선(10Hz) 추출 + Remotion 투명 알파 오버레이(behind / front · 숫자 카운트업 · 라이트리크 전환) + 엔딩카드
+        List<Double> audioEnvelope = composerService.extractAudioEnergyEnvelope(rawPath, 10);
         Path behindTmp = null;
         Path frontTmp = null;
         Path endingCardTmp = null;
+        Path foleyTmp = null;
         boolean usedRemotion = false;
         try {
             Map<String, Object> baseProps = new LinkedHashMap<>(spec);
             baseProps.put("template", template.getCode());
-            baseProps.put("width", fallbackDims[0]);
-            baseProps.put("height", fallbackDims[1]);
+            baseProps.put("width", targetDims[0]);
+            baseProps.put("height", targetDims[1]);
             baseProps.put("fps", (int) Math.round(nativeFps));
             baseProps.put("durationSec", actualDur);
+            if (!audioEnvelope.isEmpty()) {
+                baseProps.put("audioEnvelope", audioEnvelope);
+            }
+            if (visualCuts != null && !visualCuts.isEmpty()) {
+                baseProps.put("cutPointsSec", visualCuts);
+            }
 
             if (template.usesBehindSubjectLayer()) {
                 Map<String, Object> behindProps = new LinkedHashMap<>(baseProps);
@@ -250,11 +268,11 @@ public class TvcfMotionOrchestratorService {
 
             if (req.endingCard() != null && req.endingCard().enabled()) {
                 endingCardTmp = requestRemotionEndingCard(
-                        req.endingCard(), fallbackDims[0], fallbackDims[1], (int) Math.round(nativeFps),
+                        req.endingCard(), targetDims[0], targetDims[1], (int) Math.round(nativeFps),
                         String.valueOf(spec.getOrDefault("accentColor", "#E8D28A")));
             }
 
-            // 3) 비트 타임스탬프 기반 방송 SFX 트리거 + 선택적 RTX 4090 MusicGen 사이드체인 덕킹 BGM 생성 ($0)
+            // 3) 비트 타임스탬프 기반 방송 SFX 트리거 + 선택적 MusicGen 덕킹 BGM + 선택적 RTX 4090 MMAudio 현장 Foley ($0)
             List<FfmpegVideoComposerService.SfxTrigger> sfxTriggers = req.sfxEnabled()
                     ? buildSfxTriggersForSpec(template, spec, actualDur)
                     : List.of();
@@ -273,8 +291,15 @@ public class TvcfMotionOrchestratorService {
                     log.info("Resolved $0 TVCF MusicGen sidechain BGM ({}) -> {}", req.bgmPresetOverride().getCode(), tvcfBgmPath.getFileName());
                 }
             }
+            boolean allowFoley = resolveEffectiveFoleyEnabled(spec);
+            if (allowFoley) {
+                foleyTmp = requestMmaudioFoley(rawPath, req.dept(), req.title(), actualDur);
+                if (foleyTmp != null) {
+                    spec.put("foleyApplied", true);
+                }
+            }
 
-            // 4) 단일 패스 FFmpeg 3-Layer + ASS 자막 + SFX + 사이드체인 덕킹 BGM + 애니메이션·차임 엔딩카드 마스터 합성
+            // 4) 단일 패스 FFmpeg v3.0 시네마 마스터링 (1080p CAS + 시네마 LUT/그레인 + 3-Layer + ASS + SFX + BGM + Foley + 엔딩카드)
             Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> composed =
                     composerService.composeTvcfLayers(new FfmpegVideoComposerService.TvcfCompositeRequest(
                             req.requestId(),
@@ -293,7 +318,10 @@ public class TvcfMotionOrchestratorService {
                             req.resolution(),
                             req.durationSec(),
                             endingCardTmp,
-                            tvcfBgmPath
+                            tvcfBgmPath,
+                            resolvedColorLook,
+                            upscaleTo1080p,
+                            foleyTmp
                     ));
             final String finalMatteKey = matteKey;
             final boolean finalUsedRemotion = usedRemotion;
@@ -307,6 +335,7 @@ public class TvcfMotionOrchestratorService {
             deleteQuietly(behindTmp);
             deleteQuietly(frontTmp);
             deleteQuietly(endingCardTmp);
+            deleteQuietly(foleyTmp);
         }
     }
 
@@ -356,6 +385,17 @@ public class TvcfMotionOrchestratorService {
         out.put("brandTitle", readStr(overrideSpec, "brandTitle", title == null || title.isBlank() ? "충남도립대학교" : title.trim()));
         out.put("accentColor", readStr(overrideSpec, "accentColor", defaultAccent));
         out.put("sfxEnabled", overrideSpec != null && overrideSpec.get("sfxEnabled") instanceof Boolean b ? b : true);
+        if (overrideSpec != null && overrideSpec.get("colorLook") instanceof String cl && !cl.isBlank()) {
+            out.put("colorLook", cl.trim());
+        } else {
+            out.put("colorLook", resolveEffectiveColorLook(safeTpl, overrideSpec).getCode());
+        }
+        if (overrideSpec != null && overrideSpec.get("upscaleTo1080p") instanceof Boolean up) {
+            out.put("upscaleTo1080p", up);
+        }
+        if (overrideSpec != null && overrideSpec.get("foleyEnabled") instanceof Boolean fe) {
+            out.put("foleyEnabled", fe);
+        }
 
         List<Map<String, Object>> beats = extractCustomBeats(overrideSpec);
         if (beats.isEmpty()) {
@@ -447,10 +487,9 @@ public class TvcfMotionOrchestratorService {
         Path impactWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.IMPACT_SUB);
         Path whooshWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.WHOOSH);
         Path popWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.POP);
-        Path chimeWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.CHIME);
+        Path riserWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.RISER);
 
-        // v2.3: 본편 중간 비트에서 멜로디 차임(chime.wav)을 울리면 BGM 조성과 충돌하고 대사를 덮어 '5초씩 붙인 느낌'을 유발하므로
-        // 차임은 오직 공식 엔딩카드(EndingCard)에서만 울리고, 본편 컷 전환은 저게인(0.14~0.20) 절제된 시네마 트랜지션만 배치합니다.
+        // v3.0: 본편 중간 차임은 배제하고, 첫 컷 임팩트 + 컷 전환 직전 0.55초 부드러운 시네마 라이저(gain 0.11) + 절제된 Whoosh/Pop으로 방송 호흡 완성
         for (int i = 0; i < list.size() && i < 6; i++) {
             if (!(list.get(i) instanceof Map<?, ?> m)) continue;
             double start = toDouble(m.get("startSec"), i * 5.0);
@@ -458,13 +497,122 @@ public class TvcfMotionOrchestratorService {
             if (i == 0 && impactWav != null) {
                 triggers.add(new FfmpegVideoComposerService.SfxTrigger(
                         impactWav, Math.max(0.10, start), template == TvcfTemplateCode.CINEMA_TRAILER ? 0.24 : 0.18));
-            } else if (template == TvcfTemplateCode.RELAY_GAME && popWav != null) {
-                triggers.add(new FfmpegVideoComposerService.SfxTrigger(popWav, Math.max(0.0, start - 0.08), 0.18));
-            } else if (whooshWav != null) {
-                triggers.add(new FfmpegVideoComposerService.SfxTrigger(whooshWav, Math.max(0.0, start - 0.14), 0.14));
+            } else {
+                if (i == 1 && riserWav != null && start >= 0.70) {
+                    triggers.add(new FfmpegVideoComposerService.SfxTrigger(riserWav, Math.max(0.10, start - 0.55), 0.11));
+                }
+                if (template == TvcfTemplateCode.RELAY_GAME && popWav != null) {
+                    triggers.add(new FfmpegVideoComposerService.SfxTrigger(popWav, Math.max(0.0, start - 0.08), 0.18));
+                } else if (whooshWav != null) {
+                    triggers.add(new FfmpegVideoComposerService.SfxTrigger(whooshWav, Math.max(0.0, start - 0.14), 0.14));
+                }
             }
         }
         return triggers;
+    }
+
+    CinemaColorLook resolveEffectiveColorLook(TvcfTemplateCode template, Map<String, Object> spec) {
+        if (spec != null && spec.get("colorLook") instanceof String s && !s.isBlank()) {
+            if ("auto".equalsIgnoreCase(s.trim())) {
+                return CinemaColorLook.defaultFor(template);
+            }
+            CinemaColorLook parsed = CinemaColorLook.from(s);
+            if (parsed != null) {
+                return parsed;
+            }
+        }
+        String propLook = aiProperties != null && aiProperties.getTvcf() != null
+                ? aiProperties.getTvcf().getDefaultColorLook() : "auto";
+        if (propLook != null && !propLook.isBlank() && !"auto".equalsIgnoreCase(propLook.trim())) {
+            CinemaColorLook parsed = CinemaColorLook.from(propLook);
+            if (parsed != null) {
+                return parsed;
+            }
+        }
+        return CinemaColorLook.defaultFor(template);
+    }
+
+    private boolean resolveEffectiveUpscale1080p(VideoResolution resolution, Map<String, Object> spec) {
+        if (resolution == VideoResolution.P1080) {
+            return false;
+        }
+        if (spec != null && spec.get("upscaleTo1080p") instanceof Boolean b) {
+            return b;
+        }
+        return aiProperties != null && aiProperties.getTvcf() != null && aiProperties.getTvcf().isUpscaleTo1080p();
+    }
+
+    private boolean resolveEffectiveFoleyEnabled(Map<String, Object> spec) {
+        if (spec != null && spec.get("foleyEnabled") instanceof Boolean b) {
+            return b;
+        }
+        return aiProperties != null && aiProperties.getTvcf() != null && aiProperties.getTvcf().isFoleyEnabled();
+    }
+
+    /**
+     * Phase 3C: 학교 RTX 4090 로컬 오픈소스 MMAudio(44.1kHz Video-to-Audio Foley) 워커 호출 ($0 · 오프라인 시 우아한 폴백).
+     */
+    private Path requestMmaudioFoley(Path rawVideoPath, String dept, String title, double durationSec) {
+        if (aiProperties == null || aiProperties.getTvcf() == null) {
+            return null;
+        }
+        URI uri = resolveSafeInternalUri(aiProperties.getTvcf().getFoleyApiUrl());
+        if (uri == null || rawVideoPath == null || !Files.isRegularFile(rawVideoPath)) {
+            return null;
+        }
+        try {
+            byte[] videoBytes = Files.readAllBytes(rawVideoPath);
+            String boundary = "----CnsuFoley" + UUID.randomUUID().toString().replace("-", "");
+            String promptHint = buildFoleyScenePrompt(dept, title);
+            ByteArrayOutputStream body = new ByteArrayOutputStream(videoBytes.length + 1024);
+            body.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+            body.write("Content-Disposition: form-data; name=\"prompt\"\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            body.write(promptHint.getBytes(StandardCharsets.UTF_8));
+            body.write(("\r\n--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+            body.write("Content-Disposition: form-data; name=\"duration\"\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            body.write(String.format(Locale.US, "%.2f", Math.max(4.0, Math.min(32.0, durationSec))).getBytes(StandardCharsets.UTF_8));
+            body.write(("\r\n--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+            body.write("Content-Disposition: form-data; name=\"video\"; filename=\"raw.mp4\"\r\n".getBytes(StandardCharsets.UTF_8));
+            body.write("Content-Type: video/mp4\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            body.write(videoBytes);
+            body.write(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+
+            URI endpoint = uri.resolve("/foley");
+            int timeoutSec = Math.max(30, Math.min(180, aiProperties.getTvcf().getTimeoutSeconds()));
+            HttpRequest httpReq = HttpRequest.newBuilder(endpoint)
+                    .timeout(Duration.ofSeconds(timeoutSec))
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
+                    .build();
+            BoundedHttpReader.BoundedResponse resp =
+                    BoundedHttpReader.sendBytes(httpClient, httpReq, MAX_MATTE_BYTES);
+            if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null && resp.body().length > 1024) {
+                Path tmp = Files.createTempFile("cnsu-mmaudio-foley-", ".wav");
+                Files.write(tmp, resp.body());
+                log.info("MMAudio 44.1kHz foley generated ({} bytes) for dept={}", resp.body().length, dept);
+                return tmp;
+            }
+            log.warn("MMAudio foley worker returned HTTP {} — continuing without foley layer", resp.statusCode());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            log.info("MMAudio foley worker unreachable ({}) — gracefully skipping foley layer", e.getMessage());
+        }
+        return null;
+    }
+
+    private static String buildFoleyScenePrompt(String dept, String title) {
+        String d = (dept == null ? "" : dept) + " " + (title == null ? "" : title);
+        if (d.contains("컴퓨터") || d.contains("AI") || d.contains("게임") || d.contains("소프트웨어")) {
+            return "subtle ambient university campus breeze, soft mechanical keyboard typing and mouse clicks in quiet modern computer lab, gentle footsteps, no speech, no music";
+        }
+        if (d.contains("조리") || d.contains("제빵") || d.contains("호텔")) {
+            return "subtle ambient culinary kitchen foley, gentle oven warmth, crisp baking tray clink, calm university campus breeze, no speech, no music";
+        }
+        if (d.contains("소방") || d.contains("경찰") || d.contains("자치")) {
+            return "subtle ambient university campus outdoors breeze, soft footsteps on campus path, crisp paper page turn in lecture hall, no speech, no music";
+        }
+        return "subtle natural university campus outdoor breeze, light birdsong in distance, soft indoor studio room tone and gentle footsteps, no speech, no music";
     }
 
     private String requestRvmMatte(Path rawVideoPath) {
