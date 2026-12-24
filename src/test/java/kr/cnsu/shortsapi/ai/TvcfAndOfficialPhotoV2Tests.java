@@ -160,6 +160,12 @@ class TvcfAndOfficialPhotoV2Tests extends ApiTestSupport {
         assertThat(CnsuOfficialPhotoSyncService.isExcludedNonPromoTitle("충남도립대학교 김용찬 총장")).isTrue();
         assertThat(CnsuOfficialPhotoSyncService.isExcludedNonPromoTitle("건학이념")).isTrue();
         assertThat(CnsuOfficialPhotoSyncService.isExcludedNonPromoTitle("호텔조리제빵학과(2년제)")).isFalse();
+
+        // v4.2.1 4채널 Adobe CMYK JPEG 색상 반전 사전 감지 vs 일반 3채널 RGB JPEG 통과
+        byte[] fakeCmykSof0 = new byte[] { (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xC0, 0x00, 0x11, 0x08, 0x04, 0x38, 0x07, (byte) 0x80, 0x04, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0x04, 0x11, 0x00 };
+        byte[] fakeRgbSof0  = new byte[] { (byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xC0, 0x00, 0x0E, 0x08, 0x04, 0x38, 0x07, (byte) 0x80, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00 };
+        assertThat(CnsuOfficialPhotoSyncService.isCmykJpeg(fakeCmykSof0)).isTrue();
+        assertThat(CnsuOfficialPhotoSyncService.isCmykJpeg(fakeRgbSof0)).isFalse();
     }
 
     @Test

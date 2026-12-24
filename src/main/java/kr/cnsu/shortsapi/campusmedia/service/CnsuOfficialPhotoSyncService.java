@@ -145,16 +145,16 @@ public class CnsuOfficialPhotoSyncService {
                     "충남도립대학교 학생회관 (복지·편의시설)", "학생 식당·카페·총학생회·동아리방이 자리한 학생회관 외관", "FACILITY", "CAMPUS_MAP")
     );
 
-    /** 공식 기숙사(열정관·청춘관) 시설 사진 목록 (/univ/unilife/facilities/livng/* 실측 600×450 공식 사진). */
+    /** 공식 기숙사(열정관·청춘관) 시설 사진 목록 (/univ/unilife/facilities/livng/* 실측 눈검증 완료 600×450 공식 사진). */
     private static final List<StaticOfficialPhoto> DORM_PHOTOS = List.of(
-            new StaticOfficialPhoto("cnsu-dorm-passion-1", "/images/sub/s0515_img1.jpg", "/univ/unilife/facilities/livng/passion-hall.do",
-                    "신축 학생생활관 열정관 전경", "쾌적한 2인 1실 신축 충남도립대학교 학생생활관 열정관 공식 전경", "FACILITY", "DORM"),
-            new StaticOfficialPhoto("cnsu-dorm-passion-2", "/images/sub/s0515_img2.jpg", "/univ/unilife/facilities/livng/passion-hall.do",
-                    "학생생활관 열정관 생활 공간", "현대식 인테리어와 편의시설을 갖춘 열정관 기숙사 내부 공간", "FACILITY", "DORM"),
-            new StaticOfficialPhoto("cnsu-dorm-passion-3", "/images/sub/s0515_img3.jpg", "/univ/unilife/facilities/livng/passion-hall.do",
-                    "학생생활관 열정관 편의시설", "학생들의 쾌적한 생활을 지원하는 열정관 공용 편의시설", "FACILITY", "DORM"),
+            new StaticOfficialPhoto("cnsu-dorm-passion-1", "/images/sub/s0515_img4.jpg", "/univ/unilife/facilities/livng/passion-hall.do",
+                    "신축 학생생활관 열정관 외관", "푸른 하늘 아래 붉은 벽돌 신축 충남도립대학교 학생생활관 열정관 공식 외관 전경", "FACILITY", "DORM"),
+            new StaticOfficialPhoto("cnsu-dorm-passion-2", "/images/sub/s0515_img3.jpg", "/univ/unilife/facilities/livng/passion-hall.do",
+                    "학생생활관 열정관 2인 1실 생활실", "칠갑산 녹음이 보이는 쾌적한 열정관 2인 1실 신축 기숙사 내부 공간", "FACILITY", "DORM"),
+            new StaticOfficialPhoto("cnsu-dorm-passion-3", "/images/sub/s0515_img5.jpg", "/univ/unilife/facilities/livng/passion-hall.do",
+                    "학생생활관 열정관 학생 휴게 라운지", "따뜻한 원목 테이블과 휴식 공간을 갖춘 열정관 공용 학생 라운지", "FACILITY", "DORM"),
             new StaticOfficialPhoto("cnsu-dorm-youth-1", "/images/sub/s0516_img1.jpg", "/univ/unilife/facilities/livng/youth-hall.do",
-                    "학생생활관 청춘관 전경", "충남도립대학교 학생생활관 청춘관 공식 외관 사진", "FACILITY", "DORM")
+                    "학생생활관 청춘관 전경", "충남도립대학교 학생생활관 청춘관 공식 외관 전경", "FACILITY", "DORM")
     );
 
     private record StaticOfficialPhoto(
@@ -493,8 +493,12 @@ public class CnsuOfficialPhotoSyncService {
                 counters.failed++;
                 return;
             }
-            // EXIF 회전 자동 보정 + GPS 제거 + 이미지 폭탄 방어
+            // EXIF 회전 자동 보정 + GPS 제거 + 이미지 폭탄 방어 + 4채널 CMYK JPEG 색상 반전 오염 차단
             String detectedMime = (rawBytes[0] == (byte) 0x89 && rawBytes[1] == 'P') ? "image/png" : "image/jpeg";
+            if ("image/jpeg".equals(detectedMime) && isCmykJpeg(rawBytes)) {
+                counters.skippedLowResOrPoster++;
+                return;
+            }
             byte[] cleanBytes = ImageMetadataStripper.strip(rawBytes, detectedMime);
             BufferedImage img = ImageIO.read(new ByteArrayInputStream(cleanBytes));
             if (img == null) {
@@ -773,6 +777,48 @@ public class CnsuOfficialPhotoSyncService {
             top3 += counts.get(i);
         }
         return ((double) top3 / total) >= 0.58;
+    }
+
+    /**
+     * JPEG SOF0/SOF2 마커의 색상 채널 수가 4(Adobe CMYK/YCCK)인지 판별합니다 (v4.2.1).
+     * <p>Java 기본 {@code ImageIO}는 4채널 CMYK JPEG을 잘못 디코딩해 피부색을 청록/주황으로 반전시키므로 사전에 안전하게 걸러냅니다.</p>
+     */
+    public static boolean isCmykJpeg(byte[] bytes) {
+        if (bytes == null || bytes.length < 12 || (bytes[0] & 0xFF) != 0xFF || (bytes[1] & 0xFF) != 0xD8) {
+            return false;
+        }
+        int i = 2;
+        while (i + 9 < bytes.length) {
+            if ((bytes[i] & 0xFF) != 0xFF) {
+                return false;
+            }
+            while (i < bytes.length && (bytes[i] & 0xFF) == 0xFF) {
+                i++;
+            }
+            if (i >= bytes.length) {
+                return false;
+            }
+            int marker = bytes[i++] & 0xFF;
+            if (marker == 0xD9 || marker == 0xDA) {
+                return false;
+            }
+            if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+                continue;
+            }
+            if (i + 2 > bytes.length) {
+                return false;
+            }
+            int segLen = ((bytes[i] & 0xFF) << 8) | (bytes[i + 1] & 0xFF);
+            if (segLen < 2 || i + segLen > bytes.length) {
+                return false;
+            }
+            if ((marker == 0xC0 || marker == 0xC1 || marker == 0xC2) && segLen >= 8) {
+                int numComponents = bytes[i + 7] & 0xFF;
+                return numComponents == 4;
+            }
+            i += segLen;
+        }
+        return false;
     }
 
     /** 구버전 크롤러가 잘못 적재한 오염 행(제목='학과앨범'/'CNSU소개', 카드뉴스, 전 총장 등)을 비활성화합니다. */
