@@ -11,8 +11,10 @@ import kr.cnsu.shortsapi.ai.service.SubtitleAssGeneratorService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
 import kr.cnsu.shortsapi.ai.service.VisualFrameQaService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
+import kr.cnsu.shortsapi.common.enums.SubtitleStyleCode;
 import kr.cnsu.shortsapi.common.enums.VideoResolution;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
+import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
 import kr.cnsu.shortsapi.storage.service.LocalFileStorageService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -139,5 +141,31 @@ class V40ContestStoryAndJudgeTests {
                 "등장인물은 직접 말하지 않고 화면 밖 나레이션만")).isTrue();
         assertThat(PromptChecklistSupport.isOffScreenVoiceoverOnly(
                 "보이스오버 전용 (입 모양 없음)")).isTrue();
+    }
+
+    @Test
+    void v41VerticalShortsSafeZonesSpeechDensityAndCostumeArcWorkTogether() {
+        // 1) 9:16 YouTube Shorts / Reels 안전 존 (우측 버튼 레일 176px · 하단 채널 UI 450px 회피)
+        AiPipelineProperties props = new AiPipelineProperties();
+        var storage = new LocalFileStorageService(tempDir.toString());
+        var assService = new SubtitleAssGeneratorService(props, storage);
+        String ass = assService.renderAss(
+                List.of(new SubtitleCueDto(1, 0.5, 4.0, "오프닝", "등록금 0원으로 시작해요!", "A")),
+                SubtitleStyleCode.CINEMA_WHITE,
+                AspectRatioCode.PORTRAIT_9_16
+        );
+        assertThat(ass).contains("PlayResX: 1080").contains("PlayResY: 1920");
+        assertThat(ass).contains(",72,176,450,1");
+
+        // 2) 중반·엔딩 컷 초단문(공백 제외 11자 미만) 자동 확장 감지 vs 1컷 펀치 훅 허용
+        assertThat(LiveScriptPlannerAdapter.needsNarrationRewrite("매일 셰프와 함께요!", 21, 2)).isTrue();
+        assertThat(LiveScriptPlannerAdapter.needsNarrationRewrite("등록금 0원?", 21, 0)).isFalse();
+        assertThat(LiveScriptPlannerAdapter.needsNarrationRewrite("충남도립대 호텔 키친에서 매일 실습해요!", 21, 2)).isFalse();
+
+        // 3) 스토리 연계 전공 실습복 전환 아크 (무로고 셰프복 / 네이비 소방 안전조끼)
+        assertThat(CnsuDepartmentDnaCatalog.resolvePracticeAttireArcNote("소방안전관리학과"))
+                .contains("unbranded navy rescue safety training vest").contains("ZERO text/patches");
+        assertThat(CnsuDepartmentDnaCatalog.resolvePracticeAttireArcNote("호텔조리제빵학과"))
+                .contains("unbranded white double-breasted chef coat");
     }
 }

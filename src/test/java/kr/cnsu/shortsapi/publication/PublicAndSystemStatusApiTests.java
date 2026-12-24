@@ -210,6 +210,12 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.storage.bgmGenerationMode").isString())
                 .andExpect(jsonPath("$.storage.bgmAiReady").isBoolean())
                 .andExpect(jsonPath("$.scheduler.enabled").isBoolean())
+                .andExpect(jsonPath("$.studio.remotionConfigured").isBoolean())
+                .andExpect(jsonPath("$.studio.rvmConfigured").isBoolean())
+                .andExpect(jsonPath("$.studio.foleyConfigured").isBoolean())
+                .andExpect(jsonPath("$.studio.visionQaEnabled").isBoolean())
+                .andExpect(jsonPath("$.studio.upscale1080pEnabled").value(true))
+                .andExpect(jsonPath("$.studio.contestPresetCount").isNumber())
                 .andReturn();
 
         JsonNode json = objectMapper.readTree(res.getResponse().getContentAsString());

@@ -32,8 +32,9 @@ export const EndingCard: React.FC<EndingCardProps> = ({
   );
 
   const sweepX = interpolate(frame, [0, durationInFrames], [-35, 115]);
-  const padX = Math.round((portrait ? 48 : 72) * s);
-  const padY = Math.round((portrait ? 88 : 54) * s);
+  const padX = Math.round((portrait ? 42 : 72) * s);
+  const padTop = Math.round((portrait ? 112 : 54) * s);
+  const padBottom = Math.round((portrait ? 270 : 54) * s);
 
   const headUnits = Math.max(6, (headline || "충남도립대학교").length);
   const maxHeadPx = Math.floor(((width - padX * 2 - Math.round(48 * s)) * 0.92) / headUnits);
@@ -67,14 +68,14 @@ export const EndingCard: React.FC<EndingCardProps> = ({
         }}
       />
 
-      {/* 브랜드 골드 더블 아웃라인 프레임 */}
+      {/* 브랜드 골드 더블 아웃라인 프레임 (9:16은 StudioFrame · YouTube Shorts 안전 존과 정확히 정렬) */}
       <div
         style={{
           position: "absolute",
-          top: padY,
+          top: padTop,
           left: padX,
           right: padX,
-          bottom: padY,
+          bottom: padBottom,
           borderRadius: Math.round(24 * s),
           border: `${Math.max(1.5, Math.round(2 * s))}px solid rgba(232, 210, 138, 0.36)`,
           boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.08)",
@@ -88,7 +89,7 @@ export const EndingCard: React.FC<EndingCardProps> = ({
         style={{
           justifyContent: "center",
           alignItems: "center",
-          padding: `${padY + Math.round(32 * s)}px ${padX + Math.round(40 * s)}px`,
+          padding: `${padTop + Math.round(32 * s)}px ${padX + Math.round(40 * s)}px ${padBottom + Math.round(32 * s)}px`,
         }}
       >
         <div

@@ -70,7 +70,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
           backgroundColor: "transparent",
           justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.115) : Math.round(height * 0.098),
+          paddingTop: portrait ? Math.round(height * 0.172) : Math.round(height * 0.098),
           paddingLeft: portrait ? 0 : Math.round(width * 0.05),
           overflow: "hidden",
           opacity: outOpacity,
@@ -129,7 +129,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
     config: { damping: 16, stiffness: 140 },
   });
   const padX = Math.round((portrait ? 42 : 52) * s);
-  const padY = Math.round((portrait ? 64 : 38) * s);
+  const padY = Math.round((portrait ? 116 : 38) * s);
 
   let subVisible = false;
   let subOpacity = 0;
@@ -191,7 +191,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
         <div
           style={{
             position: "absolute",
-            top: portrait ? padY + Math.round(62 * s) : padY + Math.round(52 * s),
+            top: portrait ? padY + Math.round(108 * s) : padY + Math.round(52 * s),
             right: padX,
             padding: `${Math.round(10 * s)}px ${Math.round(20 * s)}px`,
             borderRadius: Math.round(16 * s),
@@ -200,12 +200,13 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
             boxShadow: `0 ${Math.round(10 * s)}px ${Math.round(28 * s)}px rgba(0,0,0,0.46), 0 0 ${Math.round((14 + sideCardHit * 20) * s)}px ${neon}66`,
             transform: `rotate(-1.5deg) translateX(${sideCardSlide}px) scale(${sideCardScale})`,
             opacity: sideCardOpacity,
+            maxWidth: portrait ? Math.round(width * 0.72) : undefined,
           }}
         >
           <span
             style={{
               fontFamily: "'Black Han Sans', 'Pretendard', sans-serif",
-              fontSize: Math.round((portrait ? 38 : 42) * s),
+              fontSize: Math.round((portrait ? 34 : 42) * s),
               lineHeight: 1.04,
               letterSpacing: "-0.02em",
               color: sideCardHit > 0.35 ? "#FFFFFF" : neon,
@@ -322,11 +323,11 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
         ) : null}
       </div>
 
-      {/* 네온 코너 프레임 브래킷 (우상단은 AI 기본법 표기 바 하단으로 배치해 겹침 방지) */}
+      {/* 네온 코너 프레임 브래킷 (16:9는 AI 표기 바 하단, 9:16은 YouTube Shorts/Reels 상단·하단 UI 안전 존 준수) */}
       <div
         style={{
           position: "absolute",
-          top: portrait ? padY + Math.round(56 * s) : padY + Math.round(46 * s),
+          top: portrait ? padY + Math.round(6 * s) : padY + Math.round(46 * s),
           right: padX - Math.round(8 * s),
           width: Math.round(28 * s),
           height: Math.round(28 * s),
@@ -339,7 +340,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
       <div
         style={{
           position: "absolute",
-          bottom: Math.round((portrait ? 240 : 40) * s),
+          bottom: Math.round((portrait ? 290 : 40) * s),
           left: padX - Math.round(8 * s),
           width: Math.round(32 * s),
           height: Math.round(32 * s),

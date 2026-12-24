@@ -98,11 +98,11 @@ export const RelayGame: React.FC<TvcfOverlayProps> = ({
         />
       </div>
 
-      {/* 좌상단 릴레이 스테이지 뱃지 */}
+      {/* 좌상단 릴레이 스테이지 뱃지 (9:16은 YouTube Shorts 상단 UI 안전 존 준수) */}
       <div
         style={{
           position: "absolute",
-          top: Math.round((portrait ? 56 : 34) * s),
+          top: Math.round((portrait ? 114 : 34) * s),
           left: Math.round((portrait ? 38 : 48) * s),
           display: "flex",
           alignItems: "center",
@@ -140,7 +140,7 @@ export const RelayGame: React.FC<TvcfOverlayProps> = ({
         <div
           style={{
             position: "absolute",
-            top: portrait ? Math.round(height * 0.14) : Math.round(height * 0.13),
+            top: portrait ? Math.round(height * 0.175) : Math.round(height * 0.13),
             left: 0,
             right: 0,
             display: "flex",

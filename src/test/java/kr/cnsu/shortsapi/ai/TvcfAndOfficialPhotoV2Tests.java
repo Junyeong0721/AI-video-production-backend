@@ -86,7 +86,7 @@ class TvcfAndOfficialPhotoV2Tests extends ApiTestSupport {
 
             String ass9 = subtitleAssGeneratorService.renderAss(cues, style, AspectRatioCode.PORTRAIT_9_16);
             assertThat(ass9).contains("PlayResX: 1080").contains("PlayResY: 1920");
-            assertThat(ass9).contains(",136,310,1"); // 9:16 쇼츠 세이프존 MarginR=136, MarginV=310
+            assertThat(ass9).contains(",176,450,1"); // v4.1 9:16 쇼츠/릴스 세이프존 MarginR=176, MarginV=450
         }
 
         // shorts_pop 키워드 골드 강조 확인

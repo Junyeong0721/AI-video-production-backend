@@ -70,14 +70,14 @@ public class FfmpegVideoComposerService {
     /** 모든 오디오 브랜치(클립·TTS·BGM·무음 소스)를 동일 규격으로 통일해 acrossfade/amix 불일치 오류를 막는 필터 체인 */
     private static final String AUDIO_NORM_FILTER = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo";
     /**
-     * v3.0 방송 성우 보이스 마스터링 EQ·디에서·컴프레서 체인 ($0 FFmpeg):
+     * v4.1 방송 성우 보이스 마스터링 EQ·디에서·컴프레서 체인 ($0 FFmpeg):
      * 85Hz 이하 럼블 정리, 280Hz 먹먹한 공진 감쇄(-1.2dB), 2.8kHz 한국어 자음 명료도 부스트(+2.0dB),
-     * 6.8kHz 치찰음(ㅅ/ㅆ/ㅊ) 완화(-1.8dB), 부드러운 2.2:1 글루 컴프레서로 스튜디오 콘덴서 마이크 질감을 구현합니다.
+     * 6.8kHz 치찰음(ㅅ/ㅆ/ㅊ) 완화(-1.8dB), 2.6:1 글루 컴프레서(+1.5x 게인 보정)로 컷 간 음량 편차(LRA)를 밀도 있게 정리합니다.
      */
     static final String BROADCAST_VOICE_EQ_FILTER =
             "highpass=f=85,equalizer=f=280:t=q:w=1.2:g=-1.2,equalizer=f=2800:t=q:w=1.4:g=2.0,"
                     + "equalizer=f=6800:t=q:w=2.0:g=-1.8,"
-                    + "acompressor=threshold=-18dB:ratio=2.2:attack=12:release=140:makeup=1.0";
+                    + "acompressor=threshold=-18dB:ratio=2.6:attack=10:release=160:makeup=1.5";
     /**
      * 최종 오디오 마스터링 체인 (v1.0.1):
      * Kling 원본이 -12 LUFS / -0.1 dBFS로 과도하게 크게 마스터링되어 AAC 재인코딩 시 치찰음·클리핑이 발생하는 문제를 해소하기 위해
@@ -1024,7 +1024,7 @@ public class FfmpegVideoComposerService {
         String fadeDurStr = String.format(java.util.Locale.US, "%.2f", fadeDur);
         String mainDurStr = String.format(java.util.Locale.US, "%.2f", mainDur);
         String safeFps = (nativeFps == null || nativeFps.isBlank()) ? "24" : nativeFps.trim();
-        int wmSize = Math.max(18, (int) Math.round(height * 0.022));
+        int wmSize = Math.max(18, (int) Math.round(Math.min(width, height) * 0.022));
 
         StringBuilder cardVf = new StringBuilder();
         if (animatedCardIdx >= 0) {
@@ -1765,9 +1765,10 @@ public class FfmpegVideoComposerService {
                 + forceStyleFor(style, resolveEffectiveFontPathString()) + "'";
     }
 
-    /** 해상도 비례 AI 기본법 워터마크 {@code drawtext} 필터식을 생성합니다. */
+    /** 해상도 비례 AI 기본법 워터마크 {@code drawtext} 필터식을 생성합니다 (9:16 세로 1920p는 단변 1080p 기준 24px로 과대 확대 방지). */
     private String buildWatermarkFilterExpr(Path watermarkFilePath, int videoHeight) {
-        int wmFontSize = Math.max(18, (int) Math.round(Math.max(720, videoHeight) * 0.022));
+        int refShortSide = videoHeight > 1200 ? (int) Math.round(videoHeight * 9.0 / 16.0) : Math.max(720, videoHeight);
+        int wmFontSize = Math.max(18, (int) Math.round(refShortSide * 0.022));
         return "drawtext=" + resolveFontArg() + "textfile='" + escapeFilterPath(watermarkFilePath)
                 + "':expansion=none:x=w-tw-24:y=24:fontsize=" + wmFontSize
                 + ":fontcolor=white@0.88:box=1:boxcolor=black@0.45:boxborderw=8";

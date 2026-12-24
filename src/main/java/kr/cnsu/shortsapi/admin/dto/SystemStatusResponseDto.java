@@ -18,6 +18,7 @@ package kr.cnsu.shortsapi.admin.dto;
  * @param ffmpeg        FFmpeg 바이너리·한글 폰트·Whisper 자막 정렬 준비 상태
  * @param storage       미디어 스토리지 백엔드·디스크 여유 용량·BGM 프리셋 수
  * @param scheduler     백그라운드 스케줄러 활성화 여부 및 파이프라인 작업 큐 상태별 건수
+ * @param studio        v4.1 RTX 4090 시네마 TVCF 스튜디오 엔진(Remotion·RVM·MMAudio·Vision QA·1080p CAS) 실시간 상태
  */
 public record SystemStatusResponseDto(
         String appVersion,
@@ -28,8 +29,23 @@ public record SystemStatusResponseDto(
         ProviderStatus providers,
         FfmpegStatus ffmpeg,
         StorageStatus storage,
-        SchedulerStatus scheduler
+        SchedulerStatus scheduler,
+        StudioStatus studio
 ) {
+    /** 기존 9-인자 호환 생성자. */
+    public SystemStatusResponseDto(
+            String appVersion,
+            String serverTimeKst,
+            String javaVersion,
+            String aiMode,
+            String lipsyncMode,
+            ProviderStatus providers,
+            FfmpegStatus ffmpeg,
+            StorageStatus storage,
+            SchedulerStatus scheduler
+    ) {
+        this(appVersion, serverTimeKst, javaVersion, aiMode, lipsyncMode, providers, ffmpeg, storage, scheduler, null);
+    }
     /**
      * AI 모델 프로바이더(로컬 GPU LLM / Kling 영상 생성) 구성 및 연결 상태.
      *
@@ -122,5 +138,40 @@ public record SystemStatusResponseDto(
             long runningJobs,
             long failedJobs,
             long doneJobs
+    ) {}
+
+    /**
+     * v4.1 RTX 4090 무료($0) 시네마 TVCF 후반·검수 엔진 9종 실시간 상태.
+     *
+     * @param remotionConfigured  Remotion 모션그래픽 워커 URL 설정 여부
+     * @param remotionReady       Remotion `/health` 실시간 응답 성공 여부
+     * @param rvmConfigured       RVM 인물 전경 분리 워커 URL 설정 여부
+     * @param rvmReady            RVM `/health` 실시간 응답 성공 여부
+     * @param foleyConfigured     MMAudio 44.1kHz Foley 워커 URL 설정 여부
+     * @param foleyReady          MMAudio `/health` 실시간 응답 성공 여부
+     * @param foleyEnabled        MMAudio 자동 Foley 믹싱 활성화 여부
+     * @param visionQaEnabled     Vision + 수험생/심사위원 매력도 자동 QA 활성화 여부
+     * @param visionQaReady       로컬 Ollama 연결 기반 Vision QA 실행 준비 여부
+     * @param visionModel         설정된 멀티모달 Vision 모델명 (예: {@code qwen2.5vl:7b})
+     * @param upscale1080pEnabled 720p→1080p Lanczos + CAS 고선명 마스터링 활성화 여부
+     * @param defaultColorLook    기본 시네마 컬러 그레이딩 룩 ({@code auto} 등)
+     * @param sfxEnabled          방송 SFX 자동 믹싱 활성화 여부
+     * @param contestPresetCount  활성 공모전 대상급 시나리오 프리셋 개수
+     */
+    public record StudioStatus(
+            boolean remotionConfigured,
+            boolean remotionReady,
+            boolean rvmConfigured,
+            boolean rvmReady,
+            boolean foleyConfigured,
+            boolean foleyReady,
+            boolean foleyEnabled,
+            boolean visionQaEnabled,
+            boolean visionQaReady,
+            String visionModel,
+            boolean upscale1080pEnabled,
+            String defaultColorLook,
+            boolean sfxEnabled,
+            long contestPresetCount
     ) {}
 }

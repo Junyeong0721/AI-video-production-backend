@@ -561,7 +561,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
         String protagonistContract = anyTwoPerson
                 ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, outfits, and shot-reverse-shot over-the-shoulder framing; NEVER let both speak at once, natural micro-acting with organic blinks/head tilts, crisp 0.35s reaction beat between turns)"
-                : "consistent relatable Korean university protagonist with natural cinematic micro-acting (organic breathing, genuine smile, subtle posture shifts, hands-on activity — NEVER a frozen static news anchor staring rigidly at the lens)";
+                : "consistent relatable Korean university protagonist (keep exact same face and hairstyle across all shots; change cleanly into unbranded department practice attire whenever specified in a lab/kitchen/drill shot; natural cinematic micro-acting — NEVER a frozen static news anchor)";
         String cinemaGrammar = "Cinematography rule: award-winning K-commercial short film craft — 1 shot = 1 deliberate camera move (slow dolly-in, smooth gimbal glide, macro detail push, or gentle rack-focus), optical match-cuts linking motion and light across shots, unified warm directional key light, authentic 35mm/50mm optical bokeh, zero jittery hyper-zoom, fluid L-cut audio bridges";
         String intro = command.storyScenarioMode()
                 ? "[Single Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Direct as ONE seamless unbroken short film with dynamic commercial pacing (fast 3-second opening hook -> immersive story beats -> warm resolution; NOT flat disconnected 5-second clips); " + cinemaGrammar + ", " + protagonistContract + ". "
@@ -645,12 +645,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
                         .append(", smooth reverse OTS cut, natural eye contact and micro-acting from frame 1, crisp 0.35s beat then speak immediately): ");
             } else if ("VO".equals(spkKey)) {
-                // v4.0 Show-Don't-Tell L-Cut Action-VO: 캐릭터가 카메라를 멍하니 보지 않고 실제 전공 액션에 몰입한 채 동일 화자 내레이션이 매끄럽게 흐름!
+                // v4.1 Show-Don't-Tell L-Cut Action-VO + 즉각 발화 리듬: 2~3초 무음 공백(LRA 폭증) 없이 +0.3초에 부드럽게 보이스오버 진입!
                 prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
-                        .append(", seamless optical match-cut into vivid hands-on department action — character stays naturally absorbed in real activity without staring at the camera, unbroken L-cut voiceover bridge): ");
+                        .append(", seamless optical match-cut into vivid hands-on department action — character stays naturally absorbed in real activity without staring at the camera, begin warm L-cut voiceover smoothly at +0.3s into this shot with ZERO dead silence stall): ");
             } else {
                 prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
-                        .append(", seamless optical match-cut, natural micro-acting (organic posture shift, genuine warm expression — NOT a stiff news anchor stare), begins speaking within 0.4s with unbroken L-cut audio flow): ");
+                        .append(", seamless optical match-cut, natural micro-acting (organic posture shift, genuine warm expression — NOT a stiff news anchor stare), begins speaking promptly at +0.35s into this shot with ZERO awkward silent walk-in): ");
             }
             if (mappedRef != null && !cleanVisual.contains("@" + mappedRef)) {
                 prefix.append("@").append(mappedRef).append(" ");

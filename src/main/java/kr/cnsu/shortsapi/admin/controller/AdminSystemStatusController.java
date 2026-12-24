@@ -1,5 +1,8 @@
 package kr.cnsu.shortsapi.admin.controller;
 
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -11,6 +14,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.admin.dto.KlingQuotaResponseDto;
 import kr.cnsu.shortsapi.admin.dto.SystemStatusResponseDto;
 import kr.cnsu.shortsapi.admin.service.AdminGuard;
@@ -58,6 +62,8 @@ public class AdminSystemStatusController {
     // ==========================================================================
 
     private static final String APP_VERSION = "v2.0";
+    private static final Pattern STRICT_IPV4_RE = Pattern.compile(
+            "^(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}$");
     private static final DateTimeFormatter KST_DATETIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul"));
     /**
@@ -185,6 +191,39 @@ public class AdminSystemStatusController {
                 jobCounts.getOrDefault("DONE", 0L)
         );
 
+        // [6] v4.1 RTX 4090 시네마 TVCF 스튜디오 엔진(Remotion·RVM·MMAudio·Vision QA·1080p CAS) 실시간 진단
+        var tvcf = aiProperties.getTvcf();
+        String remotionUrl = tvcf != null ? tvcf.getRemotionApiUrl() : "";
+        String rvmUrl = tvcf != null ? tvcf.getRvmApiUrl() : "";
+        String foleyUrl = tvcf != null ? tvcf.getFoleyApiUrl() : "";
+        boolean remotionConfigured = isPresent(remotionUrl);
+        boolean rvmConfigured = isPresent(rvmUrl);
+        boolean foleyConfigured = isPresent(foleyUrl);
+        boolean remotionReady = remotionConfigured && probeInternalWorkerHealth(remotionUrl);
+        boolean rvmReady = rvmConfigured && probeInternalWorkerHealth(rvmUrl);
+        boolean foleyReady = foleyConfigured && probeInternalWorkerHealth(foleyUrl);
+        boolean visionQaEnabled = aiProperties.getLlm().isVisionQaEnabled();
+        String visionModel = blankToDefault(aiProperties.getLlm().getVisionModel(), "qwen2.5vl:7b");
+        boolean visionQaReady = visionQaEnabled && "ollama".equals(llmProvider) && llmConfigured;
+        long contestPresetCount = queryContestPresetCount();
+
+        var studioStatus = new SystemStatusResponseDto.StudioStatus(
+                remotionConfigured,
+                remotionReady,
+                rvmConfigured,
+                rvmReady,
+                foleyConfigured,
+                foleyReady,
+                tvcf != null && tvcf.isFoleyEnabled(),
+                visionQaEnabled,
+                visionQaReady,
+                visionModel,
+                tvcf == null || tvcf.isUpscaleTo1080p(),
+                blankToDefault(tvcf != null ? tvcf.getDefaultColorLook() : null, "auto"),
+                tvcf == null || tvcf.isSfxEnabled(),
+                contestPresetCount
+        );
+
         return new SystemStatusResponseDto(
                 APP_VERSION,
                 KST_DATETIME.format(Instant.now()),
@@ -194,7 +233,8 @@ public class AdminSystemStatusController {
                 providers,
                 ffmpegStatus,
                 storageStatus,
-                schedulerStatus
+                schedulerStatus,
+                studioStatus
         );
     }
 
@@ -233,6 +273,77 @@ public class AdminSystemStatusController {
             return false;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /**
+     * 사내 GPU/Docker 내부 사이드카 워커(Remotion · RVM · MMAudio)의 {@code /health} 응답을 700ms 타임아웃으로 안전하게 확인합니다.
+     *
+     * <p><strong>SSRF 방어:</strong> 루프백, 단일 라벨 Docker 서비스명({@code remotion-worker} 등), 사설 RFC1918 IP만 허용하며
+     * DNS 해석 결과 공인 IP·링크로컬(169.254.x.x)·멀티캐스트가 포함되면 즉시 거부합니다.</p>
+     */
+    private static boolean probeInternalWorkerHealth(String baseUrl) {
+        if (!isPresent(baseUrl)) {
+            return false;
+        }
+        try {
+            String normalized = baseUrl.trim().replaceAll("/+$", "");
+            URI parsed = URI.create(normalized);
+            if (parsed.getRawUserInfo() != null || parsed.getRawFragment() != null) {
+                return false;
+            }
+            String scheme = parsed.getScheme() == null ? "" : parsed.getScheme().toLowerCase(Locale.ROOT);
+            if (!"http".equals(scheme) && !"https".equals(scheme)) {
+                return false;
+            }
+            String host = parsed.getHost() == null ? "" : parsed.getHost().toLowerCase(Locale.ROOT);
+            if (host.isBlank()) {
+                return false;
+            }
+            boolean syntaxOk = "127.0.0.1".equals(host) || "localhost".equals(host) || "host.docker.internal".equals(host)
+                    || (!host.contains(".") && !host.contains(":") && host.matches("^[a-z][a-z0-9-]{0,62}$"))
+                    || (STRICT_IPV4_RE.matcher(host).matches()
+                        && (host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("172.")));
+            if (!syntaxOk) {
+                return false;
+            }
+            for (InetAddress addr : InetAddress.getAllByName(host)) {
+                if (addr.isLinkLocalAddress() || addr.isMulticastAddress() || addr.isAnyLocalAddress()) {
+                    return false;
+                }
+                if (!addr.isLoopbackAddress() && !addr.isSiteLocalAddress()) {
+                    if (addr instanceof Inet4Address) {
+                        return false;
+                    }
+                    if (addr instanceof Inet6Address && (addr.getAddress()[0] & 0xFE) != 0xFC) {
+                        return false;
+                    }
+                }
+            }
+            URI healthUri = URI.create(normalized + "/health");
+            HttpRequest req = HttpRequest.newBuilder(healthUri)
+                    .timeout(Duration.ofMillis(700))
+                    .GET()
+                    .build();
+            HttpResponse<Void> resp = PROBE_CLIENT.send(req, HttpResponse.BodyHandlers.discarding());
+            return resp.statusCode() >= 200 && resp.statusCode() < 300;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 활성 공모전 추천 시나리오 프리셋(`contest-*`) 개수를 조회합니다. */
+    private long queryContestPresetCount() {
+        try {
+            Long cnt = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM scenario_presets WHERE is_active = TRUE AND slug LIKE 'contest-%'",
+                    Long.class);
+            return cnt == null ? 0L : cnt;
+        } catch (Exception ignored) {
+            return 0L;
         }
     }
 

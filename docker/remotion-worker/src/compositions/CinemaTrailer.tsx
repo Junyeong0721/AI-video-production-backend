@@ -52,7 +52,7 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
           backgroundColor: "transparent",
           justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.16) : Math.round(height * 0.11),
+          paddingTop: portrait ? Math.round(height * 0.19) : Math.round(height * 0.11),
           opacity,
         }}
       >
@@ -128,24 +128,26 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
         </>
       ) : null}
 
-      {/* 좌상단 시네마 브랜드 바 + 10Hz 오디오 펄스 */}
+      {/* 좌상단 시네마 브랜드 바 + 10Hz 오디오 펄스 (9:16은 YouTube Shorts 상단 안전 존 준수) */}
       <div
         style={{
           position: "absolute",
-          top: letterboxH > 0 ? Math.round(letterboxH * 0.26) : Math.round(56 * s),
-          left: Math.round((portrait ? 40 : 56) * s),
+          top: letterboxH > 0 ? Math.round(letterboxH * 0.26) : Math.round(112 * s),
+          left: Math.round((portrait ? 38 : 56) * s),
+          maxWidth: portrait ? width - Math.round(76 * s) : undefined,
           display: "flex",
           alignItems: "center",
-          gap: Math.round(12 * s),
+          gap: Math.round(10 * s),
           fontFamily: "'Pretendard', sans-serif",
           fontWeight: 600,
-          fontSize: Math.round((portrait ? 19 : 16) * s),
-          letterSpacing: "0.20em",
+          fontSize: Math.round((portrait ? 15 : 16) * s),
+          letterSpacing: portrait ? "0.12em" : "0.20em",
           color: gold,
           opacity: 0.92,
+          whiteSpace: "nowrap",
         }}
       >
-        <span>CHUNGNAM STATE UNIVERSITY · {deptBadge || "OFFICIAL FILM"}</span>
+        <span>{portrait ? `CNSU · ${deptBadge || "OFFICIAL FILM"}` : `CHUNGNAM STATE UNIVERSITY · ${deptBadge || "OFFICIAL FILM"}`}</span>
         <AudioPulseBars energy={energy} color={gold} scale={s * 0.85} />
       </div>
 
@@ -154,7 +156,7 @@ export const CinemaTrailer: React.FC<TvcfOverlayProps> = ({
         <div
           style={{
             position: "absolute",
-            top: letterboxH > 0 ? letterboxH + Math.round(28 * s) : Math.round(108 * s),
+            top: letterboxH > 0 ? letterboxH + Math.round(28 * s) : Math.round(166 * s),
             right: Math.round((portrait ? 38 : 56) * s),
             display: "flex",
             flexDirection: "column",

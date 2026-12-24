@@ -198,13 +198,15 @@ public final class CnsuDepartmentDnaCatalog {
     /** Step 2 코치 · Step 3 3안 기획 · 수험생 매력도 AI 심사에 주입할 학과 디렉팅 브리프 블록을 생성합니다. */
     public static String formatDirectorBrief(String dept) {
         DepartmentDna dna = resolve(dept);
+        String attireArc = resolvePracticeAttireArcNote(dna.deptName());
         return "[충남도립대학교 & 학과 스토리텔링 DNA]\n"
                 + "- 대학 공통 킬러 팩트: " + UNIVERSITY_KILLER_FACTS_KO + "\n"
                 + "- 대상 학과: " + dna.deptName() + " (" + dna.verifiedDeptFactKo() + ")\n"
                 + "- 수험생 공감 훅 참고: " + dna.teenHookKo() + "\n"
                 + "- 편견 깨기 반전 포인트: " + dna.misconceptionTwistKo() + "\n"
                 + "- 시그니처 행동 액션 샷(영문 참고): " + dna.signatureActionShotEn() + "\n"
-                + "- 자연스러운 복장 가이드: " + dna.authenticWardrobeEn() + "\n"
+                + "- 자연스러운 복장 가이드: " + dna.authenticWardrobeEn()
+                + (attireArc.isEmpty() ? "" : "\n- 의상 전환 아크(v4.1): " + attireArc) + "\n"
                 + "- 진로 선망 페이오프: " + dna.careerPayoffKo();
     }
 
@@ -214,9 +216,24 @@ public final class CnsuDepartmentDnaCatalog {
      */
     public static String formatVisualCraftBrief(String dept) {
         DepartmentDna dna = resolve(dept);
+        String attireArc = resolvePracticeAttireArcNote(dna.deptName());
         return "[학과 시네마 연출 DNA — 사용자 컷별 핵심 내용을 최우선 보존]\n"
                 + "- 대상 학과: " + dna.deptName() + "\n"
                 + "- 시그니처 행동 액션 샷(영문 참고): " + dna.signatureActionShotEn() + "\n"
-                + "- 자연스러운 복장 가이드: " + dna.authenticWardrobeEn();
+                + "- 자연스러운 복장 가이드: " + dna.authenticWardrobeEn()
+                + (attireArc.isEmpty() ? "" : "\n- 의상 전환 아크(v4.1): " + attireArc);
+    }
+
+    /** 실습복·유니폼 특화 학과일 때 1컷 사복 공감 훅 → 2·3컷 무지 학과 실습복 변신 매치컷 가이드를 반환합니다. */
+    public static String resolvePracticeAttireArcNote(String deptName) {
+        if (deptName == null) return "";
+        return switch (deptName) {
+            case "호텔조리제빵학과" -> "Keep exact same face & hair; Cut 1 casual Korean college outfit -> Cut 2-3 match-cut transformation into crisp unbranded white double-breasted chef coat and dark apron (ZERO chest logos/embroidery) inside the kitchen!";
+            case "소방안전관리학과" -> "Keep exact same face & hair; Cut 1 casual college knitwear -> Cut 2-3 match-cut transformation into clean unbranded navy rescue safety training vest & gloves (ZERO text/patches) during safety drill!";
+            case "경찰행정학과" -> "Keep exact same face & hair; Cut 1 casual college jacket -> Cut 2-3 crisp unbranded athletic martial-arts/fitness training attire inside sunlit gym!";
+            case "작업치료학과" -> "Keep exact same face & hair; Cut 1 soft casual cardigan -> Cut 2-3 clean unbranded pastel rehabilitation clinic practice top inside bright therapy studio!";
+            case "뷰티코디네이션학과" -> "Keep exact same face & hair; Cut 1 stylish casual knit -> Cut 2-3 chic unbranded minimalist black beauty stylist apron inside luminous studio!";
+            default -> "";
+        };
     }
 }

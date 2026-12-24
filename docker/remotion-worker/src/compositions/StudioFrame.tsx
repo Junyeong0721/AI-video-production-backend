@@ -64,7 +64,7 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
           backgroundColor: "transparent",
           justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.11) : Math.round(height * 0.080),
+          paddingTop: portrait ? Math.round(height * 0.168) : Math.round(height * 0.080),
           paddingLeft: portrait ? 0 : Math.round(width * 0.03),
           opacity: outOpacity,
         }}
@@ -97,10 +97,10 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
     );
   }
 
-  // layer === "front": EndingCard(padY=54*s)와 정확히 정렬되어 AI 표기 바(y<=64@1080p)와 0% 겹침 보장
-  const topInset = Math.round((portrait ? 78 : 54) * s);
-  const sideInset = Math.round((portrait ? 28 : 42) * s);
-  const bottomInset = Math.round((portrait ? 190 : 28) * s);
+  // layer === "front": EndingCard와 정렬 · 16:9는 AI 표기 바(y<=64) 회피, 9:16은 YouTube Shorts/Reels 상단·하단 UI 안전 존 준수 (v4.1)
+  const topInset = Math.round((portrait ? 112 : 54) * s);
+  const sideInset = Math.round((portrait ? 30 : 42) * s);
+  const bottomInset = Math.round((portrait ? 270 : 28) * s);
   const enter = spring({ frame, fps, config: { damping: 20, stiffness: 100 } });
 
   let subVisible = false;
@@ -174,7 +174,7 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
         <div
           style={{
             position: "absolute",
-            top: topInset + Math.round(16 * s),
+            top: portrait ? topInset + Math.round(108 * s) : topInset + Math.round(16 * s),
             right: sideInset + Math.round(20 * s),
             display: "flex",
             flexDirection: "column",
@@ -186,14 +186,14 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
             boxShadow: `0 ${Math.round(10 * s)}px ${Math.round(28 * s)}px rgba(0,0,0,0.45), 0 0 ${Math.round((12 + sideCardHit * 20) * s)}px ${accent}55`,
             transform: `translateX(${sideCardSlide}px) scale(${sideCardScale})`,
             opacity: sideCardOpacity,
-            maxWidth: portrait ? Math.round(width * 0.56) : Math.round(width * 0.31),
+            maxWidth: portrait ? Math.round(width * 0.68) : Math.round(width * 0.31),
           }}
         >
           <span
             style={{
               fontFamily: "'Pretendard', sans-serif",
               fontWeight: 900,
-              fontSize: Math.round((portrait ? 34 : 38) * s),
+              fontSize: Math.round((portrait ? 32 : 38) * s),
               lineHeight: 1.08,
               letterSpacing: "-0.03em",
               color: "#FFFFFF",

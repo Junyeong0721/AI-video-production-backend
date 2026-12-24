@@ -176,12 +176,13 @@ public class SubtitleAssGeneratorService {
         boolean portrait = aspectRatio == AspectRatioCode.PORTRAIT_9_16;
         int playResX = portrait ? 1080 : 1920;
         int playResY = portrait ? 1920 : 1080;
-        // 9:16 쇼츠는 하단 설명/버튼(300px)과 우측 좋아요/댓글 아이콘(140px)을 피하는 YouTube Shorts/Reels 세이프존 적용
-        int marginL = portrait ? 64 : 140;
-        int marginR = portrait ? 136 : 140;
-        int marginV = portrait ? 310 : 72;
+        // v4.1 9:16 YouTube Shorts & Instagram Reels 크로스플랫폼 공식 세이프존(1080×1920):
+        // 하단 채널명·구독·설명 바(440px+)와 우측 좋아요/댓글/공유 버튼 열(176px)을 완벽히 회피!
+        int marginL = portrait ? 72 : 140;
+        int marginR = portrait ? 176 : 140;
+        int marginV = portrait ? 450 : 72;
         int centerX = portrait ? (marginL + (playResX - marginL - marginR) / 2) : (playResX / 2);
-        int maxLineChars = portrait ? 13 : 22;
+        int maxLineChars = portrait ? 11 : 22;
 
         StringBuilder sb = new StringBuilder(4096);
         sb.append("[Script Info]\n");
