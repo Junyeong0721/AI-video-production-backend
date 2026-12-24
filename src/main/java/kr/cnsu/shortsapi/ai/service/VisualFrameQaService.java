@@ -639,8 +639,9 @@ public class VisualFrameQaService {
                 }
                 double start = Math.max(0.0, c.startSec());
                 double end = Math.min(safeDur, Math.max(start + 0.6, c.endSec()));
-                double mid = Math.max(0.5, Math.min(safeDur - 0.35, (start + end) / 2.0));
-                out.add(Math.round(mid * 10.0) / 10.0);
+                // v4.0.1: 각 컷의 핵심 액션이 가장 선명한 38% 지점을 샘플링(컷 말미 전환 직전 프레임 회피)
+                double peak = Math.max(0.5, Math.min(safeDur - 0.35, start + (end - start) * 0.38));
+                out.add(Math.round(peak * 10.0) / 10.0);
             }
         }
         if (out.isEmpty()) {

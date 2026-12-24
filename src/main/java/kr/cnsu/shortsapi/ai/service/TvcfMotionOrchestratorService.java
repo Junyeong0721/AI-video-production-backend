@@ -871,6 +871,27 @@ public class TvcfMotionOrchestratorService {
         if (text.contains("등록금") && (text.contains("걱정 없") || text.contains("부담 없"))) {
             return "등록금 걱정 끝";
         }
+        if (text.contains("알바") && (text.contains("줄 알았") || text.contains("걱정") || text.contains("접을"))) {
+            return "등록금 걱정?";
+        }
+        if (text.contains("내신") && (text.contains("접을") || text.contains("숫자") || text.contains("보다"))) {
+            return "면접 80% 선발";
+        }
+        if (text.contains("충남도청") || text.contains("첫 출근")) {
+            return isQuestion ? "스물둘 공직?" : "공직 진출 명문";
+        }
+        if (text.contains("3D") && (text.contains("게임") || text.contains("올인"))) {
+            return "3D 게임 올인";
+        }
+        if (text.contains("올인")) {
+            return "내 꿈에 올인";
+        }
+        if (text.contains("셰프") || text.contains("키친") || text.contains("조리")) {
+            return "호텔급 셰프";
+        }
+        if (text.contains("소방") || text.contains("방재") || (text.contains("스무 살") && text.contains("지키"))) {
+            return "내일을 지키다";
+        }
         if (text.contains("등록금") && (text.contains("0원") || text.contains("무료") || text.contains("제로"))) {
             return isQuestion ? "등록금 0원?" : "등록금 0원";
         }
@@ -991,7 +1012,8 @@ public class TvcfMotionOrchestratorService {
 
     private static boolean isWeakTrailingWord(String w) {
         return w.equals("정말") || w.equals("진짜") || w.equals("지금") || w.equals("바로")
-                || w.equals("함께") || w.equals("너무") || w.equals("가장") || w.equals("모두");
+                || w.equals("함께") || w.equals("너무") || w.equals("가장") || w.equals("모두")
+                || w.equals("가면") || w.equals("하면") || w.equals("되면") || w.equals("라면");
     }
 
     /** 하단 자막과 문장이 겹치지 않는 간결한 브랜드 보조 태그(12~18자)를 생성합니다. */

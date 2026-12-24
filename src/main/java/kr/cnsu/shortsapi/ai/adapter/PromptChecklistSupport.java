@@ -175,6 +175,13 @@ public final class PromptChecklistSupport {
         if (s.isBlank()) {
             return false;
         }
+        // v4.0.1: "첫 컷 공감 훅 + 중반 액션 보이스오버(L-cut) + 엔딩 미소" 같은 하이브리드 영화 연출은
+        // 전 구간 화면 밖 나레이션 전용(isOffScreenVo=true)이 아니라 정면 훅/엔딩 + 중반 L-Cut 혼합 모드!
+        boolean hybridLcutMode = (s.contains("l-cut") || s.contains("중반 액션") || s.contains("하이브리드"))
+                && (s.contains("공감 훅") || s.contains("결과 훅") || s.contains("엔딩 미소") || s.contains("첫 컷"));
+        if (hybridLcutMode) {
+            return false;
+        }
         return s.contains("직접 말하지 않")
                 || s.contains("말하지 않고")
                 || s.contains("입 모양을 만들지")
@@ -182,7 +189,8 @@ public final class PromptChecklistSupport {
                 || s.contains("입을 열지 않")
                 || s.contains("화면 밖")
                 || s.contains("화면밖")
-                || s.contains("보이스오버")
+                || s.contains("보이스오버만")
+                || s.contains("보이스오버 전용")
                 || s.contains("voice-over only")
                 || s.contains("off-screen narration")
                 || s.contains("나레이션만")

@@ -129,4 +129,15 @@ class V40ContestStoryAndJudgeTests {
         assertThat(revCtx).contains("공모전 대상급 도약 개선 과제");
         assertThat(revCtx).contains("L-cut 보이스오버");
     }
+
+    @Test
+    void hybridLcutVoicePresetIsNotMisclassifiedAsAllOffScreenVoiceover() {
+        // v4.0.1: V15 하이브리드 영화 연출 프리셋이 전 구간 무화자 보이스오버로 오판되지 않아야 함!
+        assertThat(PromptChecklistSupport.isOffScreenVoiceoverOnly(
+                "1인 스토리 · 첫 컷 공감 훅 + 중반 액션 보이스오버(L-cut) + 엔딩 미소")).isFalse();
+        assertThat(PromptChecklistSupport.isOffScreenVoiceoverOnly(
+                "등장인물은 직접 말하지 않고 화면 밖 나레이션만")).isTrue();
+        assertThat(PromptChecklistSupport.isOffScreenVoiceoverOnly(
+                "보이스오버 전용 (입 모양 없음)")).isTrue();
+    }
 }
