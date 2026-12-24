@@ -43,8 +43,13 @@ class V40ContestStoryAndJudgeTests {
         assertThat(fire.deptName()).isEqualTo("소방안전관리학과");
         assertThat(fire.careerPayoffKo()).contains("소방공무원");
 
-        var farm = CnsuDepartmentDnaCatalog.resolve("스마트기술융합학과");
-        assertThat(farm.deptName()).isEqualTo("스마트팜학과");
+        var farm = CnsuDepartmentDnaCatalog.resolve("스마트농생명학과");
+        assertThat(farm.deptName()).isEqualTo("스마트농생명학과");
+        assertThat(CnsuDepartmentDnaCatalog.resolve("스마트팜학과").deptName()).isEqualTo("스마트농생명학과");
+
+        var tech = CnsuDepartmentDnaCatalog.resolve("첨단기술융합학부");
+        assertThat(tech.deptName()).isEqualTo("첨단기술융합학부");
+        assertThat(CnsuDepartmentDnaCatalog.resolve("스마트기술융합학과").deptName()).isEqualTo("첨단기술융합학부");
 
         String brief = CnsuDepartmentDnaCatalog.formatDirectorBrief("자치행정학과");
         assertThat(brief).contains("등록금 전액장학금").contains("1,200명").contains("연 100만 원");

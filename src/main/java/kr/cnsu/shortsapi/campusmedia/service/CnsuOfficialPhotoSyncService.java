@@ -62,8 +62,9 @@ public class CnsuOfficialPhotoSyncService {
     private static final long MAX_HTML_BYTES = 4L * 1024 * 1024;
     private static final long MAX_IMAGE_BYTES = 28L * 1024 * 1024;
     private static final int MIN_WIDTH_PX = 720;
-    private static final int MIN_HEIGHT_PX = 420;
-    private static final double MAX_PORTRAIT_RATIO = 1.45;
+    private static final int MIN_STATIC_DORM_WIDTH_PX = 560;
+    private static final int MIN_HEIGHT_PX = 400;
+    private static final double MAX_PORTRAIT_RATIO = 1.15;
     private static final int MAX_MAIN_EDGE_PX = 1920;
     private static final int MAX_THUMB_EDGE_PX = 480;
 
@@ -71,13 +72,20 @@ public class CnsuOfficialPhotoSyncService {
     private static final Pattern CNU_CONTAMINATION_PATTERN = Pattern.compile(
             "(?i)(cnu\\.ac\\.kr|충남대(?!도립)|충남대학교|유성캠퍼스|궁동\\s*캠퍼스|백마홀|정심화국제문화회관|정심화홀)");
 
-    /** 현수막·단체식·포스터·안내문 등 영상 참조 시 텍스트 왜곡 위험이 높은 게시글 제목 키워드 */
+    /** 홍보영상 참조용 실사가 아닌 카드뉴스·입시 안내 포스터·전 총장·퇴임식·비석 등 자동 제외 대상 게시글 제목 */
+    private static final Pattern EXCLUDED_NON_PROMO_TITLE_PATTERN = Pattern.compile(
+            "(^\\[(?:안내|정보|홍보|모집)\\]|카드뉴스|입시전형|장학금\\s*한눈에|혜자학과|특전|모집요강|포스터|안내문|공고|김용찬|총장|건학이념|정년퇴임|퇴임식|이취임식|명예의\\s*전당)");
+
+    /** 현수막·단체식·체육대회·MT 등 영상 참조 시 텍스트 왜곡/산만함 위험이 높아 추천에서 제외할 게시글 제목 */
     private static final Pattern BANNER_RISK_PATTERN = Pattern.compile(
-            "(현수막|포스터|안내문|공고|모집요강|협약식|MOU|업무협약|개강식|입학식|수료식|시상식|발대식|위촉식|간담회|단체사진|기념촬영|플랜카드)");
+            "(현수막|협약식|MOU|업무협약|개강식|개강총회|임원소개|입학식|수료식|시상식|발대식|위촉식|간담회|단체사진|기념촬영|플랜카드|체육대회|달빛\\s*체육|벽천해오름제|\\bMT\\b|엠티|동행면접|면접장|채용설명|경진대회|수상)");
 
     /** 공식 포토갤러리 게시글 상세 링크 패턴 (예: /univ/promotion/photo-gallery/2026-00776.do) */
     private static final Pattern GALLERY_POST_LINK_PATTERN = Pattern.compile(
             "/univ/promotion/photo-gallery/([0-9A-Za-z-]+)\\.do");
+    /** 공식 보도자료 게시글 상세 링크 패턴 (예: /univ/promotion/media/2026-00818.do?) */
+    private static final Pattern MEDIA_POST_LINK_PATTERN = Pattern.compile(
+            "/univ/promotion/media/([0-9A-Za-z-]+)\\.do");
     /** 학과 앨범 게시글 상세 링크 패턴 (예: /dept/computer/album/2026-00590.do) */
     private static final Pattern DEPT_POST_LINK_PATTERN = Pattern.compile(
             "/dept/([a-z0-9-]+)/album/([0-9A-Za-z-]+)\\.do");
@@ -86,13 +94,20 @@ public class CnsuOfficialPhotoSyncService {
             "(/board-attachment/[0-9A-Za-z-]+/[A-Za-z0-9_-]+\\.do)");
     private static final Pattern BOARD_IMAGE_PATTERN = Pattern.compile(
             "(/board-image/[0-9A-Za-z-]+/[A-Za-z0-9_-]+\\.do)");
-    /** 페이지 제목(<h1>, <h2>, .board-view-title, <title>) 추출 */
+    /** CNSU CMS 게시글 실제 제목 패턴 (`<div class="content board-view"> ... <div class="subtitle"> ... <h3>제목</h3>`) */
+    private static final Pattern BOARD_VIEW_SUBTITLE_H3_PATTERN = Pattern.compile(
+            "(?is)<div[^>]*class=[\"'][^\"']*board-view[^\"']*[\"'][^>]*>.*?<div[^>]*class=[\"'][^\"']*subtitle[^\"']*[\"'][^>]*>.*?<h[1-4][^>]*>(.*?)</h[1-4]>");
+    private static final Pattern SUBTITLE_H3_PATTERN = Pattern.compile(
+            "(?is)<div[^>]*class=[\"'][^\"']*subtitle[^\"']*[\"'][^>]*>.*?<h[1-4][^>]*>(.*?)</h[1-4]>");
+    /** 보조 제목 패턴 (상단 메뉴 헤더 `학과앨범`/`CNSU소개`는 반드시 필터링) */
     private static final Pattern VIEW_TITLE_PATTERN = Pattern.compile(
-            "(?is)<(?:h[1-4]|div|p|td|th)[^>]*class=[\"'][^\"']*(?:subject|title|tit|view-tit|board-tit)[^\"']*[\"'][^>]*>(.*?)</(?:h[1-4]|div|p|td|th)>");
+            "(?is)<(?:h[1-4]|div|p|td|th)[^>]*class=[\"'][^\"']*(?:subject|view-tit|board-tit)[^\"']*[\"'][^>]*>(.*?)</(?:h[1-4]|div|p|td|th)>");
     private static final Pattern HTML_TITLE_PATTERN = Pattern.compile("(?is)<title>(.*?)</title>");
     private static final Pattern HTML_TAG_PATTERN = Pattern.compile("(?s)<[^>]+>");
+    private static final Set<String> GENERIC_NAV_TITLES = Set.of(
+            "학과앨범", "CNSU소개", "사진갤러리", "포토갤러리", "언론보도", "보도자료", "공지사항", "충남도립대학교", "학과소개");
 
-    /** 충남도립대학교 공식 14개 학과 레지스트리 (실측 검증된 cnsu.ac.kr/dept/{slug}/album.do 기준). */
+    /** 충남도립대학교 공식 14개 학과 레지스트리 (실측 검증된 cnsu.ac.kr/dept/intro.do 기준). */
     public record OfficialDepartment(String slug, String name, String defaultSceneTag) {}
 
     public static final List<OfficialDepartment> OFFICIAL_DEPARTMENTS = List.of(
@@ -102,42 +117,44 @@ public class CnsuOfficialPhotoSyncService {
             new OfficialDepartment("firefighting", "소방안전관리학과", "CLASSROOM_LAB"),
             new OfficialDepartment("electrical-and-electronic-engineering", "전기전자공학과", "CLASSROOM_LAB"),
             new OfficialDepartment("architecture-and-interior-design", "건축인테리어학과", "CLASSROOM_LAB"),
-            new OfficialDepartment("science-and-technology", "스마트기술융합학과", "CLASSROOM_LAB"),
+            new OfficialDepartment("science-and-technology", "첨단기술융합학부", "CLASSROOM_LAB"),
             new OfficialDepartment("administration-day-and-night", "자치행정학과", "CLASSROOM_LAB"),
             new OfficialDepartment("police", "경찰행정학과", "CLASSROOM_LAB"),
             new OfficialDepartment("land", "토지행정학과", "CLASSROOM_LAB"),
             new OfficialDepartment("hotel", "호텔조리제빵학과", "CLASSROOM_LAB"),
             new OfficialDepartment("beauty", "뷰티코디네이션학과", "CLASSROOM_LAB"),
             new OfficialDepartment("occupational-therapy", "작업치료학과", "CLASSROOM_LAB"),
-            new OfficialDepartment("smart-agriculture-and-life-sciences", "스마트농업학과", "CLASSROOM_LAB")
+            new OfficialDepartment("smart-agriculture-and-life-sciences", "스마트농생명학과", "CLASSROOM_LAB")
     );
 
-    /** 공식 캠퍼스맵 7개 건물 정적 고화질 사진 목록 (/univ/about/location/map.do 실측 검증). */
+    /** 공식 캠퍼스맵 7개 건물 정적 고화질 사진 목록 (/univ/about/location/map.do 층별 안내 실측 대조 완료). */
     private static final List<StaticOfficialPhoto> CAMPUS_MAP_BUILDINGS = List.of(
             new StaticOfficialPhoto("cnsu-map-main-hall", "/images/sub/s0134_img2.jpg", "/univ/about/location/map.do",
-                    "충남도립대학교 본관 (대학본부)", "충남도립대학교 대학본부 본관 정면과 캠퍼스 광장 공식 전경", "CAMPUS_AERIAL", "CAMPUS_MAP"),
+                    "충남도립대학교 본관 (대학본부)", "대학본부·대회의실·경찰행정학과 및 공통강의실이 위치한 본관 정면 공식 전경", "CAMPUS_AERIAL", "CAMPUS_MAP"),
             new StaticOfficialPhoto("cnsu-map-yeji-hall", "/images/sub/s0134_img3.jpg", "/univ/about/location/map.do",
-                    "충남도립대학교 예지관 (공학·실습동)", "컴퓨터공학과·공학계열 실습실이 위치한 예지관 외관", "FACILITY", "CAMPUS_MAP"),
+                    "충남도립대학교 예지관 (컴퓨터·뷰티 실습동)", "컴퓨터공학과·뷰티코디네이션학과 실습실과 학생상담센터가 위치한 예지관 외관", "FACILITY", "CAMPUS_MAP"),
             new StaticOfficialPhoto("cnsu-map-jinri-hall", "/images/sub/s0134_img4.jpg", "/univ/about/location/map.do",
-                    "충남도립대학교 진리관 (강의·행정동)", "자치행정·경찰행정 등 인문사회계열 강의동 진리관 전경", "FACILITY", "CAMPUS_MAP"),
+                    "충남도립대학교 진리관 (작업치료·호텔조리 실습동)", "작업치료학과·호텔조리제빵학과 전공 실습실이 위치한 진리관 외관", "FACILITY", "CAMPUS_MAP"),
             new StaticOfficialPhoto("cnsu-map-changui-hall", "/images/sub/s0134_img5.jpg", "/univ/about/location/map.do",
-                    "충남도립대학교 창의관 (전공실습동)", "호텔조리·뷰티·작업치료 등 전공 실습실이 모인 창의관 외관", "FACILITY", "CAMPUS_MAP"),
+                    "충남도립대학교 창의관 (자치행정·전산실습동)", "자치행정학과·세미나실·전산실습실·통합강의실이 자리한 창의관 외관", "FACILITY", "CAMPUS_MAP"),
             new StaticOfficialPhoto("cnsu-map-haeoreum-hall", "/images/sub/s0134_img6.jpg", "/univ/about/location/map.do",
-                    "충남도립대학교 해오름관 (다목적 강당·체육관)", "대학 행사·체육·공연이 열리는 해오름관 외관", "FACILITY", "CAMPUS_MAP"),
+                    "충남도립대학교 해오름관 (다목적 강당·체육관)", "소강당·체력단련실·동아리실 등 대학 행사와 체육 활동이 열리는 해오름관 외관", "FACILITY", "CAMPUS_MAP"),
             new StaticOfficialPhoto("cnsu-map-library", "/images/sub/s0134_img7.jpg", "/univ/about/location/map.do",
-                    "충남도립대학교 학술정보관 (도서관)", "조용한 열람실과 스터디 공간을 갖춘 충남도립대학교 도서관", "FACILITY", "CAMPUS_MAP"),
+                    "충남도립대학교 학술정보관 (도서관)", "그룹스터디룸·일반열람실·세미나실을 갖춘 충남도립대학교 학술정보관", "FACILITY", "CAMPUS_MAP"),
             new StaticOfficialPhoto("cnsu-map-student-hall", "/images/sub/s0134_img8.jpg", "/univ/about/location/map.do",
-                    "충남도립대학교 학생회관 (복지·편의시설)", "학생 식당·카페·동아리방이 자리한 학생회관 외관", "FACILITY", "CAMPUS_MAP")
+                    "충남도립대학교 학생회관 (복지·편의시설)", "학생 식당·카페·총학생회·동아리방이 자리한 학생회관 외관", "FACILITY", "CAMPUS_MAP")
     );
 
-    /** 공식 기숙사(열정관·청춘관) 시설 사진 목록. */
+    /** 공식 기숙사(열정관·청춘관) 시설 사진 목록 (/univ/unilife/facilities/livng/* 실측 600×450 공식 사진). */
     private static final List<StaticOfficialPhoto> DORM_PHOTOS = List.of(
             new StaticOfficialPhoto("cnsu-dorm-passion-1", "/images/sub/s0515_img1.jpg", "/univ/unilife/facilities/livng/passion-hall.do",
-                    "신축 학생생활관 열정관 외관", "쾌적한 신축 충남도립대학교 학생생활관 열정관 전경", "FACILITY", "DORM"),
+                    "신축 학생생활관 열정관 전경", "쾌적한 2인 1실 신축 충남도립대학교 학생생활관 열정관 공식 전경", "FACILITY", "DORM"),
             new StaticOfficialPhoto("cnsu-dorm-passion-2", "/images/sub/s0515_img2.jpg", "/univ/unilife/facilities/livng/passion-hall.do",
-                    "학생생활관 열정관 생활 공간", "현대식 인테리어와 편의시설을 갖춘 열정관 기숙사 내부", "FACILITY", "DORM"),
+                    "학생생활관 열정관 생활 공간", "현대식 인테리어와 편의시설을 갖춘 열정관 기숙사 내부 공간", "FACILITY", "DORM"),
+            new StaticOfficialPhoto("cnsu-dorm-passion-3", "/images/sub/s0515_img3.jpg", "/univ/unilife/facilities/livng/passion-hall.do",
+                    "학생생활관 열정관 편의시설", "학생들의 쾌적한 생활을 지원하는 열정관 공용 편의시설", "FACILITY", "DORM"),
             new StaticOfficialPhoto("cnsu-dorm-youth-1", "/images/sub/s0516_img1.jpg", "/univ/unilife/facilities/livng/youth-hall.do",
-                    "학생생활관 청춘관 전경", "충남도립대학교 학생생활관 청춘관 공식 사진", "FACILITY", "DORM")
+                    "학생생활관 청춘관 전경", "충남도립대학교 학생생활관 청춘관 공식 외관 사진", "FACILITY", "DORM")
     );
 
     private record StaticOfficialPhoto(
@@ -181,12 +198,18 @@ public class CnsuOfficialPhotoSyncService {
         String targetDeptSlug = (req == null || req.deptSlug() == null || req.deptSlug().isBlank())
                 ? null : req.deptSlug().trim().toLowerCase(Locale.ROOT);
         int maxPostsPerDept = req == null || req.maxPostsPerDept() == null
-                ? 6 : Math.max(1, Math.min(25, req.maxPostsPerDept()));
+                ? 8 : Math.max(1, Math.min(25, req.maxPostsPerDept()));
         int maxGalleryPages = req == null || req.maxGalleryPages() == null
-                ? 3 : Math.max(1, Math.min(5, req.maxGalleryPages()));
+                ? 4 : Math.max(1, Math.min(6, req.maxGalleryPages()));
 
         SyncCounters counters = new SyncCounters();
         List<String> syncedDepts = new ArrayList<>();
+
+        // 전체 동기화 시 구버전 오분류('학과앨범'/'CNSU소개' 제목 오염·카드뉴스·전 총장·중복) 레거시 행을 비활성 정리
+        boolean fullSync = targetDeptSlug == null && scopes.contains("UNIVERSITY") && scopes.contains("DEPARTMENT");
+        if (fullSync) {
+            deactivateCorruptedLegacyRows();
+        }
 
         if (scopes.contains("UNIVERSITY") && targetDeptSlug == null) {
             syncStaticList(CAMPUS_MAP_BUILDINGS, counters);
@@ -195,6 +218,10 @@ public class CnsuOfficialPhotoSyncService {
         }
 
         if (scopes.contains("DEPARTMENT")) {
+            // 단일 학과만 동기화하는 경우에도 공식 포토갤러리의 해당 학과 고화질 DSLR 화보를 우선 반영
+            if (targetDeptSlug != null) {
+                syncUniversityPhotoGalleryForDept(maxGalleryPages, targetDeptSlug, counters);
+            }
             for (OfficialDepartment dept : OFFICIAL_DEPARTMENTS) {
                 if (targetDeptSlug != null && !targetDeptSlug.equals(dept.slug())) {
                     continue;
@@ -202,6 +229,12 @@ public class CnsuOfficialPhotoSyncService {
                 syncDepartmentAlbum(dept, maxPostsPerDept, counters);
                 syncedDepts.add(dept.name());
             }
+            // 학과 앨범이 비었거나 사진이 3장 미만인 학과(예: 스마트농생명학과/스마트팜학과)는 공식 보도자료(/univ/promotion/media.do)에서 실사 보강!
+            syncMediaPressForUnderrepresentedDepts(targetDeptSlug, counters);
+        }
+
+        if (fullSync) {
+            deactivateDuplicateShaRows();
         }
 
         String summary = String.format(
@@ -232,6 +265,14 @@ public class CnsuOfficialPhotoSyncService {
     }
 
     private void syncUniversityPhotoGallery(int maxPages, SyncCounters counters) {
+        syncUniversityPhotoGalleryInternal(maxPages, null, counters);
+    }
+
+    private void syncUniversityPhotoGalleryForDept(int maxPages, String onlyDeptSlug, SyncCounters counters) {
+        syncUniversityPhotoGalleryInternal(maxPages, onlyDeptSlug, counters);
+    }
+
+    private void syncUniversityPhotoGalleryInternal(int maxPages, String onlyDeptSlug, SyncCounters counters) {
         Set<String> postIds = new LinkedHashSet<>();
         for (int page = 1; page <= maxPages; page++) {
             String listUrl = BASE_ORIGIN + "/univ/promotion/photo-gallery.do?page=" + page;
@@ -239,9 +280,13 @@ public class CnsuOfficialPhotoSyncService {
             if (html == null) {
                 continue;
             }
+            int before = postIds.size();
             Matcher m = GALLERY_POST_LINK_PATTERN.matcher(html);
             while (m.find()) {
                 postIds.add(m.group(1));
+            }
+            if (postIds.size() == before && page >= 2) {
+                break;
             }
         }
         int processedPosts = 0;
@@ -260,26 +305,37 @@ public class CnsuOfficialPhotoSyncService {
                 counters.rejectedExternalOrCnu++;
                 continue;
             }
-            List<String> imgPaths = extractPreferredBoardImagePaths(html, 3);
-            if (imgPaths.isEmpty()) {
+            if (isExcludedNonPromoTitle(title)) {
+                counters.skippedLowResOrPoster++;
                 continue;
             }
             OfficialDepartment matchedDept = inferDepartmentFromTitle(title);
+            if (onlyDeptSlug != null && (matchedDept == null || !onlyDeptSlug.equals(matchedDept.slug()))) {
+                continue;
+            }
+            // 학과 공식 DSLR 화보는 최대 6장 전체 확보, 대학 전체 화보는 최대 4장 확보
+            int maxImagesForPost = matchedDept != null ? 6 : 4;
+            List<String> imgPaths = extractPreferredBoardImagePaths(html, maxImagesForPost);
+            if (imgPaths.isEmpty()) {
+                continue;
+            }
             String scope = matchedDept != null ? "DEPARTMENT" : "UNIVERSITY";
             String deptSlug = matchedDept != null ? matchedDept.slug() : null;
             String deptName = matchedDept != null ? matchedDept.name() : "학교 전체";
             String sceneTag = inferSceneTag(title, matchedDept != null ? matchedDept.defaultSceneTag() : "CAMPUS_AERIAL");
+            int baseScore = matchedDept != null ? 94 : 92;
             int idx = 0;
             for (String imgPath : imgPaths) {
                 idx++;
                 String fullUrl = BASE_ORIGIN + imgPath;
                 String id = "cnsu-dslr-" + postId + "-" + idx;
+                String cleanTitle = normalizeOfficialTitle(title, matchedDept);
                 String desc = (matchedDept != null ? matchedDept.name() + " " : "충남도립대학교 ")
-                        + "공식 DSLR 화보 — " + title;
+                        + "공식 DSLR 화보 — " + cleanTitle;
                 ingestSingleOfficialImage(
                         id, scope, deptSlug, deptName,
-                        idx == 1 ? title : title + " (" + idx + ")",
-                        desc, sceneTag, fullUrl, postUrl, "OFFICIAL_DSLR", 92, counters);
+                        idx == 1 ? cleanTitle : cleanTitle + " (" + idx + ")",
+                        desc, sceneTag, fullUrl, postUrl, "OFFICIAL_DSLR", baseScore, counters);
             }
         }
     }
@@ -292,11 +348,15 @@ public class CnsuOfficialPhotoSyncService {
             if (html == null) {
                 break;
             }
+            int before = postIds.size();
             Matcher m = DEPT_POST_LINK_PATTERN.matcher(html);
             while (m.find() && postIds.size() < maxPosts) {
                 if (dept.slug().equalsIgnoreCase(m.group(1))) {
                     postIds.add(m.group(2));
                 }
+            }
+            if (postIds.size() == before) {
+                break;
             }
         }
         for (String postId : postIds) {
@@ -308,6 +368,10 @@ public class CnsuOfficialPhotoSyncService {
             String title = extractPageTitle(html, dept.name() + " 활동 앨범 #" + postId);
             if (isContaminatedWithCnu(postUrl, title)) {
                 counters.rejectedExternalOrCnu++;
+                continue;
+            }
+            if (isExcludedNonPromoTitle(title)) {
+                counters.skippedLowResOrPoster++;
                 continue;
             }
             List<String> imgPaths = extractPreferredBoardImagePaths(html, 2);
@@ -322,6 +386,85 @@ public class CnsuOfficialPhotoSyncService {
                         id, "DEPARTMENT", dept.slug(), dept.name(),
                         idx == 1 ? title : title + " (" + idx + ")",
                         desc, sceneTag, fullUrl, postUrl, "DEPT_ALBUM", 76, counters);
+            }
+        }
+    }
+
+    /**
+     * 학과 앨범이 비었거나 사진이 3장 미만인 학과(예: 스마트농생명학과/스마트팜학과)의 공식 실사 보도 사진을
+     * {@code /univ/promotion/media.do}에서 보강 수집합니다.
+     */
+    private void syncMediaPressForUnderrepresentedDepts(String targetDeptSlug, SyncCounters counters) {
+        Set<String> needySlugs = new LinkedHashSet<>();
+        for (OfficialDepartment dept : OFFICIAL_DEPARTMENTS) {
+            if (targetDeptSlug != null && !targetDeptSlug.equals(dept.slug())) {
+                continue;
+            }
+            Integer cnt = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM campus_media_assets WHERE is_active = TRUE AND dept_slug = ?",
+                    Integer.class, dept.slug());
+            if (cnt == null || cnt < 3) {
+                needySlugs.add(dept.slug());
+            }
+        }
+        if (needySlugs.isEmpty()) {
+            return;
+        }
+        Set<String> seenPosts = new LinkedHashSet<>();
+        Map<String, Integer> importedBySlug = new LinkedHashMap<>();
+        for (int page = 1; page <= 12; page++) {
+            String listUrl = BASE_ORIGIN + "/univ/promotion/media.do?page=" + page;
+            String html = fetchWhitelistedText(listUrl, counters);
+            if (html == null) {
+                break;
+            }
+            int newOnPage = 0;
+            Pattern cardPattern = Pattern.compile(
+                    "(?is)<a[^>]+href=[\"']/univ/promotion/media/([0-9A-Za-z-]+)\\.do[^\"']*[\"'][^>]*>(.*?)</a>");
+            Matcher m = cardPattern.matcher(html);
+            while (m.find()) {
+                String postId = m.group(1);
+                if (!seenPosts.add(postId)) {
+                    continue;
+                }
+                newOnPage++;
+                String cardTitle = cleanHtmlText(m.group(2));
+                OfficialDepartment matched = inferDepartmentFromTitle(cardTitle);
+                if (matched == null || !needySlugs.contains(matched.slug())) {
+                    continue;
+                }
+                if (importedBySlug.getOrDefault(matched.slug(), 0) >= 8) {
+                    continue;
+                }
+                String postUrl = BASE_ORIGIN + "/univ/promotion/media/" + postId + ".do";
+                String phtml = fetchWhitelistedText(postUrl, counters);
+                if (phtml == null) {
+                    continue;
+                }
+                String title = extractPageTitle(phtml, cardTitle);
+                if (isContaminatedWithCnu(postUrl, title) || isExcludedNonPromoTitle(title)) {
+                    continue;
+                }
+                List<String> imgPaths = extractPreferredBoardImagePaths(phtml, 2);
+                int idx = 0;
+                for (String imgPath : imgPaths) {
+                    idx++;
+                    String fullUrl = BASE_ORIGIN + imgPath;
+                    String id = "cnsu-media-" + shortSlug(matched.slug()) + "-" + postId + "-" + idx;
+                    String sceneTag = inferSceneTag(title, matched.defaultSceneTag());
+                    String desc = matched.name() + " 공식 보도 실사 — " + title;
+                    int beforeOk = counters.imported + counters.updated;
+                    ingestSingleOfficialImage(
+                            id, "DEPARTMENT", matched.slug(), matched.name(),
+                            idx == 1 ? title : title + " (" + idx + ")",
+                            desc, sceneTag, fullUrl, postUrl, "DEPT_ALBUM", 84, counters);
+                    if (counters.imported + counters.updated > beforeOk) {
+                        importedBySlug.merge(matched.slug(), 1, Integer::sum);
+                    }
+                }
+            }
+            if (newOnPage == 0) {
+                break;
             }
         }
     }
@@ -361,7 +504,13 @@ public class CnsuOfficialPhotoSyncService {
             int w = img.getWidth();
             int h = img.getHeight();
             double ratioHToW = w > 0 ? ((double) h / w) : 99.0;
-            if (w < MIN_WIDTH_PX || h < MIN_HEIGHT_PX || ratioHToW > MAX_PORTRAIT_RATIO) {
+            int minW = "DORM".equals(sourceType) ? MIN_STATIC_DORM_WIDTH_PX : MIN_WIDTH_PX;
+            if (w < minW || h < MIN_HEIGHT_PX || ratioHToW > MAX_PORTRAIT_RATIO) {
+                counters.skippedLowResOrPoster++;
+                return;
+            }
+            // 학과 앨범의 인스타 카드뉴스·단색 일러스트 지도 그래픽(평면 단색 비율 >58%) 자동 차단
+            if ("DEPT_ALBUM".equals(sourceType) && isLikelyGraphicPoster(img)) {
                 counters.skippedLowResOrPoster++;
                 return;
             }
@@ -371,18 +520,29 @@ public class CnsuOfficialPhotoSyncService {
             byte[] mainJpeg = encodeJpeg(mainImg, 0.90f);
             byte[] thumbJpeg = encodeJpeg(thumbImg, 0.82f);
 
+            boolean hasBanner = BANNER_RISK_PATTERN.matcher(title == null ? "" : title).find();
+            int score = Math.min(99, Math.max(40, baseQualityScore
+                    + (w >= 1600 ? 5 : 0)
+                    + (w > h ? 3 : -4)
+                    - (hasBanner ? 22 : 0)));
+            boolean cleanRecommended = !hasBanner && score >= 75;
+            String sha256 = sha256Hex(mainJpeg);
+
+            // 동일 이미지 SHA-256 중복 차단 (이미 다른 활성 ID로 저장된 완전 동일 사진이면 중복 적재 방지)
+            if (!sha256.isEmpty()) {
+                Integer dupSha = jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM campus_media_assets WHERE sha256 = ? AND is_active = TRUE AND id <> ? AND COALESCE(source_image_url, '') <> ?",
+                        Integer.class, sha256, id, sourceImageUrl);
+                if (dupSha != null && dupSha > 0) {
+                    counters.skippedLowResOrPoster++;
+                    return;
+                }
+            }
+
             String storageKey = "campus-official/" + id + ".jpg";
             String thumbKey = "campus-official/thumbs/" + id + ".jpg";
             storageService.storeBytes(storageKey, mainJpeg);
             storageService.storeBytes(thumbKey, thumbJpeg);
-
-            boolean hasBanner = BANNER_RISK_PATTERN.matcher(title == null ? "" : title).find();
-            int score = Math.min(99, Math.max(40, baseQualityScore
-                    + (w >= 1600 ? 6 : 0)
-                    + (w > h ? 3 : -4)
-                    - (hasBanner ? 18 : 0)));
-            boolean cleanRecommended = !hasBanner && score >= 75;
-            String sha256 = sha256Hex(mainJpeg);
 
             Integer existing = jdbcTemplate.queryForObject(
                     "SELECT COUNT(*) FROM campus_media_assets WHERE id = ? OR source_image_url = ?",
@@ -393,7 +553,7 @@ public class CnsuOfficialPhotoSyncService {
                                 + "title = ?, description = ?, scene_tag = ?, storage_key = ?, thumb_storage_key = ?, "
                                 + "source_page_url = ?, width = ?, height = ?, file_size_bytes = ?, "
                                 + "quality_score = ?, clean_recommended = ?, has_banner_text = ?, "
-                                + "source_type = ?, sha256 = ?, synced_at = NOW() "
+                                + "source_type = ?, is_active = TRUE, sha256 = ?, synced_at = NOW() "
                                 + "WHERE id = ? OR source_image_url = ?",
                         scope, deptSlug, deptName,
                         truncate(title, 200), truncate(description, 500), sceneTag, storageKey, thumbKey,
@@ -477,15 +637,30 @@ public class CnsuOfficialPhotoSyncService {
         return new ArrayList<>(found);
     }
 
-    static String extractPageTitle(String html, String fallback) {
+    /** 홍보영상 참조용으로 부적합한 카드뉴스·안내 그래픽·전 총장·퇴임식·비석 게시글 제목인지 판별합니다 (v4.2). */
+    public static boolean isExcludedNonPromoTitle(String title) {
+        if (title == null || title.isBlank()) {
+            return false;
+        }
+        return EXCLUDED_NON_PROMO_TITLE_PATTERN.matcher(title.trim()).find();
+    }
+
+    /**
+     * CNSU CMS 게시글 HTML에서 실제 게시글 제목을 추출합니다 (v4.2).
+     * <p>상단 메뉴 헤더({@code <div class="title"><h2>학과앨범</h2>} / {@code CNSU소개})를 건너뛰고
+     * {@code <div class="content board-view"> → <div class="subtitle"> → <h3>실제 제목</h3>}을 최우선 추출합니다.</p>
+     */
+    public static String extractPageTitle(String html, String fallback) {
         if (html == null || html.isBlank()) {
             return fallback;
         }
-        Matcher m = VIEW_TITLE_PATTERN.matcher(html);
-        if (m.find()) {
-            String cleaned = cleanHtmlText(m.group(1));
-            if (cleaned.length() >= 3 && cleaned.length() <= 160) {
-                return cleaned;
+        for (Pattern p : List.of(BOARD_VIEW_SUBTITLE_H3_PATTERN, SUBTITLE_H3_PATTERN, VIEW_TITLE_PATTERN)) {
+            Matcher m = p.matcher(html);
+            while (m.find()) {
+                String cleaned = cleanHtmlText(m.group(1));
+                if (isUsablePostTitle(cleaned)) {
+                    return cleaned;
+                }
             }
         }
         Matcher t = HTML_TITLE_PATTERN.matcher(html);
@@ -493,24 +668,133 @@ public class CnsuOfficialPhotoSyncService {
             String cleaned = cleanHtmlText(t.group(1))
                     .replaceAll("\\s*[|<\\-]\\s*충남도립대학교.*$", "")
                     .trim();
-            if (cleaned.length() >= 3) {
+            if (isUsablePostTitle(cleaned)) {
                 return cleaned;
             }
         }
         return fallback;
     }
 
-    static OfficialDepartment inferDepartmentFromTitle(String title) {
+    private static boolean isUsablePostTitle(String candidate) {
+        if (candidate == null || candidate.length() < 3 || candidate.length() > 180) {
+            return false;
+        }
+        String norm = candidate.replaceAll("\\s+", "");
+        for (String nav : GENERIC_NAV_TITLES) {
+            if (norm.equals(nav.replaceAll("\\s+", ""))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 게시글 제목에서 충남도립대학교 공식 학과를 정확히 추론합니다 (v4.2).
+     * <p>공식 홈페이지 오타({@code 건설안전방제학과}→건설안전방재학과) 및 구명칭({@code 스마트팜학과}→스마트농생명학과,
+     * {@code 스마트기술융합학과}→첨단기술융합학부)을 모두 정규화하며, 2개 이상 학과가 동시에 언급된 연합 행사는
+     * 특정 학과로 오배정하지 않고 {@code null}(학교 전체)을 반환합니다.</p>
+     */
+    public static OfficialDepartment inferDepartmentFromTitle(String title) {
         if (title == null || title.isBlank()) {
             return null;
         }
+        String norm = title.replaceAll("\\s+", "");
+        List<OfficialDepartment> matched = new ArrayList<>();
         for (OfficialDepartment d : OFFICIAL_DEPARTMENTS) {
-            String core = d.name().replace("학과", "");
-            if (title.contains(d.name()) || (core.length() >= 3 && title.contains(core))) {
-                return d;
+            if (matchesDepartmentAlias(norm, d)) {
+                matched.add(d);
             }
         }
-        return null;
+        return matched.size() == 1 ? matched.get(0) : null;
+    }
+
+    private static boolean matchesDepartmentAlias(String normTitle, OfficialDepartment d) {
+        if (normTitle.contains(d.name())) {
+            return true;
+        }
+        return switch (d.slug()) {
+            case "computer" -> normTitle.contains("컴퓨터공학") || normTitle.contains("컴퓨터공학과");
+            case "construction" -> normTitle.contains("건설안전방재") || normTitle.contains("건설안전방제") || normTitle.contains("건설안전");
+            case "environment" -> normTitle.contains("환경에너지");
+            case "firefighting" -> normTitle.contains("소방안전관리") || normTitle.contains("소방안전");
+            case "electrical-and-electronic-engineering" -> normTitle.contains("전기전자공학") || normTitle.contains("전기전자");
+            case "architecture-and-interior-design" -> normTitle.contains("건축인테리어");
+            case "science-and-technology" -> normTitle.contains("첨단기술융합") || normTitle.contains("스마트기술융합") || normTitle.contains("조기취업형계약학과");
+            case "administration-day-and-night" -> normTitle.contains("자치행정");
+            case "police" -> normTitle.contains("경찰행정");
+            case "land" -> normTitle.contains("토지행정");
+            case "hotel" -> normTitle.contains("호텔조리제빵") || normTitle.contains("호텔조리");
+            case "beauty" -> normTitle.contains("뷰티코디네이션") || normTitle.contains("뷰티코디");
+            case "occupational-therapy" -> normTitle.contains("작업치료");
+            case "smart-agriculture-and-life-sciences" ->
+                    normTitle.contains("스마트농생명") || normTitle.contains("스마트팜") || normTitle.contains("스마트농업");
+            default -> false;
+        };
+    }
+
+    private static String normalizeOfficialTitle(String rawTitle, OfficialDepartment dept) {
+        if (rawTitle == null) return "";
+        String t = rawTitle.replace("건설안전방제학과", "건설안전방재학과").trim();
+        if (dept != null && t.length() <= 18 && t.contains(dept.name())) {
+            return dept.name() + " 공식 실습 화보";
+        }
+        return t;
+    }
+
+    /**
+     * 인스타 카드뉴스·단색 일러스트 지도 그래픽을 실사 사진과 구분합니다 (v4.2).
+     * 64×64 균등 샘플에서 상위 3개 양자화 색상(4비트/채널)이 58% 이상을 차지하면 평면 그래픽 포스터로 판정합니다.
+     */
+    private static boolean isLikelyGraphicPoster(BufferedImage img) {
+        int w = img.getWidth();
+        int h = img.getHeight();
+        if (w < 64 || h < 64) {
+            return false;
+        }
+        int stepX = Math.max(1, w / 64);
+        int stepY = Math.max(1, h / 64);
+        Map<Integer, Integer> hist = new LinkedHashMap<>();
+        int total = 0;
+        for (int y = 0; y < h; y += stepY) {
+            for (int x = 0; x < w; x += stepX) {
+                int rgb = img.getRGB(x, y);
+                int key = (((rgb >> 20) & 0xF) << 8) | (((rgb >> 12) & 0xF) << 4) | ((rgb >> 4) & 0xF);
+                hist.merge(key, 1, Integer::sum);
+                total++;
+            }
+        }
+        if (total == 0) {
+            return false;
+        }
+        List<Integer> counts = new ArrayList<>(hist.values());
+        counts.sort((a, b) -> Integer.compare(b, a));
+        int top3 = 0;
+        for (int i = 0; i < Math.min(3, counts.size()); i++) {
+            top3 += counts.get(i);
+        }
+        return ((double) top3 / total) >= 0.58;
+    }
+
+    /** 구버전 크롤러가 잘못 적재한 오염 행(제목='학과앨범'/'CNSU소개', 카드뉴스, 전 총장 등)을 비활성화합니다. */
+    private void deactivateCorruptedLegacyRows() {
+        jdbcTemplate.update(
+                "UPDATE campus_media_assets SET is_active = FALSE, updated_at = NOW() "
+                        + "WHERE source_type NOT IN ('BUILTIN_OFFICIAL', 'ADMIN_UPLOAD')");
+    }
+
+    /** 활성 자산 중 SHA-256이 동일한 중복 사진은 품질 점수가 가장 높은 1건만 남기고 비활성화합니다. */
+    private void deactivateDuplicateShaRows() {
+        jdbcTemplate.update(
+                "UPDATE campus_media_assets SET is_active = FALSE, updated_at = NOW() "
+                        + "WHERE is_active = TRUE AND COALESCE(sha256, '') <> '' "
+                        + "AND id IN ("
+                        + "  SELECT id FROM ("
+                        + "    SELECT id, ROW_NUMBER() OVER ("
+                        + "      PARTITION BY sha256 ORDER BY clean_recommended DESC, quality_score DESC, id ASC"
+                        + "    ) AS rn "
+                        + "    FROM campus_media_assets WHERE is_active = TRUE AND COALESCE(sha256, '') <> ''"
+                        + "  ) t WHERE t.rn > 1"
+                        + ")");
     }
 
     static String inferSceneTag(String title, String fallbackTag) {

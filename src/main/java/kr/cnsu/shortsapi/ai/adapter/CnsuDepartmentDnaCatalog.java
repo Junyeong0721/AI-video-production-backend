@@ -152,14 +152,24 @@ public final class CnsuDepartmentDnaCatalog {
                     "탄소중립·신재생에너지 현장 실무 · 환경직 공무원 및 공공기관 연계"
             ),
             new DepartmentDna(
-                    "스마트팜학과",
-                    List.of("스마트팜", "스마트기술", "융합", "영농", "농업"),
+                    "스마트농생명학과",
+                    List.of("스마트농생명", "스마트팜", "스마트농업", "농생명", "영농", "농업"),
                     "태블릿 하나로 미래 농업을 코딩하는 청년 CEO!",
-                    "농업은 힘들고 낡았다? → ICT 자동 제어 유리 온실과 충남 청년 정착 지원으로 미래 산업 선도",
+                    "농업은 힘들고 낡았다? → ICT 자동 제어 유리 온실과 충남 청년 정착 지원으로 미래 농생명 산업 선도",
                     "Sun-drenched cinematic glide through a futuristic glass smart-greenhouse glowing with lush green plants as a young Korean student taps a sleek tablet controlling gentle mist irrigation with an inspired smile",
                     "clean unbranded relaxed denim shirt or soft casual knitwear with zero logos or patches",
                     "청년 스마트팜 창업 · 농업 기술직 공무원 · 애그테크 연구원",
-                    "ICT 스마트 온실 실무 · 충남 청년 영농 창업·정착 지원 연계"
+                    "ICT 스마트 온실·식물유전자원 실무 · 충남 청년 영농 창업·정착 지원 연계"
+            ),
+            new DepartmentDna(
+                    "첨단기술융합학부",
+                    List.of("첨단기술", "스마트기술", "융합학부", "조기취업", "계약학과"),
+                    "입학과 동시에 취업 확정! 1.5년 만에 첨단기술 현장으로!",
+                    "졸업하고 취업 걱정? → 조기취업형 계약학과로 전기·전자·환경 첨단 기업 취업과 학위를 한 번에",
+                    "Dynamic push-in inside a sleek modern industrial tech lab as a focused young Korean student tests automated sensor modules alongside clean glowing telemetry screens with confident energy",
+                    "clean unbranded dark casual knit or modern minimalist jacket with zero chest logos or patches",
+                    "충남 첨단기업 조기취업 확정 · 전기/전자/환경 융합 엔지니어",
+                    "조기취업형 계약학과(1.5년제) · 입학과 동시 취업 연계 · 등록금 부담 제로"
             )
     );
 

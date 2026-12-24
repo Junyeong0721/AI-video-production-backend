@@ -84,7 +84,7 @@ public class CampusMediaService {
                 && !"전체".equals(deptName.trim()) && !"학교 전체".equals(deptName.trim())
                 && !"충남도립대학교".equals(deptName.trim())) {
             sql.append("AND dept_name = ? ");
-            params.add(deptName.trim());
+            params.add(canonicalDepartmentName(deptName.trim()));
         }
         if (sceneTag != null && !sceneTag.isBlank() && !"ALL".equalsIgnoreCase(sceneTag.trim())) {
             sql.append("AND scene_tag = ? ");
@@ -274,6 +274,15 @@ public class CampusMediaService {
                 rs.getBoolean("is_active"),
                 ts == null ? null : ts.toInstant()
         );
+    }
+
+    /** 구 학과명 별칭을 공식 cnsu.ac.kr/dept/intro.do 기준 학과명으로 정규화합니다 (v4.2). */
+    private static String canonicalDepartmentName(String raw) {
+        return switch (raw) {
+            case "스마트농업학과", "스마트팜학과" -> "스마트농생명학과";
+            case "스마트기술융합학과" -> "첨단기술융합학부";
+            default -> raw;
+        };
     }
 
     /** PostgreSQL UTF-8 텍스트 쿼리 진입 전 NUL(\u0000) 바이트를 선제 차단합니다. */

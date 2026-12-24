@@ -135,6 +135,31 @@ class TvcfAndOfficialPhotoV2Tests extends ApiTestSupport {
         String sampleHtml = "<img src=\"/board-image/2026-00590/1.do\" /><a href=\"/board-attachment/2026-00590/origABC.do\">원본</a>";
         assertThat(CnsuOfficialPhotoSyncService.extractPreferredBoardImagePaths(sampleHtml, 5))
                 .containsExactly("/board-attachment/2026-00590/origABC.do");
+
+        // v4.2 실제 게시글 제목 추출: 상단 메뉴('학과앨범'/'CNSU소개') 무시하고 board-view > subtitle > h3 추출
+        String cmsHtml = """
+                <html><head><title>사진갤러리 | 충남도립대학교</title></head><body>
+                <div class="title"><h2>CNSU소개</h2></div>
+                <div class="content board-view"><div class="content-div">
+                  <div class="subtitle"><span class="category"></span><h3>호텔조리제빵학과(2년제)</h3></div>
+                </div></div></body></html>
+                """;
+        assertThat(CnsuOfficialPhotoSyncService.extractPageTitle(cmsHtml, "fallback"))
+                .isEqualTo("호텔조리제빵학과(2년제)");
+
+        // v4.2 학과 분류: CNSU 오타('건설안전방제학과')·구명칭('스마트팜학과')·다학과 연합('뷰티+스마트팜') 정확 처리
+        assertThat(CnsuOfficialPhotoSyncService.inferDepartmentFromTitle("건설안전방제학과(2년제)")).isNotNull()
+                .extracting(CnsuOfficialPhotoSyncService.OfficialDepartment::slug).isEqualTo("construction");
+        assertThat(CnsuOfficialPhotoSyncService.inferDepartmentFromTitle("충남도립대 스마트팜학과, 재배기술부터 창업까지")).isNotNull()
+                .extracting(CnsuOfficialPhotoSyncService.OfficialDepartment::slug).isEqualTo("smart-agriculture-and-life-sciences");
+        assertThat(CnsuOfficialPhotoSyncService.inferDepartmentFromTitle("2025 체육대회(뷰티코디네이션학과, 스마트팜학과 연합)")).isNull();
+
+        // v4.2 비실사 카드뉴스·전 총장·퇴임식·건학이념 자동 차단
+        assertThat(CnsuOfficialPhotoSyncService.isExcludedNonPromoTitle("[안내]2026학년도 첨단기술융합학부 입시전형")).isTrue();
+        assertThat(CnsuOfficialPhotoSyncService.isExcludedNonPromoTitle("[정보] 놓치면 손해! 도립대 장학금 한눈에 보기!")).isTrue();
+        assertThat(CnsuOfficialPhotoSyncService.isExcludedNonPromoTitle("충남도립대학교 김용찬 총장")).isTrue();
+        assertThat(CnsuOfficialPhotoSyncService.isExcludedNonPromoTitle("건학이념")).isTrue();
+        assertThat(CnsuOfficialPhotoSyncService.isExcludedNonPromoTitle("호텔조리제빵학과(2년제)")).isFalse();
     }
 
     @Test
