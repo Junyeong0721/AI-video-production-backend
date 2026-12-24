@@ -70,9 +70,9 @@ class V30CinemaMasteringTests {
         assertThat(gradePos).isGreaterThan(casPos);
         assertThat(splitPos).isGreaterThan(gradePos);
 
-        // 2) Phase 3C MMAudio Foley 트랙이 volume=0.20 + highpass/lowpass + 부드러운 페이드로 믹싱됨
-        assertThat(fc).contains("highpass=f=120,lowpass=f=9000");
-        assertThat(fc).contains("volume=0.20");
+        // 2) Phase 3C MMAudio Foley 트랙이 volume=0.10 + highpass=180/lowpass=5500 + 부드러운 페이드로 믹싱됨
+        assertThat(fc).contains("highpass=f=180,lowpass=f=5500");
+        assertThat(fc).contains("volume=0.10");
         assertThat(fc).contains("[afoley]");
         assertThat(fc).contains("amix=inputs=2");
     }

@@ -313,9 +313,12 @@ public class TvcfMotionOrchestratorService {
             }
             boolean allowFoley = resolveEffectiveFoleyEnabled(spec);
             if (allowFoley) {
-                foleyTmp = requestMmaudioFoley(rawPath, req.dept(), req.title(), actualDur);
+                boolean hasSpokenCues = visualClampedCues != null && visualClampedCues.stream()
+                        .anyMatch(c -> c != null && c.text() != null && !c.text().isBlank());
+                foleyTmp = requestMmaudioFoley(rawPath, req.dept(), req.title(), actualDur, !hasSpokenCues);
                 if (foleyTmp != null) {
                     spec.put("foleyApplied", true);
+                    spec.put("foleyMode", hasSpokenCues ? "ambient" : "visual");
                 }
             }
 
@@ -571,8 +574,10 @@ public class TvcfMotionOrchestratorService {
 
     /**
      * Phase 3C: 학교 RTX 4090 로컬 오픈소스 MMAudio(44.1kHz Video-to-Audio Foley) 워커 호출 ($0 · 오프라인 시 우아한 폴백).
+     * <p>발화 영상(Talking Head)에서는 {@code mode=ambient}로 호출해 Synchformer 입모양 판독에 의한
+     * 영어 환각 잡음을 100% 원천 차단하고, 비발화 B-roll 영상에서는 {@code mode=visual}로 프레임 동기화 폴리를 생성합니다.</p>
      */
-    private Path requestMmaudioFoley(Path rawVideoPath, String dept, String title, double durationSec) {
+    private Path requestMmaudioFoley(Path rawVideoPath, String dept, String title, double durationSec, boolean visualSyncMode) {
         if (aiProperties == null || aiProperties.getTvcf() == null) {
             return null;
         }
@@ -583,11 +588,14 @@ public class TvcfMotionOrchestratorService {
         try {
             byte[] videoBytes = Files.readAllBytes(rawVideoPath);
             String boundary = "----CnsuFoley" + UUID.randomUUID().toString().replace("-", "");
-            String promptHint = buildFoleyScenePrompt(dept, title);
+            String promptHint = buildFoleyScenePrompt(dept, title, visualSyncMode);
             ByteArrayOutputStream body = new ByteArrayOutputStream(videoBytes.length + 1024);
             body.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
             body.write("Content-Disposition: form-data; name=\"prompt\"\r\n\r\n".getBytes(StandardCharsets.UTF_8));
             body.write(promptHint.getBytes(StandardCharsets.UTF_8));
+            body.write(("\r\n--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+            body.write("Content-Disposition: form-data; name=\"mode\"\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+            body.write((visualSyncMode ? "visual" : "ambient").getBytes(StandardCharsets.UTF_8));
             body.write(("\r\n--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
             body.write("Content-Disposition: form-data; name=\"duration\"\r\n\r\n".getBytes(StandardCharsets.UTF_8));
             body.write(String.format(Locale.US, "%.2f", Math.max(4.0, Math.min(32.0, durationSec))).getBytes(StandardCharsets.UTF_8));
@@ -609,7 +617,8 @@ public class TvcfMotionOrchestratorService {
             if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null && resp.body().length > 1024) {
                 Path tmp = Files.createTempFile("cnsu-mmaudio-foley-", ".wav");
                 Files.write(tmp, resp.body());
-                log.info("MMAudio 44.1kHz foley generated ({} bytes) for dept={}", resp.body().length, dept);
+                log.info("MMAudio 44.1kHz {} foley generated ({} bytes) for dept={}",
+                        visualSyncMode ? "visual" : "ambient", resp.body().length, dept);
                 return tmp;
             }
             log.warn("MMAudio foley worker returned HTTP {} — continuing without foley layer", resp.statusCode());
@@ -621,18 +630,21 @@ public class TvcfMotionOrchestratorService {
         return null;
     }
 
-    private static String buildFoleyScenePrompt(String dept, String title) {
+    private static String buildFoleyScenePrompt(String dept, String title, boolean visualSyncMode) {
+        if (!visualSyncMode) {
+            return "gentle warm spring campus breeze through trees, very distant soft birdsong, calm clean studio air room tone";
+        }
         String d = (dept == null ? "" : dept) + " " + (title == null ? "" : title);
         if (d.contains("컴퓨터") || d.contains("AI") || d.contains("게임") || d.contains("소프트웨어")) {
-            return "subtle ambient university campus breeze, soft mechanical keyboard typing and mouse clicks in quiet modern computer lab, gentle footsteps, no speech, no music";
+            return "gentle spring campus breeze, soft mechanical keyboard typing and mouse clicks in quiet modern computer lab";
         }
         if (d.contains("조리") || d.contains("제빵") || d.contains("호텔")) {
-            return "subtle ambient culinary kitchen foley, gentle oven warmth, crisp baking tray clink, calm university campus breeze, no speech, no music";
+            return "subtle culinary kitchen oven warmth, crisp baking tray clink, gentle outdoor breeze";
         }
         if (d.contains("소방") || d.contains("경찰") || d.contains("자치")) {
-            return "subtle ambient university campus outdoors breeze, soft footsteps on campus path, crisp paper page turn in lecture hall, no speech, no music";
+            return "gentle sunny campus breeze, soft footsteps on campus stone path, quiet lecture hall air";
         }
-        return "subtle natural university campus outdoor breeze, light birdsong in distance, soft indoor studio room tone and gentle footsteps, no speech, no music";
+        return "gentle sunny spring campus outdoor breeze, soft distant birdsong, calm clean indoor studio room tone";
     }
 
     private String requestRvmMatte(Path rawVideoPath) {

@@ -31,7 +31,8 @@ CFG_STRENGTH = float(os.environ.get("MMAUDIO_CFG", "4.5"))
 OLLAMA_API_URL = os.environ.get("OLLAMA_API_URL", "http://ollama:11434").rstrip("/")
 MIN_FREE_VRAM_GB = float(os.environ.get("MMAUDIO_MIN_FREE_VRAM_GB", "5.5"))
 DEFAULT_NEG_PROMPT = (
-    "speech, human voice, talking, shouting, singing, vocals, music, melody, "
+    "speech, human voice, talking, whispering, chatter, crowd voices, mouth sounds, "
+    "shouting, singing, vocals, music, melody, instruments, "
     "loud harsh noise, distortion, static, clipping, siren"
 )
 
@@ -126,17 +127,19 @@ def health():
 @app.post("/foley")
 def generate_foley(
     video: UploadFile = File(...),
-    prompt: str = Form("subtle natural ambient campus breeze, soft footsteps, gentle room tone"),
+    prompt: str = Form("gentle sunny outdoor breeze, distant quiet nature air, soft warm room tone"),
     duration: float = Form(10.0),
     negative_prompt: str = Form(DEFAULT_NEG_PROMPT),
+    mode: str = Form("ambient"),
 ):
     video_bytes = video.file.read()
     if not video_bytes or len(video_bytes) < 512:
         raise HTTPException(status_code=400, detail="Invalid or empty video payload")
 
     target_dur = max(3.0, min(32.0, float(duration)))
-    safe_prompt = (prompt or "").strip()[:300] or "subtle natural ambient room tone and gentle campus breeze"
+    safe_prompt = (prompt or "").strip()[:300] or "gentle sunny outdoor breeze, soft warm room tone"
     safe_neg = (negative_prompt or DEFAULT_NEG_PROMPT).strip()[:300]
+    visual_sync = (mode or "ambient").strip().lower() == "visual"
 
     with tempfile.TemporaryDirectory(prefix="cnsu-mmaudio-") as tmpdir:
         in_path = Path(tmpdir) / "input.mp4"
@@ -154,10 +157,17 @@ def generate_foley(
                 feature_utils.to(device, _dtype)
 
                 with torch.inference_mode():
-                    video_info = load_video(in_path, target_dur)
-                    clip_frames = video_info.clip_frames.unsqueeze(0)
-                    sync_frames = video_info.sync_frames.unsqueeze(0)
-                    eff_dur = max(3.0, min(32.0, float(video_info.duration_sec)))
+                    if visual_sync:
+                        video_info = load_video(in_path, target_dur)
+                        clip_frames = video_info.clip_frames.unsqueeze(0)
+                        sync_frames = video_info.sync_frames.unsqueeze(0)
+                        eff_dur = max(3.0, min(32.0, float(video_info.duration_sec)))
+                    else:
+                        # 말하는 영상(Talking Head)에서는 Synchformer가 입 모양을 보고 영어 잡음을 생성하는 현상을
+                        # 원천 차단하기 위해 순수 텍스트 조건 44.1kHz 공간 앰비언스 모드로 생성합니다.
+                        clip_frames = None
+                        sync_frames = None
+                        eff_dur = target_dur
 
                     seq_cfg = cfg.seq_cfg
                     seq_cfg.duration = eff_dur
@@ -192,8 +202,9 @@ def generate_foley(
 
                 wav_bytes = out_wav.read_bytes()
                 log.info(
-                    "Generated %.1fs 44.1kHz foley (%d bytes) in %.1fs on %s",
+                    "Generated %.1fs 44.1kHz %s foley (%d bytes) in %.1fs on %s",
                     eff_dur,
+                    "visual" if visual_sync else "ambient",
                     len(wav_bytes),
                     time.time() - t0,
                     device,
