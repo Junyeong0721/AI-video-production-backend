@@ -469,14 +469,20 @@ public class FfmpegVideoComposerService {
                     prevAudio = outAudio;
                 }
             }
-            // TTS/BGM 믹싱 (v2.1 방송용 sidechaincompress 자동 덕킹):
-            // - 대사/음성이 없는 오프닝·컷 전환에서는 BGM이 활기차게(volume=0.34) 살아나고,
-            // - 인물이 말하거나 TTS가 나오면 25ms 어택 / 320ms 릴리스로 BGM이 자연스럽게 -18 dB 수준으로 숙여져 발음 명료성과 TVCF 박진감을 동시 확보!
+            // TTS/BGM 믹싱 (v2.3 방송용 sidechaincompress 자동 덕킹 + 0.85초 자연 페이드아웃):
+            // - 대사/음성이 없는 오프닝·컷 전환에서는 BGM이 자연스럽게(volume=0.30) 살아나고,
+            // - 인물이 말하면 25ms 어택 / 320ms 릴리스로 부드럽게 숙여지며, 엔딩카드 직전 0.85초에 부드럽게 페이드아웃되어 뚝 끊김을 방지합니다.
+            double bgmTotalDur = 0.0;
+            for (int i = 0; i < clipDurations.length; i++) {
+                bgmTotalDur += (i == 0) ? clipDurations[i] : Math.max(0.5, clipDurations[i] - 0.3);
+            }
+            double bgmFadeOutStart = Math.max(1.0, bgmTotalDur - 0.85);
+            String bgmFadeOutExpr = String.format(Locale.US, ",afade=t=out:st=%.2f:d=0.85:curve=qsin", bgmFadeOutStart);
             if (ttsInputIndex >= 0 && bgmInputIndex >= 0) {
                 filter.append(";[").append(ttsInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=1.0[atts];")
                         .append("[avoice][atts]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,asplit=2[aspeech][aspeech_sc];")
                         .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER)
-                        .append(",volume=0.34,afade=t=in:st=0:d=0.35[abgm_pre];")
+                        .append(",volume=0.30,afade=t=in:st=0:d=0.35").append(bgmFadeOutExpr).append("[abgm_pre];")
                         .append("[abgm_pre][aspeech_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm];")
                         .append("[aspeech][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (ttsInputIndex >= 0) {
@@ -485,7 +491,7 @@ public class FfmpegVideoComposerService {
             } else if (bgmInputIndex >= 0) {
                 filter.append(";[avoice]asplit=2[avoice_main][avoice_sc];")
                         .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER)
-                        .append(",volume=0.34,afade=t=in:st=0:d=0.35[abgm_pre];")
+                        .append(",volume=0.30,afade=t=in:st=0:d=0.35").append(bgmFadeOutExpr).append("[abgm_pre];")
                         .append("[abgm_pre][avoice_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm];")
                         .append("[avoice_main][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (clips.size() > 1 && req.bgmPreset() == BgmPresetCode.NONE) {
@@ -2002,6 +2008,8 @@ public class FfmpegVideoComposerService {
             StringBuilder mixInputs = new StringBuilder();
             int mixCount = 0;
 
+            double bgmFadeOutStart = Math.max(1.0, rawDur - 0.85);
+            String bgmFadeOutExpr = String.format(Locale.US, ",afade=t=out:st=%.2f:d=0.85:curve=qsin", bgmFadeOutStart);
             if (hasAudio && mixBgm) {
                 fc.append(";[0:a]").append(AUDIO_NORM_FILTER)
                         .append(",apad=whole_dur=").append(rawDurStr)
@@ -2009,7 +2017,7 @@ public class FfmpegVideoComposerService {
                         .append(",asetpts=PTS-STARTPTS,asplit=2[abase][abase_sc];");
                 fc.append('[').append(bgmIdx).append(":a]").append(AUDIO_NORM_FILTER)
                         .append(",atrim=0:").append(rawDurStr)
-                        .append(",asetpts=PTS-STARTPTS,volume=0.34,afade=t=in:st=0:d=0.35[abgm_pre];")
+                        .append(",asetpts=PTS-STARTPTS,volume=0.30,afade=t=in:st=0:d=0.35").append(bgmFadeOutExpr).append("[abgm_pre];")
                         .append("[abgm_pre][abase_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm];");
                 mixInputs.append("[abase][abgm]");
                 mixCount += 2;
@@ -2020,7 +2028,7 @@ public class FfmpegVideoComposerService {
             } else if (mixBgm) {
                 fc.append(";[").append(bgmIdx).append(":a]").append(AUDIO_NORM_FILTER)
                         .append(",atrim=0:").append(rawDurStr)
-                        .append(",asetpts=PTS-STARTPTS,volume=0.40,afade=t=in:st=0:d=0.35[abgm];");
+                        .append(",asetpts=PTS-STARTPTS,volume=0.36,afade=t=in:st=0:d=0.35").append(bgmFadeOutExpr).append("[abgm];");
                 mixInputs.append("[abgm]");
                 mixCount += 1;
             }

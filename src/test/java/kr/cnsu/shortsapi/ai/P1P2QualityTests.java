@@ -229,4 +229,29 @@ class P1P2QualityTests {
         assertEquals(2, report.matchedCuts());
         assertEquals(100, report.coveragePct());
     }
+
+    @Test
+    void roboticMetaCopyTriggersRewriteAndBgmHasSmoothFadeOut(@TempDir Path tempDir) throws Exception {
+        assertTrue(kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.needsNarrationRewrite(
+                "등록금 0원, 컴퓨터공학과 홍보 시작!", 21),
+                "기계적 메타 문구('홍보 시작!')는 자연스러운 구어체 재작성 대상이어야 함");
+        assertTrue(kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.needsNarrationRewrite(
+                "꿈을 키우는 학생의 이야기 시작!", 21),
+                "기계적 메타 문구('이야기 시작!')는 자연스러운 구어체 재작성 대상이어야 함");
+
+        AiPipelineProperties props = new AiPipelineProperties();
+        props.getFfmpeg().setBinary("nonexistent-ffmpeg-for-unit-test");
+        LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
+        FfmpegVideoComposerService composer = new FfmpegVideoComposerService(props, new SubtitleSrtService(), storage);
+        Path raw = tempDir.resolve("raw.mp4");
+        Path bgm = tempDir.resolve("bgm.wav");
+        Path out = tempDir.resolve("out.mp4");
+        Files.write(raw, new byte[64]);
+        Files.write(bgm, new byte[2048]);
+        String joined = String.join(" ", composer.buildTvcfLayerCompositeCommand(
+                raw, null, null, null, null, SubtitleStyleCode.CNSU_BADGE,
+                null, List.of(), bgm, 1280, 720, out));
+        assertTrue(joined.contains("afade=t=out:") && joined.contains("curve=qsin"),
+                "엔딩카드 직전 BGM 뚝 끊김 방지를 위해 부드러운 afade=t=out이 적용되어야 함: " + joined);
+    }
 }

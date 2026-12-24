@@ -560,21 +560,22 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
 
         String protagonistContract = anyTwoPerson
-                ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, outfits, and shot-reverse-shot over-the-shoulder framing; NEVER let both speak at once, always leave a 0.5s silent reaction pause between speaker turns)"
-                : "consistent Korean university protagonist, cinematic natural acting & warm directional lighting";
+                ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, outfits, and shot-reverse-shot over-the-shoulder framing; NEVER let both speak at once, crisp 0.35s natural reaction beat between turns, zero 2-second dead silence stalls)"
+                : "consistent Korean university protagonist, natural lively commercial acting & warm continuous directional lighting";
         String intro = command.storyScenarioMode()
-                ? "[Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Cohesive multi-shot Korean university film, smooth visual rhythm, " + protagonistContract + ". "
-                : "[Continuous Multi-Shot — " + clampedDurationSec + "s, 24fps, cinematic color grade] Seamless Korean university promo, smooth visual pacing, " + protagonistContract + ". ";
+                ? "[Single Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Direct as ONE seamless unbroken short film (NOT disconnected 5-second clips); fluid editorial pacing, natural L-cut audio flow with crisp 0.3s breathing rhythm and zero dead silent stalls, " + protagonistContract + ". "
+                : "[Single Continuous Commercial Film — " + clampedDurationSec + "s, 24fps, cinematic TVCF grade] Direct as ONE cohesive seamless commercial (NOT stiff 5-second stitched clips); smooth editorial flow, natural conversational rhythm with zero awkward 2-second pauses between shots, " + protagonistContract + ". ";
         String voiceHeader = "";
         if (command.anyTalkingScene() && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
             voiceHeader = anyTwoPerson
                     ? "[Voice Cast] Speaker A: " + primaryVoice + " | Speaker B: " + secondaryVoice
-                            + " | STRICT TURN-TAKING: only the active speaker moves lips while the listener remains completely silent with closed lips, 0.5s silent pause between turns, zero gibberish filler after line finishes. "
-                    : "[Voice] " + primaryVoice + " (speak naturally and concisely with clean pause after line, zero filler mumbling). ";
+                            + " | STRICT TURN-TAKING: only the active speaker moves lips while the listener listens silently with closed lips; keep natural conversational timing (0.35s beat between speaker turns, NO long silent gap before speaking), zero gibberish filler after line finishes. "
+                    : "[Single Voice Lock] ONE identical speaker voice from 0s to " + clampedDurationSec + "s: " + primaryVoice
+                            + " (keep exact same gender, timbre, pitch, and warm close-mic clarity across ALL shots; opening voiceover glides seamlessly into on-camera speech of the exact same person with natural conversational intonation and crisp 0.3s rhythm, NEVER switch voice gender or reset vocal tone at shot cuts, zero filler mumbling). ";
         }
 
         String bgmTail = command.allowNativeBgm()
-                ? "natural cohesive soft cinematic instrumental music matching the scene mood, kept gentle under crystal-clear Korean speech."
+                ? "one continuous cohesive warm Korean TV commercial instrumental underscore flowing smoothly from 0s to " + clampedDurationSec + "s with natural musical phrasing and gentle swells across transitions, always kept soft beneath crystal-clear Korean speech."
                 : "no background music.";
         String tailGuard = "Pristine clutter-free cinematic set (strictly zero soda bottles, plastic bottles, drink cans, paper cups, messy cables, cluttered backpacks, or stray desk junk); clean blank unprinted walls; strictly zero on-screen text, zero floating captions, zero banners, zero placards, zero posters, zero signs, zero logos, zero watermarks, no high school uniforms, " + bgmTail;
         int maxBodyChars = maxPromptChars - tailGuard.length() - 2;
@@ -632,9 +633,14 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             }
             String spkKey = resolveStructuredSpeakerKey(sc, rawVisual, anyTwoPerson);
             StringBuilder prefix = new StringBuilder();
-            prefix.append(start).append("-").append(end).append("s: ");
-            if (anyTwoPerson && prevSpeakerKey != null && spkKey != null && !prevSpeakerKey.equals(spkKey) && !"VO".equals(spkKey)) {
-                prefix.append("[0.5s silent turn pause -> reverse OTS cut] ");
+            if (idx == 0) {
+                prefix.append("Shot 1 (").append(start).append("-").append(end).append("s, seamless opening): ");
+            } else if (anyTwoPerson && prevSpeakerKey != null && spkKey != null && !prevSpeakerKey.equals(spkKey) && !"VO".equals(spkKey)) {
+                prefix.append("-> Shot ").append(idx + 1).append(" (").append(start).append("-").append(end)
+                        .append("s, smooth reverse OTS cut, crisp 0.35s beat then speak immediately): ");
+            } else {
+                prefix.append("-> Shot ").append(idx + 1).append(" (").append(start).append("-").append(end)
+                        .append("s, seamless match-cut, unbroken audio flow, speak immediately without long stall): ");
             }
             if (mappedRef != null && !cleanVisual.contains("@" + mappedRef)) {
                 prefix.append("@").append(mappedRef).append(" ");
@@ -656,12 +662,13 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (command.anyTalkingScene() && !narration.isBlank()
                     && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
                 if ("VO".equals(spkKey)) {
-                    speech.append(" [VO:\"").append(narration).append("\"]");
+                    speech.append(anyTwoPerson ? " [Opening VO:\"" : " [Same speaker VO:\"")
+                            .append(narration).append("\"]");
                 } else if (anyTwoPerson) {
                     String who = "B".equals(spkKey) ? "Speaker B" : "Speaker A";
-                    speech.append(" [").append(who).append(" speaks solo, listener silent:\"").append(narration).append("\"]");
+                    speech.append(" [").append(who).append(" speaks solo immediately, listener silent:\"").append(narration).append("\"]");
                 } else {
-                    speech.append(" [Says:\"").append(narration).append("\"]");
+                    speech.append(" [Same speaker continues naturally on camera:\"").append(narration).append("\"]");
                 }
             }
             prevSpeakerKey = spkKey;

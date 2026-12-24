@@ -32,20 +32,26 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
     }
     const localFrame = Math.max(0, Math.round((sec - activeBeat.startSec) * fps));
     const beatFrames = Math.max(12, Math.round((activeBeat.endSec - activeBeat.startSec) * fps));
+    // v2.3: OTS 클로즈업에서 배우 얼굴·표정이 시원하게 살도록 초반 2.9초 임팩트 노출 후 깨끗하게 페이드아웃
+    const visibleFrames = Math.min(Math.max(12, beatFrames - 4), Math.round(fps * 2.9));
+    if (localFrame >= visibleFrames) {
+      return <AbsoluteFill style={{ backgroundColor: "transparent" }} />;
+    }
     const rise = spring({
       frame: localFrame,
       fps,
-      config: { damping: 18, stiffness: 125 },
+      config: { damping: 18, stiffness: 135 },
     });
     const outOpacity = interpolate(
       localFrame,
-      [Math.max(1, beatFrames - 9), beatFrames],
+      [Math.max(1, visibleFrames - 8), visibleFrames],
       [1, 0],
       { extrapolateLeft: "clamp", extrapolateRight: "clamp" }
     );
+    // v2.3: OTS 좌/우 1/3 인물 머리 위로 첫·끝 글자 가림 없이 100% 판독되도록 상단 안전 높이와 절제된 에디토리얼 크기 적용
     const charUnits = Math.max(4, activeBeat.headline.replace(/\s+/g, "").length + 0.6);
-    const baseHead = portrait ? Math.round(width * 0.132) : Math.round(height * 0.136);
-    const headSize = Math.max(42, Math.min(baseHead, Math.floor((width * (portrait ? 0.80 : 0.62)) / charUnits)));
+    const baseHead = portrait ? Math.round(width * 0.118) : Math.round(height * 0.108);
+    const headSize = Math.max(38, Math.min(baseHead, Math.floor((width * (portrait ? 0.78 : 0.54)) / charUnits)));
 
     return (
       <AbsoluteFill
@@ -53,14 +59,14 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
           backgroundColor: "transparent",
           justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.12) : Math.round(height * 0.088),
-          paddingLeft: portrait ? 0 : Math.round(width * 0.04),
+          paddingTop: portrait ? Math.round(height * 0.11) : Math.round(height * 0.080),
+          paddingLeft: portrait ? 0 : Math.round(width * 0.03),
           opacity: outOpacity,
         }}
       >
         <div
           style={{
-            transform: `translateY(${interpolate(rise, [0, 1], [48, 0])}px)`,
+            transform: `translateY(${interpolate(rise, [0, 1], [36, 0])}px)`,
             opacity: rise,
             textAlign: "center",
             padding: "0 48px",
@@ -74,7 +80,7 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
               lineHeight: 1.04,
               letterSpacing: "-0.04em",
               color: "#FFFFFF",
-              textShadow: `0 10px 36px rgba(10, 22, 44, 0.72), 0 2px 10px rgba(0, 0, 0, 0.45)`,
+              textShadow: `0 10px 36px rgba(10, 22, 44, 0.78), 0 2px 10px rgba(0, 0, 0, 0.50)`,
               whiteSpace: "nowrap",
             }}
           >

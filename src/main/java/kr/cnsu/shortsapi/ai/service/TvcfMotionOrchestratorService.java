@@ -449,19 +449,19 @@ public class TvcfMotionOrchestratorService {
         Path popWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.POP);
         Path chimeWav = sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.CHIME);
 
+        // v2.3: 본편 중간 비트에서 멜로디 차임(chime.wav)을 울리면 BGM 조성과 충돌하고 대사를 덮어 '5초씩 붙인 느낌'을 유발하므로
+        // 차임은 오직 공식 엔딩카드(EndingCard)에서만 울리고, 본편 컷 전환은 저게인(0.14~0.20) 절제된 시네마 트랜지션만 배치합니다.
         for (int i = 0; i < list.size() && i < 6; i++) {
             if (!(list.get(i) instanceof Map<?, ?> m)) continue;
             double start = toDouble(m.get("startSec"), i * 5.0);
             if (start < 0.0 || start >= actualDurationSec - 0.3) continue;
             if (i == 0 && impactWav != null) {
                 triggers.add(new FfmpegVideoComposerService.SfxTrigger(
-                        impactWav, Math.max(0.15, start), template == TvcfTemplateCode.CINEMA_TRAILER ? 0.42 : 0.36));
-            } else if (i == list.size() - 1 && chimeWav != null) {
-                triggers.add(new FfmpegVideoComposerService.SfxTrigger(chimeWav, start, 0.32));
+                        impactWav, Math.max(0.10, start), template == TvcfTemplateCode.CINEMA_TRAILER ? 0.24 : 0.18));
             } else if (template == TvcfTemplateCode.RELAY_GAME && popWav != null) {
-                triggers.add(new FfmpegVideoComposerService.SfxTrigger(popWav, start, 0.34));
+                triggers.add(new FfmpegVideoComposerService.SfxTrigger(popWav, Math.max(0.0, start - 0.08), 0.18));
             } else if (whooshWav != null) {
-                triggers.add(new FfmpegVideoComposerService.SfxTrigger(whooshWav, Math.max(0.0, start - 0.12), 0.30));
+                triggers.add(new FfmpegVideoComposerService.SfxTrigger(whooshWav, Math.max(0.0, start - 0.14), 0.14));
             }
         }
         return triggers;

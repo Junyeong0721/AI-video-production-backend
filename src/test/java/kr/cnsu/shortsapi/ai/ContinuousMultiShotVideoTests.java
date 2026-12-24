@@ -194,10 +194,10 @@ class ContinuousMultiShotVideoTests extends ApiTestSupport {
             assertThat(sent.path("contents")).hasSize(4); // 1 prompt + 3 refer_images
             String promptText = sent.path("contents").get(0).path("text").asText();
             assertThat(promptText).contains("[Asset Roles]").contains("@ref_1").contains("@ref_2").contains("@ref_3");
-            assertThat(promptText).contains("[Continuous Cinema Film — 30s");
-            assertThat(promptText).contains("0-5s:").contains("5-10s:").contains("25-30s:");
+            assertThat(promptText).contains("[Single Continuous Cinema Film — 30s");
+            assertThat(promptText).contains("0-5s").contains("5-10s").contains("25-30s");
             assertThat(promptText)
-                    .contains("natural cohesive soft cinematic instrumental music")
+                    .contains("one continuous cohesive warm Korean TV commercial instrumental underscore")
                     .doesNotContain("no background music")
                     .contains("zero on-screen text")
                     .contains("zero banners")
