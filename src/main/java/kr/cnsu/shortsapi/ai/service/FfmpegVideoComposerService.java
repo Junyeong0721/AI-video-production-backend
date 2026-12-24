@@ -2022,7 +2022,11 @@ public class FfmpegVideoComposerService {
                 mixInputs.append("[abase][abgm]");
                 mixCount += 2;
             } else if (hasAudio) {
-                fc.append(";[0:a]").append(AUDIO_NORM_FILTER).append("[abase];");
+                // v2.3.1: Kling 네이티브 BGM(bgmPreset=NONE)일 때도 본편 마지막 0.45초를 부드럽게 페이드아웃해 엔딩카드 차임으로 자연 연결
+                String nativeTailFade = rawDur >= 4.0
+                        ? String.format(Locale.US, ",afade=t=out:st=%.2f:d=0.45:curve=qsin", Math.max(1.0, rawDur - 0.45))
+                        : "";
+                fc.append(";[0:a]").append(AUDIO_NORM_FILTER).append(nativeTailFade).append("[abase];");
                 mixInputs.append("[abase]");
                 mixCount += 1;
             } else if (mixBgm) {

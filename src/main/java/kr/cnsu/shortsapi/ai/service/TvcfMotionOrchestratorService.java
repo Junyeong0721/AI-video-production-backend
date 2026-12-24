@@ -673,6 +673,9 @@ public class TvcfMotionOrchestratorService {
     static String extractTvcfAdHeadline(String narration, String sceneLabel, String fallback, int idx) {
         String text = narration == null ? "" : narration.trim();
         boolean isQuestion = text.contains("?") || text.contains("되나요") || text.contains("인가요") || text.contains("할까요");
+        if (text.contains("등록금") && (text.contains("걱정 없") || text.contains("부담 없"))) {
+            return "등록금 걱정 끝";
+        }
         if (text.contains("등록금") && (text.contains("0원") || text.contains("무료") || text.contains("제로"))) {
             return isQuestion ? "등록금 0원?" : "등록금 0원";
         }

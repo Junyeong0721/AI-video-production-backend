@@ -666,7 +666,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                             .append(narration).append("\"]");
                 } else if (anyTwoPerson) {
                     String who = "B".equals(spkKey) ? "Speaker B" : "Speaker A";
-                    speech.append(" [").append(who).append(" speaks solo immediately, listener silent:\"").append(narration).append("\"]");
+                    speech.append(" [Camera faces ").append(who)
+                            .append("'s face directly from behind listener's blurred shoulder; ")
+                            .append(who).append(" speaks solo immediately, listener silent:\"").append(narration).append("\"]");
                 } else {
                     speech.append(" [Same speaker continues naturally on camera:\"").append(narration).append("\"]");
                 }

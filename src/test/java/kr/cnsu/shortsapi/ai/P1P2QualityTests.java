@@ -208,6 +208,17 @@ class P1P2QualityTests {
         assertEquals("미래를 향해", beats31.get(0).get("headline"));
         assertEquals("등록금 전액?", beats31.get(1).get("headline"));
         assertEquals("전액장학금", beats31.get(2).get("headline"));
+
+        // #34 패턴: "등록금 걱정 없는 대학, 여기 있어요!" -> 부정어("등록금 걱정") 대신 "등록금 걱정 끝"
+        Map<String, Object> spec34 = orch.buildEffectiveMotionSpec(
+                TvcfTemplateCode.NEON_POP, Map.of(), "컴공 홍보", "컴퓨터공학과",
+                List.of(), List.of(), List.of(
+                        new SubtitleCueDto(1, 0, 5, "1컷", "등록금 걱정 없는 대학, 여기 있어요!"),
+                        new SubtitleCueDto(2, 5, 10, "2컷", "최신 3D 실습실에서 실무를 키워요!")),
+                10);
+        List<Map<String, Object>> beats34 = (List<Map<String, Object>>) spec34.get("beats");
+        assertEquals("등록금 걱정 끝", beats34.get(0).get("headline"));
+        assertEquals("최신 실무실습", beats34.get(1).get("headline"));
     }
 
     @Test

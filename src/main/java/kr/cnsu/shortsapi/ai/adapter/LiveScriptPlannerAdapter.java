@@ -529,16 +529,18 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                                 : " Kling 4.0 연속 멀티샷으로 한 번에 생성되므로 컷 간 조명·복장·인물·카메라 흐름이 매끄럽게 이어지도록 작성하세요."))
                 + (isTwoPerson
                         ? (isMale
-                                ? " [2인 대화형 필수]: 2컷부터 남학생(speaker=\"A\", speakerLabel=\"수험생\", 질문)과 여학생(speaker=\"B\", speakerLabel=\"선배\", 밝고 친근한 답변)이 한 컷씩 번갈아 대화합니다. 각 컷에서는 반드시 오버더숄더(over-the-shoulder) 또는 샷-리버스샷 구도로 활성 화자 한 사람만 말하고 상대방은 입을 닫고 고개만 끄덕이며 경청(the other student listens silently with closed lips)하며, 턴 사이 0.5초 호흡을 두도록 visualPromptEn에 명시하고 JSON의 speaker·speakerLabel을 정확히 채우세요."
-                                : " [2인 대화형 필수]: 2컷부터 여학생(speaker=\"A\", speakerLabel=\"수험생\", 질문·공감)과 남학생(speaker=\"B\", speakerLabel=\"선배\", 밝고 친근한 안내)이 한 컷씩 번갈아 대화합니다. 각 컷에서는 반드시 오버더숄더(over-the-shoulder) 또는 샷-리버스샷 구도로 활성 화자 한 사람만 말하고 상대방은 입을 닫고 고개만 끄덕이며 경청(the other student listens silently with closed lips)하며, 턴 사이 0.5초 호흡을 두도록 visualPromptEn에 명시하고 JSON의 speaker·speakerLabel을 정확히 채우세요.")
+                                ? " [2인 대화형 필수]: 2컷부터 남학생(speaker=\"A\", speakerLabel=\"수험생\", 질문)과 여학생(speaker=\"B\", speakerLabel=\"선배\", 밝고 친근한 답변)이 한 컷씩 번갈아 대화합니다. **카메라 시선 규칙(필수)**: 남학생이 말할 때는 반드시 여학생의 흐린 뒷어깨 너머로 **말하는 남학생의 정면 얼굴을 클로즈업**(`over-the-shoulder shot looking directly at the speaking young Korean male student's face in sharp focus, shot from behind the listening female senior's blurred shoulder`), 여학생이 답할 때는 남학생의 흐린 뒷어깨 너머로 **말하는 여학생의 웃는 정면 얼굴을 클로즈업**(`reverse over-the-shoulder shot looking directly at the speaking Korean female senior's smiling face in sharp focus, shot from behind the listening male student's blurred shoulder`)하게 visualPromptEn에 정확히 명시하고 JSON의 speaker·speakerLabel을 채우세요."
+                                : " [2인 대화형 필수]: 2컷부터 여학생(speaker=\"A\", speakerLabel=\"수험생\", 질문·공감)과 남학생(speaker=\"B\", speakerLabel=\"선배\", 밝고 친근한 안내)이 한 컷씩 번갈아 대화합니다. **카메라 시선 규칙(필수)**: 여학생이 말할 때는 남학생의 흐린 뒷어깨 너머로 **말하는 여학생의 정면 얼굴을 클로즈업**(`over-the-shoulder shot looking directly at the speaking young Korean female student's face in sharp focus, shot from behind the listening male senior's blurred shoulder`), 남학생이 답할 때는 여학생의 흐린 뒷어깨 너머로 **말하는 남학생의 웃는 정면 얼굴을 클로즈업**(`reverse over-the-shoulder shot looking directly at the speaking Korean male senior's smiling face in sharp focus, shot from behind the listening female student's blurred shoulder`)하게 visualPromptEn에 정확히 명시하고 JSON의 speaker·speakerLabel을 채우세요.")
                         : "");
         String speakerAVisualTag = isMale ? "a young Korean male university student" : "a young Korean female university student";
         String speakerBVisualTag = isMale ? "a warm Korean female university senior" : "a warm Korean male university senior";
+        String listenerBShoulder = isMale ? "the listening female senior's blurred shoulder" : "the listening male senior's blurred shoulder";
+        String listenerAShoulder = isMale ? "the listening male student's blurred shoulder" : "the listening female student's blurred shoulder";
         String exampleScene2Visual = isTalking
                 ? (isTwoPerson
-                        ? "Over-the-shoulder medium shot in a bright modern university lab with clean blank walls, generous clean upper headroom, and shallow depth of field; "
-                                + speakerAVisualTag + " asks in Korean (" + voiceProfile
-                                + "): \\\"등록금 정말 전액 지원되나요?\\\" while the other student listens silently with closed lips, " + ratioDesc
+                        ? "Over-the-shoulder medium shot looking directly at " + speakerAVisualTag + "'s face in sharp focus (shot from behind " + listenerBShoulder + " in foreground), bright modern university lab with clean blank walls, generous clean upper headroom, and shallow depth of field; "
+                                + speakerAVisualTag + " faces forward and asks in Korean (" + voiceProfile
+                                + "): \\\"등록금 정말 전액 지원되나요?\\\" while the listener stays silent with closed lips, " + ratioDesc
                         : "Medium gimbal tracking shot in a bright modern university lab with clean blank walls, generous clean upper headroom, and shallow depth of field; "
                                 + speakerAVisualTag + " smiles warmly toward the camera and speaks clearly in Korean ("
                                 + voiceProfile + "): \\\"최신 실습실에서 실무를 키워요!\\\", " + ratioDesc)
@@ -546,9 +548,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         + ratioDesc;
         String exampleScene3Visual = isTalking
                 ? (isTwoPerson
-                        ? "Reverse over-the-shoulder medium close-up with generous clean upper headroom and shallow depth of field; "
-                                + speakerBVisualTag + " smiles reassuringly and answers clearly in Korean ("
-                                + secondVoiceProfile + "): \\\"네, 전액장학금으로 부담 없어요!\\\" while the other student nods silently with closed lips, " + ratioDesc
+                        ? "Reverse over-the-shoulder medium close-up looking directly at " + speakerBVisualTag + "'s smiling face in sharp focus (shot from behind " + listenerAShoulder + " in foreground), generous clean upper headroom and shallow depth of field; "
+                                + speakerBVisualTag + " faces forward and answers warmly in Korean ("
+                                + secondVoiceProfile + "): \\\"네, 전액장학금으로 부담 없어요!\\\" while the listener nods silently with closed lips, " + ratioDesc
                         : "Smooth slow zoom-out on a sunny green campus lawn with generous clean upper headroom; "
                                 + speakerAVisualTag + " waves warmly and speaks clearly in Korean ("
                                 + voiceProfile + "): \\\"2027 수시, 지금 바로 지원하세요!\\\", golden-hour light, " + ratioDesc)
@@ -574,7 +576,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                    - %s
                 2) name(시안명), tone(톤 설명), label(장면명 4~10자), narrationKo(한국어 대사)는 반드시 자연스러운 한국어로 작성하세요. 영어 대문자 제목이나 단어 파편(예: "실습실에서")은 절대 금지합니다!
                 3) narrationKo는 각 컷마다 공백 제외 12~%d자 이내의 **짧고 완결된 구어체 한 문장**(두 문장 이상·21자 초과 금지!)으로 작성하고, 반드시 <user_request>의 학과명·전달할 핵심 내용·마무리 CTA를 반영하세요(예시의 학과명/내용을 복사하지 마세요!).
-                   - **방송 광고 카피 리듬 · 하나의 연결된 흐름**: 5초짜리 독립 슬라이드를 이어 붙인 듯한 어색한 메타 문구("홍보 시작!", "이야기 시작!", "비전 시작!", "소개해 드릴게요", "알아볼까요?")와 3인칭 지문("아두이노 실습에 몰입하는 대학생")은 절대 금지합니다! 실제 TV 광고처럼 **1컷 훅/질문 → 다음 컷 자연스러운 해답/체험 → 마무리 권유**가 한 호흡으로 이어지는 생생한 구어체로 작성하세요(예: 1컷 `"등록금 걱정 없는 대학, 여기 있어요!"` → 2컷 `"최신 3D 실습실에서 실무까지 키워요!"`).
+                   - **방송 광고 카피 리듬 · 하나의 연결된 흐름**: 5초짜리 독립 슬라이드를 이어 붙인 듯한 어색한 메타 문구("홍보 시작!", "이야기 시작!", "비전 시작!", "소개해 드릴게요", "알아볼까요?")와 3인칭 지문("아두이노 실습에 몰입하는 대학생")은 절대 금지합니다! 실제 TV 광고처럼 **1컷 공감/훅 → 다음 컷 자연스러운 해답/체험 → 마무리 권유**가 한 호흡으로 이어지는 생생한 구어체로 작성하되, **A·B·C 3개 시안은 반드시 각기 완전히 다른 문장과 전개로 창작**하세요(동일 문장 복붙 금지!).
                    - **발음 명료성(쉼표 호흡)**: "전액장학금 꿈 키우세요"처럼 조사 없이 명사를 연달아 붙이면 AI 음성이 뭉개집니다. 반드시 조사와 자연스러운 쉼표(`,`) 호흡을 넣어 또박또박 읽히게 쓰세요(예: "충남도립대, 전액장학금으로 꿈을 키워요!").
                    - **화자 접두사·인명 금지**: narrationKo 본문에 "여자 학생 (B):", "남자 학생 (A):", "수험생:", "선배:" 같은 화자 라벨이나 사용자 요청에 없는 임의 인명("임철수", "김지수", "수진", "준호", "민수")을 절대 적지 마세요! 화자 구분은 JSON의 `speaker`·`speakerLabel` 필드로만 표기하세요.
                    - 각 컷 대사는 그 컷만 들어도 뜻이 통해야 합니다. 다음 컷으로 이어지는 문장(예: "…공부하고", "…전경으로", "…실습실에서")은 금지이며, 반드시 "~요", "~다", "!"처럼 문장을 끝내세요. 대사 앞뒤에 따옴표(")를 붙이지 마세요.
