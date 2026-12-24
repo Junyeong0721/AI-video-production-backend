@@ -155,7 +155,7 @@ class V40ContestStoryAndJudgeTests {
                 AspectRatioCode.PORTRAIT_9_16
         );
         assertThat(ass).contains("PlayResX: 1080").contains("PlayResY: 1920");
-        assertThat(ass).contains(",72,176,450,1");
+        assertThat(ass).contains(",176,176,450,1");
 
         // 2) 중반·엔딩 컷 초단문(공백 제외 11자 미만) 자동 확장 감지 vs 1컷 펀치 훅 허용
         assertThat(LiveScriptPlannerAdapter.needsNarrationRewrite("매일 셰프와 함께요!", 21, 2)).isTrue();

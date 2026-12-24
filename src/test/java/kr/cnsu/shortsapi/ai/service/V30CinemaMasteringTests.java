@@ -145,6 +145,13 @@ class V30CinemaMasteringTests {
                 .isEqualTo("호텔급 키친");
         assertThat(TvcfMotionOrchestratorService.extractTvcfAdHeadline("매일 셰프와 함께요!", null, "호텔조리", 2))
                 .isEqualTo("셰프 실전 수업");
+        // v4.1.2 소방·실전·팀워크 헤드라인 정제 (미완성 어간 '누군가 지키'/'실전 배우고'/'팀과 실제' 원천 차단)
+        assertThat(TvcfMotionOrchestratorService.extractTvcfAdHeadline("누군가를 지키는 일?", null, "소방안전관리학과", 0))
+                .isEqualTo("지키는 히어로?");
+        assertThat(TvcfMotionOrchestratorService.extractTvcfAdHeadline("실전에서 배우고 성장해요!", null, "소방안전관리학과", 1))
+                .isEqualTo("실전 현장 교육");
+        assertThat(TvcfMotionOrchestratorService.extractTvcfAdHeadline("우리 팀과 함께 실제 훈련을 받으세요!", null, "소방안전관리학과", 2))
+                .isEqualTo("팀워크 실전 훈련");
     }
 
     @Test

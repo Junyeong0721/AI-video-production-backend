@@ -42,7 +42,7 @@ export const EndingCard: React.FC<EndingCardProps> = ({
     Math.round((portrait ? 40 : 46) * s),
     Math.min(Math.round((portrait ? 62 : 70) * s), maxHeadPx)
   );
-  const badgeSize = Math.round((portrait ? 26 : 24) * s);
+  const badgeSize = Math.round((portrait ? 20 : 24) * s);
   const subSize = Math.round((portrait ? 27 : 26) * s);
   const ctaSize = Math.round((portrait ? 24 : 22) * s);
 
@@ -106,8 +106,9 @@ export const EndingCard: React.FC<EndingCardProps> = ({
               fontFamily: "'Pretendard', sans-serif",
               fontWeight: 700,
               fontSize: badgeSize,
-              letterSpacing: "0.14em",
+              letterSpacing: portrait ? "0.08em" : "0.14em",
               color: gold,
+              whiteSpace: portrait ? "nowrap" : undefined,
               transform: `translateY(${interpolate(frameEnter, [0, 1], [Math.round(18 * s), 0])}px)`,
               opacity: frameEnter,
             }}

@@ -897,8 +897,17 @@ public class TvcfMotionOrchestratorService {
         if (text.contains("키친") || text.contains("조리") || text.contains("제빵")) {
             return "호텔급 키친";
         }
-        if (text.contains("소방") || text.contains("방재") || (text.contains("스무 살") && text.contains("지키"))) {
-            return "내일을 지키다";
+        if (text.contains("소방") || text.contains("방재")) {
+            return text.contains("지키") ? "내일을 지키다" : "소방 실전 훈련";
+        }
+        if (text.contains("지키") || text.contains("히어로") || text.contains("구조")) {
+            return isQuestion ? "지키는 히어로?" : "내일을 지키다";
+        }
+        if (text.contains("훈련") && (text.contains("팀") || text.contains("함께") || text.contains("협업"))) {
+            return "팀워크 실전 훈련";
+        }
+        if (text.contains("실전") || text.contains("훈련")) {
+            return "실전 현장 교육";
         }
         if (text.contains("등록금") && (text.contains("0원") || text.contains("무료") || text.contains("제로"))) {
             return isQuestion ? "등록금 0원?" : "등록금 0원";
@@ -999,8 +1008,9 @@ public class TvcfMotionOrchestratorService {
                 return word.substring(0, word.length() - p.length());
             }
         }
-        // 1음절 조사는 학과/미래/기숙사/장학금 등 핵심 명사 어미를 훼손하지 않도록 3글자 이상일 때만 보수적으로 제거
-        if (word.length() >= 3 && !word.endsWith("학과") && !word.endsWith("학부") && !word.endsWith("미래")) {
+        // 1음절 조사는 학과/미래/기숙사/장학금 등 핵심 명사 어미와 동사 관형형('지키는'→'지키')을 훼손하지 않도록 보수적으로 제거
+        if (word.length() >= 3 && !word.endsWith("학과") && !word.endsWith("학부") && !word.endsWith("미래")
+                && !word.endsWith("키는") && !word.endsWith("하는") && !word.endsWith("되는") && !word.endsWith("우는")) {
             String[] oneCharParticles = { "은", "는", "을", "를", "의", "로", "에", "도", "만" };
             for (String p : oneCharParticles) {
                 if (word.endsWith(p) && word.length() - 1 >= 2) {
@@ -1021,13 +1031,17 @@ public class TvcfMotionOrchestratorService {
     private static boolean isWeakTrailingWord(String w) {
         return w.equals("정말") || w.equals("진짜") || w.equals("지금") || w.equals("바로")
                 || w.equals("함께") || w.equals("너무") || w.equals("가장") || w.equals("모두")
-                || w.equals("가면") || w.equals("하면") || w.equals("되면") || w.equals("라면");
+                || w.equals("가면") || w.equals("하면") || w.equals("되면") || w.equals("라면")
+                || w.equals("실제") || w.equals("지키") || w.endsWith("배우고") || w.endsWith("하고")
+                || w.endsWith("되며") || w.endsWith("과") || w.endsWith("와");
     }
 
-    /** 연속 두 컷에 동일한 헤드라인이 중복 배정되는 현상을 방지합니다 (v4.0.2). */
+    /** 연속 두 컷에 동일한 헤드라인이 중복 배정되는 현상을 방지합니다 (v4.1.2). */
     private static String deduplicateBeatHeadline(String dup, String cleanDept, int idx) {
         if ("호텔급 키친".equals(dup)) return "셰프 실전 수업";
         if ("셰프 실전 수업".equals(dup)) return "현장 밀착 실습";
+        if ("실전 현장 교육".equals(dup)) return "팀워크 실전 훈련";
+        if ("내일을 지키다".equals(dup)) return "소방 실전 훈련";
         if ("등록금 0원".equals(dup)) return "전액장학금";
         String[] alts = { "실무 중심 교육", "현장 밀착 성장", "2027 수시모집" };
         String candidate = alts[idx % alts.length];
