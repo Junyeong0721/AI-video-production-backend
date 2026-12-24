@@ -215,7 +215,7 @@ class PublicAndSystemStatusApiTests extends ApiTestSupport {
                 .andExpect(jsonPath("$.studio.foleyConfigured").isBoolean())
                 .andExpect(jsonPath("$.studio.visionQaEnabled").isBoolean())
                 .andExpect(jsonPath("$.studio.upscale1080pEnabled").value(true))
-                .andExpect(jsonPath("$.studio.contestPresetCount").isNumber())
+                .andExpect(jsonPath("$.studio.contestPresetCount").value(4))
                 .andReturn();
 
         JsonNode json = objectMapper.readTree(res.getResponse().getContentAsString());

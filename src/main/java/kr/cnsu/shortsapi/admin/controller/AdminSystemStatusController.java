@@ -339,7 +339,7 @@ public class AdminSystemStatusController {
     private long queryContestPresetCount() {
         try {
             Long cnt = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(*) FROM scenario_presets WHERE is_active = TRUE AND slug LIKE 'contest-%'",
+                    "SELECT COUNT(*) FROM scenario_presets WHERE active = TRUE AND code LIKE 'contest-%'",
                     Long.class);
             return cnt == null ? 0L : cnt;
         } catch (Exception ignored) {

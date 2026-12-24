@@ -1669,66 +1669,80 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
      * 도중 실패 시 {@code finally}에서 임시 파일을 반드시 삭제합니다.
      */
     void downloadVideoToStorage(String videoUrl, String clipKey) {
-        URI currentUri = parseUriSafe(videoUrl, "영상 다운로드 URL");
+        URI initialUri = parseUriSafe(videoUrl, "영상 다운로드 URL");
         Path target = storageService.resolveManagedPath(clipKey);
-        Path tmp = null;
-        try {
-            Files.createDirectories(target.getParent());
-            tmp = Files.createTempFile(target.getParent(), "kling-dl-", ".tmp");
-            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-                validateDownloadUri(currentUri);
-                HttpRequest req = HttpRequest.newBuilder(currentUri)
-                        .timeout(Duration.ofSeconds(Math.max(15, aiProperties.getKling().getTimeoutSeconds())))
-                        .GET()
-                        .build();
-                BoundedHttpReader.BoundedFileResponse resp =
-                        BoundedHttpReader.sendToFile(httpClient, req, tmp, MAX_DOWNLOAD_BYTES);
-                int status = resp.statusCode();
-                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-                    if (hop >= MAX_REDIRECTS) {
-                        throw new IllegalStateException("영상 다운로드 리다이렉트 횟수 상한(3회)을 초과했습니다.");
+        int maxAttempts = 3;
+        Exception lastNetworkError = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            URI currentUri = initialUri;
+            Path tmp = null;
+            try {
+                Files.createDirectories(target.getParent());
+                tmp = Files.createTempFile(target.getParent(), "kling-dl-", ".tmp");
+                for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                    validateDownloadUri(currentUri);
+                    HttpRequest req = HttpRequest.newBuilder(currentUri)
+                            .timeout(Duration.ofSeconds(Math.max(30, aiProperties.getKling().getTimeoutSeconds())))
+                            .GET()
+                            .build();
+                    BoundedHttpReader.BoundedFileResponse resp =
+                            BoundedHttpReader.sendToFile(httpClient, req, tmp, MAX_DOWNLOAD_BYTES);
+                    int status = resp.statusCode();
+                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                        if (hop >= MAX_REDIRECTS) {
+                            throw new IllegalStateException("영상 다운로드 리다이렉트 횟수 상한(3회)을 초과했습니다.");
+                        }
+                        String location = resp.headers().firstValue("Location").orElse("");
+                        if (location.isBlank()) {
+                            throw new IllegalStateException("영상 다운로드 리다이렉트 대상이 비어 있습니다.");
+                        }
+                        currentUri = currentUri.resolve(location.trim());
+                        continue;
                     }
-                    String location = resp.headers().firstValue("Location").orElse("");
-                    if (location.isBlank()) {
-                        throw new IllegalStateException("영상 다운로드 리다이렉트 대상이 비어 있습니다.");
+                    if (status < 200 || status >= 300) {
+                        throw new IllegalStateException("생성 영상 다운로드 실패 (HTTP " + status + ")");
                     }
-                    currentUri = currentUri.resolve(location.trim());
-                    continue;
+                    if (resp.bytesWritten() < 12) {
+                        throw new IllegalStateException("다운로드된 생성 영상이 비어 있거나 비정상적으로 작습니다.");
+                    }
+                    String ct = resp.headers().firstValue("Content-Type").orElse("").toLowerCase(Locale.ROOT);
+                    if (ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain")) {
+                        throw new IllegalStateException("생성 영상 대신 비정상 응답(" + ct + ")이 반환되었습니다.");
+                    }
+                    if (!hasValidVideoContainerMagic(tmp)) {
+                        throw new IllegalStateException("다운로드된 파일이 유효한 MP4/WebM 영상 형식이 아닙니다.");
+                    }
+                    Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    tmp = null;
+                    return;
                 }
-                if (status < 200 || status >= 300) {
-                    throw new IllegalStateException("생성 영상 다운로드 실패 (HTTP " + status + ")");
+                throw new IllegalStateException("영상 다운로드 리다이렉트 처리에 실패했습니다.");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("영상 다운로드가 중단되었습니다.", e);
+            } catch (IllegalStateException e) {
+                throw e;
+            } catch (Exception e) {
+                lastNetworkError = e;
+                log.warn("Video download error (attempt {}/{}): {}", attempt, maxAttempts, e.getMessage());
+                if (attempt < maxAttempts) {
+                    try {
+                        Thread.sleep(1500L * attempt);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("영상 다운로드 재시도가 중단되었습니다.", ie);
+                    }
                 }
-                if (resp.bytesWritten() < 12) {
-                    throw new IllegalStateException("다운로드된 생성 영상이 비어 있거나 비정상적으로 작습니다.");
-                }
-                String ct = resp.headers().firstValue("Content-Type").orElse("").toLowerCase(Locale.ROOT);
-                if (ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain")) {
-                    throw new IllegalStateException("생성 영상 대신 비정상 응답(" + ct + ")이 반환되었습니다.");
-                }
-                if (!hasValidVideoContainerMagic(tmp)) {
-                    throw new IllegalStateException("다운로드된 파일이 유효한 MP4/WebM 영상 형식이 아닙니다.");
-                }
-                Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                tmp = null;
-                return;
-            }
-            throw new IllegalStateException("영상 다운로드 리다이렉트 처리에 실패했습니다.");
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException("영상 다운로드가 중단되었습니다.", e);
-        } catch (IllegalStateException e) {
-            throw e;
-        } catch (Exception e) {
-            log.warn("Video download error: {}", e.getMessage());
-            throw new IllegalStateException("영상 다운로드 중 오류가 발생했습니다.", e);
-        } finally {
-            if (tmp != null) {
-                try {
-                    Files.deleteIfExists(tmp);
-                } catch (Exception ignored) {
+            } finally {
+                if (tmp != null) {
+                    try {
+                        Files.deleteIfExists(tmp);
+                    } catch (Exception ignored) {
+                    }
                 }
             }
         }
+        throw new IllegalStateException("영상 다운로드 중 오류가 발생했습니다.", lastNetworkError);
     }
 
     /**
