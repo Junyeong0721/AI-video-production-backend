@@ -439,7 +439,7 @@ class V218DeepFeaturesTests extends ApiTestSupport {
                 .contains("19.5-25s")
                 .contains("25-30s")
                 .contains("@ref_2")
-                .contains("2027 수시, 충남도립대 봄 캠퍼스에서 만나요!")
+                .contains("이천이십칠 수시, 충남도립대 봄 캠퍼스에서 만나요!")
                 .contains("zero banners")
                 .contains("zero placards")
                 .doesNotContain("any campus sign must read");

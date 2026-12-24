@@ -560,9 +560,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
 
         String protagonistContract = anyTwoPerson
-                ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, outfits, and shot-reverse-shot over-the-shoulder framing; NEVER let both speak at once, crisp 0.35s natural reaction beat between turns, zero 2-second dead silence stalls)"
-                : "consistent Korean university protagonist, natural lively commercial acting & warm continuous directional lighting";
-        String cinemaGrammar = "Cinematography rule: 1 shot = 1 deliberate camera move (slow dolly-in, smooth gimbal glide, or gentle rack-focus), unified warm directional key light from camera left, authentic 35mm/50mm optical bokeh, zero jittery hyper-zoom, fluid optical match-cuts and L-cut audio bridges";
+                ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, outfits, and shot-reverse-shot over-the-shoulder framing; NEVER let both speak at once, natural micro-acting with organic blinks/head tilts, crisp 0.35s reaction beat between turns)"
+                : "consistent relatable Korean university protagonist with natural cinematic micro-acting (organic breathing, genuine smile, subtle posture shifts, hands-on activity — NEVER a frozen static news anchor staring rigidly at the lens)";
+        String cinemaGrammar = "Cinematography rule: award-winning K-commercial short film craft — 1 shot = 1 deliberate camera move (slow dolly-in, smooth gimbal glide, macro detail push, or gentle rack-focus), optical match-cuts linking motion and light across shots, unified warm directional key light, authentic 35mm/50mm optical bokeh, zero jittery hyper-zoom, fluid L-cut audio bridges";
         String intro = command.storyScenarioMode()
                 ? "[Single Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Direct as ONE seamless unbroken short film with dynamic commercial pacing (fast 3-second opening hook -> immersive story beats -> warm resolution; NOT flat disconnected 5-second clips); " + cinemaGrammar + ", " + protagonistContract + ". "
                 : "[Single Continuous Commercial Film — " + clampedDurationSec + "s, 24fps, cinematic TVCF grade] Direct as ONE cohesive seamless commercial with dynamic TVCF pacing (punchy 3-second opening hook -> rich visual proof -> warm smile CTA; NOT flat stitched 5-second slides); " + cinemaGrammar + ", " + protagonistContract + ". ";
@@ -639,14 +639,18 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (idx == 0) {
                 prefix.append("Shot 1 (").append(rangeLabel)
                         .append(openingPersonHook
-                                ? ", punchy 3s opening hook — medium chest-up framing with generous clean top 32% headroom above head, start speaking warmly at 0.2s): "
-                                : ", punchy 3s kinetic opening hook): ");
+                                ? ", punchy 3s thumb-stop opening hook — medium chest-up framing with generous clean top 32% headroom above head, natural micro-acting (lively expressive eyes, slight head tilt, genuine emotion), start speaking warmly at 0.2s): "
+                                : ", punchy 3s kinetic cinema opening hook): ");
             } else if (anyTwoPerson && prevSpeakerKey != null && spkKey != null && !prevSpeakerKey.equals(spkKey) && !"VO".equals(spkKey)) {
                 prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
-                        .append(", smooth reverse OTS cut, already facing camera from frame 1, crisp 0.35s beat then speak immediately): ");
+                        .append(", smooth reverse OTS cut, natural eye contact and micro-acting from frame 1, crisp 0.35s beat then speak immediately): ");
+            } else if ("VO".equals(spkKey)) {
+                // v4.0 Show-Don't-Tell L-Cut Action-VO: 캐릭터가 카메라를 멍하니 보지 않고 실제 전공 액션에 몰입한 채 동일 화자 내레이션이 매끄럽게 흐름!
+                prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
+                        .append(", seamless optical match-cut into vivid hands-on department action — character stays naturally absorbed in real activity without staring at the camera, unbroken L-cut voiceover bridge): ");
             } else {
                 prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
-                        .append(", seamless optical match-cut, subject already facing camera smiling from frame 1 and begins speaking within 0.4s with unbroken L-cut audio flow): ");
+                        .append(", seamless optical match-cut, natural micro-acting (organic posture shift, genuine warm expression — NOT a stiff news anchor stare), begins speaking within 0.4s with unbroken L-cut audio flow): ");
             }
             if (mappedRef != null && !cleanVisual.contains("@" + mappedRef)) {
                 prefix.append("@").append(mappedRef).append(" ");
@@ -671,8 +675,13 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             if (command.anyTalkingScene() && !spokenNarration.isBlank()
                     && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
                 if ("VO".equals(spkKey)) {
-                    speech.append(anyTwoPerson ? " [Opening VO:\"" : " [Same speaker VO:\"")
-                            .append(spokenNarration).append("\"]");
+                    if (idx == 0) {
+                        speech.append(anyTwoPerson ? " [Opening VO:\"" : " [Same speaker VO:\"")
+                                .append(spokenNarration).append("\"]");
+                    } else {
+                        speech.append(" [Same speaker warm L-cut voiceover over live action (exact same voice, character stays absorbed in action with closed lips without staring at lens):\"")
+                                .append(spokenNarration).append("\"]");
+                    }
                 } else if (openingPersonHook) {
                     speech.append(" [Opening Hook — faces camera warmly and speaks immediately:\"").append(spokenNarration).append("\"]");
                 } else if (anyTwoPerson) {
@@ -1970,11 +1979,14 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         if (sc.sceneNo() <= 1
                 || lowerRaw.contains("off-screen narrator")
                 || lowerRaw.contains("without speaking")
+                || lowerRaw.contains("without looking at the camera")
+                || lowerRaw.contains("without staring at")
+                || lowerRaw.contains("absorbed in")
                 || lowerRaw.contains("nobody on screen talks")) {
             return "VO";
         }
         String spk = sc.speaker() == null ? "" : sc.speaker().trim().toUpperCase(Locale.ROOT);
-        if ("NARRATOR".equals(spk) || "VO".equals(spk)) {
+        if ("NARRATOR".equals(spk) || "VO".equals(spk) || "ACTION_VO".equals(spk)) {
             return "VO";
         }
         if ("A".equals(spk) || "B".equals(spk)) {

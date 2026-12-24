@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.ai.adapter.BoundedHttpReader;
+import kr.cnsu.shortsapi.ai.adapter.CnsuDepartmentDnaCatalog;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
 import org.slf4j.Logger;
@@ -74,7 +75,25 @@ public class VisualFrameQaService {
                 .build();
     }
 
-    /** 멀티모달 Vision QA 구조화 리포트 (`video_versions.speech_qa_json.visualQa`). */
+    /**
+     * v4.0 수험생 · 공모전 심사위원 관점 냉정 매력도 평가 리포트 (`speech_qa_json.viewerAppeal`, $0 RTX 4090 qwen2.5:14b).
+     * <p>기술 결함(깨진 글자/싱크)만 통과해도 "안내문 낭독" 수준이면 가차 없이 낮은 점수와 구체적 개선안을 제시합니다.</p>
+     */
+    public record ViewerAppealReport(
+            String model,
+            int appealScore,
+            String grade,
+            int hookPower,
+            int storyEmotion,
+            int visualAction,
+            int enrollDesire,
+            int schoolIdentity,
+            String teenReaction,
+            String judgeVerdict,
+            List<String> topImprovements
+    ) {}
+
+    /** 멀티모달 Vision QA + 수험생/심사위원 매력도 통합 리포트 (`video_versions.speech_qa_json`). */
     public record VisualQaReport(
             String model,
             int visualScore,
@@ -82,8 +101,16 @@ public class VisualFrameQaService {
             String summary,
             List<String> issues,
             List<String> sceneDescriptions,
-            List<Double> sampledTimestamps
-    ) {}
+            List<Double> sampledTimestamps,
+            ViewerAppealReport viewerAppeal
+    ) {
+        public VisualQaReport(
+                String model, int visualScore, String severity, String summary,
+                List<String> issues, List<String> sceneDescriptions, List<Double> sampledTimestamps
+        ) {
+            this(model, visualScore, severity, summary, issues, sceneDescriptions, sampledTimestamps, null);
+        }
+    }
 
     /**
      * 완성 MP4의 각 컷 대표 프레임을 추출해 로컬 Ollama Vision LLM으로 시각 품질을 자동 평가합니다 ($0).
@@ -230,6 +257,10 @@ public class VisualFrameQaService {
                     ? cutScores.size() + "개 컷 전체 시각 검수 통과 (평균 " + avgScore + "점 · 깨진 글자·구도 결함 없음)"
                     : cutScores.size() + "개 컷 중 " + allIssues.size() + "건의 시각 점검 항목이 감지되었습니다 (평균 " + avgScore + "점).";
 
+            // v4.0 2단계: 실제 컷별 시각 묘사 + 자막 대본을 바탕으로 고3 수험생·공모전 심사위원 관점 냉정 평가 ($0 qwen2.5:14b)
+            ViewerAppealReport appeal = evaluateViewerAppeal(
+                    chatUrl, allDescriptions, allIssues, cues, dept, title, effectiveMainDur);
+
             return Optional.of(new VisualQaReport(
                     visionModel,
                     avgScore,
@@ -237,7 +268,8 @@ public class VisualFrameQaService {
                     summary,
                     List.copyOf(allIssues),
                     List.copyOf(allDescriptions),
-                    List.copyOf(extractedTimestamps)
+                    List.copyOf(extractedTimestamps),
+                    appeal
             ));
         } catch (Exception e) {
             log.warn("Local Vision QA skipped gracefully: {}", e.getMessage());
@@ -337,6 +369,22 @@ public class VisualFrameQaService {
             vMap.put("sceneDescriptions", visualQa.sceneDescriptions());
             vMap.put("sampledTimestamps", visualQa.sampledTimestamps());
             merged.put("visualQa", vMap);
+            if (visualQa.viewerAppeal() != null) {
+                ViewerAppealReport a = visualQa.viewerAppeal();
+                Map<String, Object> aMap = new LinkedHashMap<>();
+                aMap.put("model", a.model());
+                aMap.put("appealScore", a.appealScore());
+                aMap.put("grade", a.grade());
+                aMap.put("hookPower", a.hookPower());
+                aMap.put("storyEmotion", a.storyEmotion());
+                aMap.put("visualAction", a.visualAction());
+                aMap.put("enrollDesire", a.enrollDesire());
+                aMap.put("schoolIdentity", a.schoolIdentity());
+                aMap.put("teenReaction", a.teenReaction());
+                aMap.put("judgeVerdict", a.judgeVerdict());
+                aMap.put("topImprovements", a.topImprovements());
+                merged.put("viewerAppeal", aMap);
+            }
         }
         try {
             return objectMapper.writeValueAsString(merged);
@@ -370,6 +418,20 @@ public class VisualFrameQaService {
                     lines.add("감지된 화면 결함(반드시 개선): " + String.join(" / ", issues));
                 }
             }
+            JsonNode appeal = root.path("viewerAppeal");
+            if (appeal.isObject()) {
+                int aScore = appeal.path("appealScore").asInt(-1);
+                String grade = sanitizeLine(appeal.path("grade").asText(""), 32);
+                String teen = sanitizeLine(appeal.path("teenReaction").asText(""), 160);
+                List<String> imps = readSanitizedStringArray(appeal.path("topImprovements"), 3, 140);
+                if (aScore >= 0) {
+                    lines.add("수험생·공모전 심사 점수: " + aScore + "/100 (" + grade + ")"
+                            + (teen.isBlank() ? "" : " — 고3 반응: \"" + teen + "\""));
+                }
+                if (!imps.isEmpty()) {
+                    lines.add("공모전 대상급 도약 개선 과제(반드시 2차 개편 반영): " + String.join(" / ", imps));
+                }
+            }
             List<String> speechWarns = readSanitizedStringArray(root.path("warnings"), 3, 140);
             if (!speechWarns.isEmpty()) {
                 lines.add("감지된 음성·싱크 경고: " + String.join(" / ", speechWarns));
@@ -386,6 +448,125 @@ public class VisualFrameQaService {
     // =========================================================================
     // 내부 헬퍼 — 준비 여부 · 샘플링 시점 · FFmpeg 프레임 추출 · 안전한 URL 조합
     // =========================================================================
+
+    /**
+     * v4.0 2단계 수험생·공모전 심사위원 냉정 매력도 평가 ($0 로컬 RTX 4090 qwen2.5:14b).
+     * <p>화질·자막이 멀쩡해도 정면 낭독·안내문 카피라면 60~75점으로 냉정하게 판정해
+     * 제작자가 "이 대학 진짜 가고 싶다!" 수준의 공모전 대상작으로 업그레이드할 구체적 지침을 제공합니다.</p>
+     */
+    private ViewerAppealReport evaluateViewerAppeal(
+            String chatUrl,
+            List<String> sceneDescriptions,
+            List<String> visualIssues,
+            List<SubtitleCueDto> cues,
+            String dept,
+            String title,
+            double durationSec
+    ) {
+        if (chatUrl == null || sceneDescriptions == null || sceneDescriptions.isEmpty()) {
+            return null;
+        }
+        String textModel = (aiProperties.getLlm().getModel() == null || aiProperties.getLlm().getModel().isBlank())
+                ? "qwen2.5:14b" : aiProperties.getLlm().getModel().trim();
+        try {
+            StringBuilder scriptBuf = new StringBuilder();
+            if (cues != null && !cues.isEmpty()) {
+                for (int i = 0; i < cues.size(); i++) {
+                    SubtitleCueDto c = cues.get(i);
+                    if (c != null && c.text() != null && !c.text().isBlank()) {
+                        scriptBuf.append(i + 1).append("컷(")
+                                .append(String.format(Locale.US, "%.1f~%.1fs", c.startSec(), c.endSec()))
+                                .append("): ").append(c.text().trim()).append("\n");
+                    }
+                }
+            }
+            Map<String, Object> sysMsg = Map.of(
+                    "role", "system",
+                    "content",
+                    "당신은 까다로운 대한민국 대학 입시홍보영상 공모전 심사위원장 겸 실제 고3 수험생 대표입니다. "
+                            + "화질이나 기술이 깔끔해도 '지루한 입학처 안내문 낭독'이면 절대 후하게 주지 말고 아주 냉정하고 엄격하게 채점하세요! "
+                            + "특히 모든 컷에서 인물이 정면 카메라만 보고 설명하면 visualAction을 12점 이하로, "
+                            + "대사가 '실습실에서 실무를 키워요 · 지원하세요' 같은 안내문체면 storyEmotion과 enrollDesire를 13점 이하로 냉정히 감점하세요. "
+                            + "반면 수험생 고민 공감 훅 + 전공 몰입 행동 액션(손동작·협업·매치컷) + 진로 선망 페이오프가 살아있으면 85~95점 이상을 부여하세요. "
+                            + "반드시 순수 JSON 객체 하나만 출력하세요:\n"
+                            + "{\"hookPower\":0~20,\"storyEmotion\":0~20,\"visualAction\":0~20,\"enrollDesire\":0~20,\"schoolIdentity\":0~20,"
+                            + "\"teenReaction\":\"고3 수험생이 쇼츠를 보고 바로 내뱉을 솔직한 한국어 한 줄 평가(70자 이내)\","
+                            + "\"judgeVerdict\":\"공모전 심사위원 관점의 냉정한 한 줄 총평(90자 이내)\","
+                            + "\"topImprovements\":[\"공모전 대상급으로 끌어올릴 가장 결정적인 연출·대본 개선안 1\",\"개선안 2\",\"개선안 3\"]}"
+            );
+            String userPrompt = "평가 대상 대학/학과: " + (dept == null || dept.isBlank() ? "충남도립대학교" : dept.trim()) + "\n"
+                    + "영상 제목: " + (title == null || title.isBlank() ? "홍보영상" : title.trim())
+                    + " (" + Math.round(durationSec) + "초)\n"
+                    + CnsuDepartmentDnaCatalog.formatDirectorBrief(dept) + "\n"
+                    + "[실제 영상 컷별 화면 분석(Vision AI 관찰)]\n" + String.join("\n", sceneDescriptions) + "\n"
+                    + (visualIssues.isEmpty() ? "" : "[감지된 시각 결함]\n" + String.join("\n", visualIssues) + "\n")
+                    + "[실제 영상 대본·자막]\n" + (scriptBuf.isEmpty() ? "(자막 없음)\n" : scriptBuf)
+                    + "\n위 실제 화면과 대본만 보고 '이 영상을 본 고3이 우리 대학/학과에 진짜 오고 싶어질까? 공모전 대상감인가?'를 아주 냉정하게 채점해 JSON으로만 답하세요.";
+
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("model", textModel);
+            body.put("stream", false);
+            body.put("format", "json");
+            body.put("keep_alive", "60s");
+            body.put("options", Map.of("temperature", 0.25, "num_predict", 520));
+            body.put("messages", List.of(sysMsg, Map.of("role", "user", "content", userPrompt)));
+
+            HttpRequest req = HttpRequest.newBuilder(URI.create(chatUrl))
+                    .timeout(Duration.ofSeconds(45))
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8))
+                    .build();
+
+            var resp = BoundedHttpReader.sendBytes(httpClient, req, MAX_RESPONSE_BYTES);
+            String respBody = resp.bodyAsString();
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || respBody == null || respBody.isBlank()) {
+                return null;
+            }
+            JsonNode root = objectMapper.readTree(respBody);
+            String content = root.path("message").path("content").asText("");
+            return parseViewerAppealJson(content, textModel).orElse(null);
+        } catch (Exception e) {
+            log.debug("Viewer appeal evaluation skipped gracefully: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /** 수험생·공모전 심사위원 JSON 응답을 안전하게 파싱·점수 합산·등급 산정합니다 (단위 테스트 검증 가능). */
+    public Optional<ViewerAppealReport> parseViewerAppealJson(String rawContent, String modelName) {
+        if (rawContent == null || rawContent.isBlank()) {
+            return Optional.empty();
+        }
+        String cleaned = extractJsonObject(rawContent);
+        if (cleaned == null) {
+            return Optional.empty();
+        }
+        try {
+            JsonNode n = objectMapper.readTree(cleaned);
+            if (n == null || !n.isObject()) {
+                return Optional.empty();
+            }
+            int hook = Math.max(0, Math.min(20, n.path("hookPower").asInt(12)));
+            int story = Math.max(0, Math.min(20, n.path("storyEmotion").asInt(12)));
+            int action = Math.max(0, Math.min(20, n.path("visualAction").asInt(12)));
+            int enroll = Math.max(0, Math.min(20, n.path("enrollDesire").asInt(12)));
+            int identity = Math.max(0, Math.min(20, n.path("schoolIdentity").asInt(14)));
+            int total = hook + story + action + enroll + identity;
+            String grade = total >= 88 ? "대상급(S)"
+                    : total >= 78 ? "우수상급(A)"
+                    : total >= 68 ? "입선급(B)"
+                    : total >= 55 ? "안내문 수준(C)" : "재기획 필요(D)";
+            String teen = sanitizeLine(n.path("teenReaction").asText(""), 140);
+            String verdict = sanitizeLine(n.path("judgeVerdict").asText(""), 160);
+            List<String> improvements = readSanitizedStringArray(n.path("topImprovements"), 3, 140);
+            return Optional.of(new ViewerAppealReport(
+                    modelName == null || modelName.isBlank() ? "qwen2.5:14b" : modelName,
+                    total, grade, hook, story, action, enroll, identity,
+                    teen, verdict, List.copyOf(improvements)
+            ));
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
 
     private boolean isVisionQaReady(Path videoPath) {
         if (aiProperties == null || aiProperties.getLlm() == null
