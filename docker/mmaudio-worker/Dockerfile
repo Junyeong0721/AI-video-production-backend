@@ -25,9 +25,9 @@ RUN python3 -c "import torch, torchvision, torchaudio; open('/tmp/torch-pin.txt'
        "fastapi>=0.115,<1.0" \
        "uvicorn[standard]>=0.32,<1.0" \
        "python-multipart>=0.0.9" \
-       "huggingface_hub>=0.26,<1.0" \
-       "av>=14.0.1,<15.0" \
-       "open_clip_torch>=2.29.0,<3.0" \
+       "huggingface_hub>=0.26" \
+       "av>=14.0.1" \
+       "open_clip_torch>=2.29.0" \
        "timm>=1.0.12,<1.0.16" \
        "einops>=0.7,<1.0" \
        "tensordict==0.6.2" \
