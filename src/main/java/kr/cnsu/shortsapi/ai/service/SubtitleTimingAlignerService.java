@@ -605,10 +605,13 @@ public class SubtitleTimingAlignerService {
             String fileName = audioSource.getFileName() == null ? "" : audioSource.getFileName().toString().toLowerCase(Locale.ROOT);
             if (!fileName.endsWith(".wav")) {
                 tempWav = Files.createTempFile("cnsu-whisper-in-", ".wav");
+                // Kling 원본 클립은 컷 간 음량 편차로 후반부 발화가 낮아 whisper.cpp가 조기 종료할 수 있으므로
+                // 16kHz 모노 추출 시 EBU R128 loudnorm(-16 LUFS)으로 음성을 균일 정규화해 전 컷 인식률을 극대화합니다 (v2.2.3).
                 List<String> wavCmd = List.of(
                         ffmpegBinary(), "-nostdin", "-hide_banner", "-y",
                         "-i", audioSource.toString(),
-                        "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                        "-vn", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+                        "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
                         tempWav.toString()
                 );
                 ProcessRunResult res = runProcessCapture(wavCmd, 25);
