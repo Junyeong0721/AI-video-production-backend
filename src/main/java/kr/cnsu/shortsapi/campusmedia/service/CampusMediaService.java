@@ -10,12 +10,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import kr.cnsu.shortsapi.admin.service.AdminGuard;
+import kr.cnsu.shortsapi.ai.adapter.CnsuDepartmentDnaCatalog;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
 import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaAdminPatchDto;
 import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaAssetDto;
 import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaListResponseDto;
 import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaSyncRequestDto;
 import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaSyncResultDto;
+import kr.cnsu.shortsapi.campusmedia.dto.CampusPhotoRecommendedResponseDto;
+import kr.cnsu.shortsapi.campusmedia.dto.DepartmentDnaResponseDto;
 import kr.cnsu.shortsapi.common.exception.ApiException;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import kr.cnsu.shortsapi.user.entity.User;
@@ -276,8 +279,119 @@ public class CampusMediaService {
         );
     }
 
+    /**
+     * S03 스튜디오 1클릭 "학과 추천 공식 화보 자동 담기" (v5.0).
+     *
+     * <p>대상 학과의 깔끔한 공식 DSLR/보도자료 실사 사진 최대 {@code limit - 1}장과
+     * 충남도립대학교 공식 캠퍼스 항공 전경 1장을 조합해 반환합니다.
+     * 홈페이지에 학과 실사가 아직 없는 학과(예: 첨단기술융합학부)는 학교 공식 항공·기숙사·캠퍼스 사진으로 안전 보완하고
+     * {@code fallbackUsed = true}와 투명한 안내 메시지를 함께 제공합니다.</p>
+     */
+    @Transactional(readOnly = true)
+    public CampusPhotoRecommendedResponseDto recommendForDepartment(String deptName, int limit) {
+        rejectNullByte(deptName);
+        int safeLimit = Math.max(1, Math.min(6, limit));
+        String rawDept = deptName == null ? "" : deptName.trim();
+        String canonicalDept = rawDept.isEmpty() ? "충남도립대학교" : canonicalDepartmentName(rawDept);
+        boolean isUniversityWide = "충남도립대학교".equals(canonicalDept)
+                || "학교 전체".equals(canonicalDept) || "전체".equals(canonicalDept);
+
+        List<CampusMediaAssetDto> selected = new ArrayList<>();
+        java.util.Set<String> seenIds = new java.util.LinkedHashSet<>();
+        int deptMatched = 0;
+
+        if (!isUniversityWide) {
+            int deptTarget = Math.max(1, safeLimit - 1);
+            List<CampusMediaAssetDto> deptClean = jdbcTemplate.query(
+                    "SELECT id, scope, dept_slug, dept_name, title, description, scene_tag, "
+                            + "storage_key, thumb_storage_key, source_page_url, width, height, "
+                            + "quality_score, clean_recommended, has_banner_text, source_type, is_active, synced_at "
+                            + "FROM campus_media_assets "
+                            + "WHERE is_active = TRUE AND scope = 'DEPARTMENT' AND dept_name = ? "
+                            + "ORDER BY clean_recommended DESC, "
+                            + "CASE source_type WHEN 'OFFICIAL_DSLR' THEN 0 WHEN 'MEDIA_PRESS' THEN 1 ELSE 2 END ASC, "
+                            + "quality_score DESC, id ASC LIMIT ?",
+                    (rs, rn) -> mapRow(rs),
+                    canonicalDept, deptTarget);
+            for (CampusMediaAssetDto item : deptClean) {
+                if (seenIds.add(item.id())) {
+                    selected.add(item);
+                    deptMatched++;
+                }
+            }
+        }
+
+        // 학교 전체 공식 항공 전경 1장 추가 (캠퍼스 정체성 앵커)
+        if (selected.size() < safeLimit) {
+            List<CampusMediaAssetDto> aerials = jdbcTemplate.query(
+                    "SELECT id, scope, dept_slug, dept_name, title, description, scene_tag, "
+                            + "storage_key, thumb_storage_key, source_page_url, width, height, "
+                            + "quality_score, clean_recommended, has_banner_text, source_type, is_active, synced_at "
+                            + "FROM campus_media_assets "
+                            + "WHERE is_active = TRUE AND scope = 'UNIVERSITY' "
+                            + "ORDER BY CASE scene_tag WHEN 'CAMPUS_AERIAL' THEN 0 WHEN 'FACILITY' THEN 1 ELSE 2 END ASC, "
+                            + "clean_recommended DESC, quality_score DESC, id ASC LIMIT ?",
+                    (rs, rn) -> mapRow(rs),
+                    safeLimit);
+            for (CampusMediaAssetDto item : aerials) {
+                if (selected.size() >= safeLimit) break;
+                if (seenIds.add(item.id())) {
+                    selected.add(item);
+                }
+            }
+        }
+
+        boolean fallbackUsed = !isUniversityWide && deptMatched == 0;
+        String notice;
+        if (isUniversityWide) {
+            notice = "충남도립대학교 공식 캠퍼스 항공·기숙사·주요 시설 화보 " + selected.size() + "장을 추천했습니다.";
+        } else if (fallbackUsed) {
+            notice = canonicalDept + "는 현재 대학 홈페이지에 실습 실사가 등록되어 있지 않아 공식 캠퍼스 전경·기숙사 사진 "
+                    + selected.size() + "장으로 자동 보완했습니다. 학과 실사가 있다면 내 PC에서 바로 추가해 보세요.";
+        } else {
+            notice = canonicalDept + " 공식 DSLR·보도 실사 " + deptMatched + "장 + 캠퍼스 전경 "
+                    + (selected.size() - deptMatched) + "장을 자동 매칭했습니다.";
+        }
+        return new CampusPhotoRecommendedResponseDto(
+                canonicalDept, List.copyOf(selected), deptMatched, fallbackUsed, notice);
+    }
+
+    /**
+     * 충남도립대학교 14개 학과 스토리텔링 DNA(고3 공감 훅·반전 포인트·공식 팩트·진로 선망·실습복 아크)와
+     * 1클릭 Step 1 초안 추천 문구를 반환합니다 (v5.0).
+     */
+    public DepartmentDnaResponseDto getDepartmentDna(String deptName) {
+        rejectNullByte(deptName);
+        String canonical = (deptName == null || deptName.isBlank())
+                ? "충남도립대학교"
+                : canonicalDepartmentName(deptName.trim());
+        CnsuDepartmentDnaCatalog.DepartmentDna dna = CnsuDepartmentDnaCatalog.resolve(canonical);
+        String attireArc = CnsuDepartmentDnaCatalog.resolvePracticeAttireArcNote(dna.deptName());
+        String suggestedTitle = dna.deptName().equals("충남도립대학교")
+                ? "등록금 0원 공립대학, 충남도립대학교 2027 수시"
+                : dna.deptName() + " — " + (dna.teenHookKo().length() > 36 ? dna.teenHookKo().substring(0, 36) : dna.teenHookKo());
+        String suggestedPurpose = "1. [0~3초 공감 훅] " + dna.teenHookKo() + "\n"
+                + "2. [3~8초 전공 몰입 액션 L-Cut] " + dna.misconceptionTwistKo() + "\n"
+                + "3. [8~14초 핵심 팩트·혜택] " + dna.verifiedDeptFactKo() + " · 신입생 등록금 전액장학금(0원)\n"
+                + "4. [14~20초 진로 선망 엔딩] " + dna.careerPayoffKo() + " — 2027 수시 충남도립대학교 " + dna.deptName();
+        String suggestedScript = dna.teenHookKo() + " " + dna.verifiedDeptFactKo()
+                + " 등록금 0원 공립대에서 " + dna.careerPayoffKo() + "의 꿈을 키워요. 2027 수시, 충남도립대 " + dna.deptName() + "에서 만나요!";
+        return new DepartmentDnaResponseDto(
+                dna.deptName(),
+                dna.teenHookKo(),
+                dna.misconceptionTwistKo(),
+                dna.careerPayoffKo(),
+                dna.verifiedDeptFactKo(),
+                CnsuDepartmentDnaCatalog.UNIVERSITY_KILLER_FACTS_KO,
+                attireArc,
+                suggestedTitle,
+                suggestedPurpose,
+                suggestedScript
+        );
+    }
+
     /** 구 학과명 별칭을 공식 cnsu.ac.kr/dept/intro.do 기준 학과명으로 정규화합니다 (v4.2). */
-    private static String canonicalDepartmentName(String raw) {
+    public static String canonicalDepartmentName(String raw) {
         return switch (raw) {
             case "스마트농업학과", "스마트팜학과" -> "스마트농생명학과";
             case "스마트기술융합학과" -> "첨단기술융합학부";

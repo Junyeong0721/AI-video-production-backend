@@ -12,6 +12,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -2335,6 +2336,172 @@ public class FfmpegVideoComposerService {
         return 0.0;
     }
 
+    /**
+     * v5.0 RVM 인물 매트 수평 중심 추정 ($0 FFmpeg · ~0.12초):
+     * RVM 매트({@code -matte.mp4})의 좌/중/우 3등분 영역 평균 밝기를 최대 3개 시점에서 측정해
+     * {@code 16:9 → 9:16} 스마트 크롭 시 인물이 프레임 정중앙에 오도록 수평 중심 비율({@code 0.25~0.75})을 산출합니다.
+     */
+    public double probeMatteHorizontalCenter(Path matteVideoPath, double durationSec) {
+        if (matteVideoPath == null || !isRealMediaSize(matteVideoPath) || !isFfmpegAvailable()) {
+            return 0.50;
+        }
+        double dur = Math.max(2.0, durationSec);
+        double[] samples = { dur * 0.20, dur * 0.50, dur * 0.80 };
+        double weightedSum = 0.0;
+        double totalWeight = 0.0;
+        for (double ts : samples) {
+            double left = probeMatteRegionMean(matteVideoPath, ts, "crop=iw*0.33:ih*0.80:0:ih*0.10");
+            double mid = probeMatteRegionMean(matteVideoPath, ts, "crop=iw*0.34:ih*0.80:iw*0.33:ih*0.10");
+            double right = probeMatteRegionMean(matteVideoPath, ts, "crop=iw*0.33:ih*0.80:iw*0.67:ih*0.10");
+            double sum = left + mid + right;
+            if (sum > 0.02) {
+                double cx = (left * 0.17 + mid * 0.50 + right * 0.83) / sum;
+                weightedSum += cx * sum;
+                totalWeight += sum;
+            }
+        }
+        if (totalWeight <= 0.0) {
+            return 0.50;
+        }
+        return Math.max(0.28, Math.min(0.72, weightedSum / totalWeight));
+    }
+
+    private double probeMatteRegionMean(Path matteVideoPath, double sampleSec, String cropExpr) {
+        String ss = String.format(Locale.US, "%.2f", Math.max(0.0, sampleSec));
+        ProcessResult res = runProcessCapture(List.of(
+                ffmpegBinary(), "-nostdin", "-hide_banner",
+                "-ss", ss,
+                "-i", matteVideoPath.toAbsolutePath().toString(),
+                "-vframes", "1",
+                "-vf", cropExpr + ",showinfo",
+                "-f", "null", "-"
+        ), 8L, 16_384);
+        return (res.completed() && res.output() != null) ? parseShowinfoMeanY(res.output()) : 0.0;
+    }
+
+    /** v5.0 $0 멀티포맷 마스터 변환 결과: 대상 비율로 리프레임된 클린 마스터 및 동일 윈도우로 크롭된 RVM 매트 키. */
+    public record ReframeAspectResult(String reframedRawKey, String reframedMatteKey, double subjectCenterX) {}
+
+    /**
+     * v5.0 $0 1클릭 멀티포맷 리프레이밍 ({@code 16:9 ↔ 9:16}):
+     * <ul>
+     *   <li>{@code 16:9 → 9:16}: RVM 매트 수평 중심({@code subjectCenterX})을 기준으로 인물 중심 스마트 9:16 크롭을 수행하고,
+     *       기존 RVM 매트에도 완전히 동일한 크롭 윈도우를 적용해 3D 인물-뒤-타이포 레이어링까지 100% 보존합니다.</li>
+     *   <li>{@code 9:16 → 16:9}: 방송 표준 시네마 블러 앰비언트 배경 위에 선명한 중앙 9:16 영상을 합성해
+     *       유튜브·홈페이지 가로 마스터를 무료($0)로 생성합니다.</li>
+     * </ul>
+     */
+    public Optional<ReframeAspectResult> reframeMasterToAspect(
+            String sourceRawKey,
+            String existingMatteKey,
+            AspectRatioCode targetRatio,
+            boolean upscaleTo1080p
+    ) {
+        if (sourceRawKey == null || sourceRawKey.isBlank() || targetRatio == null
+                || storageService.sizeBytes(sourceRawKey) <= 256L || !isFfmpegAvailable()) {
+            return Optional.empty();
+        }
+        Path rawPath = storageService.resolveManagedPath(sourceRawKey);
+        int[] srcDims = probeVideoDimensions(rawPath, 1280, 720);
+        boolean srcPortrait = srcDims[1] > srcDims[0];
+        boolean wantPortrait = targetRatio == AspectRatioCode.PORTRAIT_9_16;
+        if (srcPortrait == wantPortrait) {
+            return Optional.of(new ReframeAspectResult(sourceRawKey, existingMatteKey, 0.50));
+        }
+
+        int outW = wantPortrait ? (upscaleTo1080p ? 1080 : 720) : (upscaleTo1080p ? 1920 : 1280);
+        int outH = wantPortrait ? (upscaleTo1080p ? 1920 : 1280) : (upscaleTo1080p ? 1080 : 720);
+        double dur = probeClipDurationSec(rawPath, 15);
+        Path mattePath = (existingMatteKey != null && !existingMatteKey.isBlank()
+                && storageService.sizeBytes(existingMatteKey) > 256L)
+                ? storageService.resolveManagedPath(existingMatteKey) : null;
+        double cx = (wantPortrait && mattePath != null) ? probeMatteHorizontalCenter(mattePath, dur) : 0.50;
+
+        String token = newPhysicalMediaToken();
+        String newRawKey = "videos/" + token + "-reframed-raw.mp4";
+        Path newRawPath = storageService.resolveManagedPath(newRawKey);
+        String newMatteKey = null;
+        try {
+            Files.createDirectories(newRawPath.getParent());
+            String cropFilter = null;
+            List<String> cmd = new ArrayList<>();
+            cmd.add(ffmpegBinary());
+            cmd.add("-nostdin");
+            cmd.add("-y");
+            cmd.add("-i");
+            cmd.add(rawPath.toAbsolutePath().toString());
+            if (wantPortrait) {
+                int cropW = Math.min(srcDims[0], ((int) Math.round(srcDims[1] * 9.0 / 16.0)) & ~1);
+                int cropH = srcDims[1] & ~1;
+                int maxX = Math.max(0, srcDims[0] - cropW);
+                int cropX = Math.max(0, Math.min(maxX, (int) Math.round(srcDims[0] * cx - cropW / 2.0)));
+                cropFilter = String.format(Locale.US, "crop=%d:%d:%d:0,scale=%d:%d:flags=lanczos,setsar=1",
+                        cropW, cropH, cropX, outW, outH);
+                cmd.add("-vf");
+                cmd.add(cropFilter);
+            } else {
+                // 9:16 -> 16:9: 방송용 블러 앰비언트 배경 + 선명한 중앙 전경
+                String fc = String.format(Locale.US,
+                        "[0:v]split=2[bg][fg];"
+                                + "[bg]scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,boxblur=26:4,eq=brightness=-0.10:saturation=0.92,setsar=1[bgblur];"
+                                + "[fg]scale=-2:%d:flags=lanczos,setsar=1[fgsharp];"
+                                + "[bgblur][fgsharp]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]",
+                        outW, outH, outW, outH, outH);
+                cmd.add("-filter_complex");
+                cmd.add(fc);
+                cmd.add("-map");
+                cmd.add("[vout]");
+                cmd.add("-map");
+                cmd.add("0:a?");
+            }
+            cmd.add("-c:v");
+            cmd.add("libx264");
+            cmd.add("-preset");
+            cmd.add("fast");
+            cmd.add("-crf");
+            cmd.add("17");
+            cmd.add("-pix_fmt");
+            cmd.add("yuv420p");
+            cmd.add("-c:a");
+            cmd.add("copy");
+            cmd.add("-movflags");
+            cmd.add("+faststart");
+            cmd.add(newRawPath.toAbsolutePath().toString());
+
+            boolean rawOk = executeFfmpeg(cmd) && Files.isRegularFile(newRawPath) && Files.size(newRawPath) > 512L;
+            if (!rawOk) {
+                storageService.deleteQuietly(newRawKey);
+                return Optional.empty();
+            }
+
+            // 16:9 -> 9:16이고 기존 RVM 매트가 있으면 완전히 동일한 크롭 윈도우로 매트도 즉시 크롭 ($0 · <2초)
+            if (wantPortrait && mattePath != null && cropFilter != null) {
+                String candidateMatteKey = "videos/" + token + "-reframed-matte.mp4";
+                Path newMattePath = storageService.resolveManagedPath(candidateMatteKey);
+                List<String> matteCmd = List.of(
+                        ffmpegBinary(), "-nostdin", "-y",
+                        "-i", mattePath.toAbsolutePath().toString(),
+                        "-vf", cropFilter + ",format=yuv420p",
+                        "-an",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                        "-movflags", "+faststart",
+                        newMattePath.toAbsolutePath().toString()
+                );
+                if (executeFfmpeg(matteCmd) && Files.isRegularFile(newMattePath) && Files.size(newMattePath) > 512L) {
+                    newMatteKey = candidateMatteKey;
+                } else {
+                    storageService.deleteQuietly(candidateMatteKey);
+                }
+            }
+            return Optional.of(new ReframeAspectResult(newRawKey, newMatteKey, cx));
+        } catch (Exception e) {
+            log.warn("Failed to reframe master aspect to {}: {}", targetRatio, e.getMessage());
+            storageService.deleteQuietly(newRawKey);
+            if (newMatteKey != null) storageService.deleteQuietly(newMatteKey);
+            return Optional.empty();
+        }
+    }
+
     /** 타임스탬프 기반 효과음(SFX) 믹싱 트리거 레코드. */
     public record SfxTrigger(Path wavPath, double atSec, double gain) {}
 
@@ -2512,6 +2679,27 @@ public class FfmpegVideoComposerService {
                     ? "입학 안내  ipsi.cnsu.ac.kr  |  충남도립대학교"
                     : "입학 안내  ipsi.cnsu.ac.kr";
             return new EndingCardSpec(true, "충남도립대학교  ·  CHUNGNAM STATE UNIVERSITY", safeDept, sub, cta);
+        }
+
+        /** 사용자 커스텀 문구(badgeLine/headline/subline/ctaLine)를 안전하게 덮어씌운 엔딩카드 스펙을 반환합니다 (v5.0). */
+        public EndingCardSpec withOverrides(Map<String, String> overrides) {
+            if (overrides == null || overrides.isEmpty()) {
+                return this;
+            }
+            return new EndingCardSpec(
+                    this.enabled,
+                    pickClean(overrides.get("badgeLine"), this.badgeLine, 64),
+                    pickClean(overrides.get("headline"), this.headline, 64),
+                    pickClean(overrides.get("subline"), this.subline, 96),
+                    pickClean(overrides.get("ctaLine"), this.ctaLine, 80)
+            );
+        }
+
+        private static String pickClean(String raw, String fallback, int maxLen) {
+            if (raw == null || raw.isBlank()) return fallback;
+            String cleaned = raw.replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ").trim();
+            if (cleaned.isEmpty()) return fallback;
+            return cleaned.length() > maxLen ? cleaned.substring(0, maxLen).trim() : cleaned;
         }
     }
 

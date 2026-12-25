@@ -210,24 +210,14 @@ public class TvcfMotionOrchestratorService {
                 ? (req.aspectRatio() == AspectRatioCode.PORTRAIT_9_16 ? new int[] { 1080, 1920 } : new int[] { 1920, 1080 })
                 : fallbackDims;
 
-        // 템플릿이 NONE이면 일반 ASS 자막·엔딩카드 재합성으로 깔끔히 처리
-        if (template == TvcfTemplateCode.NONE) {
-            Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> plain =
-                    composerService.recomposeSubtitlesOnly(
-                            req.requestId(), req.version(), req.rawMasterKey(),
-                            req.subtitleStyle(), req.showWatermark(), req.watermarkText(),
-                            visualClampedCues, req.endingCard(), req.aspectRatio(), req.resolution(), req.durationSec());
-            return plain.map(r -> new TvcfRenderResult(
-                    r.videoStorageKey(), r.videoPublicUrl(), r.thumbnailStorageKey(),
-                    r.rawMasterStorageKey(), req.existingMatteKey(), spec, false, false, 0, visualClampedCues));
-        }
-
+        // v5.0: 템플릿이 NONE(자막·클린 마스터 전용)이어도 사용자가 선택한 시네마 색보정·1080p CAS·MusicGen 덕킹 BGM·
+        // MMAudio Foley·Remotion 애니메이션 엔딩카드를 100% 동일 품질로 적용합니다! (Remotion 모션 타이포와 RVM 매팅만 생략)
         String matteKey = req.existingMatteKey();
         Path mattePath = (matteKey != null && !matteKey.isBlank() && storageService.sizeBytes(matteKey) > 256L)
                 ? storageService.resolveManagedPath(matteKey) : null;
 
         // 1) Subject-Behind-Text 템플릿 + 기존 매트 미존재 시 RTX 4090 RVM 워커 호출
-        if (template.usesBehindSubjectLayer() && mattePath == null) {
+        if (template != TvcfTemplateCode.NONE && template.usesBehindSubjectLayer() && mattePath == null) {
             String generatedMatteKey = requestRvmMatte(rawPath);
             if (generatedMatteKey != null) {
                 matteKey = generatedMatteKey;
@@ -236,7 +226,7 @@ public class TvcfMotionOrchestratorService {
         }
         // v3.1.3 RVM 아트디렉터 자동 배치: 매트의 상단 중앙(y=7..25%)에 인물 머리가 >=13% 걸치는 클로즈업/미디엄 컷은
         // 머리카락에 글자가 1픽셀도 먹히지 않도록 자동으로 우상단 에디토리얼 플로팅 카드(front_side)로 전환!
-        if (template.usesBehindSubjectLayer() && mattePath != null && spec.get("beats") instanceof List<?> rawBeatList) {
+        if (template != TvcfTemplateCode.NONE && template.usesBehindSubjectLayer() && mattePath != null && spec.get("beats") instanceof List<?> rawBeatList) {
             for (int bi = 0; bi < rawBeatList.size(); bi++) {
                 if (rawBeatList.get(bi) instanceof Map<?, ?> bm) {
                     @SuppressWarnings("unchecked")
@@ -256,35 +246,39 @@ public class TvcfMotionOrchestratorService {
         }
 
         // 2) v3.0: 오디오 RMS 에너지 곡선(10Hz) 추출 + Remotion 투명 알파 오버레이(behind / front · 숫자 카운트업 · 라이트리크 전환) + 엔딩카드
-        List<Double> audioEnvelope = composerService.extractAudioEnergyEnvelope(rawPath, 10);
+        List<Double> audioEnvelope = template != TvcfTemplateCode.NONE
+                ? composerService.extractAudioEnergyEnvelope(rawPath, 10)
+                : List.of();
         Path behindTmp = null;
         Path frontTmp = null;
         Path endingCardTmp = null;
         Path foleyTmp = null;
         boolean usedRemotion = false;
         try {
-            Map<String, Object> baseProps = new LinkedHashMap<>(spec);
-            baseProps.put("template", template.getCode());
-            baseProps.put("width", targetDims[0]);
-            baseProps.put("height", targetDims[1]);
-            baseProps.put("fps", (int) Math.round(nativeFps));
-            baseProps.put("durationSec", actualDur);
-            if (!audioEnvelope.isEmpty()) {
-                baseProps.put("audioEnvelope", audioEnvelope);
-            }
-            if (visualCuts != null && !visualCuts.isEmpty()) {
-                baseProps.put("cutPointsSec", visualCuts);
-            }
+            if (template != TvcfTemplateCode.NONE) {
+                Map<String, Object> baseProps = new LinkedHashMap<>(spec);
+                baseProps.put("template", template.getCode());
+                baseProps.put("width", targetDims[0]);
+                baseProps.put("height", targetDims[1]);
+                baseProps.put("fps", (int) Math.round(nativeFps));
+                baseProps.put("durationSec", actualDur);
+                if (!audioEnvelope.isEmpty()) {
+                    baseProps.put("audioEnvelope", audioEnvelope);
+                }
+                if (visualCuts != null && !visualCuts.isEmpty()) {
+                    baseProps.put("cutPointsSec", visualCuts);
+                }
 
-            if (template.usesBehindSubjectLayer()) {
-                Map<String, Object> behindProps = new LinkedHashMap<>(baseProps);
-                behindProps.put("layer", "behind");
-                behindTmp = requestRemotionLayer(behindProps, "behind");
+                if (template.usesBehindSubjectLayer()) {
+                    Map<String, Object> behindProps = new LinkedHashMap<>(baseProps);
+                    behindProps.put("layer", "behind");
+                    behindTmp = requestRemotionLayer(behindProps, "behind");
+                }
+                Map<String, Object> frontProps = new LinkedHashMap<>(baseProps);
+                frontProps.put("layer", "front");
+                frontTmp = requestRemotionLayer(frontProps, "front");
+                usedRemotion = (behindTmp != null || frontTmp != null);
             }
-            Map<String, Object> frontProps = new LinkedHashMap<>(baseProps);
-            frontProps.put("layer", "front");
-            frontTmp = requestRemotionLayer(frontProps, "front");
-            usedRemotion = (behindTmp != null || frontTmp != null);
 
             if (req.endingCard() != null && req.endingCard().enabled()) {
                 endingCardTmp = requestRemotionEndingCard(
@@ -292,8 +286,8 @@ public class TvcfMotionOrchestratorService {
                         String.valueOf(spec.getOrDefault("accentColor", "#E8D28A")));
             }
 
-            // 3) 비트 타임스탬프 기반 방송 SFX 트리거 + 선택적 MusicGen 덕킹 BGM + 선택적 RTX 4090 MMAudio 현장 Foley ($0)
-            List<FfmpegVideoComposerService.SfxTrigger> sfxTriggers = req.sfxEnabled()
+            // 3) 비트 타임스탬프 기반 방송 SFX 트리거(템플릿 활성 시) + 선택적 MusicGen 덕킹 BGM + 선택적 RTX 4090 MMAudio 현장 Foley ($0)
+            List<FfmpegVideoComposerService.SfxTrigger> sfxTriggers = (template != TvcfTemplateCode.NONE && req.sfxEnabled())
                     ? buildSfxTriggersForSpec(template, spec, actualDur)
                     : List.of();
             Path tvcfBgmPath = null;
@@ -422,6 +416,24 @@ public class TvcfMotionOrchestratorService {
         }
         if (overrideSpec != null && overrideSpec.get("foleyEnabled") instanceof Boolean fe) {
             out.put("foleyEnabled", fe);
+        }
+        if (overrideSpec != null && overrideSpec.get("endingCard") instanceof Map<?, ?> ecMap && !ecMap.isEmpty()) {
+            Map<String, String> cleanEc = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : ecMap.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    String k = entry.getKey().toString().trim();
+                    String v = entry.getValue().toString().trim();
+                    if (!k.isEmpty() && !v.isEmpty()) {
+                        cleanEc.put(k, v.length() > 100 ? v.substring(0, 100) : v);
+                    }
+                }
+            }
+            if (!cleanEc.isEmpty()) {
+                out.put("endingCard", cleanEc);
+            }
+        }
+        if (overrideSpec != null && overrideSpec.get("aspectRatio") instanceof String ar && !ar.isBlank()) {
+            out.put("aspectRatio", ar.trim());
         }
 
         List<Map<String, Object>> beats = extractCustomBeats(overrideSpec);

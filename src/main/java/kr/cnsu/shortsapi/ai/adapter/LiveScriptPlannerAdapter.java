@@ -73,10 +73,10 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     private static final Logger log = LoggerFactory.getLogger(LiveScriptPlannerAdapter.class);
     /** 표준 컷 단위 길이(초) — 10~30초 영상을 2~6개의 5초 컷으로 분할 */
     private static final int CUT_SEC = 5;
-    /** 5초 컷 한국어 발화 상한(공백 제외) — 자연스러운 발화 속도 4.2자/초 × 5초 기준 */
-    private static final int MAX_NARRATION_NON_SPACE = 21; // 5초 * 4.2자/초
+    /** 5초 컷 한국어 발화 상한(공백 제외) — v5.0 자연 완결 문장(예: "2027 수시, 충남도립대에서 공직의 꿈을 여세요!") 보존 */
+    private static final int MAX_NARRATION_NON_SPACE = 24;
     /** 공백 포함 최대 글자 수 상한 (자막 가독성 및 Kling 5초 발화 완결 보장) */
-    private static final int MAX_NARRATION_TOTAL_CHARS = 28;
+    private static final int MAX_NARRATION_TOTAL_CHARS = 34;
     /** 마침표·느낌표·물음표·물결이나 '요/다/죠/까/네/자/야'로 끝나면 완결된 문장으로 봅니다. */
     private static final String FINISHED_SENTENCE_ENDINGS = ".!?~요다죠까네자야";
     /** 대사 길이 초과·미완성 컷을 LLM에 일괄 교정 요청하는 최대 재시도 라운드 */
@@ -149,9 +149,12 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     private static final Pattern INVENTED_PAIR_NAME_PREFIX_PATTERN = Pattern.compile(
             "^(?:" + COMMON_INVENTED_NAMES + ")(?:이)?(?:와|과|랑|이랑|·|,)\\s*"
                     + "(?:" + COMMON_INVENTED_NAMES + ")(?:이|가|는|은|도)?\\s*[,:\\-]\\s*");
-    /** 문장이 조사·연결어미로 미완성 종료된 경우 탐지 (예: "캠퍼스 전경으로", "실습실에서" · 단 "학과/결과/효과/성과" 명사는 제외) */
+    /** 문장이 조사·연결어미로 미완성 종료된 경우 탐지 (예: "캠퍼스 전경으로", "공직의 꿈을", "꿈 접을 뻔했지만") */
     private static final Pattern DANGLING_PARTICLE_END_PATTERN = Pattern.compile(
-            "(?:으로|에서|에게|하고|하며|해서|인데|지만|로서|로써|까지|부터|(?<!학|결|효|성)과|[로의와을를은는이가])$");
+            "(?:으로|에서|에게|하고|하며|해서|인데|지만|는데|면서|로서|로써|까지|부터|하는|주는|되는|받는|(?<!학|결|효|성)과|[로의와을를은는이가])$");
+    /** 공식 대학 홍보 영상에 부적절한 반말 종결("달려가!", "해보자!", "만나자!") 탐지 패턴 (v5.0) */
+    private static final Pattern BANMAL_ENDING_PATTERN = Pattern.compile(
+            "(?:달려가|해보자|만나자|시작하자|도전해|함께해|가보자|알아보자|이뤄봐|꿈꿔봐|펼쳐봐)$");
     /** 영문 연출 속 금지된 화면 텍스트·오버레이·현수막·간판 표기 제거 (대사 따옴표 외부 전용) */
     private static final Pattern FORBIDDEN_ONSCREEN_TEXT_PATTERN = Pattern.compile(
             "(?i)(?:,\\s*|\\s+and\\s+)?(?:with\\s+(?:a\\s+|an\\s+|the\\s+)?)?"
@@ -171,10 +174,12 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     private static final Pattern FORBIDDEN_OVERLAY_VERB_PATTERN = Pattern.compile(
             "(?i)(?:,\\s*|\\s+and\\s+)?(?:overlay(?:ing|ed)?|superimpos(?:e|ing|ed)|flash(?:ing|ed)?)"
                     + "\\s+(?:korean\\s+|english\\s+)?(?:text|title|slogan|caption|subtitle|words?|letters?|headline|banner|placard)[^,.;]{0,80}");
-    /** Kling 영문 프롬프트 내 보호해야 할 발화(대화/내레이션) 구문 패턴 (화면 텍스트 제거 시 보존 — speaks/speaking/says/saying 및 naturally/clearly 등 부사·멀티샷 태그 모두 지원) */
+    /** Kling 영문 프롬프트 내 보호해야 할 발화(대화/내레이션) 구문 패턴 (화면 텍스트 제거 시 보존 — speaks/answers/asks/says 및 부사·멀티샷 태그 모두 지원 · v5.0) */
     private static final Pattern PROTECTED_SPEECH_SEGMENT_PATTERN = Pattern.compile(
             "(?i)(?:\\[(?:VO|Says|Speaker\\s+[AB][^\\]\"]*):\"[^\"]*\"\\]|"
-                    + "\\b(?:speaks?|speaking|says?|saying)\\s+(?:(?:clearly|naturally|warmly|brightly|calmly|gently|confidently|softly|solo)\\s+){0,3}in\\s+Korean\\b[^\"\\u201C.;]{0,200}[\"\\u201C][^\"\\u201D]*[\"\\u201D])");
+                    + "\\b(?:speaks?|speaking|says?|saying|answers?|answering|asks?|asking|replies|replying|explains?|explaining)\\s+"
+                    + "(?:(?:clearly|naturally|warmly|brightly|calmly|gently|confidently|softly|solo|off-screen|directly|proudly|enthusiastically|reassuringly|sincerely|cheerfully)\\s+){0,4}"
+                    + "in\\s+Korean\\b[^\"\\u201C.;]{0,220}[\"\\u201C][^\"\\u201D]*[\"\\u201D])");
     /** 발화 구문 바깥의 따옴표로 감싼 한글 문자열('등록금 0원', "지원하세요" 등 화면 텍스트 지시) 제거 */
     private static final Pattern STRAY_QUOTED_HANGUL_PATTERN = Pattern.compile(
             "['\"\\u201C][^'\"\\u201D]*[가-힣][^'\"\\u201D]*['\"\\u201D]");
@@ -193,9 +198,19 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             "(?i)(?:,\\s*|\\s+and\\s+)?\\b(?:(?:he|she|they|the\\s+student|the\\s+same\\s+smiling\\s+student|speaker\\s+[ab])\\s+)?"
                     + "(?:looks?\\s+(?:warmly\\s+)?(?:at|into)\\s+the\\s+camera\\s+and\\s+)?"
                     + "(?:speaks?|speaking|says?|saying)\\s+(?:clearly\\s+)?in\\s+Korean\\b[^\"\\u201C.;]{0,140}[\"\\u201C][^\"\\u201D]*[\"\\u201D]");
-    /** 말하는 컷에서 재작성된 최종 narrationKo와 visualPromptEn 내 따옴표 대사를 동기화 (v2.27) */
+    /** 말하는 컷에서 재작성된 최종 narrationKo와 visualPromptEn 내 따옴표 대사를 동기화 (v5.0: answers/asks/off-screen 포함) */
     private static final Pattern KOREAN_SPEECH_QUOTE_PATTERN = Pattern.compile(
-            "(?i)(\\b(?:speaks?|speaking|says?|saying)\\s+(?:clearly\\s+)?in\\s+Korean\\b[^\"\\u201C.;]{0,140})[\"\\u201C][^\"\\u201D]*[\"\\u201D]");
+            "(?i)(\\b(?:speaks?|speaking|says?|saying|answers?|answering|asks?|asking|replies|replying|explains?|explaining)\\s+"
+                    + "(?:(?:clearly|naturally|warmly|brightly|calmly|gently|confidently|softly|solo|off-screen|directly|proudly|enthusiastically|reassuringly|sincerely|cheerfully)\\s+){0,4}"
+                    + "in\\s+Korean\\b[^\"\\u201C.;]{0,180})[\"\\u201C][^\"\\u201D]*[\"\\u201D]");
+    /** 빈 콜론("in Korean (...): while...") 뒤 누락된 한국어 대사를 자동 복원하기 위한 패턴 (v5.0) */
+    private static final Pattern KOREAN_SPEECH_EMPTY_COLON_PATTERN = Pattern.compile(
+            "(?i)(\\b(?:speaks?|speaking|says?|saying|answers?|answering|asks?|asking|replies|replying|explains?|explaining)\\s+"
+                    + "(?:(?:clearly|naturally|warmly|brightly|calmly|gently|confidently|softly|solo|off-screen|directly|proudly|enthusiastically|reassuringly|sincerely|cheerfully)\\s+){0,4}"
+                    + "in\\s+Korean\\b[^\"\\u201C.;:]{0,160}:\\s*)(?![\"\\u201C])");
+    /** 영문 프롬프트에 인물·학생·손이 이미 묘사되어 있는지 판별 (L-Cut 인물 샷에 'no people in the foreground' 자기모순 부착 방지 · v5.0) */
+    private static final Pattern HAS_VISUAL_PERSON_PATTERN = Pattern.compile(
+            "(?i)\\b(?:student|students|person|people|woman|man|chef|senior|mentor|professor|teammate|stylist|protagonist|hands?|smiling|face|portrait)\\b");
     /** 10개 프롬프트 체크리스트 중 사용자 편집 가능 8개 슬롯의 영문 키 → 자연어 한국어 항목명 매핑 */
     private static final Map<String, String> SLOT_LABELS_KO = createSlotLabelsKo();
     /** S03 코치에서 우선적으로 반드시 채워야 하는 필수 6개 슬롯 순서 */
@@ -1542,6 +1557,12 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             if (quoteMatcher.find()) {
                 p = quoteMatcher.replaceFirst(Matcher.quoteReplacement(quoteMatcher.group(1) + "\"" + safeLine + "\""));
                 speechQuoteSynced = true;
+            } else {
+                Matcher emptyColon = KOREAN_SPEECH_EMPTY_COLON_PATTERN.matcher(p);
+                if (emptyColon.find()) {
+                    p = emptyColon.replaceFirst(Matcher.quoteReplacement(emptyColon.group(1) + "\"" + safeLine + "\" "));
+                    speechQuoteSynced = true;
+                }
             }
         }
         String lower = p.toLowerCase(Locale.ROOT);
@@ -1557,12 +1578,14 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             sb.append(", ").append(ratio == AspectRatioCode.PORTRAIT_9_16 ? "vertical 9:16" : "widescreen 16:9");
         }
         if (!lower.contains("no high school uniforms") && !lower.contains("no school uniforms")) {
-            // 인물이 나오지 않는 컷(1컷 드론 오프닝·인물 없음 영상)에 대학생 묘사를 붙이면 Kling이 학생을 그려 넣음
+            // v5.0: 과잠(college varsity jackets)은 가슴 깨진 자수의 원인이므로 무지 캐주얼 복장으로 통일
             sb.append(includeCharacterRef
-                    ? ", college students in casual clothes or college varsity jackets, no high school uniforms"
+                    ? ", college students in clean unbranded casual outfits with zero chest logos or patches, no high school uniforms"
                     : ", no high school uniforms");
         }
-        if (!includeCharacterRef && !lower.contains("no people in the foreground")) {
+        // v5.0: L-Cut 액션 샷처럼 이미 인물/학생/손이 묘사된 NARRATOR 컷에는 'no people in the foreground' 자기모순 가드를 붙이지 않음
+        if (!includeCharacterRef && !lower.contains("no people in the foreground")
+                && !HAS_VISUAL_PERSON_PATTERN.matcher(p).find()) {
             sb.append(", no people in the foreground");
         }
         if (!lower.contains("no text")) {
@@ -1978,7 +2001,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             return false;
         }
         String coreNoPunct = core.replaceAll("[.!?~…]+$", "").trim();
-        if (coreNoPunct.isEmpty() || DANGLING_PARTICLE_END_PATTERN.matcher(coreNoPunct).find()) {
+        if (coreNoPunct.isEmpty()
+                || DANGLING_PARTICLE_END_PATTERN.matcher(coreNoPunct).find()
+                || BANMAL_ENDING_PATTERN.matcher(coreNoPunct).find()) {
             return false;
         }
         char last = core.charAt(core.length() - 1);
@@ -2050,18 +2075,29 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return polishDanglingNarrationEnding(result.replaceAll("[,·\\s]+$", "").trim());
     }
 
-    /** "충남도립대의 아름다운 캠퍼스 전경으로"처럼 조사로 미완성 종료된 구절을 자연스러운 완결 명사구로 정리합니다 (v2.19). */
+    /** "충남도립대의 아름다운 캠퍼스 전경으로"·"공직의 꿈을"·"달려가!"처럼 미완성 조사/반말로 끝난 대사를 자연스러운 해요체/명사구로 보정합니다 (v5.0). */
     private static String polishDanglingNarrationEnding(String text) {
         if (text == null || text.isBlank()) {
             return "";
         }
         String s = text.trim();
+        String noPunct = s.replaceAll("[.!?~…]+$", "").trim();
+        if (BANMAL_ENDING_PATTERN.matcher(noPunct).find()) {
+            if (noPunct.endsWith("달려가")) return noPunct + "요!";
+            if (noPunct.endsWith("해보자") || noPunct.endsWith("만나자") || noPunct.endsWith("시작하자")
+                    || noPunct.endsWith("가보자") || noPunct.endsWith("알아보자")) {
+                return noPunct.substring(0, noPunct.length() - 1) + "요!";
+            }
+            if (noPunct.endsWith("해") || noPunct.endsWith("봐")) return noPunct + "요!";
+        }
         char last = s.charAt(s.length() - 1);
-        if (FINISHED_SENTENCE_ENDINGS.indexOf(last) >= 0) {
+        if (FINISHED_SENTENCE_ENDINGS.indexOf(last) >= 0
+                && !DANGLING_PARTICLE_END_PATTERN.matcher(noPunct).find()) {
             return s;
         }
-        String stripped = s.replaceFirst("(?:으로|에서|에게|하고|하며|해서|로서|로써|까지|부터)$", "").trim();
-        if (!stripped.equals(s) && stripped.length() >= 6) {
+        String stripped = noPunct.replaceFirst(
+                "(?:으로|에서|에게|하고|하며|해서|로서|로써|까지|부터|지만|는데|면서|하는|주는|되는|받는|[을를은는])$", "").trim();
+        if (!stripped.equals(noPunct) && stripped.length() >= 6) {
             return stripped + "!";
         }
         return s;

@@ -7,6 +7,8 @@ import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaAssetDto;
 import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaListResponseDto;
 import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaSyncRequestDto;
 import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaSyncResultDto;
+import kr.cnsu.shortsapi.campusmedia.dto.CampusPhotoRecommendedResponseDto;
+import kr.cnsu.shortsapi.campusmedia.dto.DepartmentDnaResponseDto;
 import kr.cnsu.shortsapi.campusmedia.service.CampusMediaService;
 import kr.cnsu.shortsapi.storage.service.MediaStorageService;
 import lombok.RequiredArgsConstructor;
@@ -58,6 +60,23 @@ public class CampusMediaController {
                 && "ADMIN".equalsIgnoreCase(jwt.getClaimAsString("role"));
         return campusMediaService.listAssets(
                 scope, deptSlug, deptName, sceneTag, recommendedOnly, q, allowInactive, limit, offset);
+    }
+
+    /** S03 1클릭 "학과 공식 추천 화보 자동 담기" (v5.0). */
+    @GetMapping("/api/v1/campus-photos/recommended")
+    public CampusPhotoRecommendedResponseDto recommended(
+            @RequestParam(required = false, defaultValue = "충남도립대학교") String deptName,
+            @RequestParam(required = false, defaultValue = "4") int limit
+    ) {
+        return campusMediaService.recommendForDepartment(deptName, limit);
+    }
+
+    /** S03 14개 학과 스토리텔링 DNA(공감 훅·반전·공식 팩트·진로·실습복 아크) 조회 (v5.0). */
+    @GetMapping("/api/v1/department-dna")
+    public DepartmentDnaResponseDto departmentDna(
+            @RequestParam(required = false, defaultValue = "충남도립대학교") String dept
+    ) {
+        return campusMediaService.getDepartmentDna(dept);
     }
 
     @GetMapping("/api/v1/campus-photos/{id}/image")

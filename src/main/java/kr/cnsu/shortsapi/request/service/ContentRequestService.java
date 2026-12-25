@@ -23,8 +23,10 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,6 +43,10 @@ import kr.cnsu.shortsapi.ai.service.SubtitleTimingAlignerService;
 import kr.cnsu.shortsapi.ai.service.TvcfMotionOrchestratorService;
 import kr.cnsu.shortsapi.ai.service.VisualFrameQaService;
 import kr.cnsu.shortsapi.audit.service.AuditLogService;
+import kr.cnsu.shortsapi.campusmedia.dto.CampusMediaAssetDto;
+import kr.cnsu.shortsapi.campusmedia.dto.CampusPhotoRecommendedResponseDto;
+import kr.cnsu.shortsapi.campusmedia.dto.DepartmentDnaResponseDto;
+import kr.cnsu.shortsapi.campusmedia.service.CampusMediaService;
 import kr.cnsu.shortsapi.common.enums.AspectRatioCode;
 import kr.cnsu.shortsapi.common.enums.BgmPresetCode;
 import kr.cnsu.shortsapi.common.enums.PhotoRole;
@@ -60,10 +66,12 @@ import kr.cnsu.shortsapi.notification.service.NotificationService;
 import kr.cnsu.shortsapi.request.dto.BulkDeleteRequestDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyRequestDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyResponseDto;
+import kr.cnsu.shortsapi.request.dto.CloneDepartmentRequestDto;
 import kr.cnsu.shortsapi.request.dto.ContentRequestResponseDto;
 import kr.cnsu.shortsapi.request.dto.VideoVersionPlanSnapshotDto;
 import kr.cnsu.shortsapi.request.dto.DashboardSummaryResponseDto;
 import kr.cnsu.shortsapi.request.dto.DownloadUrlResponseDto;
+import kr.cnsu.shortsapi.request.dto.ExportAspectRequestDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsRequestDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsResponseDto;
 import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
@@ -211,6 +219,7 @@ public class ContentRequestService {
     private final FfmpegVideoComposerService composerService;
     private final TvcfMotionOrchestratorService tvcfMotionOrchestratorService;
     private final VisualFrameQaService visualFrameQaService;
+    private final CampusMediaService campusMediaService;
     private final AiPipelineProperties aiProperties;
     private final ObjectMapper objectMapper;
     private final PlatformTransactionManager transactionManager;
@@ -801,6 +810,131 @@ public class ContentRequestService {
         initializeSteps(newId, RequestStatus.DRAFT);
         auditLogService.record(actor.getId(), actor.getName(), "영상 요청 복제",
                 "#" + src.id() + " → #" + newId + " " + copyTitle);
+        return hydrateOne(loadRequestRow(newId));
+    }
+
+    /**
+     * v5.0 1클릭 학과 시리즈 복제("이 컨셉으로 다른 학과 버전 만들기").
+     *
+     * <p>우수 영상(본인 요청 또는 승인·배포 완료된 전사 템플릿)의 검증된 스튜디오 스타일
+     * ({@code tvcfTemplate}, {@code motionSpec}, {@code subtitleStyle}, {@code bgmPreset}, {@code aspectRatio},
+     * {@code durationSec}, {@code ttsVoice})을 그대로 계승하고, 대상 학과의 공식 DSLR 사진과
+     * 학과 스토리텔링 DNA({@code CnsuDepartmentDnaCatalog})로 새 초안을 즉시 구성합니다.
+     * 타인의 비공개 업로드 사진·문서는 절대 복사하지 않습니다.</p>
+     */
+    @Transactional
+    public ContentRequestResponseDto cloneForDepartment(
+            Long actorId,
+            Long requestId,
+            CloneDepartmentRequestDto dto
+    ) {
+        User actor = loadActiveUser(actorId);
+        requireCreatorRole(actor);
+        RequestRow src = loadRequestRowForUpdate(requestId);
+        boolean isOwnerOrAdmin = actor.getRole() == UserRole.ADMIN || actor.getId().equals(src.requesterId());
+        boolean isApprovedTemplate = src.status() == RequestStatus.PUBLISH_PENDING
+                || src.status() == RequestStatus.PUBLISHED;
+        if (!isOwnerOrAdmin && !isApprovedTemplate) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
+                    "본인이 작성한 영상 또는 승인 완료된 우수 영상만 다른 학과 버전으로 복제할 수 있습니다.");
+        }
+
+        String targetDept = CampusMediaService.canonicalDepartmentName(dto.targetDept().trim());
+        boolean autoSwapPhotos = dto.autoSwapOfficialPhotos() == null || dto.autoSwapOfficialPhotos();
+        boolean autoAdaptScript = dto.autoAdaptScript() == null || dto.autoAdaptScript();
+
+        DepartmentDnaResponseDto dna = campusMediaService.getDepartmentDna(targetDept);
+        String newTitle;
+        String newPurpose;
+        String newScript;
+        if (autoAdaptScript) {
+            newTitle = truncate(dna.suggestedTitle(), 160);
+            newPurpose = truncate(dna.suggestedPurpose(), 2000);
+            newScript = truncate(dna.suggestedScript(), 2000);
+        } else {
+            String replacedTitle = src.dept() != null && !src.dept().isBlank() && src.title().contains(src.dept())
+                    ? src.title().replace(src.dept(), targetDept)
+                    : targetDept + " — " + src.title();
+            newTitle = truncate(replacedTitle, 160);
+            newPurpose = src.purpose();
+            newScript = src.scriptText();
+        }
+
+        // 원본 motionSpec에서 색보정·1080p·SFX·Foley 스타일만 계승하고 이전 학과의 beats/endingCard는 새 학과로 초기화
+        Map<String, Object> inheritedStyle = new LinkedHashMap<>();
+        Map<String, Object> srcSpec = tvcfMotionOrchestratorService.parseMotionSpecJson(src.motionSpecJson());
+        for (String styleKey : List.of("colorLook", "upscaleTo1080p", "sfxEnabled", "foleyEnabled", "accentColor")) {
+            if (srcSpec.containsKey(styleKey)) {
+                inheritedStyle.put(styleKey, srcSpec.get(styleKey));
+            }
+        }
+        String newMotionSpecJson = inheritedStyle.isEmpty() ? "{}" : toJson(inheritedStyle);
+
+        List<CampusMediaAssetDto> recommendedPhotos = autoSwapPhotos
+                ? campusMediaService.recommendForDepartment(targetDept, 4).items()
+                : List.of();
+        String newThumbUrl = recommendedPhotos.isEmpty() ? null : recommendedPhotos.get(0).imageUrl();
+
+        SystemPolicyDto policy = policyService.get();
+        LocalDate today = LocalDate.now(KST);
+        LocalDate safeDate = src.desiredPublishDate().isBefore(today)
+                ? today.plusDays(7)
+                : src.desiredPublishDate();
+
+        KeyHolder keyHolder = new GeneratedKeyHolder();
+        jdbcTemplate.update(con -> {
+            PreparedStatement ps = con.prepareStatement(
+                    "INSERT INTO content_requests ("
+                            + "title, dept, requester_id, requester_name, purpose, duration_sec, "
+                            + "resolution, aspect_ratio, bgm_preset, script_mode, script_text, "
+                            + "tts_voice, subtitle_style, show_ai_watermark, desired_publish_date, "
+                            + "status, current_version, total_cost_usd, thumb_color, thumb_image_url, "
+                            + "clarify_answers_json, selected_facts_json, tvcf_template, motion_spec_json"
+                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 1, 0.0000, ?, ?, '{}'::jsonb, '[]'::jsonb, ?, ?::jsonb)",
+                    Statement.RETURN_GENERATED_KEYS);
+            ps.setString(1, newTitle);
+            ps.setString(2, targetDept);
+            ps.setLong(3, actor.getId());
+            ps.setString(4, actor.getName());
+            ps.setString(5, newPurpose);
+            ps.setShort(6, (short) src.durationSec());
+            ps.setString(7, src.resolution().getCode());
+            ps.setString(8, src.aspectRatio().getCode());
+            ps.setString(9, src.bgmPreset().getCode());
+            ps.setString(10, src.scriptMode().name());
+            ps.setString(11, newScript);
+            ps.setString(12, src.ttsVoice());
+            ps.setString(13, src.subtitleStyle().toDbColumnCode());
+            ps.setBoolean(14, policy.enforceAiWatermark() || src.showAiWatermark());
+            ps.setDate(15, Date.valueOf(safeDate));
+            ps.setString(16, src.thumbColor());
+            ps.setString(17, newThumbUrl);
+            ps.setString(18, src.tvcfTemplate().getCode());
+            ps.setString(19, newMotionSpecJson);
+            return ps;
+        }, keyHolder);
+
+        Long newId = extractGeneratedId(keyHolder);
+        int sort = 0;
+        for (CampusMediaAssetDto photo : recommendedPhotos) {
+            String newPhotoId = "ph-" + newId + "-" + UUID.randomUUID().toString().substring(0, 8);
+            String sceneTag = (photo.sceneTag() == null || photo.sceneTag().isBlank()) ? "CLASSROOM_LAB" : photo.sceneTag();
+            jdbcTemplate.update(
+                    "INSERT INTO request_assets (id, request_id, name, color, storage_key, image_url, mime_type, size_bytes, role, scene_tag, description, sort_order) "
+                            + "VALUES (?, ?, ?, ?, NULL, ?, 'image/jpeg', 0, ?, ?, ?, ?)",
+                    newPhotoId, newId,
+                    truncate(photo.title() == null || photo.title().isBlank() ? targetDept + " 공식 사진.jpg" : photo.title() + ".jpg", 120),
+                    "#1B365D",
+                    photo.imageUrl(),
+                    PhotoRole.I2V_REF.name(),
+                    sceneTag,
+                    truncate(photo.description() == null ? "" : photo.description(), 240),
+                    sort++);
+        }
+
+        initializeSteps(newId, RequestStatus.DRAFT);
+        auditLogService.record(actor.getId(), actor.getName(), "학과 시리즈 복제",
+                "#" + src.id() + " (" + src.dept() + ") → #" + newId + " (" + targetDept + ")");
         return hydrateOne(loadRequestRow(newId));
     }
 
@@ -1455,6 +1589,14 @@ public class ContentRequestService {
             String safeVisualPrompt = (scene.visualPromptEn() == null || scene.visualPromptEn().isBlank())
                     ? null
                     : enforceVisualPromptSafety(scene.visualPromptEn(), row.aspectRatio());
+            String normalizedSpeaker = normalizeProposalSpeaker(scene.speaker());
+            String normalizedSpeakerLabel = normalizedSpeaker == null
+                    ? null
+                    : ("NARRATOR".equals(normalizedSpeaker)
+                            ? ""
+                            : (scene.speakerLabel() != null && !scene.speakerLabel().isBlank()
+                                    ? truncate(scene.speakerLabel().trim(), 32)
+                                    : ("B".equals(normalizedSpeaker) ? "선배" : "진행자")));
             int updated;
             if (syncedImageUrl != null) {
                 updated = jdbcTemplate.update(
@@ -1473,6 +1615,14 @@ public class ContentRequestService {
                                 + "image_url = CASE WHEN photo_id IS NULL AND image_url LIKE '/samples/%' THEN image_url ELSE NULL END "
                                 + "WHERE proposal_id = ? AND scene_no = ?",
                         scene.narrationKo().trim(), safeVisualPrompt, safePhotoId,
+                        proposalId, scene.sceneNo());
+            }
+            if (updated > 0 && normalizedSpeaker != null) {
+                jdbcTemplate.update(
+                        "UPDATE proposal_scenes SET speaker = ?, speaker_label = ? "
+                                + "WHERE proposal_id = ? AND scene_no = ?",
+                        normalizedSpeaker,
+                        normalizedSpeakerLabel.isEmpty() ? null : normalizedSpeakerLabel,
                         proposalId, scene.sceneNo());
             }
             if (updated == 0) {
@@ -1810,33 +1960,33 @@ public class ContentRequestService {
                 List<String> selectedFacts,
                 String existingVideoKey,
                 String existingMatteKey,
+                String sourceAudioKey,
                 TvcfTemplateCode template,
                 SubtitleStyleCode subtitleStyle,
                 boolean includeEndingCard,
                 boolean sfxEnabled,
                 boolean refreshMatte,
-                BgmPresetCode bgmPresetOverride,
+                BgmPresetCode effectiveBgmPreset,
                 boolean showWatermark,
                 String watermarkText,
-                Map<String, Object> motionSpecOverride,
-                List<SubtitleCueDto> cues
+                Map<String, Object> mergedMotionSpec,
+                Map<String, String> endingCardOverrides,
+                List<SubtitleCueDto> cues,
+                boolean cuesSupplied,
+                boolean autoAlignRequested
         ) {}
 
         MotionPrecheck pre = txTemplate.execute(status -> {
             User actor = loadActiveUser(actorId);
-            requireReviewerOrAdmin(actor);
             RequestRow row = loadRequestRowForUpdate(requestId);
             enforceCanView(actor, row);
-            if (row.status() != RequestStatus.REVIEW_PENDING) {
-                throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
-                        "검수 대기 상태의 영상만 TVCF 모션을 재합성할 수 있습니다.");
-            }
+            requirePostProductionAccess(actor, row, false);
             if (version != row.currentVersion()) {
                 throw new ApiException(HttpStatus.CONFLICT, "STALE_VERSION",
-                        "최신 버전(v" + row.currentVersion() + ")에서만 TVCF 모션을 재합성할 수 있습니다.");
+                        "최신 버전(v" + row.currentVersion() + ")에서만 무료 리마스터를 적용할 수 있습니다.");
             }
             List<Map<String, Object>> verRows = jdbcTemplate.queryForList(
-                    "SELECT video_s3_key, matte_video_key, cues_json::text AS cues_json "
+                    "SELECT video_s3_key, matte_video_key, cues_json::text AS cues_json, motion_spec_json::text AS motion_spec_json "
                             + "FROM video_versions WHERE request_id = ? AND version = ?",
                     requestId, version);
             if (verRows.isEmpty()) {
@@ -1846,77 +1996,132 @@ public class ContentRequestService {
             Map<String, Object> vr = verRows.get(0);
             String existingKey = (String) vr.get("video_s3_key");
             String existingMatte = (String) vr.get("matte_video_key");
+            String existingVerSpecJson = (String) vr.get("motion_spec_json");
             String cuesRaw = (String) vr.get("cues_json");
-            List<SubtitleCueDto> cues = List.of();
-            if (cuesRaw != null && !cuesRaw.isBlank()) {
-                try {
-                    List<SubtitleCueDto> parsed = objectMapper.readValue(cuesRaw, new TypeReference<List<SubtitleCueDto>>() {});
-                    if (parsed != null) cues = parsed;
-                } catch (Exception ignored) {
-                }
-            }
+            boolean cuesSupplied = dto.cues() != null && !dto.cues().isEmpty();
+            List<SubtitleCueDto> cues = cuesSupplied
+                    ? validateAndNormalizeCues(dto.cues(), row.durationSec())
+                    : parseCueList(cuesRaw);
+
+            List<String> srcKeys = jdbcTemplate.queryForList(
+                    "SELECT source_video_key FROM pipeline_jobs "
+                            + "WHERE request_id = ? AND target_version = ? AND status = 'DONE' "
+                            + "AND source_video_key IS NOT NULL AND source_video_key <> '' "
+                            + "ORDER BY id DESC LIMIT 1",
+                    String.class, requestId, version);
+            String sourceAudioKey = srcKeys.isEmpty() ? null : srcKeys.get(0);
 
             TvcfTemplateCode targetTemplate = dto.tvcfTemplate() != null ? dto.tvcfTemplate() : row.tvcfTemplate();
             SubtitleStyleCode targetStyle = dto.subtitleStyle() != null ? dto.subtitleStyle() : row.subtitleStyle();
             boolean prevEnding = extractIncludeEndingCard(row.clarifyAnswersJson());
             boolean targetEnding = dto.includeEndingCard() != null ? dto.includeEndingCard() : prevEnding;
-            boolean sfxEnabled = dto.sfxEnabled() == null ? aiProperties.getTvcf().isSfxEnabled() : dto.sfxEnabled();
+            // v5.0: 기존 persisted motionSpec + 버전 motionSpec + 신규 override를 깊게 병합해 색보정·1080p·비트·엔딩카드 손실 원천 차단!
+            Map<String, Object> mergedSpec = mergeMotionSpec(
+                    row.motionSpecJson(), existingVerSpecJson, dto.motionSpec(), dto.endingCard(), dto.foleyEnabled());
+            // 템플릿이 바뀌었고 사용자가 커스텀 accentColor를 명시하지 않았으면 새 템플릿의 대표 악센트 컬러를 자연 반영
+            if (dto.tvcfTemplate() != null && dto.tvcfTemplate() != row.tvcfTemplate()
+                    && (dto.motionSpec() == null || !dto.motionSpec().containsKey("accentColor"))) {
+                mergedSpec.remove("accentColor");
+            }
+            boolean sfxEnabled = dto.sfxEnabled() != null
+                    ? dto.sfxEnabled()
+                    : (mergedSpec.get("sfxEnabled") instanceof Boolean sb ? sb : aiProperties.getTvcf().isSfxEnabled());
+            mergedSpec.put("sfxEnabled", sfxEnabled);
             boolean refreshMatte = Boolean.TRUE.equals(dto.refreshMatte());
-            BgmPresetCode bgmOverride = dto.bgmPreset();
-            Map<String, Object> specOverride = dto.motionSpec() != null && !dto.motionSpec().isEmpty()
-                    ? dto.motionSpec()
-                    : Map.of();
+            BgmPresetCode effectiveBgm = dto.bgmPreset() != null ? dto.bgmPreset() : row.bgmPreset();
+            Map<String, String> endingCardOverrides = extractEndingCardMap(mergedSpec);
+            AspectRatioCode versionAspect = resolveVersionAspectRatio(mergedSpec, row.aspectRatio());
             SystemPolicyDto policy = policyService.get();
             boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
 
             return new MotionPrecheck(
                     actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
-                    row.aspectRatio(), row.resolution(),
+                    versionAspect, row.resolution(),
                     row.desiredPublishDate().toString(), parseStringList(row.selectedFactsJson()),
-                    existingKey, existingMatte, targetTemplate, targetStyle, targetEnding,
-                    sfxEnabled, refreshMatte, bgmOverride, showWatermark, policy.aiWatermarkText(), specOverride, cues);
+                    existingKey, existingMatte, sourceAudioKey, targetTemplate, targetStyle, targetEnding,
+                    sfxEnabled, refreshMatte, effectiveBgm, showWatermark, policy.aiWatermarkText(),
+                    mergedSpec, endingCardOverrides, cues, cuesSupplied, Boolean.TRUE.equals(dto.autoAlignTiming()));
         });
+
+        // 2단계(TX 밖): 선택적 음성 싱크 자동 정렬 + 단일 패스 $0 TVCF/색보정/1080p/자막/BGM/엔딩카드 리마스터
+        List<SubtitleCueDto> finalCues = pre.cues();
+        String speechQaJsonToPersist = null;
+        if (pre.autoAlignRequested() && finalCues != null && !finalCues.isEmpty()) {
+            String audioKey = pre.sourceAudioKey();
+            if (audioKey != null && storageService.sizeBytes(audioKey) > 256L && composerService.isFfmpegAvailable()) {
+                double probedSec = composerService.probeClipDurationSec(
+                        storageService.resolveManagedPath(audioKey), pre.durationSec());
+                if (probedSec < pre.durationSec() - 3.5) {
+                    audioKey = null;
+                }
+            }
+            boolean fellBackToBurned = false;
+            if (audioKey == null || storageService.sizeBytes(audioKey) <= 256L) {
+                String rawAudioKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
+                if (rawAudioKey != null && storageService.sizeBytes(rawAudioKey) > 256L) {
+                    audioKey = rawAudioKey;
+                } else {
+                    audioKey = pre.existingVideoKey();
+                    fellBackToBurned = true;
+                }
+            }
+            if (audioKey != null && storageService.sizeBytes(audioKey) > 256L) {
+                double maxAlignEnd = fellBackToBurned ? pre.durationSec() : (pre.durationSec() + 0.5);
+                var aligned = subtitleTimingAlignerService.alignCuesToSingleMedia(
+                        storageService.resolveManagedPath(audioKey), finalCues, pre.durationSec(), maxAlignEnd);
+                finalCues = aligned.cues();
+                if (aligned.speechQa() != null) {
+                    speechQaJsonToPersist = toJson(aligned.speechQa());
+                }
+            }
+        }
 
         String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
         String sourceKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.existingVideoKey();
         FfmpegVideoComposerService.EndingCardSpec endingSpec = pre.includeEndingCard()
                 ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
                         pre.dept(), pre.selectedFacts(), pre.desiredPublishDate())
+                        .withOverrides(pre.endingCardOverrides())
                 : null;
         String effectiveExistingMatte = pre.refreshMatte() ? null : pre.existingMatteKey();
         var renderedOpt = tvcfMotionOrchestratorService.renderTvcfMaster(
                 new TvcfMotionOrchestratorService.TvcfRenderRequest(
                         requestId, version, sourceKey, effectiveExistingMatte,
-                        pre.template(), pre.motionSpecOverride(),
+                        pre.template(), pre.mergedMotionSpec(),
                         pre.title(), pre.dept(), pre.selectedFacts(),
-                        List.of(), pre.cues(), pre.subtitleStyle(),
+                        List.of(), finalCues, pre.subtitleStyle(),
                         pre.showWatermark(), pre.watermarkText(),
                         pre.sfxEnabled(), endingSpec,
                         pre.aspectRatio(), pre.resolution(), pre.durationSec(),
-                        pre.bgmPresetOverride()));
+                        pre.effectiveBgmPreset()));
 
         Map<String, Object> resolvedSpec = renderedOpt.isPresent()
                 ? renderedOpt.get().resolvedMotionSpec()
                 : tvcfMotionOrchestratorService.buildEffectiveMotionSpec(
-                        pre.template(), pre.motionSpecOverride(), pre.title(), pre.dept(),
-                        pre.selectedFacts(), List.of(), pre.cues(), pre.durationSec());
+                        pre.template(), pre.mergedMotionSpec(), pre.title(), pre.dept(),
+                        pre.selectedFacts(), List.of(), finalCues, pre.durationSec());
         String resolvedSpecJson = toJson(resolvedSpec);
-        String bgmNote = (pre.bgmPresetOverride() != null && pre.bgmPresetOverride() != BgmPresetCode.NONE)
-                ? ", AI덕킹BGM " + pre.bgmPresetOverride().getCode() : "";
-        String versionNote = truncate("TVCF 모션 재합성 (" + pre.template().getCode()
-                + ", 자막 " + pre.subtitleStyle().getCode() + bgmNote + ") ($0)", 255);
+        List<SubtitleCueDto> cuesToPersist = (renderedOpt.isPresent()
+                && renderedOpt.get().resolvedCues() != null && !renderedOpt.get().resolvedCues().isEmpty())
+                ? renderedOpt.get().resolvedCues() : finalCues;
+        String bgmNote = (pre.effectiveBgmPreset() != null && pre.effectiveBgmPreset() != BgmPresetCode.NONE)
+                ? ", AI덕킹BGM " + pre.effectiveBgmPreset().getCode() : "";
+        String cueNote = pre.cuesSupplied() ? " + 자막 교정" : "";
+        String versionNote = truncate("통합 리마스터 (" + pre.template().getCode()
+                + ", 자막 " + pre.subtitleStyle().getCode() + cueNote + bgmNote + ") ($0)", 255);
+        final String finalQaJson = speechQaJsonToPersist;
 
         String[] oldKeyToDelete = { null };
         ContentRequestResponseDto response;
         try {
             response = txTemplate.execute(status -> {
                 User actor = loadActiveUser(actorId);
-                requireReviewerOrAdmin(actor);
                 RequestRow lockedRow = loadRequestRowForUpdate(requestId);
                 enforceCanView(actor, lockedRow);
-                if (lockedRow.status() != RequestStatus.REVIEW_PENDING || lockedRow.currentVersion() != version) {
-                    throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
-                            "재합성 중 검수 상태 또는 버전이 변경되었습니다.");
+                requirePostProductionAccess(actor, lockedRow, false);
+                if (lockedRow.currentVersion() != version) {
+                    throw new ApiException(HttpStatus.CONFLICT, "STALE_VERSION",
+                            "재합성 중 최신 버전이 변경되었습니다.");
                 }
                 List<String> curKeys = jdbcTemplate.queryForList(
                         "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND version = ?",
@@ -1926,17 +2131,18 @@ public class ContentRequestService {
                             "다른 사용자가 방금 영상을 수정했습니다. 새로고침 후 다시 시도해 주세요.");
                 }
                 String newThumbUrl = null;
+                String updatedCuesJson = (cuesToPersist != null && !cuesToPersist.isEmpty())
+                        ? toJson(cuesToPersist) : null;
                 if (renderedOpt.isPresent()) {
                     var res = renderedOpt.get();
-                    String updatedCuesJson = (res.resolvedCues() != null && !res.resolvedCues().isEmpty())
-                            ? toJson(res.resolvedCues()) : null;
                     jdbcTemplate.update(
                             "UPDATE video_versions SET video_s3_key = ?, video_url = ?, note = ?, "
                                     + "cues_json = COALESCE(CAST(? AS jsonb), cues_json), "
-                                    + "matte_video_key = COALESCE(?, matte_video_key), motion_spec_json = ?::jsonb "
+                                    + "matte_video_key = COALESCE(?, matte_video_key), motion_spec_json = ?::jsonb, "
+                                    + "speech_qa_json = COALESCE(CAST(? AS jsonb), speech_qa_json) "
                                     + "WHERE request_id = ? AND version = ?",
                             res.videoStorageKey(), res.videoPublicUrl(), versionNote,
-                            updatedCuesJson, res.matteVideoKey(), resolvedSpecJson, requestId, version);
+                            updatedCuesJson, res.matteVideoKey(), resolvedSpecJson, finalQaJson, requestId, version);
                     if (!Objects.equals(pre.existingVideoKey(), res.videoStorageKey())) {
                         oldKeyToDelete[0] = pre.existingVideoKey();
                         if (res.thumbnailStorageKey() != null) {
@@ -1945,15 +2151,17 @@ public class ContentRequestService {
                     }
                 } else {
                     jdbcTemplate.update(
-                            "UPDATE video_versions SET note = ?, motion_spec_json = ?::jsonb WHERE request_id = ? AND version = ?",
-                            versionNote, resolvedSpecJson, requestId, version);
+                            "UPDATE video_versions SET note = ?, cues_json = COALESCE(CAST(? AS jsonb), cues_json), "
+                                    + "motion_spec_json = ?::jsonb, speech_qa_json = COALESCE(CAST(? AS jsonb), speech_qa_json) "
+                                    + "WHERE request_id = ? AND version = ?",
+                            versionNote, updatedCuesJson, resolvedSpecJson, finalQaJson, requestId, version);
                 }
                 String updatedClarifyJson = serializeClarifyWithMeta(
                         parseClarifyAnswers(lockedRow.clarifyAnswersJson()),
                         lockedRow.clarifyAnswersJson(),
                         pre.subtitleStyle(), null, pre.includeEndingCard());
-                String effectiveBgmCode = (pre.bgmPresetOverride() != null && pre.bgmPresetOverride() != BgmPresetCode.NONE)
-                        ? pre.bgmPresetOverride().getCode()
+                String effectiveBgmCode = pre.effectiveBgmPreset() != null
+                        ? pre.effectiveBgmPreset().getCode()
                         : lockedRow.bgmPreset().getCode();
                 jdbcTemplate.update(
                         "UPDATE content_requests SET tvcf_template = ?, motion_spec_json = ?::jsonb, "
@@ -1975,10 +2183,228 @@ public class ContentRequestService {
             });
             throw e;
         }
+        if (cuesToPersist != null && !cuesToPersist.isEmpty()) {
+            try {
+                Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + version + ".srt");
+                subtitleSrtService.writeSrtFile(srtPath, cuesToPersist);
+            } catch (Exception e) {
+                log.warn("Failed to rewrite SRT after unified remaster #{} v{}: {}", requestId, version, e.getMessage());
+            }
+        }
         if (oldKeyToDelete[0] != null) {
-            storageService.deleteQuietly(oldKeyToDelete[0]);
-            storageService.deleteQuietly(FfmpegVideoComposerService.extractThumbnailKey(oldKeyToDelete[0]));
-            storageService.deleteQuietly(FfmpegVideoComposerService.extractRawMasterKey(oldKeyToDelete[0]));
+            Set<String> oldFiles = new LinkedHashSet<>();
+            oldFiles.add(oldKeyToDelete[0]);
+            String oldThumb = FfmpegVideoComposerService.extractThumbnailKey(oldKeyToDelete[0]);
+            if (oldThumb != null) oldFiles.add(oldThumb);
+            String oldRaw = FfmpegVideoComposerService.extractRawMasterKey(oldKeyToDelete[0]);
+            if (oldRaw != null) oldFiles.add(oldRaw);
+            filterUnreferencedStorageKeys(oldFiles).forEach(storageService::deleteQuietly);
+        }
+        return response;
+    }
+
+    /**
+     * v5.0 S06 검수실 $0 1클릭 멀티포맷 마스터 변환 ({@code 16:9 ↔ 9:16}).
+     *
+     * <p>기존 영상의 클린 마스터({@code *-raw.mp4}) 및 RVM 인물 매트({@code *-matte.mp4})를
+     * 대상 화면비로 스마트 리프레임한 뒤 대상 화면비 전용 Remotion 타이포·안전영역 ASS 자막·엔딩카드를
+     * 단일 패스로 합성해 신규 버전({@code currentVersion + 1})으로 저장합니다.
+     * 기존 버전({@code v1})은 그대로 보존되므로 16:9 유튜브 마스터와 9:16 쇼츠/릴스 마스터를
+     * Kling 추가 결제 $0으로 모두 다운로드할 수 있습니다.</p>
+     */
+    public ContentRequestResponseDto exportAspectRatio(
+            Long actorId,
+            Long requestId,
+            int version,
+            ExportAspectRequestDto dto
+    ) {
+        Object lock = subtitleEditLockStripes[Math.floorMod(Long.hashCode(requestId), SUBTITLE_LOCK_STRIPES)];
+        synchronized (lock) {
+            return exportAspectRatioLocked(actorId, requestId, version, dto);
+        }
+    }
+
+    private ContentRequestResponseDto exportAspectRatioLocked(
+            Long actorId,
+            Long requestId,
+            int version,
+            ExportAspectRequestDto dto
+    ) {
+        TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
+        record AspectPrecheck(
+                Long actorIdVal,
+                String actorName,
+                String title,
+                String dept,
+                int durationSec,
+                VideoResolution resolution,
+                String desiredPublishDate,
+                List<String> selectedFacts,
+                String existingVideoKey,
+                String existingMatteKey,
+                TvcfTemplateCode template,
+                SubtitleStyleCode subtitleStyle,
+                boolean includeEndingCard,
+                boolean sfxEnabled,
+                BgmPresetCode bgmPreset,
+                boolean showWatermark,
+                String watermarkText,
+                Map<String, Object> mergedMotionSpec,
+                Map<String, String> endingCardOverrides,
+                List<SubtitleCueDto> cues,
+                AspectRatioCode targetAspect,
+                boolean upscale1080p,
+                int nextVersion
+        ) {}
+
+        AspectPrecheck pre = txTemplate.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            RequestRow row = loadRequestRowForUpdate(requestId);
+            enforceCanView(actor, row);
+            requirePostProductionAccess(actor, row, true);
+            List<Map<String, Object>> verRows = jdbcTemplate.queryForList(
+                    "SELECT video_s3_key, matte_video_key, cues_json::text AS cues_json, motion_spec_json::text AS motion_spec_json "
+                            + "FROM video_versions WHERE request_id = ? AND version = ?",
+                    requestId, version);
+            if (verRows.isEmpty()) {
+                throw new ApiException(HttpStatus.NOT_FOUND, "VERSION_NOT_FOUND",
+                        "원본 영상 버전(v" + version + ")을 찾을 수 없습니다.");
+            }
+            Map<String, Object> vr = verRows.get(0);
+            String existingKey = (String) vr.get("video_s3_key");
+            String existingMatte = (String) vr.get("matte_video_key");
+            String existingVerSpecJson = (String) vr.get("motion_spec_json");
+            List<SubtitleCueDto> cues = parseCueList((String) vr.get("cues_json"));
+            Map<String, Object> mergedSpec = mergeMotionSpec(
+                    row.motionSpecJson(), existingVerSpecJson, null, null, null);
+            boolean upscale = dto.upscaleTo1080p() != null ? dto.upscaleTo1080p() : true;
+            mergedSpec.put("upscaleTo1080p", upscale);
+            mergedSpec.put("aspectRatio", dto.targetAspectRatio().getCode());
+            // 리프레임 새 버전은 대상 비율에 맞게 RVM placement를 자동 재계산하도록 기존 placement 제거
+            if (mergedSpec.get("beats") instanceof List<?> beatList) {
+                for (Object item : beatList) {
+                    if (item instanceof Map<?, ?> bm) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> mutableBeat = (Map<String, Object>) bm;
+                        mutableBeat.remove("placement");
+                    }
+                }
+            }
+            Integer maxVer = jdbcTemplate.queryForObject(
+                    "SELECT COALESCE(MAX(version), 0) FROM video_versions WHERE request_id = ?",
+                    Integer.class, requestId);
+            int nextVer = Math.max(row.currentVersion(), maxVer == null ? 0 : maxVer) + 1;
+            SystemPolicyDto policy = policyService.get();
+            boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
+            boolean includeEnding = extractIncludeEndingCard(row.clarifyAnswersJson());
+            boolean sfxEnabled = mergedSpec.get("sfxEnabled") instanceof Boolean sb
+                    ? sb : aiProperties.getTvcf().isSfxEnabled();
+            return new AspectPrecheck(
+                    actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
+                    row.resolution(), row.desiredPublishDate().toString(),
+                    parseStringList(row.selectedFactsJson()),
+                    existingKey, existingMatte, row.tvcfTemplate(), row.subtitleStyle(),
+                    includeEnding, sfxEnabled, row.bgmPreset(), showWatermark, policy.aiWatermarkText(),
+                    mergedSpec, extractEndingCardMap(mergedSpec), cues, dto.targetAspectRatio(), upscale, nextVer);
+        });
+
+        String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
+        String sourceKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.existingVideoKey();
+        if (sourceKey == null || storageService.sizeBytes(sourceKey) <= 256L) {
+            throw new ApiException(HttpStatus.CONFLICT, "RAW_MASTER_MISSING",
+                    "원본 영상 파일이 없어 멀티포맷 변환을 진행할 수 없습니다.");
+        }
+
+        // 2단계(TX 밖): RVM 인물 중심 스마트 리프레임 + 대상 화면비 TVCF/Remotion/ASS 단일 패스 렌더링 ($0)
+        var reframeOpt = composerService.reframeMasterToAspect(
+                sourceKey, pre.existingMatteKey(), pre.targetAspect(), pre.upscale1080p());
+        if (reframeOpt.isEmpty()) {
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "ASPECT_REFRAME_FAILED",
+                    "멀티포맷 영상 변환에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+        }
+        var reframed = reframeOpt.get();
+        boolean tempRawCreated = !Objects.equals(reframed.reframedRawKey(), sourceKey);
+        boolean tempMatteCreated = reframed.reframedMatteKey() != null
+                && !Objects.equals(reframed.reframedMatteKey(), pre.existingMatteKey());
+        FfmpegVideoComposerService.EndingCardSpec endingSpec = pre.includeEndingCard()
+                ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
+                        pre.dept(), pre.selectedFacts(), pre.desiredPublishDate())
+                        .withOverrides(pre.endingCardOverrides())
+                : null;
+        Optional<TvcfMotionOrchestratorService.TvcfRenderResult> renderedOpt;
+        try {
+            renderedOpt = tvcfMotionOrchestratorService.renderTvcfMaster(
+                    new TvcfMotionOrchestratorService.TvcfRenderRequest(
+                            requestId, pre.nextVersion(), reframed.reframedRawKey(), reframed.reframedMatteKey(),
+                            pre.template(), pre.mergedMotionSpec(),
+                            pre.title(), pre.dept(), pre.selectedFacts(),
+                            List.of(), pre.cues(), pre.subtitleStyle(),
+                            pre.showWatermark(), pre.watermarkText(),
+                            pre.sfxEnabled(), endingSpec,
+                            pre.targetAspect(), pre.resolution(), pre.durationSec(),
+                            pre.bgmPreset()));
+        } finally {
+            if (tempRawCreated) {
+                storageService.deleteQuietly(reframed.reframedRawKey());
+            }
+        }
+        if (renderedOpt.isEmpty()) {
+            if (tempMatteCreated) {
+                storageService.deleteQuietly(reframed.reframedMatteKey());
+            }
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "ASPECT_RENDER_FAILED",
+                    "대상 화면비 마스터 합성에 실패했습니다.");
+        }
+
+        var res = renderedOpt.get();
+        Map<String, Object> resolvedSpec = new LinkedHashMap<>(res.resolvedMotionSpec());
+        resolvedSpec.put("aspectRatio", pre.targetAspect().getCode());
+        resolvedSpec.put("reframedFromVersion", version);
+        resolvedSpec.put("subjectCenterX", Math.round(reframed.subjectCenterX() * 100.0) / 100.0);
+        String resolvedSpecJson = toJson(resolvedSpec);
+        List<SubtitleCueDto> finalCues = (res.resolvedCues() != null && !res.resolvedCues().isEmpty())
+                ? res.resolvedCues() : pre.cues();
+        String ratioLabel = pre.targetAspect() == AspectRatioCode.PORTRAIT_9_16
+                ? "쇼츠·릴스(9:16) 멀티포맷 무료 변환" : "유튜브 가로(16:9) 멀티포맷 무료 변환";
+        String versionNote = truncate(ratioLabel + " (v" + version + " 기반 · $0)", 255);
+        String resCode = pre.upscale1080p() ? "1080p" : pre.resolution().getCode();
+
+        ContentRequestResponseDto response;
+        try {
+            response = txTemplate.execute(status -> {
+                User actor = loadActiveUser(actorId);
+                RequestRow lockedRow = loadRequestRowForUpdate(requestId);
+                enforceCanView(actor, lockedRow);
+                requirePostProductionAccess(actor, lockedRow, true);
+                jdbcTemplate.update(
+                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note, matte_video_key, motion_spec_json) "
+                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?::jsonb)",
+                        requestId, pre.nextVersion(), resCode,
+                        res.videoStorageKey(), res.videoPublicUrl(),
+                        toJson(finalCues), versionNote, res.matteVideoKey(), resolvedSpecJson);
+                jdbcTemplate.update(
+                        "UPDATE content_requests SET current_version = ?, updated_at = NOW() WHERE id = ?",
+                        pre.nextVersion(), requestId);
+                auditLogService.record(actor.getId(), actor.getName(), ratioLabel + " ($0)",
+                        "#" + requestId + " v" + version + " → v" + pre.nextVersion() + " (" + pre.targetAspect().getCode() + ")");
+                return hydrateOne(loadRequestRow(requestId));
+            });
+        } catch (RuntimeException e) {
+            storageService.deleteQuietly(res.videoStorageKey());
+            storageService.deleteQuietly(res.thumbnailStorageKey());
+            storageService.deleteQuietly(res.rawMasterStorageKey());
+            if (tempMatteCreated) {
+                storageService.deleteQuietly(reframed.reframedMatteKey());
+            }
+            throw e;
+        }
+        if (finalCues != null && !finalCues.isEmpty()) {
+            try {
+                Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + pre.nextVersion() + ".srt");
+                subtitleSrtService.writeSrtFile(srtPath, finalCues);
+            } catch (Exception e) {
+                log.warn("Failed to write SRT for reframed #{} v{}: {}", requestId, pre.nextVersion(), e.getMessage());
+            }
         }
         return response;
     }
@@ -2005,9 +2431,9 @@ public class ContentRequestService {
 
         QaPrecheck pre = txTemplate.execute(status -> {
             User actor = loadActiveUser(actorId);
-            requireReviewerOrAdmin(actor);
             RequestRow row = loadRequestRow(requestId);
             enforceCanView(actor, row);
+            requirePostProductionAccess(actor, row, true);
             List<Map<String, Object>> verRows = jdbcTemplate.queryForList(
                     "SELECT video_s3_key, cues_json::text AS cues_json, speech_qa_json::text AS speech_qa_json "
                             + "FROM video_versions WHERE request_id = ? AND version = ?",
@@ -2063,9 +2489,9 @@ public class ContentRequestService {
         final String finalQaJson = mergedQaJson;
         return txTemplate.execute(status -> {
             User actor = loadActiveUser(actorId);
-            requireReviewerOrAdmin(actor);
             RequestRow row = loadRequestRowForUpdate(requestId);
             enforceCanView(actor, row);
+            requirePostProductionAccess(actor, row, true);
             jdbcTemplate.update(
                     "UPDATE video_versions SET speech_qa_json = ?::jsonb WHERE request_id = ? AND version = ?",
                     finalQaJson, requestId, version);
@@ -2108,6 +2534,9 @@ public class ContentRequestService {
                 String existingVideoKey,
                 String existingMatteKey,
                 TvcfTemplateCode tvcfTemplate,
+                BgmPresetCode bgmPreset,
+                Map<String, Object> mergedMotionSpec,
+                Map<String, String> endingCardOverrides,
                 String sourceAudioKey,
                 SubtitleStyleCode style,
                 boolean styleChanged,
@@ -2121,80 +2550,18 @@ public class ContentRequestService {
 
         SubtitlePrecheck pre = txTemplate.execute(status -> {
             User actor = loadActiveUser(actorId);
-            requireReviewerOrAdmin(actor);
             RequestRow row = loadRequestRowForUpdate(requestId);
             enforceCanView(actor, row);
-            if (row.status() != RequestStatus.REVIEW_PENDING) {
-                throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
-                        "검수 대기 상태의 영상만 자막을 수정할 수 있습니다.");
-            }
+            requirePostProductionAccess(actor, row, false);
             if (version != row.currentVersion()) {
                 throw new ApiException(HttpStatus.CONFLICT, "STALE_VERSION",
                         "최신 버전(v" + row.currentVersion() + ")에서만 자막을 수정할 수 있습니다.");
             }
 
-            List<SubtitleCueDto> normalized = new ArrayList<>();
-            double prevEndSec = 0.0;
-            for (int i = 0; i < dto.cues().size(); i++) {
-                SubtitleCueDto cue = dto.cues().get(i);
-                String rawText = cue.text() == null ? "" : cue.text();
-                String rawLabel = cue.sceneLabel() == null ? "" : cue.sceneLabel();
-                String rawSpeaker = cue.speaker() == null ? "" : cue.speaker();
-                if (containsDisallowedControlChar(rawText)
-                        || containsDisallowedControlChar(rawLabel)
-                        || containsDisallowedControlChar(rawSpeaker)) {
-                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
-                            (i + 1) + "컷 자막에 허용되지 않는 제어 문자가 포함되어 있습니다.");
-                }
-                // V8 화자명(speaker) 정규화(유니코드 공백·제어문자·ASS/HTML 태그 정리) 및 빈 텍스트 방지
-                String speaker = SubtitleCueDto.normalizeSpeaker(rawSpeaker);
-                String text = rawText.replaceAll("[\\u3000\\u00A0]+", " ").strip();
-                String visibleText = text
-                        .replaceAll("\\{[^}]*\\}", "")
-                        .replaceAll("<[^>]*>", "")
-                        .replaceAll("[<>{}\\\\]", "")
-                        .strip();
-                if (text.isEmpty() || text.length() > 60 || visibleText.isEmpty()) {
-                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
-                            (i + 1) + "컷 자막은 서식 태그 제외 1~60자 사이로 입력해 주세요.");
-                }
-                String cleanSceneLabel = rawLabel
-                        .replaceAll("[\\r\\n\\t]+", " ")
-                        .replaceAll("[\\s\\u3000\\u00A0]+", " ")
-                        .strip();
-                if (cleanSceneLabel.isEmpty()) {
-                    cleanSceneLabel = (i + 1) + "컷";
-                } else if (cleanSceneLabel.length() > 60) {
-                    cleanSceneLabel = cleanSceneLabel.substring(0, 60).strip();
-                }
-                // 타임코드는 0.1초 단위 반올림 후 컷 간 겹침과 전체 길이(+0.6초 여유) 초과 여부를 검증
-                double roundedStart = Math.round(cue.startSec() * 10.0) / 10.0;
-                double roundedEnd = Math.round(cue.endSec() * 10.0) / 10.0;
-                if (roundedStart < 0.0 || roundedEnd <= roundedStart) {
-                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
-                            (i + 1) + "컷 종료 시점은 시작 시점보다 커야 합니다.");
-                }
-                if (roundedStart + 0.001 < prevEndSec) {
-                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
-                            (i + 1) + "컷 시작 시점(" + roundedStart + "초)이 이전 컷 종료 시점(" + prevEndSec + "초)과 겹칩니다.");
-                }
-                if (roundedEnd > row.durationSec() + 0.6) {
-                    throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
-                            (i + 1) + "컷 종료 시점(" + roundedEnd + "초)이 영상 길이(" + row.durationSec() + "초)를 초과합니다.");
-                }
-                prevEndSec = roundedEnd;
-                normalized.add(new SubtitleCueDto(
-                        i + 1,
-                        roundedStart,
-                        roundedEnd,
-                        cleanSceneLabel,
-                        text,
-                        speaker
-                ));
-            }
+            List<SubtitleCueDto> normalized = validateAndNormalizeCues(dto.cues(), row.durationSec());
 
             List<Map<String, Object>> verInfoRows = jdbcTemplate.queryForList(
-                    "SELECT video_s3_key, matte_video_key FROM video_versions WHERE request_id = ? AND version = ?",
+                    "SELECT video_s3_key, matte_video_key, motion_spec_json::text AS motion_spec_json FROM video_versions WHERE request_id = ? AND version = ?",
                     requestId, version);
             if (verInfoRows.isEmpty()) {
                 throw new ApiException(HttpStatus.NOT_FOUND, "VERSION_NOT_FOUND",
@@ -2202,6 +2569,11 @@ public class ContentRequestService {
             }
             String existingKey = (String) verInfoRows.get(0).get("video_s3_key");
             String existingMatte = (String) verInfoRows.get(0).get("matte_video_key");
+            String existingVerSpecJson = (String) verInfoRows.get(0).get("motion_spec_json");
+            // v5.0: 자막 저장 시 기존 색보정·1080p CAS·커스텀 비트·엔딩카드·AI 덕킹 BGM이 증발하지 않도록 깊은 병합 보존!
+            Map<String, Object> mergedSpec = mergeMotionSpec(row.motionSpecJson(), existingVerSpecJson, null, null, null);
+            Map<String, String> endingOverrides = extractEndingCardMap(mergedSpec);
+            AspectRatioCode versionAspect = resolveVersionAspectRatio(mergedSpec, row.aspectRatio());
             // V7 연속 마스터(무자막·무BGM 원본 음성 트랙)가 있으면 음성 싱크 정렬 1순위로 사용
             List<String> sourceKeys = jdbcTemplate.queryForList(
                     "SELECT source_video_key FROM pipeline_jobs "
@@ -2220,9 +2592,10 @@ public class ContentRequestService {
             boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
             return new SubtitlePrecheck(
                     actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
-                    row.aspectRatio(), row.resolution(),
+                    versionAspect, row.resolution(),
                     row.desiredPublishDate().toString(), parseStringList(row.selectedFactsJson()),
-                    existingKey, existingMatte, row.tvcfTemplate(), sourceAudioKey, effectiveStyle, styleChanged,
+                    existingKey, existingMatte, row.tvcfTemplate(), row.bgmPreset(),
+                    mergedSpec, endingOverrides, sourceAudioKey, effectiveStyle, styleChanged,
                     effectiveEndingCard, endingCardChanged,
                     Boolean.TRUE.equals(dto.autoAlignTiming()),
                     showWatermark, policy.aiWatermarkText(), List.copyOf(normalized));
@@ -2282,35 +2655,33 @@ public class ContentRequestService {
         FfmpegVideoComposerService.EndingCardSpec endingSpec = pre.includeEndingCard()
                 ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
                         pre.dept(), pre.selectedFacts(), pre.desiredPublishDate())
+                        .withOverrides(pre.endingCardOverrides())
                 : null;
-        // v2.1: TVCF 템플릿이 적용된 영상에서 자막만 수정·싱크 재정렬해도 TVCF 모션·RVM·SFX가 사라지지 않도록 TVCF 오케스트레이터로 라우팅!
+        // v5.0: TVCF 템플릿·색보정·1080p CAS·AI 덕킹 BGM·엔딩카드 커스텀을 100% 보존하기 위해 항상 TVCF 오케스트레이터로 통합 라우팅!
         java.util.Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> recomposed;
         String updatedMotionSpecJson = null;
         String updatedMatteKey = null;
-        if (pre.tvcfTemplate() != null && pre.tvcfTemplate() != TvcfTemplateCode.NONE) {
-            String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
-            String sourceKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.existingVideoKey();
-            var tvcfOpt = tvcfMotionOrchestratorService.renderTvcfMaster(
-                    new TvcfMotionOrchestratorService.TvcfRenderRequest(
-                            requestId, version, sourceKey, pre.existingMatteKey(),
-                            pre.tvcfTemplate(), Map.of(),
-                            pre.title(), pre.dept(), pre.selectedFacts(),
-                            List.of(), cuesToPersist, pre.style(),
-                            pre.showWatermark(), pre.watermarkText(),
-                            aiProperties.getTvcf().isSfxEnabled(), endingSpec,
-                            pre.aspectRatio(), pre.resolution(), pre.durationSec()));
-            if (tvcfOpt.isPresent()) {
-                var r = tvcfOpt.get();
-                updatedMotionSpecJson = toJson(r.resolvedMotionSpec());
-                updatedMatteKey = r.matteVideoKey();
-                recomposed = java.util.Optional.of(new FfmpegVideoComposerService.SubtitleRecomposeResult(
-                        r.videoStorageKey(), r.videoPublicUrl(), r.thumbnailStorageKey(), r.rawMasterStorageKey()));
-            } else {
-                recomposed = composerService.recomposeSubtitlesOnly(
-                        requestId, version, pre.existingVideoKey(), pre.style(),
-                        pre.showWatermark(), pre.watermarkText(), cuesToPersist, endingSpec,
-                        pre.aspectRatio(), pre.resolution(), pre.durationSec());
-            }
+        String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
+        String sourceKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.existingVideoKey();
+        boolean sfxEnabled = pre.mergedMotionSpec().get("sfxEnabled") instanceof Boolean sb
+                ? sb : aiProperties.getTvcf().isSfxEnabled();
+        var tvcfOpt = tvcfMotionOrchestratorService.renderTvcfMaster(
+                new TvcfMotionOrchestratorService.TvcfRenderRequest(
+                        requestId, version, sourceKey, pre.existingMatteKey(),
+                        pre.tvcfTemplate() == null ? TvcfTemplateCode.NONE : pre.tvcfTemplate(),
+                        pre.mergedMotionSpec(),
+                        pre.title(), pre.dept(), pre.selectedFacts(),
+                        List.of(), cuesToPersist, pre.style(),
+                        pre.showWatermark(), pre.watermarkText(),
+                        sfxEnabled, endingSpec,
+                        pre.aspectRatio(), pre.resolution(), pre.durationSec(),
+                        pre.bgmPreset()));
+        if (tvcfOpt.isPresent()) {
+            var r = tvcfOpt.get();
+            updatedMotionSpecJson = toJson(r.resolvedMotionSpec());
+            updatedMatteKey = r.matteVideoKey();
+            recomposed = java.util.Optional.of(new FfmpegVideoComposerService.SubtitleRecomposeResult(
+                    r.videoStorageKey(), r.videoPublicUrl(), r.thumbnailStorageKey(), r.rawMasterStorageKey()));
         } else {
             recomposed = composerService.recomposeSubtitlesOnly(
                     requestId, version, pre.existingVideoKey(), pre.style(),
@@ -2326,12 +2697,12 @@ public class ContentRequestService {
         try {
             response = txTemplate.execute(status -> {
                 User actor = loadActiveUser(actorId);
-                requireReviewerOrAdmin(actor);
                 RequestRow lockedRow = loadRequestRowForUpdate(requestId);
                 enforceCanView(actor, lockedRow);
-                if (lockedRow.status() != RequestStatus.REVIEW_PENDING || lockedRow.currentVersion() != version) {
-                    throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
-                            "자막 반영 중 검수 상태 또는 버전이 변경되었습니다. 화면을 새로고침해 주세요.");
+                requirePostProductionAccess(actor, lockedRow, false);
+                if (lockedRow.currentVersion() != version) {
+                    throw new ApiException(HttpStatus.CONFLICT, "STALE_VERSION",
+                            "자막 반영 중 최신 버전이 변경되었습니다. 화면을 새로고침해 주세요.");
                 }
 
                 List<String> currentKeys = jdbcTemplate.queryForList(
@@ -2745,11 +3116,16 @@ public class ContentRequestService {
             cutPromptLog.add("2차 전체 수정(" + (pre.keepProtagonist() ? "주인공 유지" : "새 인물") + "): "
                     + truncate(pre.revisionPrompt(), 160));
         } else if (!pre.cutDirectiveInputs().isEmpty()) {
+            // v5.0: Plan A 단컷 재생성에도 RTX 4090 Vision/수험생 심사 QA 맥락을 자동 주입
+            String videoAwareCtx = visualFrameQaService.buildVideoAwareRevisionContext(pre.latestSpeechQaJson());
             for (CutDirectiveInput inp : pre.cutDirectiveInputs()) {
+                String enrichedDir = videoAwareCtx.isBlank()
+                        ? inp.cleanedDir()
+                        : inp.cleanedDir() + " (참고 QA 진단: " + truncate(videoAwareCtx.replace('\n', ' '), 320) + ")";
                 String refinedDir = scriptPlannerAdapter.refineCutRevisionDirective(
                         new ScriptPlannerAdapter.CutDirectiveCommand(
                                 requestId, pre.dept(), inp.sceneNo(),
-                                inp.existingNarration(), inp.existingPrompt(), inp.cleanedDir()));
+                                inp.existingNarration(), inp.existingPrompt(), enrichedDir));
                 String safeRefined = (refinedDir == null || refinedDir.isBlank() ? inp.cleanedDir() : refinedDir)
                         .replaceAll("[\\r\\n\\u0000-\\u001F\\u007F]+", " ")
                         .replace('[', '(').replace(']', ')').trim();
@@ -2926,11 +3302,13 @@ public class ContentRequestService {
     @Transactional
     public DownloadUrlResponseDto getDownloadUrl(Long actorId, Long requestId, int version) {
         User actor = loadActiveUser(actorId);
-        if (!policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_DOWNLOAD_MP4)) {
-            throw new ApiException(HttpStatus.FORBIDDEN, "MP4_DOWNLOAD_FORBIDDEN",
-                    "영상 파일(MP4) 로컬 다운로드는 관리자 또는 다운로드 권한이 부여된 계정만 수행할 수 있습니다.");
-        }
         RequestRow row = loadRequestRow(requestId);
+        boolean isOwnerApproved = actor.getId().equals(row.requesterId())
+                && (row.status() == RequestStatus.PUBLISH_PENDING || row.status() == RequestStatus.PUBLISHED);
+        if (!isOwnerApproved && !policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_DOWNLOAD_MP4)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "MP4_DOWNLOAD_FORBIDDEN",
+                    "미승인 영상 파일(MP4) 로컬 다운로드는 관리자 또는 다운로드 권한이 부여된 계정만 수행할 수 있습니다. 승인 완료 후에는 작성자 본인도 바로 다운로드할 수 있습니다.");
+        }
         // 공개 배포 완료(PUBLISHED) 상태라도 최종 배포 버전(currentVersion)만 타 사용자 접근 허용 (QA13 P2-12)
         if (row.status() != RequestStatus.PUBLISHED || version != row.currentVersion()) {
             enforceCanView(actor, row);
@@ -3006,6 +3384,163 @@ public class ContentRequestService {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
                     "현재 역할에는 검수 작업을 수행할 권한이 없습니다.");
         }
+    }
+
+    /**
+     * v5.0 $0 후편집(자막·TVCF 리마스터·멀티포맷 변환·AI QA) 셀프서비스 권한 검증.
+     * <ul>
+     *   <li>최종 승인/반려(SoD)는 여전히 {@code REVIEWER/ADMIN} 전용이지만, Kling 비용이 들지 않는 $0 후편집과 AI QA는
+     *       <b>요청 작성자 본인(REQUESTER)</b>도 {@code REVIEW_PENDING} 상태에서 직접 다듬을 수 있도록 개방합니다.</li>
+     *   <li>{@code REVIEWER/ADMIN}은 승인 완료({@code PUBLISH_PENDING/PUBLISHED}) 후에도 $0 리마스터 및 멀티포맷 변환이 가능합니다.</li>
+     * </ul>
+     */
+    private void requirePostProductionAccess(User actor, RequestRow row, boolean allowOwnerAfterApproval) {
+        boolean isReviewerOrAdmin = policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_REVIEW_VIDEO);
+        boolean isOwner = actor.getId().equals(row.requesterId());
+        if (!isReviewerOrAdmin && !isOwner) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
+                    "본인이 작성한 영상 또는 검수 권한이 있는 계정만 무료 리마스터를 실행할 수 있습니다.");
+        }
+        if (row.status() == RequestStatus.REVIEW_PENDING) {
+            return;
+        }
+        boolean postApprovedStatus = row.status() == RequestStatus.PUBLISH_PENDING
+                || row.status() == RequestStatus.PUBLISHED;
+        if (postApprovedStatus && (isReviewerOrAdmin || (allowOwnerAfterApproval && isOwner))) {
+            return;
+        }
+        throw new ApiException(HttpStatus.CONFLICT, "NOT_IN_REVIEW",
+                "검수 대기 상태(또는 승인 완료 영상의 관리자/작성자 멀티포맷 변환)에서만 무료 리마스터를 수행할 수 있습니다.");
+    }
+
+    /** v5.0 자막 큐 검증·정규화 공용 헬퍼 ({@code updateSubtitles} 및 통합 {@code recomposeMotion} 공용). */
+    private List<SubtitleCueDto> validateAndNormalizeCues(List<SubtitleCueDto> rawCues, int durationSec) {
+        List<SubtitleCueDto> normalized = new ArrayList<>();
+        double prevEndSec = 0.0;
+        for (int i = 0; i < rawCues.size(); i++) {
+            SubtitleCueDto cue = rawCues.get(i);
+            String rawText = cue.text() == null ? "" : cue.text();
+            String rawLabel = cue.sceneLabel() == null ? "" : cue.sceneLabel();
+            String rawSpeaker = cue.speaker() == null ? "" : cue.speaker();
+            if (containsDisallowedControlChar(rawText)
+                    || containsDisallowedControlChar(rawLabel)
+                    || containsDisallowedControlChar(rawSpeaker)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
+                        (i + 1) + "컷 자막에 허용되지 않는 제어 문자가 포함되어 있습니다.");
+            }
+            String speaker = SubtitleCueDto.normalizeSpeaker(rawSpeaker);
+            String text = rawText.replaceAll("[\\u3000\\u00A0]+", " ").strip();
+            String visibleText = text
+                    .replaceAll("\\{[^}]*\\}", "")
+                    .replaceAll("<[^>]*>", "")
+                    .replaceAll("[<>{}\\\\]", "")
+                    .strip();
+            if (text.isEmpty() || text.length() > 60 || visibleText.isEmpty()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
+                        (i + 1) + "컷 자막은 서식 태그 제외 1~60자 사이로 입력해 주세요.");
+            }
+            String cleanSceneLabel = rawLabel
+                    .replaceAll("[\\r\\n\\t]+", " ")
+                    .replaceAll("[\\s\\u3000\\u00A0]+", " ")
+                    .strip();
+            if (cleanSceneLabel.isEmpty()) {
+                cleanSceneLabel = (i + 1) + "컷";
+            } else if (cleanSceneLabel.length() > 60) {
+                cleanSceneLabel = cleanSceneLabel.substring(0, 60).strip();
+            }
+            double roundedStart = Math.round(cue.startSec() * 10.0) / 10.0;
+            double roundedEnd = Math.round(cue.endSec() * 10.0) / 10.0;
+            if (roundedStart < 0.0 || roundedEnd <= roundedStart) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
+                        (i + 1) + "컷 종료 시점은 시작 시점보다 커야 합니다.");
+            }
+            if (roundedStart + 0.001 < prevEndSec) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
+                        (i + 1) + "컷 시작 시점(" + roundedStart + "초)이 이전 컷 종료 시점(" + prevEndSec + "초)과 겹칩니다.");
+            }
+            if (roundedEnd > durationSec + 0.6) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TIMECODE",
+                        (i + 1) + "컷 종료 시점(" + roundedEnd + "초)이 영상 길이(" + durationSec + "초)를 초과합니다.");
+            }
+            prevEndSec = roundedEnd;
+            normalized.add(new SubtitleCueDto(i + 1, roundedStart, roundedEnd, cleanSceneLabel, text, speaker));
+        }
+        return List.copyOf(normalized);
+    }
+
+    /** v5.0 기존 요청/버전 {@code motionSpec}과 신규 수정값을 깊게 병합해 색보정·1080p·비트·엔딩카드 손실을 방지합니다. */
+    private Map<String, Object> mergeMotionSpec(
+            String rowMotionSpecJson,
+            String versionMotionSpecJson,
+            Map<String, Object> incomingOverride,
+            Map<String, String> endingCardOverride,
+            Boolean foleyEnabledOverride
+    ) {
+        Map<String, Object> merged = new LinkedHashMap<>();
+        merged.putAll(tvcfMotionOrchestratorService.parseMotionSpecJson(rowMotionSpecJson));
+        merged.putAll(tvcfMotionOrchestratorService.parseMotionSpecJson(versionMotionSpecJson));
+        if (incomingOverride != null && !incomingOverride.isEmpty()) {
+            for (Map.Entry<String, Object> entry : incomingOverride.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    merged.put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+        if (endingCardOverride != null && !endingCardOverride.isEmpty()) {
+            Map<String, String> ec = new LinkedHashMap<>(extractEndingCardMap(merged));
+            for (Map.Entry<String, String> entry : endingCardOverride.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    String cleanVal = entry.getValue().trim();
+                    if (cleanVal.isEmpty()) {
+                        ec.remove(entry.getKey());
+                    } else {
+                        ec.put(entry.getKey(), cleanVal);
+                    }
+                }
+            }
+            if (!ec.isEmpty()) {
+                merged.put("endingCard", ec);
+            } else {
+                merged.remove("endingCard");
+            }
+        }
+        if (foleyEnabledOverride != null) {
+            merged.put("foleyEnabled", foleyEnabledOverride);
+        }
+        return merged;
+    }
+
+    private static Map<String, String> extractEndingCardMap(Map<String, Object> spec) {
+        if (spec == null || !(spec.get("endingCard") instanceof Map<?, ?> raw)) {
+            return Map.of();
+        }
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : raw.entrySet()) {
+            if (entry.getKey() != null && entry.getValue() != null) {
+                String v = entry.getValue().toString().trim();
+                if (!v.isEmpty()) {
+                    out.put(entry.getKey().toString().trim(), v);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static AspectRatioCode resolveVersionAspectRatio(Map<String, Object> spec, AspectRatioCode fallback) {
+        if (spec != null && spec.get("aspectRatio") instanceof String s) {
+            if ("9:16".equals(s.trim())) return AspectRatioCode.PORTRAIT_9_16;
+            if ("16:9".equals(s.trim())) return AspectRatioCode.LANDSCAPE_16_9;
+        }
+        return fallback == null ? AspectRatioCode.LANDSCAPE_16_9 : fallback;
+    }
+
+    private static String normalizeProposalSpeaker(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String upper = raw.trim().toUpperCase(Locale.ROOT);
+        if ("NARRATOR".equals(upper) || "A".equals(upper) || "B".equals(upper)) {
+            return upper;
+        }
+        return null;
     }
 
     /** 전사 열람 권한이 없는 사용자는 본인이 작성한 요청만 열람할 수 있도록 강제합니다. */

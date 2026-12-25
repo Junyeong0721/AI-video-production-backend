@@ -63,7 +63,14 @@ public class AdminScenarioPresetService {
     private static final Set<String> VALID_CATEGORIES = Set.of("STORY", "DEPT", "ADMISSION", "CUSTOM");
     private static final Set<Integer> VALID_DURATIONS = Set.of(10, 15, 20, 25, 30);
     private static final Set<String> VALID_SCENE_TAGS = Set.of(
-            "CAMPUS_AERIAL", "CLASSROOM_LAB", "FACILITY", "CHARACTER", "EVENT");
+            "CAMPUS_AERIAL", "CAMPUS_EXTERIOR", "CLASSROOM_LAB", "FACILITY", "CHARACTER", "EVENT");
+    private static final Set<String> VALID_TVCF_TEMPLATES = Set.of(
+            "none", "neon_pop", "studio_frame", "relay_game", "cinema_trailer");
+    private static final Set<String> VALID_ASPECT_RATIOS = Set.of("16:9", "9:16");
+    private static final Set<String> VALID_BGM_PRESETS = Set.of(
+            "none", "campus_bright", "warm_piano", "trendy_beat");
+    private static final Set<String> VALID_COLOR_LOOKS = Set.of(
+            "auto", "none", "clean_campus", "warm_golden", "cinema_2383", "vibrant_pop");
     private static final Pattern HEX_COLOR_PATTERN = Pattern.compile("^#[0-9a-fA-F]{6}$");
     private static final int MAX_PRESET_PHOTOS = 6;
     /** S03 프리셋 선택 UI 가독성과 DB 과부하를 지키기 위한 전체 등록 상한 */
@@ -96,10 +103,12 @@ public class AdminScenarioPresetService {
         boolean activeOnly = activeOnlyParam || actor.getRole() != UserRole.ADMIN;
         String sql = activeOnly
                 ? "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
-                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at "
+                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at, "
+                        + "tvcf_template, subtitle_style, aspect_ratio, bgm_preset, color_look "
                         + "FROM scenario_presets WHERE active = TRUE ORDER BY sort_order ASC, id ASC"
                 : "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
-                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at "
+                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at, "
+                        + "tvcf_template, subtitle_style, aspect_ratio, bgm_preset, color_look "
                         + "FROM scenario_presets ORDER BY sort_order ASC, id ASC";
         return jdbcTemplate.query(sql, (rs, rowNum) -> mapRow(rs));
     }
@@ -129,8 +138,8 @@ public class AdminScenarioPresetService {
             PreparedStatement ps = con.prepareStatement(
                     "INSERT INTO scenario_presets (code, label, category, dept, title, purpose, duration_sec, "
                             + "script_text, voice_preset, char_preset, auto_official_photos, preset_photos_json, "
-                            + "sort_order, active, updated_by) "
-                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?)",
+                            + "sort_order, active, updated_by, tvcf_template, subtitle_style, aspect_ratio, bgm_preset, color_look) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, code);
             ps.setString(2, v.label());
@@ -147,6 +156,11 @@ public class AdminScenarioPresetService {
             ps.setInt(13, v.sortOrder());
             ps.setBoolean(14, v.active());
             ps.setLong(15, actor.getId());
+            ps.setString(16, v.tvcfTemplate());
+            ps.setString(17, v.subtitleStyle());
+            ps.setString(18, v.aspectRatio());
+            ps.setString(19, v.bgmPreset());
+            ps.setString(20, v.colorLook());
             return ps;
         }, keyHolder);
 
@@ -165,7 +179,8 @@ public class AdminScenarioPresetService {
         // 기존 행을 FOR UPDATE로 잠그고 선택 필드(active/sortOrder/autoOfficialPhotos)가 생략(null)되면 기존 값을 보존
         List<ScenarioPresetDto> rows = jdbcTemplate.query(
                 "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
-                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at "
+                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at, "
+                        + "tvcf_template, subtitle_style, aspect_ratio, bgm_preset, color_look "
                         + "FROM scenario_presets WHERE id = ? FOR UPDATE",
                 (rs, rowNum) -> mapRow(rs),
                 id);
@@ -181,11 +196,14 @@ public class AdminScenarioPresetService {
                 "UPDATE scenario_presets SET label = ?, category = ?, dept = ?, title = ?, purpose = ?, "
                         + "duration_sec = ?, script_text = ?, voice_preset = ?, char_preset = ?, "
                         + "auto_official_photos = ?, preset_photos_json = ?::jsonb, sort_order = ?, active = ?, "
+                        + "tvcf_template = ?, subtitle_style = ?, aspect_ratio = ?, bgm_preset = ?, color_look = ?, "
                         + "updated_by = ?, updated_at = NOW() "
                         + "WHERE id = ?",
                 v.label(), v.category(), v.dept(), v.title(), v.purpose(),
                 v.durationSec(), v.scriptText(), v.voicePreset(), v.charPreset(),
-                v.autoOfficialPhotos(), photosJson, v.sortOrder(), v.active(), actor.getId(), id);
+                v.autoOfficialPhotos(), photosJson, v.sortOrder(), v.active(),
+                v.tvcfTemplate(), v.subtitleStyle(), v.aspectRatio(), v.bgmPreset(), v.colorLook(),
+                actor.getId(), id);
         auditLogService.record(actor.getId(), actor.getName(), "시나리오 프리셋 수정",
                 v.label() + " (" + v.dept() + " · " + v.durationSec() + "초 · " + (v.active() ? "활성" : "숨김") + ")");
         return loadById(id);
@@ -217,7 +235,8 @@ public class AdminScenarioPresetService {
     private ScenarioPresetDto loadById(Long id) {
         List<ScenarioPresetDto> rows = jdbcTemplate.query(
                 "SELECT id, code, label, category, dept, title, purpose, duration_sec, script_text, "
-                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at "
+                        + "voice_preset, char_preset, auto_official_photos, preset_photos_json, sort_order, active, updated_at, "
+                        + "tvcf_template, subtitle_style, aspect_ratio, bgm_preset, color_look "
                         + "FROM scenario_presets WHERE id = ?",
                 (rs, rowNum) -> mapRow(rs),
                 id);
@@ -248,7 +267,12 @@ public class AdminScenarioPresetService {
                 photos,
                 rs.getInt("sort_order"),
                 rs.getBoolean("active"),
-                updatedAt == null ? "" : KST_FMT.format(updatedAt.toInstant())
+                updatedAt == null ? "" : KST_FMT.format(updatedAt.toInstant()),
+                rs.getString("tvcf_template"),
+                rs.getString("subtitle_style"),
+                rs.getString("aspect_ratio"),
+                rs.getString("bgm_preset"),
+                rs.getString("color_look")
         );
     }
 
@@ -345,10 +369,35 @@ public class AdminScenarioPresetService {
                 ? sanitizePresetPhotos(req.photos())
                 : (existing != null ? sanitizePresetPhotos(existing.photos()) : List.of());
 
+        String tvcfTemplate = normalizeEnumStr(req.tvcfTemplate(), VALID_TVCF_TEMPLATES,
+                existing != null ? existing.tvcfTemplate() : "studio_frame");
+        String subtitleStyle = cleanSingleLine(
+                req.subtitleStyle() != null && !req.subtitleStyle().isBlank()
+                        ? req.subtitleStyle().trim().toLowerCase(Locale.ROOT)
+                        : (existing != null && existing.subtitleStyle() != null ? existing.subtitleStyle() : "cinema_gradient"),
+                "자막 스타일", 32, false);
+        String aspectRatio = normalizeEnumStr(req.aspectRatio(), VALID_ASPECT_RATIOS,
+                existing != null ? existing.aspectRatio() : "16:9");
+        String bgmPreset = normalizeEnumStr(req.bgmPreset(), VALID_BGM_PRESETS,
+                existing != null ? existing.bgmPreset() : "none");
+        String colorLook = normalizeEnumStr(req.colorLook(), VALID_COLOR_LOOKS,
+                existing != null ? existing.colorLook() : "auto");
+
         return new ValidatedPreset(
                 label, category, dept, title, purpose, durationSec,
                 scriptText == null ? "" : scriptText,
-                voicePreset, charPreset, autoOfficialPhotos, photos, sortOrder, active);
+                voicePreset, charPreset, autoOfficialPhotos, photos, sortOrder, active,
+                tvcfTemplate, subtitleStyle == null ? "cinema_gradient" : subtitleStyle,
+                aspectRatio, bgmPreset, colorLook);
+    }
+
+    private static String normalizeEnumStr(String raw, Set<String> allowed, String fallback) {
+        String safeFallback = (fallback != null && allowed.contains(fallback)) ? fallback : allowed.iterator().next();
+        if (raw == null || raw.isBlank()) {
+            return safeFallback;
+        }
+        String norm = raw.trim().toLowerCase(Locale.ROOT);
+        return allowed.contains(norm) ? norm : safeFallback;
     }
 
     /**
@@ -402,6 +451,9 @@ public class AdminScenarioPresetService {
         if (url.startsWith("/api/v1/files/photos/") && !url.contains("?") && !url.contains("#")) {
             String key = url.substring("/api/v1/files/".length());
             return !key.startsWith("photos/autoref_") && key.length() > "photos/".length();
+        }
+        if (url.matches("^/api/v1/campus-photos/[A-Za-z0-9._-]{2,120}/image$")) {
+            return true;
         }
         return false;
     }
@@ -509,6 +561,11 @@ public class AdminScenarioPresetService {
             boolean autoOfficialPhotos,
             List<ScenarioPresetPhotoDto> photos,
             int sortOrder,
-            boolean active
+            boolean active,
+            String tvcfTemplate,
+            String subtitleStyle,
+            String aspectRatio,
+            String bgmPreset,
+            String colorLook
     ) {}
 }

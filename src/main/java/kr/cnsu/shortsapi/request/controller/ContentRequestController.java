@@ -6,8 +6,10 @@ import kr.cnsu.shortsapi.common.enums.RequestStatus;
 import kr.cnsu.shortsapi.request.dto.BulkDeleteRequestDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyRequestDto;
 import kr.cnsu.shortsapi.request.dto.ClarifyResponseDto;
+import kr.cnsu.shortsapi.request.dto.CloneDepartmentRequestDto;
 import kr.cnsu.shortsapi.request.dto.ContentRequestResponseDto;
 import kr.cnsu.shortsapi.request.dto.DownloadUrlResponseDto;
+import kr.cnsu.shortsapi.request.dto.ExportAspectRequestDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsRequestDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsResponseDto;
 import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
@@ -157,6 +159,17 @@ public class ContentRequestController {
                 .body(requestService.duplicate(actorId(jwt), id));
     }
 
+    /** v5.0 1클릭 학과 시리즈 복제("이 컨셉으로 다른 학과 버전 만들기"): 우수 영상 스타일 유지 + 대상 학과 공식 사진·DNA 자동 치환. */
+    @PostMapping("/{id}/clone-for-department")
+    public ResponseEntity<ContentRequestResponseDto> cloneForDepartment(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id,
+            @Valid @RequestBody CloneDepartmentRequestDto request
+    ) {
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(requestService.cloneForDepartment(actorId(jwt), id, request));
+    }
+
     /** S04 선택된 다건 제작 요청 일괄 삭제 (최대 50건, 연관 로컬 미디어 정리 포함). */
     @DeleteMapping("/bulk")
     public ResponseEntity<Void> bulkDelete(
@@ -303,6 +316,20 @@ public class ContentRequestController {
             @Valid @RequestBody RecomposeMotionRequestDto request
     ) {
         return requestService.recomposeMotion(actorId(jwt), id, version, request);
+    }
+
+    /**
+     * v5.0 S06 검수실 $0 1클릭 멀티포맷 마스터 변환 ({@code 16:9 ↔ 9:16}).
+     * Kling 재결제 없이 RVM 인물 중심 스마트 크롭 / 시네마 블러 배경 + 대상 비율 Remotion/ASS로 새 버전을 즉시 생성합니다.
+     */
+    @PostMapping("/{id}/versions/{version}/export-aspect")
+    public ContentRequestResponseDto exportAspectRatio(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id,
+            @PathVariable int version,
+            @Valid @RequestBody ExportAspectRequestDto request
+    ) {
+        return requestService.exportAspectRatio(actorId(jwt), id, version, request);
     }
 
     /**

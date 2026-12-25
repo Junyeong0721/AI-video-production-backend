@@ -231,6 +231,11 @@ public final class PromptChecklistSupport {
             }
         }
         String combined = sb.toString();
+        // v5.0: 목적/대본에 "1인 스토리"·"L-Cut"이 명시되어 있으면 "선배와 함께" 같은 문구 때문에 2인 대화로 오판하지 않음
+        if ((combined.contains("1인 스토리") || combined.contains("1인 독백") || combined.contains("l-cut"))
+                && !combined.contains("2인") && !combined.contains("대화형") && !combined.contains("질문 ↔")) {
+            return false;
+        }
         if (combined.contains("2인")
                 || combined.contains("대화형")
                 || combined.contains("질문 ↔")
@@ -238,7 +243,8 @@ public final class PromptChecklistSupport {
                 || combined.contains("주고받")
                 || combined.contains("주고 받")
                 || combined.contains("수험생+선배")
-                || combined.contains("선배와")
+                || combined.contains("선배와 q&a")
+                || combined.contains("선배와 대화")
                 || combined.contains("교수님+대학생")
                 || combined.contains("투샷")
                 || combined.contains("인터뷰")
