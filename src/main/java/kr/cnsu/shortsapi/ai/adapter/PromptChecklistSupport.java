@@ -231,26 +231,28 @@ public final class PromptChecklistSupport {
             }
         }
         String combined = sb.toString();
-        // v5.0: 목적/대본에 "1인 스토리"·"L-Cut"이 명시되어 있으면 "선배와 함께" 같은 문구 때문에 2인 대화로 오판하지 않음
-        if ((combined.contains("1인 스토리") || combined.contains("1인 독백") || combined.contains("l-cut"))
-                && !combined.contains("2인") && !combined.contains("대화형") && !combined.contains("질문 ↔")) {
+        // v5.0: "열정관 2인1실 기숙사"의 "2인1실/2인실"을 2인 대화("2인")로 오판하지 않도록 정규화
+        String normalizedForDialogue = combined.replaceAll("2인\\s*1?실", "기숙사룸");
+        // v5.0: 목적/대본에 "1인 스토리"·"L-Cut"이 명시되어 있으면 2인 대화로 오판하지 않음
+        if ((normalizedForDialogue.contains("1인 스토리") || normalizedForDialogue.contains("1인 독백") || normalizedForDialogue.contains("l-cut"))
+                && !normalizedForDialogue.contains("2인") && !normalizedForDialogue.contains("대화형") && !normalizedForDialogue.contains("질문 ↔")) {
             return false;
         }
-        if (combined.contains("2인")
-                || combined.contains("대화형")
-                || combined.contains("질문 ↔")
-                || combined.contains("번갈아")
-                || combined.contains("주고받")
-                || combined.contains("주고 받")
-                || combined.contains("수험생+선배")
-                || combined.contains("선배와 q&a")
-                || combined.contains("선배와 대화")
-                || combined.contains("교수님+대학생")
-                || combined.contains("투샷")
-                || combined.contains("인터뷰")
-                || combined.contains("두 명")
-                || combined.contains("두 사람")
-                || combined.contains("남녀")) {
+        if (normalizedForDialogue.contains("2인")
+                || normalizedForDialogue.contains("대화형")
+                || normalizedForDialogue.contains("질문 ↔")
+                || normalizedForDialogue.contains("번갈아")
+                || normalizedForDialogue.contains("주고받")
+                || normalizedForDialogue.contains("주고 받")
+                || normalizedForDialogue.contains("수험생+선배")
+                || normalizedForDialogue.contains("선배와 q&a")
+                || normalizedForDialogue.contains("선배와 대화")
+                || normalizedForDialogue.contains("교수님+대학생")
+                || normalizedForDialogue.contains("투샷")
+                || normalizedForDialogue.contains("인터뷰")
+                || normalizedForDialogue.contains("두 명")
+                || normalizedForDialogue.contains("두 사람")
+                || normalizedForDialogue.contains("남녀")) {
             return true;
         }
         boolean hasFemale = combined.contains("여학생") || combined.contains("여자 대학생") || combined.contains("여대생");

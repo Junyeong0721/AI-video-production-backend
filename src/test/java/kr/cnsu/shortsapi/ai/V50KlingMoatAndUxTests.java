@@ -34,7 +34,7 @@ class V50KlingMoatAndUxTests extends ApiTestSupport {
     @Test
     @DisplayName("v5.0 1인 스토리 프리셋의 '선배와 함께' 문구로 2인 대화 오판 차단")
     void singlePersonPresetWithSeniorMentionIsNotMisclassifiedAsTwoPersonDialogue() {
-        String purpose = "2. [3~8초 성장 액션 L-Cut] 따스한 도서관에서 선배와 함께 실전 기출을 분석하고 서로 격려하는 스터디";
+        String purpose = "2. [3~8초 성장 액션 L-Cut] 따스한 도서관에서 선배와 함께 실전 기출 분석\n3. [8~14초] 열정관 2인1실 기숙사로 집중";
         String script = "스물둘, 내 첫 출근이 충남도청이라면? 1,200명 공직 선배의 노하우를 바로 옆에서 배워요!";
         assertThat(PromptChecklistSupport.isTwoPersonDialogue("", "", purpose, script)).isFalse();
         assertThat(PromptChecklistSupport.isTwoPersonDialogue("2인 대화형 (수험생 질문 ↔ 선배 답변)", "")).isTrue();
