@@ -534,15 +534,16 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         String ratioDesc = ratio == AspectRatioCode.PORTRAIT_9_16 ? "vertical 9:16" : "widescreen 16:9";
         boolean isTwistRequest = PromptChecklistSupport.isTwistScenario(command.title(), command.purpose(), sceneAns, moodAns);
         boolean isStoryRequest = isTwistRequest || isStoryScenarioPrompt(command.title(), command.purpose(), sceneAns, moodAns);
-        // 예전에는 "4컷 기숙사·5컷 취업·공직·6컷 수시 CTA"처럼 주제를 고정해 입력한 핵심 내용이 밀려나거나 빠졌습니다.
-        String arcGuide = cutCount + "컷 구성: 1컷은 캠퍼스 전경 오프닝, 마지막 " + cutCount
-                + "컷은 <user_request>의 마무리 CTA입니다. 그 사이 컷에는 <user_request>의 [컷별 핵심 내용]에 적힌 내용을 "
-                + "해당 컷에 하나씩 담으세요(순서 변경·생략 금지, 적혀 있지 않은 주제를 새로 넣지 마세요)."
+        // v6.0: A/B/C안의 오프닝 자기모순 제거 — A안만 캠퍼스 항공 오프닝, B안은 0초 공감 클로즈업 훅, C안은 전공 시그니처 매크로 훅 보장!
+        String arcGuide = cutCount + "컷 구성: <user_request>의 [컷별 핵심 내용]을 빠짐없이 스토리 흐름대로 녹이되, "
+                + "A안은 1컷 캠퍼스 항공 오프닝 + 팩트 펀치, B안은 1컷 0초 수험생 공감 클로즈업 훅[speaker=\"A\"] → 중반 L-Cut 몰입 액션[speaker=\"NARRATOR\"] → 진로 반전 엔딩[speaker=\"A\"], "
+                + "C안은 1컷 학과 시그니처 매크로 하이라이트[speaker=\"NARRATOR\"] → 선배 속마음 L-Cut[speaker=\"NARRATOR\"] → 골든아워 프라이드[speaker=\"A\"]로 3안의 오프닝과 화법을 완전히 차별화하세요."
+                + " 또한 동일 주인공의 **무지 의상 1벌(예: clean unbranded cream knit cardigan over white tee)**을 모든 컷 영문 프롬프트에 일관 반복해 컷 전환 시 옷이 바뀌지 않게 잠그세요."
                 + (isTwistRequest
-                        ? " 사용자가 반전 스토리형을 요청했으므로 초반 1~2컷(0~10초)은 호기심·긴장감을 주는 문제 제기(등록금·진로 고민 등)로 시작하고, 3~5컷(10~25초)에서 전액장학금·첨단 실습실로 분위기를 반전시킨 뒤, 마지막 컷(25~30초)을 임팩트 있는 지원 카피로 마무리하세요."
+                        ? " 사용자가 반전 스토리형을 요청했으므로 초반 1컷(0~3초)은 고민·편견을 찌르는 질문 훅으로 시작하고, 중반에서 전액장학금·실전 액션으로 통쾌하게 반전시킨 뒤, 마지막 컷을 여운 있는 지원 초대로 마무리하세요."
                         : (isStoryRequest
-                                ? " 사용자가 스토리/시나리오 전개를 요청했으므로 모든 컷이 끊기지 않고 한 편의 단편 영화처럼 기승전결(호기심→탐험·체험→확신→지원)로 자연스럽게 이어지게 작성하세요."
-                                : " Kling 4.0 연속 멀티샷으로 한 번에 생성되므로 컷 간 조명·복장·인물·카메라 흐름이 매끄럽게 이어지도록 작성하세요."))
+                                ? " 사용자가 스토리/시나리오 전개를 요청했으므로 모든 컷이 끊기지 않고 한 편의 단편 영화처럼 기승전결(공감 고민→현장 몰입→숫자 반전→확신)로 이어지게 작성하세요."
+                                : " Kling 4.0 연속 멀티샷으로 한 번에 생성되므로 컷 간 조명·잠금 의상·인물·카메라 흐름이 매끄럽게 이어지도록 작성하세요."))
                 + (isTwoPerson
                         ? (isMale
                                 ? " [2인 대화형 필수]: 2컷부터 남학생(speaker=\"A\", speakerLabel=\"수험생\", 질문)과 여학생(speaker=\"B\", speakerLabel=\"선배\", 밝고 친근한 답변)이 한 컷씩 번갈아 대화합니다. **카메라 시선 규칙(필수)**: 남학생이 말할 때는 반드시 여학생의 흐린 뒷어깨 너머로 **말하는 남학생의 정면 얼굴을 클로즈업**(`over-the-shoulder shot looking directly at the speaking young Korean male student's face in sharp focus, shot from behind the listening female senior's blurred shoulder`), 여학생이 답할 때는 남학생의 흐린 뒷어깨 너머로 **말하는 여학생의 웃는 정면 얼굴을 클로즈업**(`reverse over-the-shoulder shot looking directly at the speaking Korean female senior's smiling face in sharp focus, shot from behind the listening male student's blurred shoulder`)하게 visualPromptEn에 정확히 명시하고 JSON의 speaker·speakerLabel을 채우세요."
@@ -626,7 +627,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                       "name": "B안 · 공감 반전 스토리 (공모전형)",
                       "tone": "수험생 고민 공감에서 전공 몰입 액션·반전 해답으로 터지는 단편영화 톤",
                       "scenes": [
-                        { "sceneNo": 1, "label": "고민 공감 훅", "photoId": "첨부사진ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<B안 고유 0초 공감 질문 훅>", "visualPromptEn": "<B안 고유 0초 클로즈업 공감 훅 영문 연출>" }
+                        { "sceneNo": 1, "label": "고민 공감 훅", "photoId": "학과실사ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<B안 고유 0초 공감 질문 훅>", "visualPromptEn": "Intimate 85mm close-up inside a sunlit campus study room; a young Korean student wearing a clean unbranded cream knit cardigan over a white tee looks up with relatable curiosity and speaks clearly in Korean, shallow depth of field, %s" },
+                        { "sceneNo": 2, "label": "현장 몰입 반전", "photoId": "학과실사ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<B안 고유 전공 몰입·숫자 반전>", "visualPromptEn": "Dynamic optical match-cut side-angle tracking shot; the exact same student wearing the same cream knit cardigan is absorbed in vivid hands-on department practice with a smiling mentor without looking at the camera, off-screen voiceover, %s" },
+                        { "sceneNo": 3, "label": "진로 선망 초대", "photoId": "캠퍼스전경ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<B안 고유 진로 선망·수시 초대>", "visualPromptEn": "Golden-hour medium tracking shot along the sunlit Cheongyang campus walkway; the same student in the same cream knit cardigan turns with a proud radiant smile and speaks warmly in Korean, %s" }
                       ]
                     },
                     {
@@ -634,23 +637,30 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                       "name": "C안 · 시네마틱 다큐·선망형",
                       "tone": "감각적 전공 현장 클로즈업과 담백한 속마음 보이스오버의 프리미엄 브랜드 톤",
                       "scenes": [
-                        { "sceneNo": 1, "label": "전공 시그니처 훅", "photoId": "첨부사진ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<C안 고유 감각 훅>", "visualPromptEn": "<C안 고유 전공 시그니처 매크로 액션 영문 연출>" }
+                        { "sceneNo": 1, "label": "전공 시그니처 훅", "photoId": "학과실사ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<C안 고유 감각 1인칭 훅>", "visualPromptEn": "Cinematic macro close-up of hands executing signature department craft in golden morning sunbeams, tactile shallow depth of field, off-screen voiceover without speaking on camera, %s" },
+                        { "sceneNo": 2, "label": "선배 속마음", "photoId": "학과실사ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<C안 고유 현장 팩트·성장 서사>", "visualPromptEn": "Smooth gimbal medium shot inside the sunlit department space; the same protagonist in clean unbranded minimalist knitwear collaborates naturally without looking at the camera, off-screen voiceover, %s" },
+                        { "sceneNo": 3, "label": "골든아워 프라이드", "photoId": "캠퍼스전경ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<C안 고유 프라이드·수시 엔딩>", "visualPromptEn": "Warm backlit medium close-up with red-brick campus hills in bokeh; the same student smiles confidently and speaks calmly in Korean, %s" }
                       ]
                     }
                   ]
                 }
-                (주의: 위 B안·C안 scenes 배열에도 반드시 1번부터 %d번까지 모든 컷을 A안과 완전히 다른 대사·액션 연출로 완성해 출력하세요!)
+                (주의: 위 A·B·C안 scenes 배열 모두 정확히 1번부터 %d번까지 모든 컷을 서로 겹치지 않는 대사·액션 연출·잠금 의상으로 완성해 출력하세요!)
                 """.formatted(
                         cutCount, arcGuide, maxNarrationNonSpacePerCut, ratioDesc,
                         isTalking ? "예" : "아니오", pronoun, voiceProfile,
                         cutCount, ratioDesc,
                         exampleSpeaker2, exampleLabel2, exampleCut2Narration, exampleScene2Visual,
                         exampleSpeaker3, exampleLabel3, exampleCut3Narration, exampleScene3Visual,
+                        ratioDesc, ratioDesc, ratioDesc,
+                        ratioDesc, ratioDesc, ratioDesc,
                         cutCount);
 
         String photoBlock = PromptChecklistSupport.formatPhotoContextBlock(command.photos());
         List<String> parsedKeyPoints = parseKeyPoints(command.purpose());
-        String deptDnaBlock = parsedKeyPoints.isEmpty()
+        // v6.0: 일반 팩트 목록 입력 시 사용자가 적지 않은 타 주제(기숙사·공직 등) 오염을 막기 위해 VisualCraftBrief 사용,
+        // 단 [0~3초 ...] 타임스탬프 스토리 아크이거나 비어 있을 때는 전체 DirectorBrief(공감 훅·반전·진로)를 주입!
+        boolean hasTimedStoryArc = parsedKeyPoints.stream().anyMatch(kp -> kp.contains("초") && kp.contains("["));
+        String deptDnaBlock = (parsedKeyPoints.isEmpty() || hasTimedStoryArc)
                 ? CnsuDepartmentDnaCatalog.formatDirectorBrief(command.dept())
                 : CnsuDepartmentDnaCatalog.formatVisualCraftBrief(command.dept());
         String userPayload = "<user_request>\n"
@@ -820,13 +830,17 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         && (code == ProposalCode.B || isTwistRequest)
                         && isTalking && !isNoCharacter && !isOffScreenVo
                         && ("A".equals(rawSpeaker) || visualGender != null);
-                // v4.0 Show-Don't-Tell L-Cut Action-VO: 1인 토킹 영상의 중반 컷(2컷~마지막 직전 컷)에서
-                // LLM이 액션 몰입 컷(speaker="NARRATOR"/"VO"/"ACTION_VO" 또는 비응시 액션 연출)으로 기획한 경우
-                // 강제 정면 립싱크를 덮어쓰지 않고 자연스러운 L-Cut 보이스오버 액션 컷으로 보존!
+                // v6.0 Show-Don't-Tell L-Cut 구조적 보장:
+                // 1인 3~6컷 영상의 중반 컷(2컷~마지막 직전 컷)에서 LLM이 NARRATOR로 기획했거나,
+                // B/C안 2컷(이미 1컷/마지막 컷이 발화 컷인 경우)이면 정면 아나운서 낭독병을 막기 위해 L-Cut 액션 보이스오버로 유지!
                 String lowerRawVis = rawVisual.toLowerCase(Locale.ROOT);
+                boolean structuralLcutMiddle = !isTwoPerson && isTalking && !isNoCharacter && !isOffScreenVo
+                        && cutCount >= 3 && sceneNo == 2
+                        && (code == ProposalCode.B || code == ProposalCode.C);
                 boolean isMiddleActionVoCut = !isTwoPerson && isTalking && !isNoCharacter && !isOffScreenVo
                         && sceneNo > 1 && sceneNo < cutCount
-                        && ("NARRATOR".equals(rawSpeaker) || "VO".equals(rawSpeaker) || "ACTION_VO".equals(rawSpeaker)
+                        && (structuralLcutMiddle
+                        || "NARRATOR".equals(rawSpeaker) || "VO".equals(rawSpeaker) || "ACTION_VO".equals(rawSpeaker)
                         || lowerRawVis.contains("without looking at the camera")
                         || lowerRawVis.contains("without speaking")
                         || lowerRawVis.contains("off-screen voiceover")
@@ -915,13 +929,14 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                     }
                 }
 
-                // LLM이 고른 photoId를 우선 존중하되 무효/직전 컷 중복 시 맥락 최적 사진으로 재매칭
+                // LLM이 고른 photoId를 우선 존중하되 무효/직전 컷 중복 시 맥락 최적 사진으로 재매칭 (v6.0: B안 1컷 인물 훅 항공 강제 차단)
                 String llmPhotoId = sc != null ? sc.path("photoId").asText("").trim() : "";
                 String resolvedPhotoId = PromptChecklistSupport.resolveBestPhotoIdForCut(
-                        sceneNo, cutCount, label, narration, safeVisual, llmPhotoId, prevPhotoId, command.photos());
+                        sceneNo, cutCount, label, narration, safeVisual, llmPhotoId, prevPhotoId, command.photos(), resolvedSpeaker);
                 prevPhotoId = resolvedPhotoId;
                 PhotoContext matchedPhoto = resolvedPhotoId == null ? null : photoById.get(resolvedPhotoId);
-                // 실제 강의실·실습실 참조 사진이 매칭된 컷에는 카메라 줌인·얕은 심도 연출을 보강해 현장감 강화
+                // 실제 강의실·실습실 참조 사진이 매칭된 컷에는 카메라 줌인·얕은 심도 연출을 보강하되,
+                // v6.0: 컴퓨터 모니터 3D 그래픽은 IT/컴퓨터/전기전자/건축 계열 학과에만 한정(조리·행정·뷰티 세미나실 오주입 제거!)
                 if (matchedPhoto != null && "CLASSROOM_LAB".equalsIgnoreCase(matchedPhoto.sceneTag())) {
                     String lv = safeVisual.toLowerCase(Locale.ROOT);
                     if (!lv.contains("push-in") && !lv.contains("zoom-in") && !lv.contains("dolly-in")) {
@@ -931,7 +946,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                     if (!lv.contains("shallow depth of field")) {
                         safeVisual = safeVisual.replaceAll("[.\\s]+$", "") + ", shallow depth of field";
                     }
-                    if (!lv.contains("monitor") && !lv.contains("screen")) {
+                    if (isTechMonitorDepartment(command.dept(), matchedPhoto.description(), label)
+                            && !lv.contains("monitor") && !lv.contains("screen")) {
                         safeVisual = safeVisual.replaceAll("[.\\s]+$", "")
                                 + ", powered-on computer monitors softly displaying clean colorful abstract 3D graphics with zero readable text";
                     }
@@ -1215,6 +1231,198 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         }
     }
 
+    /**
+     * v6.0 Step 3 결제 전 $0 1클릭 대상급 스토리 자동 강화:
+     * Pre-Flight AI 심사 피드백과 학과 스토리텔링 DNA를 반영해 안내문체·정면 낭독 시안을
+     * 0초 공감 훅 + L-Cut 현장 몰입 액션 + 잠금 무지 의상 + 숫자 반전 스토리로 업그레이드합니다.
+     */
+    @Override
+    public List<ProposalSceneDto> boostProposalStory(StoryBoostCommand command) {
+        List<ProposalSceneDto> existing = command.existingScenes() == null ? List.of() : command.existingScenes();
+        if (existing.isEmpty()) {
+            return existing;
+        }
+        int cutCount = existing.size();
+        AspectRatioCode ratio = command.aspectRatio() == null ? AspectRatioCode.LANDSCAPE_16_9 : command.aspectRatio();
+        String ratioDesc = ratio == AspectRatioCode.PORTRAIT_9_16 ? "vertical 9:16" : "widescreen 16:9";
+        Map<String, List<String>> qa = command.clarifyAnswers() == null ? Map.of() : command.clarifyAnswers();
+        String charAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_CHARACTERS_OUTFIT, "q5");
+        String voiceAns = firstNonBlank(qa, PromptChecklistSupport.SLOT_VOICE_DIALOGUE, "q4");
+        boolean isMale = PromptChecklistSupport.isMaleFirstSpeaker(charAns, voiceAns, command.purpose(), "");
+        String pronoun = isMale ? "He" : "She";
+        String voiceProfile = isMale
+                ? "young Korean male voice, warm and clear tenor, standard Seoul accent"
+                : "young Korean female voice, bright and clear tone, standard Seoul accent";
+        CnsuDepartmentDnaCatalog.DepartmentDna dna = CnsuDepartmentDnaCatalog.resolve(command.dept());
+
+        StringBuilder curScenesBuf = new StringBuilder();
+        for (ProposalSceneDto sc : existing) {
+            curScenesBuf.append(sc.sceneNo()).append("컷 [").append(escapeXml(sc.label()))
+                    .append(" | speaker=").append(sc.speaker() == null ? "NARRATOR" : sc.speaker())
+                    .append(" | photoId=").append(sc.photoId() == null ? "null" : sc.photoId())
+                    .append("]\n  대본: ").append(escapeXml(sc.narrationKo()))
+                    .append("\n  연출: ").append(escapeXml(truncate(sc.visualPromptEn(), 220))).append("\n");
+        }
+        String improvementsText = (command.auditImprovements() == null || command.auditImprovements().isEmpty())
+                ? "1) 첫 3초 훅을 수험생 현실 고민/반전 질문으로 강화 2) 중반 컷을 카메라를 보지 않는 전공 몰입 액션 L-Cut으로 전환 3) 브로슈어 안내문체를 1인칭 공감 스토리+구체 숫자(0원/1,200명/면접비율 등)로 교체"
+                : String.join("\n- ", command.auditImprovements());
+
+        String systemInstruction = """
+                당신은 대한민국 대학 홍보영상 공모전 대상(Grand Prize) 심사위원장 겸 Kling 4.0 크리에이티브 디렉터입니다.
+                <user_request> 안의 기존 시안을 수험생·공모전 심사 점수 88~95점(S등급) 수준으로 1회 리라이트하세요!
+
+                핵심 개조 규칙:
+                1) **브로슈어 안내문체 완전 퇴출**: "실무 중심 교육을 제공합니다", "꿈을 키워요", "소개해 드릴게요", "알아볼까요?" 같은 관공서·입학처 안내문 투를 전면 삭제하고, **실제 대학생이 고3 후배에게 귀띔하는 1인칭 공감 스토리 화법**으로 쓰세요.
+                2) **0~3초 스크롤 정지 훅(1컷)**: 첫 문장에서 수험생의 현실 고민·통념을 정면으로 찌르세요(공백 제외 8~16자, 예: "스물둘, 첫 출근이 충남도청이라면?", "등록금 0원인데 호텔 키친이 내 수업?").
+                3) **정면 아나운서 낭독병 근절 (Show-Don't-Tell L-Cut)**: 3컷 이상이면 중반 컷(2컷, 4컷 이상이면 2~3컷)을 반드시 `speaker="NARRATOR"`(카메라를 보지 않고 학과 시그니처 실습·손동작·동료 협업에 몰입하는 액션 샷, `without looking at the camera, absorbed in hands-on department practice, off-screen voiceover`)으로 연출하고, 1컷(또는 마지막 컷)만 자연스러운 정면 발화(`speaker="A"`)로 대비를 주세요!
+                4) **의상 일관성 100%% 잠금**: 모든 컷의 `visualPromptEn`에 동일한 무지 캐주얼 의상 1벌(%s)을 일관 명시해 컷이 바뀌어도 옷이 달라지지 않게 하세요(실습복 학과는 2~3컷 매치컷 전환 명시).
+                5) **구체 숫자·팩트 2개 이상 유지**: 등록금 0원, 공직자 1,200명+, 면접 비율, 기숙사, 학과명 등 검증된 팩트 중 최소 2개를 스토리 안에 자연스럽게 녹이세요.
+                6) 각 컷 `narrationKo`는 공백 제외 12~24자(1컷은 8~18자)의 완결된 존댓말/자연 구어체 한 문장(또는 짧은 질문+반전 2절)으로 작성하고, 학교명은 반드시 "충남도립대학교"/"충남도립대", 입시 연도는 "2027"로 통일하세요.
+                7) 반드시 {"scenes":[{"sceneNo":1,"label":"...","speaker":"A"|"NARRATOR","speakerLabel":null,"narrationKo":"...","visualPromptEn":"...","photoId":"..."}]} 형식의 순수 JSON만 출력하고 정확히 %d개 컷을 채우세요.
+                """.formatted(dna.authenticWardrobeEn(), cutCount);
+
+        String userPayload = "<user_request>\n"
+                + "제목: " + escapeXml(command.title()) + "\n"
+                + "학과: " + escapeXml(command.dept()) + "\n"
+                + "시안 코드: " + escapeXml(command.proposalCode()) + " / 비율: " + ratioDesc + " / " + command.durationSec() + "초(" + cutCount + "컷)\n"
+                + "선택 팩트: " + escapeXml(command.selectedFacts() == null ? "" : String.join(" | ", command.selectedFacts())) + "\n"
+                + CnsuDepartmentDnaCatalog.formatDirectorBrief(command.dept()) + "\n"
+                + "[직전 Pre-Flight AI 심사 결과]\n"
+                + "- 현재 점수: " + command.currentAppealScore() + "/100\n"
+                + "- 고3 수험생 솔직 반응: " + escapeXml(command.teenReaction()) + "\n"
+                + "- 필수 개선 과제:\n- " + escapeXml(improvementsText) + "\n"
+                + "[첨부된 실제 캠퍼스·강의실 사진]\n" + escapeXml(PromptChecklistSupport.formatPhotoContextBlock(command.photos())) + "\n"
+                + "[기존 시안]\n" + curScenesBuf
+                + "</user_request>";
+
+        Map<String, PhotoContext> photoById = new LinkedHashMap<>();
+        if (command.photos() != null) {
+            for (PhotoContext pc : command.photos()) {
+                if (pc != null && pc.id() != null && !pc.id().isBlank()) {
+                    photoById.put(pc.id().trim(), pc);
+                }
+            }
+        }
+
+        try {
+            LlmCallResult call = invokeOpenAiCompatibleJson(systemInstruction, userPayload, 0.45, 55);
+            JsonNode root = parseJsonLenient(call.text());
+            JsonNode scenesNode = root.path("scenes");
+            if (!scenesNode.isArray() || scenesNode.isEmpty()) {
+                return applyDeterministicStoryBoost(existing, dna, ratio, pronoun, voiceProfile, command.photos(), photoById);
+            }
+            List<ProposalSceneDto> boosted = new ArrayList<>(cutCount);
+            String prevPhotoId = null;
+            for (int c = 0; c < cutCount; c++) {
+                ProposalSceneDto base = existing.get(c);
+                JsonNode sc = c < scenesNode.size() ? scenesNode.get(c) : null;
+                int sceneNo = c + 1;
+                String rawLabel = sc != null ? normalizeSchoolName(sc.path("label").asText("").trim()) : "";
+                String label = (hasHangul(rawLabel) && !containsHanzi(rawLabel)) ? rawLabel : base.label();
+                String rawNarr = sc != null ? stripSpeakerRolePrefix(stripSurroundingQuotes(sc.path("narrationKo").asText("").trim())) : "";
+                String narration = (hasHangul(rawNarr) && !containsHanzi(rawNarr))
+                        ? clampKoreanNarration(
+                                normalizeAdmissionYear(normalizeSchoolName(
+                                        stripInventedNamePrefix(rawNarr, command.title(), command.purpose())),
+                                        command.title(), command.purpose()),
+                                MAX_NARRATION_NON_SPACE)
+                        : base.narrationKo();
+                String rawSpk = sc != null ? sc.path("speaker").asText("").trim().toUpperCase(Locale.ROOT) : "";
+                // 중반 컷(2컷, 4컷 영상이면 2~3컷)은 구조적 L-Cut 액션 보이스오버로 유지해 정면 낭독병 재발 차단
+                boolean forceMiddleLcut = cutCount >= 3 && sceneNo > 1 && sceneNo < cutCount
+                        && (sceneNo == 2 || "NARRATOR".equals(rawSpk) || "VO".equals(rawSpk));
+                String resolvedSpeaker = forceMiddleLcut
+                        ? "NARRATOR"
+                        : ("A".equals(rawSpk) || "B".equals(rawSpk) || "NARRATOR".equals(rawSpk)
+                                ? rawSpk : (sceneNo == cutCount ? "A" : "NARRATOR"));
+                boolean injectSpeech = "A".equals(resolvedSpeaker) || "B".equals(resolvedSpeaker);
+                String rawVis = (sc != null && !sc.path("visualPromptEn").asText("").isBlank())
+                        ? sc.path("visualPromptEn").asText().trim()
+                        : base.visualPromptEn();
+                if (!injectSpeech && sceneNo > 1 && !rawVis.toLowerCase(Locale.ROOT).contains("without looking at the camera")) {
+                    rawVis = rawVis.replaceAll("[.\\s]+$", "")
+                            + ", absorbed in vivid hands-on department practice without looking at the camera, natural micro-movements, off-screen voiceover";
+                }
+                String safeVisual = enforceVisualPromptSafety(
+                        rawVis, ratio, sceneNo > 1 || injectSpeech, injectSpeech, pronoun, voiceProfile, narration);
+                String llmPhotoId = sc != null ? sc.path("photoId").asText("").trim() : base.photoId();
+                String resolvedPhotoId = PromptChecklistSupport.resolveBestPhotoIdForCut(
+                        sceneNo, cutCount, label, narration, safeVisual, llmPhotoId, prevPhotoId, command.photos(), resolvedSpeaker);
+                prevPhotoId = resolvedPhotoId;
+                PhotoContext matched = resolvedPhotoId == null ? null : photoById.get(resolvedPhotoId);
+                boosted.add(new ProposalSceneDto(
+                        sceneNo,
+                        base.durationSec(),
+                        base.timeRangeLabel(),
+                        label,
+                        base.bg(),
+                        matched != null ? matched.imageUrl() : base.imageUrl(),
+                        narration,
+                        safeVisual,
+                        resolvedPhotoId,
+                        resolvedSpeaker,
+                        injectSpeech ? ("A".equals(resolvedSpeaker) ? null : base.speakerLabel()) : null
+                ));
+            }
+            return boosted;
+        } catch (Exception e) {
+            log.warn("LLM boostProposalStory fallback for req #{}: {}", command.requestId(), e.getMessage());
+            return applyDeterministicStoryBoost(existing, dna, ratio, pronoun, voiceProfile, command.photos(), photoById);
+        }
+    }
+
+    private static List<ProposalSceneDto> applyDeterministicStoryBoost(
+            List<ProposalSceneDto> existing,
+            CnsuDepartmentDnaCatalog.DepartmentDna dna,
+            AspectRatioCode ratio,
+            String pronoun,
+            String voiceProfile,
+            List<PhotoContext> photos,
+            Map<String, PhotoContext> photoById
+    ) {
+        int cutCount = existing.size();
+        List<ProposalSceneDto> out = new ArrayList<>(cutCount);
+        String prevPhotoId = null;
+        for (int i = 0; i < cutCount; i++) {
+            ProposalSceneDto base = existing.get(i);
+            int sceneNo = i + 1;
+            String spk = (sceneNo == 1 || sceneNo == cutCount) ? "A" : "NARRATOR";
+            String narr = base.narrationKo();
+            if (sceneNo == 1 && (narr == null || narr.contains("소개") || narr.contains("환영") || !narr.contains("?"))) {
+                narr = clampKoreanNarration(dna.teenHookKo(), MAX_NARRATION_NON_SPACE);
+            } else if (sceneNo == cutCount && (narr == null || narr.contains("꿈을 키워"))) {
+                narr = clampKoreanNarration("2027 수시, 충남도립대 " + dna.deptName() + "에서 시작해요!", MAX_NARRATION_NON_SPACE);
+            }
+            String vis = base.visualPromptEn() == null ? "" : base.visualPromptEn();
+            if ("NARRATOR".equals(spk)) {
+                vis = dna.signatureActionShotEn() + ", wearing " + dna.authenticWardrobeEn()
+                        + ", without looking at the camera, off-screen voiceover";
+            } else if (!vis.toLowerCase(Locale.ROOT).contains("wearing")) {
+                vis = vis.replaceAll("[.\\s]+$", "") + ", wearing " + dna.authenticWardrobeEn();
+            }
+            String safeVis = enforceVisualPromptSafety(vis, ratio, true, "A".equals(spk), pronoun, voiceProfile, narr);
+            String photoId = PromptChecklistSupport.resolveBestPhotoIdForCut(
+                    sceneNo, cutCount, base.label(), narr, safeVis, base.photoId(), prevPhotoId, photos, spk);
+            prevPhotoId = photoId;
+            PhotoContext matched = photoId == null ? null : photoById.get(photoId);
+            out.add(new ProposalSceneDto(
+                    sceneNo, base.durationSec(), base.timeRangeLabel(), base.label(), base.bg(),
+                    matched != null ? matched.imageUrl() : base.imageUrl(),
+                    narr, safeVis, photoId, spk, null));
+        }
+        return out;
+    }
+
+    /** v6.0: IT/컴퓨터/게임/전기전자/건축 계열 학과·실습실일 때만 모니터 3D 그래픽 힌트를 활성화합니다. */
+    public static boolean isTechMonitorDepartment(String dept, String photoDesc, String sceneLabel) {
+        String ctx = ((dept == null ? "" : dept) + " " + (photoDesc == null ? "" : photoDesc) + " "
+                + (sceneLabel == null ? "" : sceneLabel)).toLowerCase(Locale.ROOT);
+        return ctx.contains("컴퓨터") || ctx.contains("컴공") || ctx.contains("소프트웨어") || ctx.contains("게임")
+                || ctx.contains("3d") || ctx.contains("ai") || ctx.contains("iot") || ctx.contains("아두이노")
+                || ctx.contains("예지관") || ctx.contains("전기") || ctx.contains("전자") || ctx.contains("건축")
+                || ctx.contains("첨단기술") || ctx.contains("코딩") || ctx.contains("모니터");
+    }
+
     // ==========================================================================
     // 6. 5초 컷 대사 길이·완결성 교정 재작성 루프 (Cloudflare 타임아웃 예산 연동)
     // ==========================================================================
@@ -1293,7 +1501,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 각 대사는 5초짜리 컷 하나에 들어갑니다. 뜻은 그대로 두고 다음 규칙에 맞게 다시 쓰세요.
                 1) 1번 컷(3초 훅)은 공백 제외 8~16자, 2번 컷 이후(5~6초 구간)는 무음 공백이 생기지 않도록 공백 제외 13~%d자의 풍부하고 자연스러운 한 문장으로 쓰세요. 길면 수식어를 빼고, 너무 짧으면 학과의 구체적 강점·현장감을 살려 자연스럽게 보강하세요.
                 2) 그 대사만 들어도 뜻이 통하게 문장을 끝내세요("~요", "~다", "!"). "…하고", "…할 수", "…하며"처럼 끝내면 안 됩니다.
-                3) 숫자, 학교명, 학과명은 바꾸지 마세요. 학교 이름은 반드시 "충남도립대학교" 또는 "충남도립대"로 쓰세요("충남대"는 다른 대학).
+                3) 숫자, 학교명, 학과명, 그리고 감정 공감 훅·반전 질문(?/!)의 임팩트는 절대 평범한 안내문("실무를 키워요 · 소개해요")으로 뭉개지 말고 살려서 압축하세요. 학교 이름은 반드시 "충남도립대학교" 또는 "충남도립대"로 쓰세요("충남대"는 다른 대학).
                 4) 반드시 {"lines":[{"id":"A-1","text":"다시 쓴 대사"}]} 형식의 순수 JSON만 출력하고, 받은 id를 모두 포함하세요.
                 """.formatted(MAX_NARRATION_NON_SPACE);
         StringBuilder payload = new StringBuilder("<user_request>\n학과: ")
@@ -1746,45 +1954,68 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
     }
 
     /**
-     * 핵심 내용을 컷에 하나씩 배정한 블록을 만듭니다.
-     * - 15~30초(3~6컷): 1컷은 오프닝, 마지막 컷은 마무리 CTA, 그 사이 컷에 핵심 내용을 입력 순서대로 배정합니다.
-     * - 10초(2컷): 중간 컷이 없으므로 핵심 내용을 버리지 않고 1~2컷 안에 자연스럽게 압축 배정합니다 (v2.33).
+     * v6.0 핵심 내용 컷 배정 블록:
+     * - `[0~3초 ...]` 타임스탬프가 포함된 스토리 아크 비트(예: 1클릭 학과 DNA 4비트 + 20초 4컷)는
+     *   단 1개 비트도 버리지 않고 1~N컷 전체에 1:1 매핑합니다.
+     * - 일반 팩트 나열 목록은 기존처럼 1컷(오프닝)과 마지막 컷(마무리 CTA) 사이의 2~(N-1)컷에 입력 순서대로 배정합니다.
      */
     public static String buildCutKeyPointBlock(List<String> keyPoints, int cutCount) {
         List<String> safeKeyPoints = keyPoints == null ? List.of() : keyPoints;
-        int maxFitted = cutCount <= 2 ? Math.min(2, safeKeyPoints.size()) : Math.min(safeKeyPoints.size(), cutCount - 2);
-        List<String> fitted = safeKeyPoints.subList(0, maxFitted);
+        int safeCuts = Math.max(2, Math.min(6, cutCount));
         StringBuilder sb = new StringBuilder();
-        if (fitted.isEmpty()) {
+        if (safeKeyPoints.isEmpty()) {
             sb.append("전달할 핵심 내용: 미지정\n");
-        } else {
-            sb.append("전달할 핵심 내용(빠짐없이, 입력 순서대로):\n");
+            sb.append("[컷별 핵심 내용]\n");
+            sb.append("1컷: 시안 컨셉에 맞는 0~3초 훅(A안 캠퍼스 항공 / B안 공감 클로즈업 / C안 전공 시그니처 매크로)\n");
+            for (int c = 2; c <= safeCuts - 1; c++) {
+                sb.append(c).append("컷: 전공 몰입 액션 L-Cut + 핵심 강점·숫자 증거\n");
+            }
+            sb.append(safeCuts).append("컷: 마무리 CTA\n");
+            return sb.toString();
+        }
+        boolean hasTimedStoryArc = safeKeyPoints.stream().anyMatch(kp -> kp.contains("초") && kp.contains("["));
+        if (hasTimedStoryArc && safeKeyPoints.size() >= safeCuts - 1) {
+            int limit = Math.min(safeCuts, safeKeyPoints.size());
+            List<String> fitted = safeKeyPoints.subList(0, limit);
+            sb.append("전달할 핵심 스토리 비트(빠짐없이, 입력 순서대로):\n");
             for (int i = 0; i < fitted.size(); i++) {
                 sb.append(i + 1).append(") ").append(escapeXml(fitted.get(i))).append('\n');
             }
-        }
-        if (cutCount <= 2) {
             sb.append("[컷별 핵심 내용]\n");
-            if (fitted.isEmpty()) {
-                sb.append("1컷: 캠퍼스 전경 오프닝 + 핵심 강점 소개\n");
-                sb.append("2컷: 핵심 혜택 강조 + 마무리 CTA\n");
-            } else if (fitted.size() == 1) {
-                sb.append("1컷: 캠퍼스 전경 오프닝 + ").append(escapeXml(fitted.get(0))).append('\n');
+            for (int c = 1; c <= safeCuts; c++) {
+                if (c <= fitted.size()) {
+                    sb.append(c).append("컷: ").append(escapeXml(fitted.get(c - 1))).append('\n');
+                } else {
+                    sb.append(c).append("컷: 마무리 CTA\n");
+                }
+            }
+            return sb.toString();
+        }
+        int maxFitted = safeCuts <= 2 ? Math.min(2, safeKeyPoints.size()) : Math.min(safeKeyPoints.size(), safeCuts - 2);
+        List<String> fitted = safeKeyPoints.subList(0, maxFitted);
+        sb.append("전달할 핵심 내용(빠짐없이, 입력 순서대로):\n");
+        for (int i = 0; i < fitted.size(); i++) {
+            sb.append(i + 1).append(") ").append(escapeXml(fitted.get(i))).append('\n');
+        }
+        if (safeCuts <= 2) {
+            sb.append("[컷별 핵심 내용]\n");
+            if (fitted.size() == 1) {
+                sb.append("1컷: 0~3초 훅 + ").append(escapeXml(fitted.get(0))).append('\n');
                 sb.append("2컷: ").append(escapeXml(fitted.get(0))).append(" + 마무리 CTA\n");
             } else {
-                sb.append("1컷: 캠퍼스 전경 오프닝 + ").append(escapeXml(fitted.get(0))).append('\n');
+                sb.append("1컷: 0~3초 훅 + ").append(escapeXml(fitted.get(0))).append('\n');
                 sb.append("2컷: ").append(escapeXml(fitted.get(1))).append(" + 마무리 CTA\n");
             }
             return sb.toString();
         }
-        sb.append("[컷별 핵심 내용]\n1컷: 캠퍼스 전경 오프닝\n");
-        for (int c = 2; c <= cutCount - 1; c++) {
+        sb.append("[컷별 핵심 내용]\n1컷: 시안 컨셉별 0~3초 훅(A안 캠퍼스 항공 / B안 공감 클로즈업 / C안 전공 시그니처 매크로)\n");
+        for (int c = 2; c <= safeCuts - 1; c++) {
             int idx = c - 2;
             sb.append(c).append("컷: ")
                     .append(idx < fitted.size() ? escapeXml(fitted.get(idx)) : "핵심 강점·선택팩트 중 하나")
                     .append('\n');
         }
-        sb.append(cutCount).append("컷: 마무리 CTA\n");
+        sb.append(safeCuts).append("컷: 마무리 CTA\n");
         return sb.toString();
     }
 

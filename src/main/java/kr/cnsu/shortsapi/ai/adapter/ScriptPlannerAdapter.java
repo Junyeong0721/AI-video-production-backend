@@ -67,6 +67,15 @@ public interface ScriptPlannerAdapter {
         return command.userDirective() == null ? "" : command.userDirective().trim();
     }
 
+    /**
+     * v6.0 Step 3 결제 전 $0 1클릭 스토리 자동 강화:
+     * Pre-Flight 수험생·공모전 심사위원 진단 피드백({@code auditImprovements}, {@code teenReaction})과
+     * 학과 스토리텔링 DNA를 반영해 브로슈어형 컷 대본·정면 낭독 연출을 공감 훅 + L-Cut 몰입 액션 + 잠금 의상 시안으로 리라이트합니다.
+     */
+    default List<ProposalSceneDto> boostProposalStory(StoryBoostCommand command) {
+        return command.existingScenes() == null ? List.of() : command.existingScenes();
+    }
+
     // ==========================================================================
     // 2. 어댑터 입력 Command · 출력 Result 레코드 DTO
     // ==========================================================================
@@ -96,6 +105,26 @@ public interface ScriptPlannerAdapter {
             List<ProposalSceneDto> existingScenes,
             Map<String, List<String>> clarifyAnswers,
             List<PhotoContext> photos
+    ) {}
+
+    /**
+     * v6.0 Step 3 결제 전 $0 1클릭 스토리 자동 강화 입력 파라미터.
+     */
+    record StoryBoostCommand(
+            Long requestId,
+            String title,
+            String dept,
+            String purpose,
+            int durationSec,
+            AspectRatioCode aspectRatio,
+            String proposalCode,
+            List<ProposalSceneDto> existingScenes,
+            List<String> selectedFacts,
+            Map<String, List<String>> clarifyAnswers,
+            List<PhotoContext> photos,
+            int currentAppealScore,
+            String teenReaction,
+            List<String> auditImprovements
     ) {}
 
     /**

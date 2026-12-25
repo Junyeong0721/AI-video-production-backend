@@ -13,6 +13,8 @@ import kr.cnsu.shortsapi.request.dto.ExportAspectRequestDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsRequestDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsResponseDto;
 import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
+import kr.cnsu.shortsapi.request.dto.ProposalAppealAuditResponseDto;
+import kr.cnsu.shortsapi.request.dto.ProposalStoryBoostResponseDto;
 import kr.cnsu.shortsapi.request.dto.ProposalVariantDto;
 import kr.cnsu.shortsapi.request.dto.RecomposeMotionRequestDto;
 import kr.cnsu.shortsapi.request.dto.RequestDocumentDto;
@@ -254,6 +256,26 @@ public class ContentRequestController {
             @Valid @RequestBody UpdateProposalRequestDto request
     ) {
         return requestService.updateProposal(actorId(jwt), id, proposalId, request);
+    }
+
+    /** v6.0 Step 3 결제 전 $0 Pre-Flight 수험생·공모전 심사위원 스토리 사전 진단. */
+    @PostMapping("/{id}/proposals/{proposalId}/audit-appeal")
+    public ProposalAppealAuditResponseDto auditProposalAppeal(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id,
+            @PathVariable String proposalId
+    ) {
+        return requestService.auditProposalAppeal(actorId(jwt), id, proposalId);
+    }
+
+    /** v6.0 Step 3 결제 전 $0 1클릭 대상급 스토리 자동 강화 (심사 피드백 반영 리라이트 + 전/후 점수 비교). */
+    @PostMapping("/{id}/proposals/{proposalId}/boost-story")
+    public ProposalStoryBoostResponseDto boostProposalStory(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable Long id,
+            @PathVariable String proposalId
+    ) {
+        return requestService.boostProposalStory(actorId(jwt), id, proposalId);
     }
 
     /** S03 Step 3 최종 시안 확정 및 AI 영상 생성 파이프라인(대본→TTS→클립→합성) 착수. */

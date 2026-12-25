@@ -333,6 +333,54 @@ public class StubScriptPlannerAdapter implements ScriptPlannerAdapter {
         return new ProposalVariantDto(scopedId, code, name, tone, scenes);
     }
 
+    /**
+     * v6.0 Step 3 결제 전 $0 1클릭 스토리 자동 강화 (스텁/테스트용 결정적 구현):
+     * 학과 스토리텔링 DNA 훅·중반 L-Cut 몰입 액션·무지 의상 앵커를 모든 컷에 일관 적용합니다.
+     */
+    @Override
+    public List<ProposalSceneDto> boostProposalStory(StoryBoostCommand command) {
+        List<ProposalSceneDto> existing = command.existingScenes() == null ? List.of() : command.existingScenes();
+        if (existing.isEmpty()) {
+            return existing;
+        }
+        CnsuDepartmentDnaCatalog.DepartmentDna dna = CnsuDepartmentDnaCatalog.resolve(command.dept());
+        int cutCount = existing.size();
+        List<ProposalSceneDto> out = new ArrayList<>(cutCount);
+        String prevPhotoId = null;
+        for (int i = 0; i < cutCount; i++) {
+            ProposalSceneDto base = existing.get(i);
+            int sceneNo = i + 1;
+            String spk = (sceneNo == 1 || sceneNo == cutCount) ? "A" : "NARRATOR";
+            String narr;
+            if (sceneNo == 1) {
+                narr = LiveScriptPlannerAdapter.clampKoreanNarration(dna.teenHookKo(), 24);
+            } else if (sceneNo == cutCount) {
+                narr = LiveScriptPlannerAdapter.clampKoreanNarration(
+                        "2027 수시, 충남도립대 " + dna.deptName() + "에서 시작해요!", 24);
+            } else {
+                narr = (base.narrationKo() == null || base.narrationKo().contains("실무 중심 교육") || base.narrationKo().contains("꿈을 키워"))
+                        ? LiveScriptPlannerAdapter.clampKoreanNarration(
+                                "등록금 0원 공립대에서 " + dna.careerPayoffKo() + "에 도전해요!", 24)
+                        : base.narrationKo();
+            }
+            String vis = "NARRATOR".equals(spk)
+                    ? dna.signatureActionShotEn() + ", wearing " + dna.authenticWardrobeEn()
+                            + ", without looking at the camera, off-screen voiceover"
+                    : "Cinematic 85mm close-up of a young Korean university student wearing " + dna.authenticWardrobeEn()
+                            + ", warm natural smile, generous clean upper headroom";
+            String safeVis = LiveScriptPlannerAdapter.enforceVisualPromptSafety(
+                    vis, command.aspectRatio(), true, "A".equals(spk), "She",
+                    "young Korean female voice, bright and clear tone, standard Seoul accent", narr);
+            String photoId = PromptChecklistSupport.resolveBestPhotoIdForCut(
+                    sceneNo, cutCount, base.label(), narr, safeVis, base.photoId(), prevPhotoId, command.photos(), spk);
+            prevPhotoId = photoId;
+            out.add(new ProposalSceneDto(
+                    sceneNo, base.durationSec(), base.timeRangeLabel(), base.label(), base.bg(),
+                    base.imageUrl(), narr, safeVis, photoId, spk, null));
+        }
+        return out;
+    }
+
     // ==========================================================================
     // 5. 수동 대본 분할 · 문자열 보조 유틸 · 표준 컷 블루프린트 레코드
     // ==========================================================================

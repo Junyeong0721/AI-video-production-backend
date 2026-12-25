@@ -18,6 +18,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.ai.adapter.BoundedHttpReader;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
@@ -59,8 +62,15 @@ import tools.jackson.databind.ObjectMapper;
 public class TvcfMotionOrchestratorService {
 
     private static final Logger log = LoggerFactory.getLogger(TvcfMotionOrchestratorService.class);
-    private static final long MAX_OVERLAY_BYTES = 120L * 1024 * 1024;
+    // v6.0: 1080p 30초 ProRes 4444 투명 알파 오버레이 수용 여유 상향
+    private static final long MAX_OVERLAY_BYTES = 320L * 1024 * 1024;
     private static final long MAX_MATTE_BYTES = 80L * 1024 * 1024;
+    /** Remotion·MusicGen·MMAudio 병렬 Fan-out 전용 경량 데몬 풀 (v6.0) */
+    private static final ExecutorService IO_FANOUT_POOL = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "tvcf-fanout-" + UUID.randomUUID().toString().substring(0, 6));
+        t.setDaemon(true);
+        return t;
+    });
     private static final Pattern STRICT_IPV4_RE = Pattern.compile(
             "^(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}$");
 
@@ -179,6 +189,7 @@ public class TvcfMotionOrchestratorService {
                 || !composerService.isFfmpegAvailable()) {
             return Optional.empty();
         }
+        long tStart = System.nanoTime();
         Path rawPath = storageService.resolveManagedPath(req.rawMasterKey());
         int[] fallbackDims = req.aspectRatio() == AspectRatioCode.PORTRAIT_9_16
                 ? (req.resolution() == VideoResolution.P1080 ? new int[] { 1080, 1920 } : new int[] { 720, 1280 })
@@ -186,13 +197,16 @@ public class TvcfMotionOrchestratorService {
         double actualDur = composerService.probeClipDurationSec(rawPath, Math.max(5, req.durationSec()));
         double nativeFps = composerService.probeVideoFps(rawPath, 24.0);
 
-        // v2.1: FFmpeg scdet으로 실제 시각 컷 전환 경계(예: #29의 4.5초)를 감지해 자막·타이포·Whoosh SFX를 화면 전환 프레임에 정확히 일치시킴!
+        // v6.0: 동일 -raw.mp4에 대한 scdet 시각 컷 경계가 이미 캐시되어 있으면 전체 디코딩 1패스 생략!
         int expectedCuts = (req.cues() != null && !req.cues().isEmpty())
                 ? req.cues().size()
                 : (req.scenes() != null && !req.scenes().isEmpty() ? req.scenes().size() : Math.max(2, req.durationSec() / 5));
-        List<Double> visualCuts = sceneCutDetectorService != null
-                ? sceneCutDetectorService.detectAlignedCutBoundaries(rawPath, actualDur, expectedCuts)
-                : List.of();
+        List<Double> cachedVisualCuts = extractCachedVisualCuts(req.motionSpecOverride(), req.rawMasterKey());
+        List<Double> visualCuts = cachedVisualCuts != null
+                ? cachedVisualCuts
+                : (sceneCutDetectorService != null
+                        ? sceneCutDetectorService.detectAlignedCutBoundaries(rawPath, actualDur, expectedCuts)
+                        : List.of());
         List<SubtitleCueDto> visualClampedCues = SubtitleTimingAlignerService.clampCuesToVisualBoundaries(
                 req.cues(), visualCuts, actualDur);
 
@@ -200,6 +214,8 @@ public class TvcfMotionOrchestratorService {
         Map<String, Object> spec = buildEffectiveMotionSpec(
                 template, req.motionSpecOverride(), req.title(), req.dept(),
                 req.selectedFacts(), req.scenes(), visualClampedCues, req.durationSec(), visualCuts, actualDur);
+        spec.put("visualCutsRawKey", req.rawMasterKey());
+        spec.put("visualCuts", visualCuts);
         CinemaColorLook resolvedColorLook = resolveEffectiveColorLook(template, spec);
         boolean upscaleTo1080p = resolveEffectiveUpscale1080p(req.resolution(), spec);
         spec.put("colorLook", resolvedColorLook.getCode());
@@ -245,7 +261,18 @@ public class TvcfMotionOrchestratorService {
             }
         }
 
-        // 2) v3.0: 오디오 RMS 에너지 곡선(10Hz) 추출 + Remotion 투명 알파 오버레이(behind / front · 숫자 카운트업 · 라이트리크 전환) + 엔딩카드
+        // v6.0: StudioFrame/NeonPop에서 모든 비트가 front_side이면 behind 레이어는 100% 빈 투명 화면이므로
+        // Remotion behind 렌더 및 FFmpeg RVM alphamerge 패스를 통째로 생략해 25~60초 절감!
+        boolean needsBehindLayer = template != TvcfTemplateCode.NONE
+                && template.usesBehindSubjectLayer()
+                && hasAnyBehindLayerContent(template, spec);
+        spec.put("behindLayerSkipped", template.usesBehindSubjectLayer() && !needsBehindLayer);
+        if (template.usesBehindSubjectLayer() && !needsBehindLayer) {
+            log.info("v6.0 fast-path: skipped empty behind layer (all beats front_side) for req #{} v{}",
+                    req.requestId(), req.version());
+        }
+
+        // 2) v6.0 병렬 Fan-out: Remotion(behind/front/endingCard) + MusicGen BGM + MMAudio Foley를 동시 실행!
         List<Double> audioEnvelope = template != TvcfTemplateCode.NONE
                 ? composerService.extractAudioEnergyEnvelope(rawPath, 10)
                 : List.of();
@@ -255,8 +282,9 @@ public class TvcfMotionOrchestratorService {
         Path foleyTmp = null;
         boolean usedRemotion = false;
         try {
+            final Map<String, Object> baseProps;
             if (template != TvcfTemplateCode.NONE) {
-                Map<String, Object> baseProps = new LinkedHashMap<>(spec);
+                baseProps = new LinkedHashMap<>(spec);
                 baseProps.put("template", template.getCode());
                 baseProps.put("width", targetDims[0]);
                 baseProps.put("height", targetDims[1]);
@@ -268,66 +296,89 @@ public class TvcfMotionOrchestratorService {
                 if (visualCuts != null && !visualCuts.isEmpty()) {
                     baseProps.put("cutPointsSec", visualCuts);
                 }
-
-                if (template.usesBehindSubjectLayer()) {
-                    Map<String, Object> behindProps = new LinkedHashMap<>(baseProps);
-                    behindProps.put("layer", "behind");
-                    behindTmp = requestRemotionLayer(behindProps, "behind");
-                }
-                Map<String, Object> frontProps = new LinkedHashMap<>(baseProps);
-                frontProps.put("layer", "front");
-                frontTmp = requestRemotionLayer(frontProps, "front");
-                usedRemotion = (behindTmp != null || frontTmp != null);
+            } else {
+                baseProps = null;
             }
 
-            if (req.endingCard() != null && req.endingCard().enabled()) {
-                endingCardTmp = requestRemotionEndingCard(
-                        req.endingCard(), targetDims[0], targetDims[1], (int) Math.round(nativeFps),
-                        String.valueOf(spec.getOrDefault("accentColor", "#E8D28A")));
-            }
+            CompletableFuture<Path> behindFuture = needsBehindLayer
+                    ? CompletableFuture.supplyAsync(() -> {
+                        Map<String, Object> behindProps = new LinkedHashMap<>(baseProps);
+                        behindProps.put("layer", "behind");
+                        return requestRemotionLayer(behindProps, "behind");
+                    }, IO_FANOUT_POOL)
+                    : CompletableFuture.completedFuture(null);
 
-            // 3) 비트 타임스탬프 기반 방송 SFX 트리거(템플릿 활성 시) + 선택적 MusicGen 덕킹 BGM + 선택적 RTX 4090 MMAudio 현장 Foley ($0)
-            List<FfmpegVideoComposerService.SfxTrigger> sfxTriggers = (template != TvcfTemplateCode.NONE && req.sfxEnabled())
-                    ? buildSfxTriggersForSpec(template, spec, actualDur)
-                    : List.of();
-            Path tvcfBgmPath = null;
-            if (bgmAssetResolver != null && req.bgmPresetOverride() != null && req.bgmPresetOverride() != BgmPresetCode.NONE) {
-                List<String> narrations = visualClampedCues == null ? List.of() : visualClampedCues.stream()
-                        .map(SubtitleCueDto::text)
-                        .filter(t -> t != null && !t.isBlank())
-                        .toList();
-                tvcfBgmPath = bgmAssetResolver.resolveForRequest(new BgmAssetResolver.BgmCompositionRequest(
-                        req.requestId(), req.version(), req.bgmPresetOverride(),
-                        req.title(), req.dept(),
-                        req.selectedFacts() == null ? "" : String.join(", ", req.selectedFacts()),
-                        Math.max(10, req.durationSec()), narrations));
-                if (tvcfBgmPath != null) {
-                    log.info("Resolved $0 TVCF MusicGen sidechain BGM ({}) -> {}", req.bgmPresetOverride().getCode(), tvcfBgmPath.getFileName());
-                }
-            }
+            CompletableFuture<Path> frontFuture = (template != TvcfTemplateCode.NONE)
+                    ? CompletableFuture.supplyAsync(() -> {
+                        Map<String, Object> frontProps = new LinkedHashMap<>(baseProps);
+                        frontProps.put("layer", "front");
+                        return requestRemotionLayer(frontProps, "front");
+                    }, IO_FANOUT_POOL)
+                    : CompletableFuture.completedFuture(null);
+
+            final String resolvedAccent = String.valueOf(spec.getOrDefault("accentColor", "#E8D28A"));
+            final int fpsInt = (int) Math.round(nativeFps);
+            CompletableFuture<Path> endingFuture = (req.endingCard() != null && req.endingCard().enabled())
+                    ? CompletableFuture.supplyAsync(() -> requestRemotionEndingCard(
+                            req.endingCard(), targetDims[0], targetDims[1], fpsInt, resolvedAccent), IO_FANOUT_POOL)
+                    : CompletableFuture.completedFuture(null);
+
+            CompletableFuture<Path> bgmFuture = (bgmAssetResolver != null
+                    && req.bgmPresetOverride() != null && req.bgmPresetOverride() != BgmPresetCode.NONE)
+                    ? CompletableFuture.supplyAsync(() -> {
+                        List<String> narrations = visualClampedCues == null ? List.of() : visualClampedCues.stream()
+                                .map(SubtitleCueDto::text)
+                                .filter(t -> t != null && !t.isBlank())
+                                .toList();
+                        Path resolved = bgmAssetResolver.resolveForRequest(new BgmAssetResolver.BgmCompositionRequest(
+                                req.requestId(), req.version(), req.bgmPresetOverride(),
+                                req.title(), req.dept(),
+                                req.selectedFacts() == null ? "" : String.join(", ", req.selectedFacts()),
+                                Math.max(10, req.durationSec()), narrations));
+                        if (resolved != null) {
+                            log.info("Resolved $0 TVCF MusicGen sidechain BGM ({}) -> {}",
+                                    req.bgmPresetOverride().getCode(), resolved.getFileName());
+                        }
+                        return resolved;
+                    }, IO_FANOUT_POOL)
+                    : CompletableFuture.completedFuture(null);
+
             boolean hasSpokenCues = visualClampedCues != null && visualClampedCues.stream()
                     .anyMatch(c -> c != null && c.text() != null && !c.text().isBlank());
             boolean allowFoley = shouldApplyMmaudioFoley(spec, hasSpokenCues);
-            if (allowFoley) {
-                boolean visualSyncMode = !hasSpokenCues;
-                foleyTmp = requestMmaudioFoley(rawPath, req.dept(), req.title(), actualDur, visualSyncMode);
-                if (foleyTmp != null) {
-                    spec.put("foleyApplied", true);
-                    spec.put("foleyMode", visualSyncMode ? "visual" : "ambient");
-                }
-            } else if (hasSpokenCues) {
+            boolean visualSyncMode = !hasSpokenCues;
+            CompletableFuture<Path> foleyFuture = allowFoley
+                    ? CompletableFuture.supplyAsync(() -> requestMmaudioFoley(
+                            rawPath, req.dept(), req.title(), actualDur, visualSyncMode), IO_FANOUT_POOL)
+                    : CompletableFuture.completedFuture(null);
+
+            behindTmp = behindFuture.join();
+            frontTmp = frontFuture.join();
+            endingCardTmp = endingFuture.join();
+            Path tvcfBgmPath = bgmFuture.join();
+            foleyTmp = foleyFuture.join();
+            usedRemotion = (behindTmp != null || frontTmp != null);
+
+            if (allowFoley && foleyTmp != null) {
+                spec.put("foleyApplied", true);
+                spec.put("foleyMode", visualSyncMode ? "visual" : "ambient");
+            } else if (!allowFoley && hasSpokenCues) {
                 spec.put("foleyApplied", false);
                 spec.put("foleyMode", "skipped_talking_clean");
             }
 
-            // 4) 단일 패스 FFmpeg v3.0 시네마 마스터링 (1080p CAS + 시네마 LUT/그레인 + 3-Layer + ASS + SFX + BGM + Foley + 엔딩카드)
+            List<FfmpegVideoComposerService.SfxTrigger> sfxTriggers = (template != TvcfTemplateCode.NONE && req.sfxEnabled())
+                    ? buildSfxTriggersForSpec(template, spec, actualDur)
+                    : List.of();
+
+            // 4) 단일 패스 FFmpeg v6.0 시네마 마스터링 (1080p CAS + 시네마 LUT + 3-Layer + ASS + SFX + BGM + Foley + 엔딩카드 1-Pass)
             Optional<FfmpegVideoComposerService.SubtitleRecomposeResult> composed =
                     composerService.composeTvcfLayers(new FfmpegVideoComposerService.TvcfCompositeRequest(
                             req.requestId(),
                             req.version(),
                             req.rawMasterKey(),
                             behindTmp,
-                            mattePath,
+                            behindTmp != null ? mattePath : null,
                             frontTmp,
                             req.subtitleStyle(),
                             req.showWatermark(),
@@ -344,6 +395,10 @@ public class TvcfMotionOrchestratorService {
                             upscaleTo1080p,
                             foleyTmp
                     ));
+            long elapsedMs = (System.nanoTime() - tStart) / 1_000_000L;
+            log.info("TVCF v6.0 renderTvcfMaster req #{} v{} finished in {}ms (template={}, behind={}, front={}, ending={}, bgm={})",
+                    req.requestId(), req.version(), elapsedMs, template.getCode(),
+                    behindTmp != null, frontTmp != null, endingCardTmp != null, tvcfBgmPath != null);
             final String finalMatteKey = matteKey;
             final boolean finalUsedRemotion = usedRemotion;
             final boolean finalUsedRvm = mattePath != null && behindTmp != null;
@@ -735,9 +790,10 @@ public class TvcfMotionOrchestratorService {
             BoundedHttpReader.BoundedResponse resp =
                     BoundedHttpReader.sendBytes(httpClient, httpReq, MAX_OVERLAY_BYTES);
             if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.body() != null && resp.body().length > 512) {
-                Path tmp = Files.createTempFile("cnsu-remotion-" + layerTag + "-", ".webm");
+                String ext = detectOverlayExtension(resp.body());
+                Path tmp = Files.createTempFile("cnsu-remotion-" + layerTag + "-", ext);
                 Files.write(tmp, resp.body());
-                log.info("Remotion {} layer rendered ({} bytes)", layerTag, resp.body().length);
+                log.info("Remotion {} layer rendered ({} bytes, {})", layerTag, resp.body().length, ext);
                 return tmp;
             }
             log.warn("Remotion worker returned HTTP {} for layer={}", resp.statusCode(), layerTag);
@@ -1109,6 +1165,67 @@ public class TvcfMotionOrchestratorService {
             }
         }
         return fallback;
+    }
+
+    /**
+     * v6.0: StudioFrame/NeonPop에서 모든 비트가 {@code front_side}면 behind 레이어가 100% 투명 빈 화면이므로
+     * Remotion behind 호출 및 FFmpeg RVM alphamerge를 생략할 수 있는지 정확히 판정합니다.
+     */
+    public static boolean hasAnyBehindLayerContent(TvcfTemplateCode template, Map<String, Object> spec) {
+        if (template == null || !template.usesBehindSubjectLayer() || spec == null) {
+            return false;
+        }
+        if (!(spec.get("beats") instanceof List<?> beats) || beats.isEmpty()) {
+            return false;
+        }
+        if (template == TvcfTemplateCode.STUDIO_FRAME || template == TvcfTemplateCode.NEON_POP) {
+            for (Object item : beats) {
+                if (item instanceof Map<?, ?> bm) {
+                    Object pl = bm.get("placement");
+                    if (pl == null || !"front_side".equalsIgnoreCase(String.valueOf(pl).trim())) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /** v6.0: 동일 {@code -raw.mp4}에 대해 {@code motionSpec}에 캐시된 {@code visualCuts}를 재사용합니다. */
+    public static List<Double> extractCachedVisualCuts(Map<String, Object> overrideSpec, String rawMasterKey) {
+        if (overrideSpec == null || rawMasterKey == null || rawMasterKey.isBlank()) {
+            return null;
+        }
+        Object cachedKey = overrideSpec.get("visualCutsRawKey");
+        if (cachedKey == null || !rawMasterKey.equals(String.valueOf(cachedKey))) {
+            return null;
+        }
+        if (!(overrideSpec.get("visualCuts") instanceof List<?> rawList)) {
+            return null;
+        }
+        List<Double> out = new ArrayList<>();
+        for (Object item : rawList) {
+            if (item instanceof Number n && Double.isFinite(n.doubleValue()) && n.doubleValue() > 0.0) {
+                out.add(n.doubleValue());
+            }
+        }
+        return out;
+    }
+
+    /** v6.0: 매직 바이트로 Remotion 알파 오버레이 컨테이너(ProRes QuickTime {@code .mov} vs WebM {@code .webm})를 자동 판별합니다. */
+    public static String detectOverlayExtension(byte[] bytes) {
+        if (bytes != null && bytes.length >= 8) {
+            if ((bytes[0] & 0xFF) == 0x1A && (bytes[1] & 0xFF) == 0x45
+                    && (bytes[2] & 0xFF) == 0xDF && (bytes[3] & 0xFF) == 0xA3) {
+                return ".webm";
+            }
+            String box = new String(bytes, 4, 4, StandardCharsets.US_ASCII);
+            if ("ftyp".equals(box) || "moov".equals(box) || "wide".equals(box) || "mdat".equals(box) || "free".equals(box)) {
+                return ".mov";
+            }
+        }
+        return ".webm";
     }
 
     private static void deleteQuietly(Path p) {

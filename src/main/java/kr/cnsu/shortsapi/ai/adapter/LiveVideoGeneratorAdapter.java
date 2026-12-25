@@ -494,7 +494,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
      * - 남은 글자 예산을 전체 컷 수로 동적 균등 배분해 1컷~6컷(엔딩 포함) 타임스탬프·@ref·한국어 대사가
      *   단 한 글자도 잘리지 않도록 보장합니다.
      */
-    static String buildKling4ContinuousPrompt(
+    public static String buildKling4ContinuousPrompt(
             ContinuousGenerationCommand command,
             List<PreparedRefImage> preparedRefs,
             int clampedDurationSec
@@ -511,11 +511,18 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 roles.append("@").append(ref.refId()).append("=");
                 switch (tag) {
                     case "CAMPUS_AERIAL" -> roles.append("CNSU Cheongyang red-brick campus aerial(use architecture & hillside scenery only, clean text-free sky/ground");
-                    case "CLASSROOM_LAB" -> roles.append("CNSU lab architecture only(relight cinematically, desktop monitors powered ON glowing with vibrant abstract 3D/code graphics and zero readable text — NEVER blank black powered-off screens, pristine clutter-free desks with ZERO drink bottles/cans/cups/bags/cables/banners, slow dolly-in, shallow 85mm DoF");
-                    case "CHARACTER" -> roles.append("Korean university student character reference(keep exact face & hair; keep clothes unless outfit change specified");
-                    case "FACILITY" -> roles.append("CNSU facility architecture only(pristine clutter-free interior, blank unprinted walls, zero bottles/bags/banners/signs, soft cinematic natural light");
-                    case "EVENT" -> roles.append("CNSU campus atmosphere reference(clean background, zero hanging banners/placards/signs, shallow cinematic DoF");
-                    default -> roles.append("CNSU campus environment reference(clean clutter-free surfaces, cinematic lighting");
+                    case "CLASSROOM_LAB" -> {
+                        boolean techLab = isTechMonitorLabContext(descNote, command.scenes());
+                        roles.append("CNSU room/lab architecture & furniture layout ONLY — COMPLETELY IGNORE AND REMOVE ALL REAL PEOPLE, STUDENTS, FACES, AND CLOTHING/SHIRTS SHOWN IN THIS PHOTO; place ONLY our locked protagonist inside this relit room(")
+                                .append(techLab
+                                        ? "desktop monitors powered ON glowing with vibrant abstract 3D/code graphics and zero readable text — NEVER blank black screens, "
+                                        : "clean authentic department practice environment with zero random computer monitors unless pictured, ")
+                                .append("pristine clutter-free desks with ZERO drink bottles/cans/cups/bags/cables/banners, slow dolly-in, shallow 85mm DoF");
+                    }
+                    case "CHARACTER" -> roles.append("Korean university student character reference(keep exact face & hair; keep exact same outfit unless uniform arc specified");
+                    case "FACILITY" -> roles.append("CNSU facility architecture ONLY — COMPLETELY IGNORE AND REMOVE ALL REAL BYSTANDERS, FACES, AND CLOTHING SHOWN IN THIS PHOTO; place ONLY our locked protagonist(pristine clutter-free interior, blank unprinted walls, zero bottles/bags/banners/signs, soft cinematic natural light");
+                    case "EVENT" -> roles.append("CNSU campus space atmosphere ONLY — IGNORE AND REMOVE ALL REAL BYSTANDERS' FACES AND CLOTHING SHOWN IN THIS PHOTO(clean background, zero hanging banners/placards/signs, shallow cinematic DoF");
+                    default -> roles.append("CNSU campus environment ONLY — IGNORE REAL BYSTANDERS' CLOTHING(clean clutter-free surfaces, cinematic lighting");
                 }
                 if (!descNote.isEmpty()) {
                     roles.append("; context: ").append(descNote);
@@ -559,9 +566,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     : "warm Korean male senior tenor voice, friendly reassuring tone, standard Seoul accent";
         }
 
+        String lockedWardrobeEn = resolveLockedProtagonistWardrobe(scenes);
         String protagonistContract = anyTwoPerson
-                ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, outfits, and shot-reverse-shot over-the-shoulder framing; NEVER let both speak at once, natural micro-acting with organic blinks/head tilts, crisp 0.35s reaction beat between turns)"
-                : "consistent relatable Korean university protagonist (keep exact same face and hairstyle across all shots; change cleanly into unbranded department practice attire whenever specified in a lab/kitchen/drill shot; natural cinematic micro-acting — NEVER a frozen static news anchor)";
+                ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, locked outfits across all cuts, and shot-reverse-shot over-the-shoulder framing; NEVER copy bystander clothing from any @ref photo; NEVER let both speak at once, natural micro-acting with organic blinks/head tilts, crisp 0.35s reaction beat between turns)"
+                : "[Protagonist Continuity Lock] ONE identical Korean university protagonist with exact same face, hairstyle, AND LOCKED IDENTICAL OUTFIT (" + lockedWardrobeEn + ") from first appearance to final shot — NEVER copy or drift into shirt/jacket colors of any real people visible inside background @ref photos; change outfit ONLY when an explicit department uniform/practice attire match-cut is directed; natural cinematic micro-acting, NEVER a frozen static news anchor";
         String cinemaGrammar = "Cinematography rule: award-winning K-commercial short film craft — 1 shot = 1 deliberate camera move (slow dolly-in, smooth gimbal glide, macro detail push, or gentle rack-focus), optical match-cuts linking motion and light across shots, unified warm directional key light, authentic 35mm/50mm optical bokeh, zero jittery hyper-zoom, fluid L-cut audio bridges";
         String intro = command.storyScenarioMode()
                 ? "[Single Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Direct as ONE seamless unbroken short film with dynamic commercial pacing (fast 3-second opening hook -> immersive story beats -> warm resolution; NOT flat disconnected 5-second clips); " + cinemaGrammar + ", " + protagonistContract + ". "
@@ -2019,6 +2027,54 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             return "A";
         }
         return (sc.sceneNo() % 2 == 1) ? "B" : "A";
+    }
+
+    /** v6.0: IT/컴퓨터/게임/전기전자/건축 실습실 문맥일 때만 모니터 3D 그래픽 힌트를 활성화(조리·행정·뷰티 세미나실 오주입 차단). */
+    public static boolean isTechMonitorLabContext(String refDesc, List<ProposalSceneDto> scenes) {
+        StringBuilder sb = new StringBuilder();
+        if (refDesc != null) sb.append(refDesc).append(' ');
+        if (scenes != null) {
+            for (ProposalSceneDto sc : scenes) {
+                if (sc == null) continue;
+                if (sc.label() != null) sb.append(sc.label()).append(' ');
+                if (sc.narrationKo() != null) sb.append(sc.narrationKo()).append(' ');
+                if (sc.visualPromptEn() != null) sb.append(sc.visualPromptEn()).append(' ');
+            }
+        }
+        String ctx = sb.toString().toLowerCase(Locale.ROOT);
+        return ctx.contains("컴퓨터") || ctx.contains("컴공") || ctx.contains("코딩") || ctx.contains("소프트웨어")
+                || ctx.contains("3d") || ctx.contains("게임") || ctx.contains("iot") || ctx.contains("아두이노")
+                || ctx.contains("예지관") || ctx.contains("전기") || ctx.contains("전자") || ctx.contains("건축")
+                || ctx.contains("computer") || ctx.contains("workstation") || ctx.contains("coding")
+                || ctx.contains("circuit") || ctx.contains("3d model");
+    }
+
+    private static final Pattern WEARING_OUTFIT_PATTERN = Pattern.compile(
+            "(?i)wearing\\s+((?:a\\s+|an\\s+)?[a-z0-9\\s-]{6,75}?(?:cardigan|jacket|sweater|knitwear|shirt|blouse|hoodie|trench|coat|vest|apron|top|outfit|attire)(?:\\s+(?:over|with)\\s+[a-z0-9\\s-]{4,35})?)");
+
+    /**
+     * v6.0: 시안 전체에서 주인공의 잠금 무지 의상 1벌을 추출(또는 학과 DNA 기본 의상 폴백)해
+     * Cut 3 등 배경 @ref 사진 속 타인의 티셔츠 색으로 의상이 바뀌는 드리프트를 원천 차단합니다.
+     */
+    public static String resolveLockedProtagonistWardrobe(List<ProposalSceneDto> scenes) {
+        StringBuilder joined = new StringBuilder();
+        if (scenes != null) {
+            for (ProposalSceneDto sc : scenes) {
+                if (sc == null) continue;
+                if (sc.visualPromptEn() != null) {
+                    Matcher m = WEARING_OUTFIT_PATTERN.matcher(sc.visualPromptEn());
+                    if (m.find()) {
+                        String found = m.group(1).replaceAll("\\s+", " ").trim();
+                        if (found.length() >= 8) {
+                            return found + ", zero chest logos or patches";
+                        }
+                    }
+                    joined.append(sc.visualPromptEn()).append(' ');
+                }
+                if (sc.narrationKo() != null) joined.append(sc.narrationKo()).append(' ');
+            }
+        }
+        return CnsuDepartmentDnaCatalog.resolve(joined.toString()).authenticWardrobeEn();
     }
 
     /** 참조 사진 설명을 영문 Kling 프롬프트에 안전하게 끼워 넣을 수 있도록 제어문자·따옴표 제거 및 90자 제한. */

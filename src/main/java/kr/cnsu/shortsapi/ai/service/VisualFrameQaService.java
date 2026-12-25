@@ -21,6 +21,7 @@ import java.util.regex.Pattern;
 import kr.cnsu.shortsapi.ai.adapter.BoundedHttpReader;
 import kr.cnsu.shortsapi.ai.adapter.CnsuDepartmentDnaCatalog;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
+import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
 import kr.cnsu.shortsapi.request.dto.SubtitleCueDto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -110,6 +111,171 @@ public class VisualFrameQaService {
         ) {
             this(model, visualScore, severity, summary, issues, sceneDescriptions, sampledTimestamps, null);
         }
+    }
+
+    /**
+     * v6.0 Step 3 결제 전 $0 Pre-Flight 수험생·공모전 심사위원 스토리 진단 결과.
+     * <p>유료 Kling 영상 생성 전에 시안의 5대 공모전 항목 + 구조 지표(L-Cut 액션 비율, 의상 잠금, 브로슈어 감점 경고)를
+     * 즉시 채점해 80점 미만 안내문 시안을 0원으로 사전에 걸러내고 1클릭 스토리 강화로 연결합니다.</p>
+     */
+    public record PreFlightProposalAudit(
+            String model,
+            int appealScore,
+            String grade,
+            int hookPower,
+            int storyEmotion,
+            int visualAction,
+            int enrollDesire,
+            int schoolIdentity,
+            int lcutActionCount,
+            int totalSceneCount,
+            boolean wardrobeLocked,
+            List<String> brochureWarnings,
+            String teenReaction,
+            String judgeVerdict,
+            List<String> topImprovements
+    ) {}
+
+    /**
+     * v6.0 Step 3 결제 전 $0 Pre-Flight 스토리·연출 사전 심사:
+     * 1) 구조적 진단(L-Cut 액션 컷 수, 의상 잠금 일관성, 브로슈어 감점 문구)을 먼저 계산하고,
+     * 2) 로컬 RTX 4090 Ollama({@code qwen2.5:14b})가 live일 때는 고3 수험생·공모전 심사위원장 관점으로 5대 항목을 채점합니다.
+     * 3) stub/오프라인 환경에서는 결정적 규칙 스코어러로 우아하게 폴백합니다.
+     */
+    public PreFlightProposalAudit evaluateProposalPreFlight(
+            String dept,
+            String title,
+            int durationSec,
+            List<ProposalSceneDto> scenes
+    ) {
+        List<ProposalSceneDto> safeScenes = scenes == null ? List.of() : scenes;
+        int total = safeScenes.size();
+        int lcutCount = 0;
+        int talkingFrontCount = 0;
+        int outfitTaggedCount = 0;
+        List<String> brochureWarnings = new ArrayList<>();
+        StringBuilder scriptBuf = new StringBuilder();
+        StringBuilder visualBuf = new StringBuilder();
+
+        for (ProposalSceneDto sc : safeScenes) {
+            if (sc == null) continue;
+            String spk = sc.speaker() == null ? "NARRATOR" : sc.speaker().trim().toUpperCase(Locale.ROOT);
+            String narr = sc.narrationKo() == null ? "" : sc.narrationKo().trim();
+            String vis = sc.visualPromptEn() == null ? "" : sc.visualPromptEn().trim();
+            String lvis = vis.toLowerCase(Locale.ROOT);
+
+            boolean isActionLcut = sc.sceneNo() > 1
+                    && ("NARRATOR".equals(spk) || lvis.contains("without looking at the camera")
+                            || lvis.contains("absorbed in") || lvis.contains("off-screen voiceover"));
+            if (isActionLcut) {
+                lcutCount++;
+            } else if ("A".equals(spk) || "B".equals(spk)) {
+                talkingFrontCount++;
+            }
+            if (lvis.contains("wearing") || lvis.contains("cardigan") || lvis.contains("jacket")
+                    || lvis.contains("sweater") || lvis.contains("knitwear") || lvis.contains("apron")
+                    || lvis.contains("vest") || lvis.contains("outfit")) {
+                outfitTaggedCount++;
+            }
+            if (narr.contains("실무 중심 교육") || narr.contains("소개해 드릴게요") || narr.contains("알아볼까요")
+                    || narr.contains("홍보 시작") || narr.contains("꿈을 키워") || narr.contains("최신 실습실에서 실무")) {
+                brochureWarnings.add(sc.sceneNo() + "컷: 입학 안내문 투 표현 감지(\"" + sanitizeLine(narr, 34) + "\")");
+            }
+            scriptBuf.append(sc.sceneNo()).append("컷 [").append("NARRATOR".equals(spk) ? "L-Cut 보이스오버" : "정면 발화")
+                    .append("]: ").append(narr).append("\n");
+            visualBuf.append(sc.sceneNo()).append("컷 연출: ").append(sanitizeLine(vis, 180)).append("\n");
+        }
+        if (total >= 3 && lcutCount == 0 && talkingFrontCount >= 2) {
+            brochureWarnings.add("모든 본론 컷이 정면 카메라 발화로 구성됨 (중반 1~2컷 L-Cut 몰입 액션 전환 권장)");
+        }
+        boolean wardrobeLocked = total <= 1 || outfitTaggedCount >= Math.max(1, total - 1);
+
+        // Live Ollama RTX 4090 (qwen2.5:14b · $0) 정밀 심사 시도
+        String chatUrl = ("live".equalsIgnoreCase(aiProperties.resolveLlmMode())) ? resolveOllamaChatUrl() : null;
+        if (chatUrl != null && !safeScenes.isEmpty()) {
+            String textModel = (aiProperties.getLlm().getModel() == null || aiProperties.getLlm().getModel().isBlank())
+                    ? "qwen2.5:14b" : aiProperties.getLlm().getModel().trim();
+            try {
+                Map<String, Object> sysMsg = Map.of(
+                        "role", "system",
+                        "content",
+                        "당신은 대한민국 대학 입시홍보영상 공모전 심사위원장 겸 실제 고3 수험생 대표입니다. "
+                                + "아직 영상 제작(결제) 전 단계의 스토리보드 시안을 보고 아주 냉정하고 객관적으로 채점하세요. "
+                                + "브로슈어 안내문체('실무 중심 교육을 제공합니다 · 꿈을 키워요')나 전 컷 정면 낭독은 엄격히 감점(60~74점)하고, "
+                                + "0초 공감/반전 훅 + 중반 전공 몰입 액션 L-Cut + 구체적 수치/혜택(0원·1,200명·면접비율) + 진로 선망 페이오프가 살아있으면 85~96점을 주세요. "
+                                + "반드시 순수 JSON 객체 하나만 출력하세요:\n"
+                                + "{\"hookPower\":0~20,\"storyEmotion\":0~20,\"visualAction\":0~20,\"enrollDesire\":0~20,\"schoolIdentity\":0~20,"
+                                + "\"teenReaction\":\"고3 수험생이 쇼츠를 보고 바로 내뱉을 솔직한 한 줄 반응(70자 이내)\","
+                                + "\"judgeVerdict\":\"공모전 심사위원장 한 줄 총평(90자 이내)\","
+                                + "\"topImprovements\":[\"제작 전 바로 고치면 점수가 확 오르는 구체적 개선안 1\",\"개선안 2\",\"개선안 3\"]}"
+                );
+                String userPrompt = "대학/학과: " + (dept == null || dept.isBlank() ? "충남도립대학교" : dept.trim()) + "\n"
+                        + "영상 제목: " + (title == null || title.isBlank() ? "홍보영상" : title.trim())
+                        + " (" + Math.max(10, durationSec) + "초 · " + total + "컷)\n"
+                        + "구조 지표: 중반 L-Cut 몰입 액션 " + lcutCount + "컷 / 정면 발화 " + talkingFrontCount
+                        + "컷 / 의상 일관성 락=" + (wardrobeLocked ? "잠금" : "보강필요") + "\n"
+                        + CnsuDepartmentDnaCatalog.formatDirectorBrief(dept) + "\n"
+                        + "[시안 대본]\n" + scriptBuf
+                        + "[시안 시각 연출]\n" + visualBuf
+                        + (brochureWarnings.isEmpty() ? "" : "[사전 감지 경고]\n- " + String.join("\n- ", brochureWarnings) + "\n")
+                        + "위 시안이 영상화되었을 때 수험생 매력도와 공모전 수상 가능성을 JSON으로만 냉정하게 평가하세요.";
+
+                Map<String, Object> body = new LinkedHashMap<>();
+                body.put("model", textModel);
+                body.put("stream", false);
+                body.put("format", "json");
+                body.put("keep_alive", "60s");
+                body.put("options", Map.of("temperature", 0.2, "num_predict", 520));
+                body.put("messages", List.of(sysMsg, Map.of("role", "user", "content", userPrompt)));
+
+                HttpRequest req = HttpRequest.newBuilder(URI.create(chatUrl))
+                        .timeout(Duration.ofSeconds(40))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8))
+                        .build();
+                var resp = BoundedHttpReader.sendBytes(httpClient, req, MAX_RESPONSE_BYTES);
+                if (resp.statusCode() >= 200 && resp.statusCode() < 300 && resp.bodyAsString() != null) {
+                    JsonNode root = objectMapper.readTree(resp.bodyAsString());
+                    String content = root.path("message").path("content").asText("");
+                    Optional<ViewerAppealReport> parsedOpt = parseViewerAppealJson(content, textModel);
+                    if (parsedOpt.isPresent()) {
+                        ViewerAppealReport a = parsedOpt.get();
+                        return new PreFlightProposalAudit(
+                                a.model(), a.appealScore(), a.grade(),
+                                a.hookPower(), a.storyEmotion(), a.visualAction(), a.enrollDesire(), a.schoolIdentity(),
+                                lcutCount, total, wardrobeLocked, List.copyOf(brochureWarnings),
+                                a.teenReaction(), a.judgeVerdict(), a.topImprovements()
+                        );
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("Live Pre-Flight LLM audit skipped ({}); using deterministic rubric", e.getMessage());
+            }
+        }
+
+        // 결정적 구조·카피 진단 폴백 (Stub / 테스트 / Ollama 일시 오프라인용)
+        String allNarr = safeScenes.stream().map(s -> s.narrationKo() == null ? "" : s.narrationKo()).reduce("", (a, b) -> a + " " + b);
+        String firstNarr = safeScenes.isEmpty() || safeScenes.get(0).narrationKo() == null ? "" : safeScenes.get(0).narrationKo();
+        int hook = (firstNarr.contains("?") || firstNarr.contains("0원") || firstNarr.contains("스물") || firstNarr.contains("알바") || firstNarr.contains("내신")) ? 17 : 12;
+        int story = brochureWarnings.isEmpty() ? 16 : Math.max(10, 16 - brochureWarnings.size() * 3);
+        int action = lcutCount >= 2 ? 18 : (lcutCount == 1 ? 15 : 11);
+        int enroll = (allNarr.contains("0원") || allNarr.contains("장학") || allNarr.contains("1,200") || allNarr.contains("1200") || allNarr.contains("80%") || allNarr.contains("취업")) ? 17 : 12;
+        int identity = (allNarr.contains("충남도립") || (dept != null && !dept.isBlank() && allNarr.contains(dept))) ? 18 : 14;
+        int score = hook + story + action + enroll + identity;
+        String grade = score >= 88 ? "대상급(S)" : score >= 78 ? "우수상급(A)" : score >= 68 ? "입선급(B)" : "안내문 수준(C)";
+        List<String> imps = new ArrayList<>();
+        if (hook < 16) imps.add("1컷(0~3초)에 수험생 고민이나 통념을 깨는 질문·반전 훅을 배치하세요.");
+        if (lcutCount == 0) imps.add("중반 1~2컷을 정면 발화 대신 전공 몰입 액션 L-Cut(보이스오버)으로 전환하세요.");
+        if (!brochureWarnings.isEmpty()) imps.add("안내문체 표현을 1인칭 공감 스토리 + 구체 혜택 숫자(0원·공직·취업률)로 바꾸세요.");
+        if (!wardrobeLocked) imps.add("모든 컷의 영문 연출에 동일한 무지 의상 1벌을 명시해 컷 전환 시 의상 이탈을 방지하세요.");
+        if (imps.isEmpty()) imps.add("스토리·L-Cut·구체 혜택 균형이 우수합니다. 바로 Kling 제작을 시작해도 좋습니다!");
+        return new PreFlightProposalAudit(
+                "heuristic-rubric", score, grade, hook, story, action, enroll, identity,
+                lcutCount, total, wardrobeLocked, List.copyOf(brochureWarnings),
+                score >= 78 ? "오, 등록금 0원에 학과 현장감까지 살아있어서 끝까지 보게 되네요!" : "정보는 깔끔한데 첫 3초가 조금 평범해서 훅을 더 강하게 주면 좋겠어요.",
+                score >= 78 ? "수험생 공감 훅과 전공 몰입 L-Cut 균형이 탄탄한 우수 기획안입니다." : "안내문 톤을 줄이고 1인칭 스토리 훅과 몰입 액션 비중을 높이면 대상급으로 도약합니다.",
+                List.copyOf(imps.subList(0, Math.min(3, imps.size())))
+        );
     }
 
     /**

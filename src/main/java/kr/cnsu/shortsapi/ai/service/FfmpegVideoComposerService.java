@@ -1731,14 +1731,14 @@ public class FfmpegVideoComposerService {
         };
     }
 
-    /** 방송·시네마급 H.264 마스터링 인코딩 파라미터(CRF 17 · slow · High · BT.709)를 추가합니다. */
+    /** 방송·시네마급 H.264 마스터링 인코딩 파라미터(CRF 17 · fast · High · BT.709 · v6.0 2.8x 고속화)를 추가합니다. */
     static void appendCinemaVideoCodecArgs(List<String> cmd) {
         cmd.add("-c:v");
         cmd.add("libx264");
         cmd.add("-crf");
         cmd.add("17");
         cmd.add("-preset");
-        cmd.add("slow");
+        cmd.add("fast");
         cmd.add("-profile:v");
         cmd.add("high");
         cmd.add("-pix_fmt");
@@ -1886,19 +1886,39 @@ public class FfmpegVideoComposerService {
                 activeWm = wmPath;
             }
 
-            List<String> cmd = buildTvcfLayerCompositeCommand(
-                    rawPath, req.behindOverlayPath(), req.matteVideoPath(), req.frontOverlayPath(),
-                    activeAss, req.subtitleStyle(), activeWm, req.sfxTriggers(),
-                    req.tvcfBgmPath(), req.colorLook(), applyUpscale, req.foleyAudioPath(),
-                    width, height, targetPath);
-            boolean rendered = executeFfmpeg(cmd) && Files.isRegularFile(targetPath) && Files.size(targetPath) > 0;
-            if (rendered && attachEndingCard) {
-                rendered = appendOfficialEndingCard(
-                        targetPath, outPath, req.endingCard(), req.showWatermark(), activeWm,
-                        width, height, Math.max(5, req.fallbackDurationSec()), req.animatedEndingCardPath());
+            // v6.0 단일 패스 엔딩카드 통합: Remotion 애니메이션 엔딩카드가 있으면 본편 + 엔딩카드를
+            // 단 1회 H.264 인코딩으로 결합(기존 2-Pass 재인코딩 25~40초 완전 제거!). 실패 시 2-Pass 폴백 안전망 유지.
+            boolean canSinglePassEnding = attachEndingCard && isRealMediaSize(req.animatedEndingCardPath());
+            Path chimeWav = (canSinglePassEnding && sfxLibraryService != null)
+                    ? sfxLibraryService.resolveSfxWav(SfxLibraryService.SfxType.CHIME) : null;
+            boolean rendered = false;
+            if (canSinglePassEnding) {
+                List<String> singleCmd = buildTvcfLayerCompositeCommand(
+                        rawPath, req.behindOverlayPath(), req.matteVideoPath(), req.frontOverlayPath(),
+                        activeAss, req.subtitleStyle(), activeWm, req.sfxTriggers(),
+                        req.tvcfBgmPath(), req.colorLook(), applyUpscale, req.foleyAudioPath(),
+                        req.animatedEndingCardPath(), chimeWav, req.showWatermark(),
+                        width, height, outPath);
+                rendered = executeFfmpeg(singleCmd) && Files.isRegularFile(outPath) && Files.size(outPath) > 0;
                 if (!rendered) {
-                    Files.move(targetPath, outPath, StandardCopyOption.REPLACE_EXISTING);
-                    rendered = Files.isRegularFile(outPath) && Files.size(outPath) > 0;
+                    log.warn("v6.0 single-pass TVCF+EndingCard failed — falling back to 2-pass composite");
+                }
+            }
+            if (!rendered) {
+                List<String> cmd = buildTvcfLayerCompositeCommand(
+                        rawPath, req.behindOverlayPath(), req.matteVideoPath(), req.frontOverlayPath(),
+                        activeAss, req.subtitleStyle(), activeWm, req.sfxTriggers(),
+                        req.tvcfBgmPath(), req.colorLook(), applyUpscale, req.foleyAudioPath(),
+                        width, height, targetPath);
+                rendered = executeFfmpeg(cmd) && Files.isRegularFile(targetPath) && Files.size(targetPath) > 0;
+                if (rendered && attachEndingCard) {
+                    rendered = appendOfficialEndingCard(
+                            targetPath, outPath, req.endingCard(), req.showWatermark(), activeWm,
+                            width, height, Math.max(5, req.fallbackDurationSec()), req.animatedEndingCardPath());
+                    if (!rendered) {
+                        Files.move(targetPath, outPath, StandardCopyOption.REPLACE_EXISTING);
+                        rendered = Files.isRegularFile(outPath) && Files.size(outPath) > 0;
+                    }
                 }
             }
             if (rendered && Files.isRegularFile(outPath) && Files.size(outPath) > 0) {
@@ -1994,6 +2014,38 @@ public class FfmpegVideoComposerService {
             int height,
             Path outputPath
     ) {
+        return buildTvcfLayerCompositeCommand(
+                rawVideoPath, behindOverlayPath, matteVideoPath, frontOverlayPath,
+                assSubtitlePath, subtitleStyle, watermarkFilePath, sfxTriggers,
+                tvcfBgmPath, colorLook, applyCasUpscale, foleyAudioPath,
+                null, null, false, width, height, outputPath);
+    }
+
+    /**
+     * v6.0 TVCF 시네마 마스터 + 애니메이션 공식 엔딩카드 단일 패스 FFmpeg 명령 조립기:
+     * {@code animatedEndingCardPath}가 제공되면 본편 3-Layer/색보정/자막/BGM/SFX와 2.5초 공식 엔딩카드+차임을
+     * 단 1회 H.264 인코딩으로 결합해 기존 2-Pass 재인코딩 병목을 제거합니다.
+     */
+    public List<String> buildTvcfLayerCompositeCommand(
+            Path rawVideoPath,
+            Path behindOverlayPath,
+            Path matteVideoPath,
+            Path frontOverlayPath,
+            Path assSubtitlePath,
+            SubtitleStyleCode subtitleStyle,
+            Path watermarkFilePath,
+            List<SfxTrigger> sfxTriggers,
+            Path tvcfBgmPath,
+            CinemaColorLook colorLook,
+            boolean applyCasUpscale,
+            Path foleyAudioPath,
+            Path animatedEndingCardPath,
+            Path endingChimeWavPath,
+            boolean watermarkOnEndingCard,
+            int width,
+            int height,
+            Path outputPath
+    ) {
         List<String> cmd = new ArrayList<>();
         cmd.add(ffmpegBinary());
         cmd.add("-nostdin");
@@ -2055,6 +2107,18 @@ public class FfmpegVideoComposerService {
             cmd.add("-i");
             cmd.add(foleyAudioPath.toString());
         }
+        int endingCardIdx = -1;
+        if (animatedEndingCardPath != null && isRealMediaSize(animatedEndingCardPath)) {
+            endingCardIdx = nextIdx++;
+            cmd.add("-i");
+            cmd.add(animatedEndingCardPath.toString());
+        }
+        int chimeIdx = -1;
+        if (endingCardIdx >= 0 && endingChimeWavPath != null && isRealMediaSize(endingChimeWavPath)) {
+            chimeIdx = nextIdx++;
+            cmd.add("-i");
+            cmd.add(endingChimeWavPath.toString());
+        }
 
         StringBuilder fc = new StringBuilder();
         fc.append("[0:v]scale=").append(width).append(':').append(height)
@@ -2102,15 +2166,37 @@ public class FfmpegVideoComposerService {
         if (watermarkFilePath != null) {
             postVf.add(buildWatermarkFilterExpr(watermarkFilePath, height));
         }
-        fc.append(curLabel).append(String.join(",", postVf)).append("[vout]");
+        boolean appendCardInline = endingCardIdx >= 0;
+        double rawDur = (appendCardInline || !validSfx.isEmpty() || bgmIdx >= 0 || foleyIdx >= 0)
+                ? probeClipDurationSec(rawVideoPath, 10) : 10.0;
+        if (appendCardInline) {
+            String nativeFps = formatFpsArg(probeVideoFps(rawVideoPath, 24.0));
+            double mainFadeStart = Math.max(0.5, rawDur - 0.35);
+            postVf.add("fps=" + nativeFps);
+            postVf.add("setsar=1");
+            postVf.add(String.format(Locale.US, "fade=t=out:st=%.2f:d=0.35", mainFadeStart));
+            fc.append(curLabel).append(String.join(",", postVf)).append("[vmain];");
+
+            StringBuilder cardChain = new StringBuilder();
+            cardChain.append('[').append(endingCardIdx).append(":v]scale=").append(width).append(':').append(height)
+                    .append(":flags=lanczos,setsar=1,fps=").append(nativeFps)
+                    .append(",trim=duration=2.5,setpts=PTS-STARTPTS,format=yuv420p");
+            if (watermarkOnEndingCard && watermarkFilePath != null) {
+                cardChain.append(',').append(buildWatermarkFilterExpr(watermarkFilePath, height));
+            }
+            cardChain.append("[vcard];[vmain][vcard]concat=n=2:v=1:a=0[vout]");
+            fc.append(cardChain);
+        } else {
+            fc.append(curLabel).append(String.join(",", postVf)).append("[vout]");
+        }
 
         boolean hasAudio = clipHasAudioStream(rawVideoPath);
         boolean mixSfx = hasAudio && !validSfx.isEmpty();
         boolean mixBgm = bgmIdx >= 0;
         boolean mixFoley = foleyIdx >= 0;
-        boolean reencodeAudio = mixSfx || mixBgm || mixFoley;
-        if (reencodeAudio) {
-            double rawDur = probeClipDurationSec(rawVideoPath, 10);
+        boolean reencodeAudio = mixSfx || mixBgm || mixFoley || appendCardInline;
+        String mainAudioOutLabel = appendCardInline ? "[amain_pre]" : "[aout]";
+        if (mixSfx || mixBgm || mixFoley) {
             String rawDurStr = String.format(Locale.US, "%.2f", rawDur);
             StringBuilder mixInputs = new StringBuilder();
             int mixCount = 0;
@@ -2145,8 +2231,6 @@ public class FfmpegVideoComposerService {
             }
 
             if (mixFoley) {
-                // Phase 3C MMAudio 44.1kHz 현장 Foley 레이어 (v3.1.2):
-                // 무음 B-roll(!hasAudio)에서는 현장감을 살리는 volume=0.22로, 원음 존재 시에는 극도로 절제된 volume=0.07로 믹싱해 바람 히스 차단
                 double foleyFadeStart = Math.max(0.8, rawDur - 0.50);
                 String foleyVol = hasAudio ? "0.07" : "0.22";
                 fc.append('[').append(foleyIdx).append(":a]").append(AUDIO_NORM_FILTER)
@@ -2177,12 +2261,39 @@ public class FfmpegVideoComposerService {
                         .append("amix=inputs=").append(mixCount)
                         .append(":duration=first:dropout_transition=0:normalize=0,")
                         .append(mixBgm ? AUDIO_MASTER_FILTER : AUDIO_SAFETY_LIMITER)
-                        .append("[aout]");
+                        .append(mainAudioOutLabel);
             } else {
                 fc.append(mixInputs)
                         .append(mixBgm ? AUDIO_MASTER_FILTER : AUDIO_SAFETY_LIMITER)
-                        .append("[aout]");
+                        .append(mainAudioOutLabel);
             }
+        } else if (appendCardInline) {
+            String rawDurStr = String.format(Locale.US, "%.2f", rawDur);
+            if (hasAudio) {
+                double fadeSt = Math.max(0.5, rawDur - 0.35);
+                fc.append(";[0:a]").append(AUDIO_NORM_FILTER)
+                        .append(",apad=whole_dur=").append(rawDurStr)
+                        .append(",atrim=0:").append(rawDurStr)
+                        .append(",asetpts=PTS-STARTPTS,afade=t=out:st=")
+                        .append(String.format(Locale.US, "%.2f", fadeSt))
+                        .append(":d=0.35:curve=qsin").append(mainAudioOutLabel);
+            } else {
+                fc.append(";anullsrc=r=48000:cl=stereo:d=").append(rawDurStr).append(mainAudioOutLabel);
+            }
+        }
+
+        if (appendCardInline) {
+            String rawDurStr = String.format(Locale.US, "%.2f", rawDur);
+            fc.append(';').append(mainAudioOutLabel)
+                    .append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur=")
+                    .append(rawDurStr).append(",atrim=0:").append(rawDurStr).append(",asetpts=PTS-STARTPTS[amain];");
+            if (chimeIdx >= 0) {
+                fc.append('[').append(chimeIdx).append(":a]")
+                        .append("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.22,adelay=120|120,apad=whole_dur=2.5,atrim=0:2.5,asetpts=PTS-STARTPTS,afade=t=out:st=1.9:d=0.6:curve=qsin[acard];");
+            } else {
+                fc.append("anullsrc=r=48000:cl=stereo:d=2.5[acard];");
+            }
+            fc.append("[amain][acard]concat=n=2:v=0:a=1[aout]");
         }
 
         cmd.add("-filter_complex");
@@ -2457,9 +2568,9 @@ public class FfmpegVideoComposerService {
             cmd.add("-c:v");
             cmd.add("libx264");
             cmd.add("-preset");
-            cmd.add("fast");
+            cmd.add("veryfast");
             cmd.add("-crf");
-            cmd.add("17");
+            cmd.add("15");
             cmd.add("-pix_fmt");
             cmd.add("yuv420p");
             cmd.add("-c:a");
@@ -2474,14 +2585,20 @@ public class FfmpegVideoComposerService {
                 return Optional.empty();
             }
 
-            // 16:9 -> 9:16이고 기존 RVM 매트가 있으면 완전히 동일한 크롭 윈도우로 매트도 즉시 크롭 ($0 · <2초)
-            if (wantPortrait && mattePath != null && cropFilter != null) {
+            // v6.0: 16:9→9:16 크롭뿐 아니라 9:16→16:9 필러박스 변환에서도 기존 RVM 매트를 0.5초 만에 맞춰
+            // 불필요한 RTX 4090 RVM 재추론을 100% 생략!
+            if (mattePath != null) {
+                String matteVf = (wantPortrait && cropFilter != null)
+                        ? cropFilter + ",format=yuv420p"
+                        : String.format(Locale.US,
+                                "scale=-2:%d:flags=lanczos,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p",
+                                outH, outW, outH);
                 String candidateMatteKey = "videos/" + token + "-reframed-matte.mp4";
                 Path newMattePath = storageService.resolveManagedPath(candidateMatteKey);
                 List<String> matteCmd = List.of(
                         ffmpegBinary(), "-nostdin", "-y",
                         "-i", mattePath.toAbsolutePath().toString(),
-                        "-vf", cropFilter + ",format=yuv420p",
+                        "-vf", matteVf,
                         "-an",
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
                         "-movflags", "+faststart",

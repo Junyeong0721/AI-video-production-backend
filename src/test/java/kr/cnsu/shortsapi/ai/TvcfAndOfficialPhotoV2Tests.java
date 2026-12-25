@@ -187,7 +187,7 @@ class TvcfAndOfficialPhotoV2Tests extends ApiTestSupport {
                 1920, 1080, out);
 
         String joined = String.join(" ", cmd);
-        assertThat(joined).contains("-crf 17").contains("-preset slow").contains("-colorspace bt709");
+        assertThat(joined).contains("-crf 17").contains("-preset fast").contains("-colorspace bt709");
         assertThat(joined).contains("alphamerge").contains("flags=lanczos").contains("ass=filename=");
         assertThat(joined).contains("adelay=4800|4800").contains("amix=inputs=2");
         assertThat(joined).doesNotContain("fps=30");

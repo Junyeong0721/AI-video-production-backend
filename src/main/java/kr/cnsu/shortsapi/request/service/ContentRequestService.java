@@ -75,7 +75,9 @@ import kr.cnsu.shortsapi.request.dto.ExportAspectRequestDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsRequestDto;
 import kr.cnsu.shortsapi.request.dto.GenerateProposalsResponseDto;
 import kr.cnsu.shortsapi.request.dto.PartialRegenRequestDto;
+import kr.cnsu.shortsapi.request.dto.ProposalAppealAuditResponseDto;
 import kr.cnsu.shortsapi.request.dto.ProposalSceneDto;
+import kr.cnsu.shortsapi.request.dto.ProposalStoryBoostResponseDto;
 import kr.cnsu.shortsapi.request.dto.ProposalVariantDto;
 import kr.cnsu.shortsapi.request.dto.RecomposeMotionRequestDto;
 import kr.cnsu.shortsapi.request.dto.RequestDocumentDto;
@@ -1637,6 +1639,175 @@ public class ContentRequestService {
                 .findFirst()
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
                         "시안을 찾을 수 없습니다."));
+    }
+
+    /**
+     * v6.0 Step 3 결제 전 $0 Pre-Flight 수험생·공모전 심사위원 스토리 사전 진단:
+     * 유료 Kling 크레딧을 쓰기 전에 선택 시안의 5대 공모전 항목(훅·스토리·시각액션·입학매력·대학정체성)과
+     * L-Cut 몰입 비율·의상 잠금·브로슈어 감점 경고를 즉시 진단합니다 (트랜잭션 밖 LLM 호출 → DB 락 0ms).
+     */
+    public ProposalAppealAuditResponseDto auditProposalAppeal(
+            Long actorId,
+            Long requestId,
+            String proposalId
+    ) {
+        TransactionTemplate readTx = new TransactionTemplate(transactionManager);
+        readTx.setReadOnly(true);
+        record AuditCtx(RequestRow row, ProposalVariantDto proposal) {}
+        AuditCtx ctx = readTx.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            requireCreatorRole(actor);
+            RequestRow row = loadRequestRow(requestId);
+            enforceCanView(actor, row);
+            ProposalVariantDto proposal = loadProposals(requestId).stream()
+                    .filter(p -> p.id().equals(proposalId))
+                    .findFirst()
+                    .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
+                            "시안을 찾을 수 없습니다."));
+            return new AuditCtx(row, proposal);
+        });
+
+        VisualFrameQaService.PreFlightProposalAudit audit = visualFrameQaService.evaluateProposalPreFlight(
+                ctx.row().dept(), ctx.row().title(), ctx.row().durationSec(), ctx.proposal().scenes());
+        return toProposalAuditDto(proposalId, audit);
+    }
+
+    /**
+     * v6.0 Step 3 결제 전 $0 1클릭 대상급 스토리 자동 강화:
+     * Pre-Flight 심사 피드백과 학과 스토리텔링 DNA를 반영해 안내문·정면 낭독 시안을
+     * 0초 공감 훅 + 중반 L-Cut 몰입 액션 + 잠금 무지 의상 시안으로 업그레이드하고,
+     * DB에 즉시 저장한 뒤 강화 전/후 점수 변화를 함께 반환합니다.
+     */
+    public ProposalStoryBoostResponseDto boostProposalStory(
+            Long actorId,
+            Long requestId,
+            String proposalId
+    ) {
+        TransactionTemplate readTx = new TransactionTemplate(transactionManager);
+        readTx.setReadOnly(true);
+        record BoostCtx(
+                RequestRow row,
+                ProposalVariantDto proposal,
+                List<String> selectedFacts,
+                Map<String, List<String>> clarifyAnswers,
+                List<ScriptPlannerAdapter.PhotoContext> photos
+        ) {}
+        BoostCtx ctx = readTx.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            requireCreatorRole(actor);
+            RequestRow row = loadRequestRow(requestId);
+            enforceCanEdit(actor, row);
+            ProposalVariantDto proposal = loadProposals(requestId).stream()
+                    .filter(p -> p.id().equals(proposalId))
+                    .findFirst()
+                    .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
+                            "시안을 찾을 수 없습니다."));
+            List<String> facts = parseStringList(row.selectedFactsJson());
+            Map<String, List<String>> clarify = parseClarifyAnswers(row.clarifyAnswersJson());
+            List<ScriptPlannerAdapter.PhotoContext> photos = toPhotoContexts(loadPhotos(requestId));
+            return new BoostCtx(row, proposal, facts, clarify, photos);
+        });
+
+        // 1) 강화 전 사전 진단 ($0)
+        VisualFrameQaService.PreFlightProposalAudit beforeAudit = visualFrameQaService.evaluateProposalPreFlight(
+                ctx.row().dept(), ctx.row().title(), ctx.row().durationSec(), ctx.proposal().scenes());
+
+        // 2) 트랜잭션 밖 $0 LLM 대상급 스토리 자동 리라이트
+        List<ProposalSceneDto> boostedScenes = scriptPlannerAdapter.boostProposalStory(
+                new ScriptPlannerAdapter.StoryBoostCommand(
+                        requestId,
+                        ctx.row().title(),
+                        ctx.row().dept(),
+                        ctx.row().purpose(),
+                        ctx.row().durationSec(),
+                        ctx.row().aspectRatio(),
+                        ctx.proposal().code().name(),
+                        ctx.proposal().scenes(),
+                        ctx.selectedFacts(),
+                        ctx.clarifyAnswers(),
+                        ctx.photos(),
+                        beforeAudit.appealScore(),
+                        beforeAudit.teenReaction(),
+                        beforeAudit.topImprovements()
+                ));
+
+        // 3) 짧은 쓰기 TX로 강화된 컷 대본·영문 연출·L-Cut·사진 매칭 영속화
+        TransactionTemplate writeTx = new TransactionTemplate(transactionManager);
+        ProposalVariantDto savedProposal = writeTx.execute(status -> {
+            User actor = loadActiveUser(actorId);
+            requireCreatorRole(actor);
+            RequestRow locked = loadRequestRowForUpdate(requestId);
+            enforceCanEdit(actor, locked);
+
+            Map<String, String> photoUrlById = new HashMap<>();
+            jdbcTemplate.query(
+                    "SELECT id, image_url, storage_key FROM request_assets WHERE request_id = ?",
+                    rs -> {
+                        String imgUrl = rs.getString("image_url");
+                        String storageKey = rs.getString("storage_key");
+                        String resolved = (imgUrl != null && !imgUrl.isBlank())
+                                ? imgUrl
+                                : (storageKey != null && !storageKey.isBlank()
+                                        ? "/api/v1/files/" + storageKey.replaceFirst("^/+", "")
+                                        : null);
+                        photoUrlById.put(rs.getString("id"), resolved);
+                    },
+                    requestId);
+
+            for (ProposalSceneDto sc : boostedScenes) {
+                String safePhotoId = sc.photoId() != null && photoUrlById.containsKey(sc.photoId())
+                        ? sc.photoId() : null;
+                String syncedUrl = safePhotoId == null ? sc.imageUrl() : photoUrlById.get(safePhotoId);
+                String safeVisual = (sc.visualPromptEn() == null || sc.visualPromptEn().isBlank())
+                        ? null : enforceVisualPromptSafety(sc.visualPromptEn(), locked.aspectRatio());
+                String normSpk = normalizeProposalSpeaker(sc.speaker());
+                String safeLabel = (sc.label() == null || sc.label().isBlank()) ? "장면 " + sc.sceneNo() : truncate(sc.label().trim(), 48);
+                jdbcTemplate.update(
+                        "UPDATE proposal_scenes SET label = ?, narration_ko = ?, "
+                                + "visual_prompt_en = COALESCE(CAST(? AS text), visual_prompt_en), "
+                                + "photo_id = ?, image_url = COALESCE(CAST(? AS text), image_url), "
+                                + "speaker = COALESCE(CAST(? AS text), speaker), speaker_label = ? "
+                                + "WHERE proposal_id = ? AND scene_no = ?",
+                        safeLabel,
+                        sc.narrationKo() == null ? "" : sc.narrationKo().trim(),
+                        safeVisual,
+                        safePhotoId,
+                        syncedUrl,
+                        normSpk,
+                        (normSpk == null || "NARRATOR".equals(normSpk)) ? null : sc.speakerLabel(),
+                        proposalId,
+                        sc.sceneNo());
+            }
+            jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
+            auditLogService.record(actor.getId(), actor.getName(), "AI 스토리 사전 강화 ($0)",
+                    "#" + requestId + " " + ctx.proposal().code() + "안 (" + beforeAudit.appealScore() + "점 → 강화 적용)");
+            return loadProposals(requestId).stream()
+                    .filter(p -> p.id().equals(proposalId))
+                    .findFirst()
+                    .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
+                            "시안을 찾을 수 없습니다."));
+        });
+
+        // 4) 강화 후 재심사 ($0)로 전/후 점수 비교 반환
+        VisualFrameQaService.PreFlightProposalAudit afterAudit = visualFrameQaService.evaluateProposalPreFlight(
+                ctx.row().dept(), ctx.row().title(), ctx.row().durationSec(), savedProposal.scenes());
+        return new ProposalStoryBoostResponseDto(
+                savedProposal,
+                toProposalAuditDto(proposalId, beforeAudit),
+                toProposalAuditDto(proposalId, afterAudit)
+        );
+    }
+
+    private static ProposalAppealAuditResponseDto toProposalAuditDto(
+            String proposalId,
+            VisualFrameQaService.PreFlightProposalAudit a
+    ) {
+        return new ProposalAppealAuditResponseDto(
+                proposalId, a.model(), a.appealScore(), a.grade(),
+                a.hookPower(), a.storyEmotion(), a.visualAction(), a.enrollDesire(), a.schoolIdentity(),
+                a.lcutActionCount(), a.totalSceneCount(), a.wardrobeLocked(),
+                a.brochureWarnings(), a.teenReaction(), a.judgeVerdict(), a.topImprovements()
+        );
     }
 
     /**

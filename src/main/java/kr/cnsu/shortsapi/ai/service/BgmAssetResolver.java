@@ -130,9 +130,21 @@ public class BgmAssetResolver {
         }
         String deterministicPrompt = composeMusicPrompt(req);
         int seed = computeDeterministicSeed(req, deterministicPrompt);
+        int safeDur = Math.max(10, Math.min(30, req.durationSec() > 0 ? req.durationSec() : 15));
+        // v6.0: version 대신 (requestId + preset + duration + prompt 해시) 키로 캐싱해
+        // $0 리마스터(자막·헤드라인·색감 수정) 및 16:9↔9:16 멀티포맷 변환 시 Ollama+MusicGen 중복 호출(15~30초)을 0ms 캐시 HIT로 제거!
         String perVideoKey = (req.requestId() != null && req.requestId() > 0)
-                ? "bgm/req-" + req.requestId() + "-v" + Math.max(1, req.version()) + ".wav"
+                ? "bgm/req-" + req.requestId() + "-" + req.preset().getCode() + "-" + safeDur + "s-"
+                        + Integer.toHexString(seed) + ".wav"
                 : null;
+
+        if (perVideoKey != null && storageService.exists(perVideoKey) && storageService.sizeBytes(perVideoKey) > 1024L) {
+            Path cachedPath = storageService.resolveManagedPath(perVideoKey);
+            if (Files.isRegularFile(cachedPath)) {
+                log.info("Reused cached BGM WAV (0ms HIT) -> {}", perVideoKey);
+                return cachedPath;
+            }
+        }
 
         // Tier 1: 사내 GPU MusicGen 사이드카로 프롬프트 맞춤 연주곡 WAV 생성 ($0)
         if (perVideoKey != null && isMusicGenConfigured()) {
@@ -728,11 +740,11 @@ public class BgmAssetResolver {
     // 6. 내부 문자열·시드 헬퍼
     // ==========================================================================
 
-    static int computeDeterministicSeed(BgmCompositionRequest req, String prompt) {
+    public static int computeDeterministicSeed(BgmCompositionRequest req, String prompt) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
+            // v6.0: version을 시드에서 제외해 16:9(v1)과 9:16(v2) 멀티포맷 마스터가 동일한 맞춤 BGM 트랙을 0ms에 공유하도록 통일
             String material = (req.requestId() == null ? "0" : req.requestId())
-                    + ":" + req.version()
                     + ":" + (req.preset() == null ? "campus_bright" : req.preset().getCode())
                     + ":" + prompt;
             byte[] digest = md.digest(material.getBytes(StandardCharsets.UTF_8));

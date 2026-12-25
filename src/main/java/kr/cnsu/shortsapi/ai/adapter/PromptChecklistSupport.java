@@ -734,12 +734,34 @@ public final class PromptChecklistSupport {
             String prevPhotoId,
             List<ScriptPlannerAdapter.PhotoContext> photos
     ) {
+        return resolveBestPhotoIdForCut(sceneNo, cutCount, label, narrationKo, visualPromptEn,
+                llmPhotoId, prevPhotoId, photos, null);
+    }
+
+    /**
+     * v6.0 화자·연출 인식 컷 사진 매칭기:
+     * - A안 항공 오프닝({@code speaker="NARRATOR"} + 캠퍼스 항공 연출)일 때만 1컷에 항공 전경을 우선 강제하고,
+     * - B안 0초 인물 공감 클로즈업 훅({@code speaker="A"}) 또는 C안 전공 시그니처 매크로 훅일 때는
+     *   항공샷을 강제 덮어쓰지 않고 학과 실습실·도서관·시설 실사를 자연스럽게 매칭해 0초 훅 파괴를 차단합니다.
+     */
+    public static String resolveBestPhotoIdForCut(
+            int sceneNo,
+            int cutCount,
+            String label,
+            String narrationKo,
+            String visualPromptEn,
+            String llmPhotoId,
+            String prevPhotoId,
+            List<ScriptPlannerAdapter.PhotoContext> photos,
+            String speaker
+    ) {
         if (photos == null || photos.isEmpty()) {
             return null;
         }
         Map<String, ScriptPlannerAdapter.PhotoContext> byId = new LinkedHashMap<>();
         List<ScriptPlannerAdapter.PhotoContext> aerials = new ArrayList<>();
         List<ScriptPlannerAdapter.PhotoContext> labs = new ArrayList<>();
+        List<ScriptPlannerAdapter.PhotoContext> facilities = new ArrayList<>();
         for (ScriptPlannerAdapter.PhotoContext p : photos) {
             if (p == null || p.id() == null || p.id().isBlank()) {
                 continue;
@@ -750,16 +772,35 @@ public final class PromptChecklistSupport {
                 aerials.add(p);
             } else if ("CLASSROOM_LAB".equals(tag)) {
                 labs.add(p);
+            } else if ("FACILITY".equals(tag)) {
+                facilities.add(p);
             }
         }
 
-        // 1컷 오프닝: 캠퍼스 항공 전경이 있으면 항상 1번 항공(여름 본관 우선) 강제
-        if (sceneNo == 1 && !aerials.isEmpty()) {
+        // v6.0: B안 0초 정면 인물 훅(speaker="A"/"B") 또는 C안 실내 매크로 훅은 항공샷 강제 금지!
+        String normSpeaker = speaker == null ? "" : speaker.trim().toUpperCase(Locale.ROOT);
+        String openingCtx = ((label == null ? "" : label) + " " + (visualPromptEn == null ? "" : visualPromptEn))
+                .toLowerCase(Locale.ROOT);
+        boolean openingPersonOrMacroHook = "A".equals(normSpeaker) || "B".equals(normSpeaker)
+                || containsAny(openingCtx, "macro", "close-up", "kitchen", "library", "lab", "studio", "gym", "실습", "도서관", "공감", "고민", "시그니처");
+        if (sceneNo == 1 && !aerials.isEmpty() && !openingPersonOrMacroHook) {
             if (llmPhotoId != null && byId.containsKey(llmPhotoId.trim())
                     && "CAMPUS_AERIAL".equals(inferEffectiveTag(byId.get(llmPhotoId.trim())))) {
                 return llmPhotoId.trim();
             }
             return pickPreferredOpeningAerial(aerials).id();
+        }
+        if (sceneNo == 1 && openingPersonOrMacroHook) {
+            if (llmPhotoId != null && byId.containsKey(llmPhotoId.trim())
+                    && !"CAMPUS_AERIAL".equals(inferEffectiveTag(byId.get(llmPhotoId.trim())))) {
+                return llmPhotoId.trim();
+            }
+            if (!labs.isEmpty()) {
+                return pickBestScoredPhoto(labs, label, narrationKo, visualPromptEn, prevPhotoId).id();
+            }
+            if (!facilities.isEmpty()) {
+                return facilities.get(0).id();
+            }
         }
 
         // 마지막 컷 엔딩: 두 번째 캠퍼스 전경(봄 벚꽃 등)이 있으면 실내 실습실 중복 대신 캠퍼스 엔딩 우선

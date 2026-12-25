@@ -370,12 +370,12 @@ public class CampusMediaService {
         String suggestedTitle = dna.deptName().equals("충남도립대학교")
                 ? "등록금 0원 공립대학, 충남도립대학교 2027 수시"
                 : dna.deptName() + " — " + (dna.teenHookKo().length() > 36 ? dna.teenHookKo().substring(0, 36) : dna.teenHookKo());
-        String suggestedPurpose = "1. [0~3초 공감 훅] " + dna.teenHookKo() + "\n"
-                + "2. [3~8초 전공 몰입 액션 L-Cut] " + dna.misconceptionTwistKo() + "\n"
-                + "3. [8~14초 핵심 팩트·혜택] " + dna.verifiedDeptFactKo() + " · 신입생 등록금 전액장학금(0원)\n"
-                + "4. [14~20초 진로 선망 엔딩] " + dna.careerPayoffKo() + " — 2027 수시 충남도립대학교 " + dna.deptName();
-        String suggestedScript = dna.teenHookKo() + " " + dna.verifiedDeptFactKo()
-                + " 등록금 0원 공립대에서 " + dna.careerPayoffKo() + "의 꿈을 키워요. 2027 수시, 충남도립대 " + dna.deptName() + "에서 만나요!";
+        String suggestedPurpose = "1. [0~3초 현실 공감 훅] " + dna.teenHookKo() + "\n"
+                + "2. [3~9초 전공 몰입 액션 L-Cut] " + dna.misconceptionTwistKo() + "\n"
+                + "3. [9~15초 숫자 반전·혜택 증거] " + dna.verifiedDeptFactKo() + " · 신입생 등록금 전액장학금(0원)\n"
+                + "4. [15~20초 진로 선망·여운 초대] " + dna.careerPayoffKo() + " — 2027 수시 충남도립대학교 " + dna.deptName();
+        String suggestedScript = dna.teenHookKo() + " 등록금 0원 공립대에서 " + dna.verifiedDeptFactKo()
+                + " " + dna.careerPayoffKo() + ", 2027 수시 충남도립대 " + dna.deptName() + "에서 시작해요!";
         return new DepartmentDnaResponseDto(
                 dna.deptName(),
                 dna.teenHookKo(),

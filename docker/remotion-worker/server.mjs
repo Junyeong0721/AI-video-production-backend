@@ -1,19 +1,30 @@
+import crypto from "node:crypto";
 import express from "express";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundle } from "@remotion/bundler";
-import { renderMedia, selectComposition } from "@remotion/renderer";
+import { openBrowser, renderMedia, selectComposition } from "@remotion/renderer";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8103);
+const CACHE_DIR = process.env.REMOTION_CACHE_DIR || path.join(os.tmpdir(), "cnsu-remotion-cache");
+const MAX_CACHE_FILES = Number(process.env.REMOTION_CACHE_MAX_FILES || 36);
+// v6.0: 기본 투명 알파 코덱을 초고속 ProRes 4444(10-bit yuva444p10le)로 전환 (VP9 대비 4~8배 빠름 · 로컬 Docker 네트워크 전용)
+const ALPHA_CODEC = (process.env.REMOTION_ALPHA_CODEC || "prores").toLowerCase();
+const RENDER_CONCURRENCY = Math.max(
+  2,
+  Math.min(8, Number(process.env.REMOTION_CONCURRENCY) || Math.max(2, os.cpus().length - 1))
+);
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
 
 let cachedBundleUrl = null;
 let bundlingPromise = null;
+let warmBrowser = null;
+let browserPromise = null;
 
 async function ensureBundle() {
   if (cachedBundleUrl) return cachedBundleUrl;
@@ -31,47 +42,240 @@ async function ensureBundle() {
   return bundlingPromise;
 }
 
-app.get("/health", (_req, res) => {
+/**
+ * 상시 웜 Chromium 브라우저 인스턴스를 유지해 매 렌더링마다 발생하는 2회 콜드 부팅을 제거합니다 (v6.0).
+ * 연결 단절·크래시 시 안전하게 새 인스턴스를 재생성합니다.
+ */
+async function ensureBrowser(forceRecreate = false) {
+  if (!forceRecreate && warmBrowser) {
+    try {
+      // headless browser handle이 살아있는지 경량 확인
+      if (typeof warmBrowser.isConnected !== "function" || warmBrowser.isConnected()) {
+        return warmBrowser;
+      }
+    } catch {
+      warmBrowser = null;
+    }
+  }
+  if (forceRecreate && warmBrowser) {
+    try {
+      await warmBrowser.close({ silent: true });
+    } catch {
+      // ignore close error
+    }
+    warmBrowser = null;
+  }
+  if (!browserPromise) {
+    const browserExecutable = process.env.REMOTION_CHROME_EXECUTABLE || undefined;
+    browserPromise = openBrowser("chrome", {
+      browserExecutable,
+      chromiumOptions: {
+        gl: "angle",
+        disableWebSecurity: false,
+      },
+    })
+      .then((browser) => {
+        warmBrowser = browser;
+        browserPromise = null;
+        return browser;
+      })
+      .catch((err) => {
+        browserPromise = null;
+        throw err;
+      });
+  }
+  return browserPromise;
+}
+
+function stableStringify(value) {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return "[" + value.map(stableStringify).join(",") + "]";
+  }
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + stableStringify(value[k])).join(",") + "}";
+}
+
+function computeCacheKey(prefix, codecTag, props) {
+  const hash = crypto
+    .createHash("sha256")
+    .update(prefix + "|" + codecTag + "|" + stableStringify(props))
+    .digest("hex")
+    .slice(0, 24);
+  return `${prefix}-${codecTag}-${hash}`;
+}
+
+async function readCacheFile(cachePath) {
+  try {
+    const stat = await fs.stat(cachePath);
+    if (stat.size > 512) {
+      const now = new Date();
+      await fs.utimes(cachePath, now, now).catch(() => {});
+      return await fs.readFile(cachePath);
+    }
+  } catch {
+    // cache miss
+  }
+  return null;
+}
+
+async function writeCacheFileAndPrune(cachePath, srcPath) {
+  try {
+    await fs.mkdir(CACHE_DIR, { recursive: true });
+    const tmpDest = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+    await fs.copyFile(srcPath, tmpDest);
+    await fs.rename(tmpDest, cachePath);
+
+    const entries = await fs.readdir(CACHE_DIR);
+    const files = [];
+    for (const name of entries) {
+      if (name.endsWith(".tmp")) continue;
+      const full = path.join(CACHE_DIR, name);
+      try {
+        const st = await fs.stat(full);
+        if (st.isFile()) files.push({ full, mtimeMs: st.mtimeMs });
+      } catch {
+        // ignore
+      }
+    }
+    if (files.length > MAX_CACHE_FILES) {
+      files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const excess = files.slice(0, files.length - MAX_CACHE_FILES);
+      await Promise.all(excess.map((f) => fs.rm(f.full, { force: true }).catch(() => {})));
+    }
+  } catch (err) {
+    console.warn("[remotion-worker] cache write skipped:", err?.message || err);
+  }
+}
+
+function resolveAlphaRenderProfile() {
+  if (ALPHA_CODEC === "vp8") {
+    return {
+      codecTag: "vp8",
+      ext: "webm",
+      contentType: "video/webm",
+      renderOpts: { codec: "vp8", pixelFormat: "yuva420p", imageFormat: "png" },
+    };
+  }
+  if (ALPHA_CODEC === "vp9") {
+    return {
+      codecTag: "vp9",
+      ext: "webm",
+      contentType: "video/webm",
+      renderOpts: { codec: "vp9", pixelFormat: "yuva420p", imageFormat: "png" },
+    };
+  }
+  return {
+    codecTag: "prores4444",
+    ext: "mov",
+    contentType: "video/quicktime",
+    renderOpts: {
+      codec: "prores",
+      proResProfile: "4444",
+      pixelFormat: "yuva444p10le",
+      imageFormat: "png",
+    },
+  };
+}
+
+async function renderWithWarmBrowser(compositionId, props, renderOpts, outFile) {
+  const serveUrl = await ensureBundle();
+  const browserExecutable = process.env.REMOTION_CHROME_EXECUTABLE || undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let puppeteerInstance = undefined;
+    try {
+      puppeteerInstance = await ensureBrowser(attempt > 0);
+    } catch (e) {
+      console.warn("[remotion-worker] warm browser fallback to per-call launch:", e?.message || e);
+      puppeteerInstance = undefined;
+    }
+    try {
+      const composition = await selectComposition({
+        serveUrl,
+        id: compositionId,
+        inputProps: props,
+        browserExecutable,
+        puppeteerInstance,
+      });
+      await renderMedia({
+        composition,
+        serveUrl,
+        ...renderOpts,
+        outputLocation: outFile,
+        inputProps: props,
+        browserExecutable,
+        puppeteerInstance,
+        concurrency: RENDER_CONCURRENCY,
+      });
+      return;
+    } catch (err) {
+      if (attempt === 0 && puppeteerInstance) {
+        console.warn("[remotion-worker] warm browser render retry after error:", err?.message || err);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+app.get("/health", async (_req, res) => {
+  let cacheEntries = 0;
+  try {
+    cacheEntries = (await fs.readdir(CACHE_DIR)).filter((f) => !f.endsWith(".tmp")).length;
+  } catch {
+    cacheEntries = 0;
+  }
+  const profile = resolveAlphaRenderProfile();
   res.json({
     status: "ok",
     service: "cnsu-remotion-tvcf-worker",
+    version: "6.0.0",
     bundled: Boolean(cachedBundleUrl),
+    browserWarm: Boolean(warmBrowser),
+    alphaCodec: profile.codecTag,
+    concurrency: RENDER_CONCURRENCY,
+    cacheEntries,
     templates: ["neon_pop", "studio_frame", "relay_game", "cinema_trailer"],
   });
 });
 
 /**
- * 투명 알파(VP9 yuva420p) WebM 모션 오버레이 렌더링 엔드포인트.
- * Body: TvcfOverlayProps ({ template, layer: "behind"|"front", width, height, fps, durationSec, ... })
- * Response: video/webm 바이너리 스트림
+ * 투명 알파 모션 오버레이 고속 렌더링 엔드포인트 (v6.0).
+ * - 기본 ProRes 4444 (video/quicktime, yuva444p10le) 또는 VP8/VP9 (video/webm) + SHA-256 디스크 LRU 캐시 + 웜 Chromium 재사용
  */
 app.post("/render-layer", async (req, res) => {
+  const t0 = Date.now();
   const props = req.body || {};
+  const profile = resolveAlphaRenderProfile();
+  const layerName = props.layer === "behind" ? "behind" : "front";
+  const cacheKey = computeCacheKey(`layer-${layerName}`, profile.codecTag, props);
+  const cachePath = path.join(CACHE_DIR, `${cacheKey}.${profile.ext}`);
+
+  const cached = await readCacheFile(cachePath);
+  if (cached) {
+    res.setHeader("Content-Type", profile.contentType);
+    res.setHeader("Content-Length", String(cached.length));
+    res.setHeader("X-Remotion-Cache", "HIT");
+    res.setHeader("X-Remotion-Codec", profile.codecTag);
+    console.log(`[remotion-worker] layer=${layerName} CACHE HIT (${(cached.length / 1024).toFixed(0)}KB, ${Date.now() - t0}ms)`);
+    return res.status(200).send(cached);
+  }
+
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cnsu-remotion-"));
-  const outFile = path.join(tmpDir, `${props.layer === "behind" ? "behind" : "front"}.webm`);
+  const outFile = path.join(tmpDir, `${layerName}.${profile.ext}`);
   try {
-    const serveUrl = await ensureBundle();
-    const browserExecutable = process.env.REMOTION_CHROME_EXECUTABLE || undefined;
-    const composition = await selectComposition({
-      serveUrl,
-      id: "TvcfOverlay",
-      inputProps: props,
-      browserExecutable,
-    });
-    await renderMedia({
-      composition,
-      serveUrl,
-      codec: "vp9",
-      pixelFormat: "yuva420p",
-      imageFormat: "png",
-      outputLocation: outFile,
-      inputProps: props,
-      browserExecutable,
-      concurrency: Math.max(1, Math.min(4, os.cpus().length - 1)),
-    });
+    await renderWithWarmBrowser("TvcfOverlay", props, profile.renderOpts, outFile);
+    await writeCacheFileAndPrune(cachePath, outFile);
     const bytes = await fs.readFile(outFile);
-    res.setHeader("Content-Type", "video/webm");
+    res.setHeader("Content-Type", profile.contentType);
     res.setHeader("Content-Length", String(bytes.length));
+    res.setHeader("X-Remotion-Cache", "MISS");
+    res.setHeader("X-Remotion-Codec", profile.codecTag);
+    console.log(
+      `[remotion-worker] layer=${layerName} codec=${profile.codecTag} rendered (${(bytes.length / 1024).toFixed(0)}KB, ${Date.now() - t0}ms)`
+    );
     res.status(200).send(bytes);
   } catch (err) {
     console.error("[remotion-worker] render-layer failed:", err);
@@ -82,37 +286,46 @@ app.post("/render-layer", async (req, res) => {
 });
 
 /**
- * 애니메이션 공식 엔딩카드(H.264 MP4) 렌더링 엔드포인트 (v2.1).
- * Body: EndingCardProps ({ width, height, fps, durationSec, badge, headline, subline, cta, accentColor })
- * Response: video/mp4 바이너리 스트림
+ * 애니메이션 공식 엔딩카드(H.264 MP4) 고속 렌더링 엔드포인트 (v6.0).
+ * - JPEG 캡처 + x264 veryfast + SHA-256 디스크 LRU 캐시 + 웜 Chromium 재사용
  */
 app.post("/render-ending-card", async (req, res) => {
+  const t0 = Date.now();
   const props = req.body || {};
+  const cacheKey = computeCacheKey("ending-card", "h264", props);
+  const cachePath = path.join(CACHE_DIR, `${cacheKey}.mp4`);
+
+  const cached = await readCacheFile(cachePath);
+  if (cached) {
+    res.setHeader("Content-Type", "video/mp4");
+    res.setHeader("Content-Length", String(cached.length));
+    res.setHeader("X-Remotion-Cache", "HIT");
+    console.log(`[remotion-worker] ending-card CACHE HIT (${(cached.length / 1024).toFixed(0)}KB, ${Date.now() - t0}ms)`);
+    return res.status(200).send(cached);
+  }
+
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cnsu-remotion-end-"));
   const outFile = path.join(tmpDir, "ending-card.mp4");
   try {
-    const serveUrl = await ensureBundle();
-    const browserExecutable = process.env.REMOTION_CHROME_EXECUTABLE || undefined;
-    const composition = await selectComposition({
-      serveUrl,
-      id: "EndingCard",
-      inputProps: props,
-      browserExecutable,
-    });
-    await renderMedia({
-      composition,
-      serveUrl,
-      codec: "h264",
-      pixelFormat: "yuv420p",
-      crf: 17,
-      outputLocation: outFile,
-      inputProps: props,
-      browserExecutable,
-      concurrency: Math.max(1, Math.min(4, os.cpus().length - 1)),
-    });
+    await renderWithWarmBrowser(
+      "EndingCard",
+      props,
+      {
+        codec: "h264",
+        pixelFormat: "yuv420p",
+        imageFormat: "jpeg",
+        jpegQuality: 92,
+        x264Preset: "veryfast",
+        crf: 18,
+      },
+      outFile
+    );
+    await writeCacheFileAndPrune(cachePath, outFile);
     const bytes = await fs.readFile(outFile);
     res.setHeader("Content-Type", "video/mp4");
     res.setHeader("Content-Length", String(bytes.length));
+    res.setHeader("X-Remotion-Cache", "MISS");
+    console.log(`[remotion-worker] ending-card rendered (${(bytes.length / 1024).toFixed(0)}KB, ${Date.now() - t0}ms)`);
     res.status(200).send(bytes);
   } catch (err) {
     console.error("[remotion-worker] render-ending-card failed:", err);
@@ -123,6 +336,11 @@ app.post("/render-ending-card", async (req, res) => {
 });
 
 app.listen(PORT, "0.0.0.0", () => {
-  console.log(`[cnsu-remotion-tvcf-worker] listening on :${PORT}`);
-  ensureBundle().catch((e) => console.warn("[remotion-worker] warmup bundle deferred:", e.message));
+  const profile = resolveAlphaRenderProfile();
+  console.log(
+    `[cnsu-remotion-tvcf-worker v6.0] listening on :${PORT} (alphaCodec=${profile.codecTag}, concurrency=${RENDER_CONCURRENCY})`
+  );
+  ensureBundle()
+    .then(() => ensureBrowser().catch((e) => console.warn("[remotion-worker] warm browser deferred:", e?.message || e)))
+    .catch((e) => console.warn("[remotion-worker] warmup bundle deferred:", e?.message || e));
 });

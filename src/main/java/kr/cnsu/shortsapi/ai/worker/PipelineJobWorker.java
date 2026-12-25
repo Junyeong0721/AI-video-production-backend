@@ -808,14 +808,20 @@ public class PipelineJobWorker {
                 ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
                         ctx.dept(), ctx.selectedFacts(), ctx.desiredPublishDate())
                 : null;
+        // v6.0: TVCF 템플릿이 활성화된 경우 renderTvcfMaster()가 최종 1-Pass로 MusicGen BGM + 엔딩카드까지 결합하므로
+        // 초기 plain compose()에는 BGM·엔딩카드를 빼서 순수 원음 -raw.mp4를 보존하고 중복 2-Pass 재인코딩을 생략합니다!
+        boolean willRunTvcfPost = ctx.tvcfTemplate() != null && ctx.tvcfTemplate() != TvcfTemplateCode.NONE;
         composed = composerService.compose(
                 new FfmpegVideoComposerService.ComposeRequest(
                         job.requestId(), job.targetVersion(), job.resolution(), ctx.aspectRatio(),
-                        ctx.bgmPreset(), bgmPath, ttsPath, ctx.subtitleStyle(),
-                        showWatermark, policy.aiWatermarkText(), clipInputs, cues, endingCardSpec
+                        willRunTvcfPost ? BgmPresetCode.NONE : ctx.bgmPreset(),
+                        willRunTvcfPost ? null : bgmPath,
+                        ttsPath, ctx.subtitleStyle(),
+                        showWatermark, policy.aiWatermarkText(), clipInputs, cues,
+                        willRunTvcfPost ? null : endingCardSpec
                 ));
         // Step 2 TVCF 템플릿 활성화 시: 클린 마스터(-raw.mp4) 위에 RVM 인물 분리 + Remotion 키네틱 타이포 + SFX + ASS 단일 패스 합성
-        if (ctx.tvcfTemplate() != null && ctx.tvcfTemplate() != TvcfTemplateCode.NONE
+        if (willRunTvcfPost
                 && composed != null && !composed.placeholder()
                 && composed.rawMasterStorageKey() != null && !composed.rawMasterStorageKey().isBlank()) {
             Map<String, Object> specOverride = tvcfMotionOrchestratorService.parseMotionSpecJson(ctx.motionSpecJson());
@@ -828,7 +834,8 @@ public class PipelineJobWorker {
                             scenes, cues, ctx.subtitleStyle(),
                             showWatermark, policy.aiWatermarkText(),
                             aiProperties.getTvcf().isSfxEnabled(),
-                            endingCardSpec, ctx.aspectRatio(), job.resolution(), ctx.durationSec()));
+                            endingCardSpec, ctx.aspectRatio(), job.resolution(), ctx.durationSec(),
+                            ctx.bgmPreset()));
             if (tvcfOpt.isPresent()) {
                 var tvcfRes = tvcfOpt.get();
                 // 이전 plain 합성 산출물을 정리하고 TVCF 마스터로 교체
@@ -852,8 +859,20 @@ public class PipelineJobWorker {
                         tvcfRes.rawMasterStorageKey(),
                         false,
                         composed.summaryLog() + " · " + tvcfTag);
+            } else if (endingCardSpec != null && endingCardSpec.enabled()) {
+                // TVCF 워커가 오프라인이라 폴백한 경우에만 공식 엔딩카드를 안전하게 부착
+                Path plainPath = storageService.resolveManagedPath(composed.videoStorageKey());
+                Path cardedTmp = plainPath.resolveSibling(plainPath.getFileName().toString() + ".ec.mp4");
+                if (composerService.appendOfficialEndingCard(
+                        plainPath, cardedTmp, endingCardSpec, showWatermark, null,
+                        1280, 720, ctx.durationSec(), null)) {
+                    try {
+                        java.nio.file.Files.move(cardedTmp, plainPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    } catch (Exception ignored) {
+                    }
+                }
             }
-        } else if (ctx.tvcfTemplate() != null && ctx.tvcfTemplate() != TvcfTemplateCode.NONE) {
+        } else if (willRunTvcfPost) {
             Map<String, Object> spec = tvcfMotionOrchestratorService.buildEffectiveMotionSpec(
                     ctx.tvcfTemplate(), tvcfMotionOrchestratorService.parseMotionSpecJson(ctx.motionSpecJson()),
                     ctx.title(), ctx.dept(), ctx.selectedFacts(), scenes, cues, ctx.durationSec());

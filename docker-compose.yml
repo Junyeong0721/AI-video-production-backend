@@ -94,9 +94,10 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
-    mem_limit: 3g
+    mem_limit: 4g
     environment:
       PORT: 8103
+      REMOTION_ALPHA_CODEC: ${REMOTION_ALPHA_CODEC:-prores}
     ports:
       - "127.0.0.1:8103:8103"
 
