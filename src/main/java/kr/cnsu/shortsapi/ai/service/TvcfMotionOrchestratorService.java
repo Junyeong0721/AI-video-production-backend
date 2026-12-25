@@ -1213,11 +1213,16 @@ public class TvcfMotionOrchestratorService {
         return out;
     }
 
-    /** v6.0: 매직 바이트로 Remotion 알파 오버레이 컨테이너(ProRes QuickTime {@code .mov} vs WebM {@code .webm})를 자동 판별합니다. */
+    /** v6.0.1: 매직 바이트 + EBML 코덱 ID로 Remotion 알파 컨테이너(VP8 `.vp8.webm`, VP9 `.webm`, ProRes `.mov`)를 정확히 판별합니다. */
     public static String detectOverlayExtension(byte[] bytes) {
         if (bytes != null && bytes.length >= 8) {
             if ((bytes[0] & 0xFF) == 0x1A && (bytes[1] & 0xFF) == 0x45
                     && (bytes[2] & 0xFF) == 0xDF && (bytes[3] & 0xFF) == 0xA3) {
+                int probeLen = Math.min(bytes.length, 4096);
+                String headerAscii = new String(bytes, 0, probeLen, StandardCharsets.ISO_8859_1);
+                if (headerAscii.contains("V_VP8")) {
+                    return ".vp8.webm";
+                }
                 return ".webm";
             }
             String box = new String(bytes, 4, 4, StandardCharsets.US_ASCII);

@@ -70,8 +70,10 @@ class V60SpeedAndStoryPreFlightTests extends ApiTestSupport {
     @Test
     void detectsProresMovVsWebmMagicBytesAndCachesVisualCuts() {
         byte[] webmMagic = new byte[] { 0x1A, 0x45, (byte) 0xDF, (byte) 0xA3, 0x01, 0x00, 0x00, 0x00 };
+        byte[] vp8WebmMagic = new byte[] { 0x1A, 0x45, (byte) 0xDF, (byte) 0xA3, 'V', '_', 'V', 'P', '8', 0x00 };
         byte[] movMagic = new byte[] { 0x00, 0x00, 0x00, 0x14, 'f', 't', 'y', 'p', 'q', 't', ' ', ' ' };
         assertThat(TvcfMotionOrchestratorService.detectOverlayExtension(webmMagic)).isEqualTo(".webm");
+        assertThat(TvcfMotionOrchestratorService.detectOverlayExtension(vp8WebmMagic)).isEqualTo(".vp8.webm");
         assertThat(TvcfMotionOrchestratorService.detectOverlayExtension(movMagic)).isEqualTo(".mov");
 
         Map<String, Object> spec = Map.of(

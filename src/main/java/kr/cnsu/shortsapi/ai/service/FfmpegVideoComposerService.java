@@ -2057,7 +2057,11 @@ public class FfmpegVideoComposerService {
         int behindIdx = -1;
         if (behindOverlayPath != null && Files.isRegularFile(behindOverlayPath)) {
             behindIdx = nextIdx++;
-            if (behindOverlayPath.toString().toLowerCase(Locale.ROOT).endsWith(".webm")) {
+            String behindLower = behindOverlayPath.toString().toLowerCase(Locale.ROOT);
+            if (behindLower.endsWith(".vp8.webm")) {
+                cmd.add("-c:v");
+                cmd.add("libvpx");
+            } else if (behindLower.endsWith(".webm")) {
                 cmd.add("-c:v");
                 cmd.add("libvpx-vp9");
             }
@@ -2073,7 +2077,11 @@ public class FfmpegVideoComposerService {
         int frontIdx = -1;
         if (frontOverlayPath != null && Files.isRegularFile(frontOverlayPath)) {
             frontIdx = nextIdx++;
-            if (frontOverlayPath.toString().toLowerCase(Locale.ROOT).endsWith(".webm")) {
+            String frontLower = frontOverlayPath.toString().toLowerCase(Locale.ROOT);
+            if (frontLower.endsWith(".vp8.webm")) {
+                cmd.add("-c:v");
+                cmd.add("libvpx");
+            } else if (frontLower.endsWith(".webm")) {
                 cmd.add("-c:v");
                 cmd.add("libvpx-vp9");
             }

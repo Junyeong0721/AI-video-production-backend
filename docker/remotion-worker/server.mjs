@@ -11,8 +11,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8103);
 const CACHE_DIR = process.env.REMOTION_CACHE_DIR || path.join(os.tmpdir(), "cnsu-remotion-cache");
 const MAX_CACHE_FILES = Number(process.env.REMOTION_CACHE_MAX_FILES || 36);
-// v6.0: 기본 투명 알파 코덱을 초고속 ProRes 4444(10-bit yuva444p10le)로 전환 (VP9 대비 4~8배 빠름 · 로컬 Docker 네트워크 전용)
-const ALPHA_CODEC = (process.env.REMOTION_ALPHA_CODEC || "prores").toLowerCase();
+// v6.0.1: 기본 투명 알파 코덱을 초경량·고속 VP8(yuva420p, 3~6MB)로 전환 + 오버레이 720p 캡처(FFmpeg Lanczos 1080p 합성)로 Cold 3배+ 가속
+const ALPHA_CODEC = (process.env.REMOTION_ALPHA_CODEC || "vp8").toLowerCase();
+const OVERLAY_MAX_LONG_SIDE = Number(process.env.REMOTION_OVERLAY_MAX_LONG_SIDE || 1280);
 const RENDER_CONCURRENCY = Math.max(
   2,
   Math.min(8, Number(process.env.REMOTION_CONCURRENCY) || Math.max(2, os.cpus().length - 1))
@@ -96,6 +97,49 @@ function stableStringify(value) {
   }
   const keys = Object.keys(value).sort();
   return "{" + keys.map((k) => JSON.stringify(k) + ":" + stableStringify(value[k])).join(",") + "}";
+}
+
+function pickOverlayVisualProps(props) {
+  const rawW = Math.max(320, Math.min(1920, Math.round(Number(props.width || 1280))));
+  const rawH = Math.max(320, Math.min(1920, Math.round(Number(props.height || 720))));
+  const longSide = Math.max(rawW, rawH);
+  let renderW = rawW;
+  let renderH = rawH;
+  if (OVERLAY_MAX_LONG_SIDE > 0 && longSide > OVERLAY_MAX_LONG_SIDE) {
+    const ratio = OVERLAY_MAX_LONG_SIDE / longSide;
+    renderW = Math.max(320, Math.round((rawW * ratio) / 2) * 2);
+    renderH = Math.max(320, Math.round((rawH * ratio) / 2) * 2);
+  }
+  return {
+    template: props.template || "neon_pop",
+    layer: props.layer === "behind" ? "behind" : "front",
+    width: renderW,
+    height: renderH,
+    fps: Math.max(15, Math.min(60, Math.round(Number(props.fps || 24)))),
+    durationSec: Math.round(Number(props.durationSec || 15) * 100) / 100,
+    deptBadge: props.deptBadge || "",
+    brandTitle: props.brandTitle || "",
+    accentColor: props.accentColor || "",
+    beats: Array.isArray(props.beats) ? props.beats : [],
+    cutPointsSec: Array.isArray(props.cutPointsSec) ? props.cutPointsSec : [],
+    audioEnvelope: Array.isArray(props.audioEnvelope)
+      ? props.audioEnvelope.map((v) => Math.round(Number(v || 0) * 10) / 10)
+      : [],
+  };
+}
+
+function pickEndingCardProps(props) {
+  return {
+    width: Math.max(320, Math.min(1920, Math.round(Number(props.width || 1280)))),
+    height: Math.max(320, Math.min(1920, Math.round(Number(props.height || 720)))),
+    fps: Math.max(15, Math.min(60, Math.round(Number(props.fps || 24)))),
+    durationSec: Math.round(Number(props.durationSec || 2.5) * 100) / 100,
+    badge: props.badge || "충남도립대학교",
+    headline: props.headline || "충남도립대학교",
+    subline: props.subline || "",
+    cta: props.cta || "",
+    accentColor: props.accentColor || "#E8D28A",
+  };
 }
 
 function computeCacheKey(prefix, codecTag, props) {
@@ -247,10 +291,11 @@ app.get("/health", async (_req, res) => {
  */
 app.post("/render-layer", async (req, res) => {
   const t0 = Date.now();
-  const props = req.body || {};
+  const rawProps = req.body || {};
+  const renderProps = pickOverlayVisualProps(rawProps);
   const profile = resolveAlphaRenderProfile();
-  const layerName = props.layer === "behind" ? "behind" : "front";
-  const cacheKey = computeCacheKey(`layer-${layerName}`, profile.codecTag, props);
+  const layerName = renderProps.layer;
+  const cacheKey = computeCacheKey(`layer-${layerName}`, profile.codecTag, renderProps);
   const cachePath = path.join(CACHE_DIR, `${cacheKey}.${profile.ext}`);
 
   const cached = await readCacheFile(cachePath);
@@ -266,7 +311,7 @@ app.post("/render-layer", async (req, res) => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cnsu-remotion-"));
   const outFile = path.join(tmpDir, `${layerName}.${profile.ext}`);
   try {
-    await renderWithWarmBrowser("TvcfOverlay", props, profile.renderOpts, outFile);
+    await renderWithWarmBrowser("TvcfOverlay", renderProps, profile.renderOpts, outFile);
     await writeCacheFileAndPrune(cachePath, outFile);
     const bytes = await fs.readFile(outFile);
     res.setHeader("Content-Type", profile.contentType);
@@ -274,7 +319,7 @@ app.post("/render-layer", async (req, res) => {
     res.setHeader("X-Remotion-Cache", "MISS");
     res.setHeader("X-Remotion-Codec", profile.codecTag);
     console.log(
-      `[remotion-worker] layer=${layerName} codec=${profile.codecTag} rendered (${(bytes.length / 1024).toFixed(0)}KB, ${Date.now() - t0}ms)`
+      `[remotion-worker] layer=${layerName} codec=${profile.codecTag} ${renderProps.width}x${renderProps.height} rendered (${(bytes.length / 1024).toFixed(0)}KB, ${Date.now() - t0}ms)`
     );
     res.status(200).send(bytes);
   } catch (err) {
@@ -286,13 +331,13 @@ app.post("/render-layer", async (req, res) => {
 });
 
 /**
- * 애니메이션 공식 엔딩카드(H.264 MP4) 고속 렌더링 엔드포인트 (v6.0).
+ * 애니메이션 공식 엔딩카드(H.264 MP4) 고속 렌더링 엔드포인트 (v6.0.1).
  * - JPEG 캡처 + x264 veryfast + SHA-256 디스크 LRU 캐시 + 웜 Chromium 재사용
  */
 app.post("/render-ending-card", async (req, res) => {
   const t0 = Date.now();
-  const props = req.body || {};
-  const cacheKey = computeCacheKey("ending-card", "h264", props);
+  const renderProps = pickEndingCardProps(req.body || {});
+  const cacheKey = computeCacheKey("ending-card", "h264", renderProps);
   const cachePath = path.join(CACHE_DIR, `${cacheKey}.mp4`);
 
   const cached = await readCacheFile(cachePath);
@@ -309,7 +354,7 @@ app.post("/render-ending-card", async (req, res) => {
   try {
     await renderWithWarmBrowser(
       "EndingCard",
-      props,
+      renderProps,
       {
         codec: "h264",
         pixelFormat: "yuv420p",

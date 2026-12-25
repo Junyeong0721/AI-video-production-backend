@@ -2152,10 +2152,6 @@ public class ContentRequestService {
             RequestRow row = loadRequestRowForUpdate(requestId);
             enforceCanView(actor, row);
             requirePostProductionAccess(actor, row, false);
-            if (version != row.currentVersion()) {
-                throw new ApiException(HttpStatus.CONFLICT, "STALE_VERSION",
-                        "최신 버전(v" + row.currentVersion() + ")에서만 무료 리마스터를 적용할 수 있습니다.");
-            }
             List<Map<String, Object>> verRows = jdbcTemplate.queryForList(
                     "SELECT video_s3_key, matte_video_key, cues_json::text AS cues_json, motion_spec_json::text AS motion_spec_json "
                             + "FROM video_versions WHERE request_id = ? AND version = ?",
@@ -2169,6 +2165,12 @@ public class ContentRequestService {
             String existingMatte = (String) vr.get("matte_video_key");
             String existingVerSpecJson = (String) vr.get("motion_spec_json");
             String cuesRaw = (String) vr.get("cues_json");
+            // v6.0.1: 멀티포맷(16:9 v1 + 9:16 v2) 공존 시 각 화면비의 최신 버전도 독립 $0 리마스터 허용!
+            if (version != row.currentVersion()
+                    && !isLatestVersionForItsAspect(requestId, version, existingVerSpecJson, row.aspectRatio())) {
+                throw new ApiException(HttpStatus.CONFLICT, "STALE_VERSION",
+                        "각 화면비의 최신 버전(v" + row.currentVersion() + " 등)에서만 무료 리마스터를 적용할 수 있습니다.");
+            }
             boolean cuesSupplied = dto.cues() != null && !dto.cues().isEmpty();
             List<SubtitleCueDto> cues = cuesSupplied
                     ? validateAndNormalizeCues(dto.cues(), row.durationSec())
@@ -2187,8 +2189,11 @@ public class ContentRequestService {
             boolean prevEnding = extractIncludeEndingCard(row.clarifyAnswersJson());
             boolean targetEnding = dto.includeEndingCard() != null ? dto.includeEndingCard() : prevEnding;
             // v5.0: 기존 persisted motionSpec + 버전 motionSpec + 신규 override를 깊게 병합해 색보정·1080p·비트·엔딩카드 손실 원천 차단!
+            Map<String, Object> verOnlySpec = tvcfMotionOrchestratorService.parseMotionSpecJson(existingVerSpecJson);
+            AspectRatioCode versionAspect = resolveVersionAspectRatio(verOnlySpec, row.aspectRatio());
             Map<String, Object> mergedSpec = mergeMotionSpec(
                     row.motionSpecJson(), existingVerSpecJson, dto.motionSpec(), dto.endingCard(), dto.foleyEnabled());
+            mergedSpec.put("aspectRatio", versionAspect.getCode());
             // 템플릿이 바뀌었고 사용자가 커스텀 accentColor를 명시하지 않았으면 새 템플릿의 대표 악센트 컬러를 자연 반영
             if (dto.tvcfTemplate() != null && dto.tvcfTemplate() != row.tvcfTemplate()
                     && (dto.motionSpec() == null || !dto.motionSpec().containsKey("accentColor"))) {
@@ -2201,7 +2206,6 @@ public class ContentRequestService {
             boolean refreshMatte = Boolean.TRUE.equals(dto.refreshMatte());
             BgmPresetCode effectiveBgm = dto.bgmPreset() != null ? dto.bgmPreset() : row.bgmPreset();
             Map<String, String> endingCardOverrides = extractEndingCardMap(mergedSpec);
-            AspectRatioCode versionAspect = resolveVersionAspectRatio(mergedSpec, row.aspectRatio());
             SystemPolicyDto policy = policyService.get();
             boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
 
@@ -2290,7 +2294,8 @@ public class ContentRequestService {
                 RequestRow lockedRow = loadRequestRowForUpdate(requestId);
                 enforceCanView(actor, lockedRow);
                 requirePostProductionAccess(actor, lockedRow, false);
-                if (lockedRow.currentVersion() != version) {
+                if (lockedRow.currentVersion() != version
+                        && !isLatestVersionForItsAspect(requestId, version, null, lockedRow.aspectRatio())) {
                     throw new ApiException(HttpStatus.CONFLICT, "STALE_VERSION",
                             "재합성 중 최신 버전이 변경되었습니다.");
                 }
@@ -3703,6 +3708,46 @@ public class ContentRequestService {
             if ("16:9".equals(s.trim())) return AspectRatioCode.LANDSCAPE_16_9;
         }
         return fallback == null ? AspectRatioCode.LANDSCAPE_16_9 : fallback;
+    }
+
+    /** v6.0.1: 멀티포맷(16:9 + 9:16) 공존 시 요청 버전이 자기 화면비에서 가장 최신 버전인지 판별합니다. */
+    private boolean isLatestVersionForItsAspect(
+            Long requestId,
+            int version,
+            String knownVerSpecJson,
+            AspectRatioCode requestDefaultAspect
+    ) {
+        List<Map<String, Object>> allVers = jdbcTemplate.queryForList(
+                "SELECT version, motion_spec_json::text AS motion_spec_json FROM video_versions WHERE request_id = ?",
+                requestId);
+        AspectRatioCode targetAspect = null;
+        if (knownVerSpecJson != null) {
+            targetAspect = resolveVersionAspectRatio(
+                    tvcfMotionOrchestratorService.parseMotionSpecJson(knownVerSpecJson), requestDefaultAspect);
+        } else {
+            for (Map<String, Object> r : allVers) {
+                if (((Number) r.get("version")).intValue() == version) {
+                    targetAspect = resolveVersionAspectRatio(
+                            tvcfMotionOrchestratorService.parseMotionSpecJson((String) r.get("motion_spec_json")),
+                            requestDefaultAspect);
+                    break;
+                }
+            }
+        }
+        if (targetAspect == null) {
+            return false;
+        }
+        int maxForAspect = version;
+        for (Map<String, Object> r : allVers) {
+            int v = ((Number) r.get("version")).intValue();
+            AspectRatioCode va = resolveVersionAspectRatio(
+                    tvcfMotionOrchestratorService.parseMotionSpecJson((String) r.get("motion_spec_json")),
+                    requestDefaultAspect);
+            if (va == targetAspect && v > maxForAspect) {
+                maxForAspect = v;
+            }
+        }
+        return version >= maxForAspect;
     }
 
     private static String normalizeProposalSpeaker(String raw) {
