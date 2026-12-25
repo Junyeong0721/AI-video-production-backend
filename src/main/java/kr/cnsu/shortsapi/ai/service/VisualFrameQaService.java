@@ -843,9 +843,12 @@ public class VisualFrameQaService {
                     outputJpg.toString()
             );
             pb.redirectErrorStream(true);
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
             Process p = pb.start();
-            // stderr/stdout 버퍼 고갈 방지용 비동기 드레인
-            byte[] ignored = p.getInputStream().readAllBytes();
+            try {
+                p.getOutputStream().close();
+            } catch (Exception ignored) {
+            }
             boolean finished = p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS);
             if (!finished) {
                 p.destroyForcibly();

@@ -132,7 +132,10 @@ def generate_foley(
     negative_prompt: str = Form(DEFAULT_NEG_PROMPT),
     mode: str = Form("ambient"),
 ):
-    video_bytes = video.file.read()
+    max_upload_bytes = 250 * 1024 * 1024
+    video_bytes = video.file.read(max_upload_bytes + 1)
+    if len(video_bytes) > max_upload_bytes:
+        raise HTTPException(status_code=413, detail="Video payload exceeds 250MB limit")
     if not video_bytes or len(video_bytes) < 512:
         raise HTTPException(status_code=400, detail="Invalid or empty video payload")
 
@@ -210,9 +213,9 @@ def generate_foley(
                     device,
                 )
                 return Response(content=wav_bytes, media_type="audio/wav")
-            except Exception as e:
+            except Exception:
                 log.exception("MMAudio foley generation failed")
-                raise HTTPException(status_code=500, detail=str(e))
+                raise HTTPException(status_code=500, detail="MMAudio foley generation failed")
             finally:
                 # 추론 완료 즉시 CPU RAM으로 오프로드해 RTX 4090 VRAM 0 MiB 반환!
                 if device.type == "cuda":

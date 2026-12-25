@@ -324,20 +324,22 @@ public class SubtitleAssGeneratorService {
                     .append(",Main,,0,0,0,,{\\fad(160,120)}").append(joined).append('\n');
 
             case CINEMA_GRADIENT -> {
-                // 하단 풀폭 4단계 알파 그라데이션 스크림(Layer 0) + 시네마 텍스트(Layer 1)
-                int scrimH = portrait ? 420 : 240;
-                int scrimTop = Math.max(0, playResY - marginV - textBlockH - 56);
+                // v6.1: 9:16 세로에서는 StudioFrame 하단 안전 경계(bottomInset=405px @ 1080x1920)와 정확히 정렬해 하단 프레임 밖 비침 제거
+                int scrimBottom = portrait ? (playResY - 405) : playResY;
+                int scrimLeft = portrait ? 45 : 0;
+                int scrimW = playResX - scrimLeft * 2;
+                int scrimTop = Math.max(0, Math.min(scrimBottom - 96, playResY - marginV - textBlockH - 56));
                 int bands = 4;
-                int bandH = Math.max(24, (playResY - scrimTop) / bands);
+                int bandH = Math.max(20, (scrimBottom - scrimTop) / bands);
                 String[] bandAlphas = { "DF", "B8", "8E", "68" };
                 for (int b = 0; b < bands; b++) {
                     int y0 = scrimTop + b * bandH;
-                    int y1 = (b == bands - 1) ? playResY : (y0 + bandH + 2);
+                    int y1 = (b == bands - 1) ? scrimBottom : (y0 + bandH + 2);
                     sb.append("Dialogue: 0,").append(startTs).append(',').append(endTs)
-                            .append(",Bg,,0,0,0,,{\\an7\\pos(0,").append(y0)
+                            .append(",Bg,,0,0,0,,{\\an7\\pos(").append(scrimLeft).append(',').append(y0)
                             .append(")\\1c&H000000&\\1a&H").append(bandAlphas[b])
                             .append("&\\fad(120,100)\\p1}m 0 0 l ")
-                            .append(playResX).append(" 0 l ").append(playResX).append(' ').append(y1 - y0)
+                            .append(scrimW).append(" 0 l ").append(scrimW).append(' ').append(y1 - y0)
                             .append(" l 0 ").append(y1 - y0).append("{\\p0}\n");
                 }
                 sb.append("Dialogue: 1,").append(startTs).append(',').append(endTs)

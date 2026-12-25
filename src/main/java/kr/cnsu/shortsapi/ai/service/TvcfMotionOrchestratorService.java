@@ -65,12 +65,17 @@ public class TvcfMotionOrchestratorService {
     // v6.0: 1080p 30초 ProRes 4444 투명 알파 오버레이 수용 여유 상향
     private static final long MAX_OVERLAY_BYTES = 320L * 1024 * 1024;
     private static final long MAX_MATTE_BYTES = 80L * 1024 * 1024;
-    /** Remotion·MusicGen·MMAudio 병렬 Fan-out 전용 경량 데몬 풀 (v6.0) */
-    private static final ExecutorService IO_FANOUT_POOL = Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "tvcf-fanout-" + UUID.randomUUID().toString().substring(0, 6));
-        t.setDaemon(true);
-        return t;
-    });
+    /** Remotion·MusicGen·MMAudio 병렬 Fan-out 전용 바운디드 데몬 풀 (v6.1: 무제한 스레드 폭증 방어) */
+    private static final ExecutorService IO_FANOUT_POOL = new java.util.concurrent.ThreadPoolExecutor(
+            4, 8, 60L, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.LinkedBlockingQueue<>(32),
+            r -> {
+                Thread t = new Thread(r, "tvcf-fanout-" + UUID.randomUUID().toString().substring(0, 6));
+                t.setDaemon(true);
+                return t;
+            },
+            new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+    private static final Pattern STRICT_HEX_COLOR_RE = Pattern.compile("^#[0-9a-fA-F]{6}$");
     private static final Pattern STRICT_IPV4_RE = Pattern.compile(
             "^(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}$");
 
@@ -459,7 +464,8 @@ public class TvcfMotionOrchestratorService {
         out.put("template", safeTpl.getCode());
         out.put("deptBadge", readStr(overrideSpec, "deptBadge", deptClean));
         out.put("brandTitle", readStr(overrideSpec, "brandTitle", title == null || title.isBlank() ? "충남도립대학교" : title.trim()));
-        out.put("accentColor", readStr(overrideSpec, "accentColor", defaultAccent));
+        String rawAccent = readStr(overrideSpec, "accentColor", defaultAccent);
+        out.put("accentColor", STRICT_HEX_COLOR_RE.matcher(rawAccent).matches() ? rawAccent : defaultAccent);
         out.put("sfxEnabled", overrideSpec != null && overrideSpec.get("sfxEnabled") instanceof Boolean b ? b : true);
         if (overrideSpec != null && overrideSpec.get("colorLook") instanceof String cl && !cl.isBlank()) {
             out.put("colorLook", cl.trim());
@@ -917,15 +923,20 @@ public class TvcfMotionOrchestratorService {
         }
         List<Map<String, Object>> out = new ArrayList<>();
         for (Object item : raw) {
+            if (out.size() >= 8) break;
             if (item instanceof Map<?, ?> m) {
                 String headline = m.get("headline") == null ? "" : String.valueOf(m.get("headline")).trim();
                 if (headline.isEmpty()) continue;
+                String subline = m.get("subline") == null ? "" : String.valueOf(m.get("subline")).trim();
+                if (subline.length() > 80) subline = subline.substring(0, 80);
+                String accentWord = m.get("accentWord") == null ? pickAccentWord(headline, out.size()) : String.valueOf(m.get("accentWord")).trim();
+                if (accentWord.length() > 32) accentWord = accentWord.substring(0, 32);
                 Map<String, Object> clean = new LinkedHashMap<>();
                 clean.put("startSec", toDouble(m.get("startSec"), out.size() * 5.0));
                 clean.put("endSec", toDouble(m.get("endSec"), (out.size() + 1) * 5.0));
                 clean.put("headline", headline.length() > 20 ? headline.substring(0, 20) : headline);
-                clean.put("subline", m.get("subline") == null ? "" : String.valueOf(m.get("subline")).trim());
-                clean.put("accentWord", m.get("accentWord") == null ? pickAccentWord(headline, out.size()) : String.valueOf(m.get("accentWord")).trim());
+                clean.put("subline", subline);
+                clean.put("accentWord", accentWord);
                 out.add(clean);
             }
         }

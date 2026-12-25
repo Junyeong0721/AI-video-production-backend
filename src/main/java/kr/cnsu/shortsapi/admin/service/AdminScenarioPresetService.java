@@ -68,7 +68,7 @@ public class AdminScenarioPresetService {
             "none", "neon_pop", "studio_frame", "relay_game", "cinema_trailer");
     private static final Set<String> VALID_ASPECT_RATIOS = Set.of("16:9", "9:16");
     private static final Set<String> VALID_BGM_PRESETS = Set.of(
-            "none", "campus_bright", "warm_piano", "trendy_beat");
+            "none", "campus_bright", "acoustic_calm", "trendy_beat");
     private static final Set<String> VALID_COLOR_LOOKS = Set.of(
             "auto", "none", "clean_campus", "warm_golden", "cinema_2383", "vibrant_pop");
     private static final Pattern HEX_COLOR_PATTERN = Pattern.compile("^#[0-9a-fA-F]{6}$");

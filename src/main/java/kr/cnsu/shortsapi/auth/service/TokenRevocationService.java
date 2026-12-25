@@ -72,6 +72,29 @@ public class TokenRevocationService {
     public TokenRevocationService(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
         seedMonotonicClockFromDb();
+        hydrateRevokedTokensFromDb();
+    }
+
+    /** 서버 재시작 직후에도 만료 전 로그아웃 JWT가 되살아나지 않도록 DB {@code revoked_tokens}에서 활성 폐기 목록을 복원합니다 (v6.1). */
+    private void hydrateRevokedTokensFromDb() {
+        if (jdbcTemplate == null) {
+            return;
+        }
+        try {
+            jdbcTemplate.update("DELETE FROM revoked_tokens WHERE expires_at <= NOW()");
+            jdbcTemplate.query(
+                    "SELECT token_digest, expires_at FROM revoked_tokens WHERE expires_at > NOW() LIMIT ?",
+                    rs -> {
+                        String d = rs.getString("token_digest");
+                        java.sql.Timestamp exp = rs.getTimestamp("expires_at");
+                        if (d != null && exp != null) {
+                            revokedUntil.put(d, exp.toInstant());
+                        }
+                    },
+                    MAX_ENTRIES);
+        } catch (RuntimeException ignored) {
+            // 단위 테스트 등 마이그레이션 미적용 환경에서는 인메모리로 폴백
+        }
     }
 
     /**
@@ -152,6 +175,17 @@ public class TokenRevocationService {
         // 메모리 덤프 시 원문 JWT 노출을 피하고 키 길이를 고정하기 위해 SHA-256 다이제스트만 저장
         String tokenDigest = digest(rawToken);
         revokedUntil.put(tokenDigest, until);
+        if (jdbcTemplate != null) {
+            try {
+                // v6.1: 서버 재시작·컨테이너 재배포 후에도 로그아웃 JWT 부활을 원천 차단하기 위해 DB 영속화
+                jdbcTemplate.update(
+                        "INSERT INTO revoked_tokens (token_digest, expires_at) VALUES (?, ?) "
+                                + "ON CONFLICT (token_digest) DO UPDATE SET expires_at = GREATEST(revoked_tokens.expires_at, EXCLUDED.expires_at)",
+                        tokenDigest, java.sql.Timestamp.from(until));
+            } catch (RuntimeException ignored) {
+                // 단위 테스트/일시 오류 시에도 인메모리 폐기는 유지
+            }
+        }
         if (userId != null) {
             if (jdbcTemplate != null) {
                 try {
@@ -218,6 +252,22 @@ public class TokenRevocationService {
         String key = digest(rawToken);
         Instant until = revokedUntil.get(key);
         if (until == null) {
+            // v6.1: 인메모리 캐시 미스 시 DB 영속 테이블(revoked_tokens) 재확인으로 재시작/축출 후 부활 차단
+            if (jdbcTemplate != null) {
+                try {
+                    List<java.sql.Timestamp> rows = jdbcTemplate.query(
+                            "SELECT expires_at FROM revoked_tokens WHERE token_digest = ? AND expires_at > NOW()",
+                            (rs, rn) -> rs.getTimestamp("expires_at"),
+                            key);
+                    if (!rows.isEmpty() && rows.get(0) != null) {
+                        Instant dbUntil = rows.get(0).toInstant();
+                        revokedUntil.put(key, dbUntil);
+                        return true;
+                    }
+                } catch (RuntimeException ignored) {
+                    // 단위 테스트 등 DB 미초기화 환경 폴백
+                }
+            }
             return false;
         }
         if (Instant.now().isAfter(until)) {

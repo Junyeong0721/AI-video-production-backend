@@ -36,9 +36,12 @@ public enum BgmPresetCode {
         return code;
     }
 
-    /** 대소문자를 무시하고 문자열 코드를 {@link BgmPresetCode}로 파싱합니다. */
+    /** 대소문자를 무시하고 문자열 코드를 {@link BgmPresetCode}로 파싱합니다. (레거시 {@code warm_piano} 별칭 하위 호환) */
     @JsonCreator
     public static BgmPresetCode from(String value) {
+        if (value != null && "warm_piano".equalsIgnoreCase(value.trim())) {
+            return ACOUSTIC_CALM;
+        }
         return Arrays.stream(values())
                 .filter(v -> v.code.equalsIgnoreCase(value))
                 .findFirst()

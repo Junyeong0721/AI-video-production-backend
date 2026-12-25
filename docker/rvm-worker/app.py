@@ -214,11 +214,13 @@ def run_rvm_matte(
         "+faststart",
         str(output_matte),
     ]
+    stderr_log = output_matte.with_suffix(".ffmpeg.log")
+    stderr_fh = open(stderr_log, "wb")
     proc = subprocess.Popen(
         ffmpeg_cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=stderr_fh,
     )
     assert proc.stdin is not None
 
@@ -258,11 +260,21 @@ def run_rvm_matte(
         except Exception:
             pass
         ret = proc.wait(timeout=180)
+        try:
+            stderr_fh.close()
+        except Exception:
+            pass
         if _DEVICE == "cuda":
             torch.cuda.empty_cache()
+        err_tail = ""
+        try:
+            if stderr_log.is_file():
+                err_tail = stderr_log.read_bytes()[-800:].decode("utf-8", errors="ignore")
+                stderr_log.unlink(missing_ok=True)
+        except Exception:
+            pass
         if ret != 0:
-            err = proc.stderr.read().decode("utf-8", errors="ignore")[-800:] if proc.stderr else ""
-            raise RuntimeError(f"FFmpeg matte encode failed (exit={ret}): {err}")
+            raise RuntimeError(f"FFmpeg matte encode failed (exit={ret}): {err_tail}")
 
 
 @app.get("/health")
@@ -278,8 +290,14 @@ def health():
     }
 
 
+import threading
+
+_GPU_SEM = threading.Semaphore(1)
+_MAX_UPLOAD_BYTES = 250 * 1024 * 1024
+
+
 @app.post("/matte")
-async def extract_matte(
+def extract_matte(
     video: UploadFile = File(...),
     downsample_ratio: Optional[float] = Form(default=None),
 ):
@@ -299,12 +317,23 @@ async def extract_matte(
             pass
 
     try:
-        data = await video.read()
-        if not data or len(data) < 256:
+        # v6.1: 스트리밍 상한(250MB) 적용으로 대용량 업로드 OOM 차단 + sync def로 /health 이벤트 루프 블로킹 제거
+        total = 0
+        with open(in_path, "wb") as f:
+            while True:
+                chunk = video.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_UPLOAD_BYTES:
+                    cleanup()
+                    raise HTTPException(status_code=413, detail="Video payload exceeds 250MB limit")
+                f.write(chunk)
+        if total < 256:
             cleanup()
             raise HTTPException(status_code=400, detail="Invalid or empty video payload")
-        in_path.write_bytes(data)
-        run_rvm_matte(in_path, out_path, downsample_ratio)
+        with _GPU_SEM:
+            run_rvm_matte(in_path, out_path, downsample_ratio)
         if not out_path.is_file() or out_path.stat().st_size < 256:
             cleanup()
             raise HTTPException(status_code=500, detail="Matte output file was not created")
@@ -316,7 +345,7 @@ async def extract_matte(
         )
     except HTTPException:
         raise
-    except Exception as exc:
+    except Exception:
         logger.exception("RVM matte extraction failed")
         cleanup()
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail="RVM matte extraction failed")

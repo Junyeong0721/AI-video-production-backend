@@ -232,6 +232,20 @@ public class ContentRequestService {
     private final Set<Long> activeProposalRequests = ConcurrentHashMap.newKeySet();
     /** 동일 요청에 대한 동시 POST /regenerate LLM/비용 경합 차단용 인플라이트 집합 (v2.22) */
     private final Set<Long> activePartialRegenRequests = ConcurrentHashMap.newKeySet();
+    /** v6.1 동일 요청에 대한 동시 $0 AI 정밀 검수(Whisper+Vision GPU) 폭주 차단용 인플라이트 집합 */
+    private final Set<Long> activeQaRequests = ConcurrentHashMap.newKeySet();
+    /** v6.1 동일 요청에 대한 동시 Step 3 AI 사전 심사·자동 강화 중복 추론 차단용 인플라이트 집합 */
+    private final Set<Long> activeProposalAiRequests = ConcurrentHashMap.newKeySet();
+    /** v6.1 요청당 생성 가능한 최대 영상 버전 수 상한 (스토리지·GPU 자원 고갈 방지) */
+    private static final int MAX_VERSIONS_PER_REQUEST = 12;
+    /** v6.1 motionSpec 허용 키 화이트리스트 및 CSS 인젝션 차단용 엄격 Hex 색상 패턴 */
+    private static final Pattern STRICT_HEX_COLOR_PATTERN = Pattern.compile("^#[0-9a-fA-F]{6}$");
+    private static final Set<String> ALLOWED_MOTION_SPEC_KEYS = Set.of(
+            "template", "deptBadge", "brandTitle", "accentColor", "sfxEnabled",
+            "colorLook", "upscaleTo1080p", "foleyEnabled", "endingCard",
+            "beats", "aspectRatio", "reframedFromVersion", "subjectCenterX",
+            "cutPointsSec", "audioEnvelope", "visualCutsRawKey"
+    );
     /** 고정 크기 256-스트라이프 자막 재합성 락 (무제한 requestId 힙 고갈 DoS 원천 차단 — QA13 P1-5) */
     private final Object[] subtitleEditLockStripes = createLockStripes();
 
@@ -833,17 +847,21 @@ public class ContentRequestService {
         User actor = loadActiveUser(actorId);
         requireCreatorRole(actor);
         RequestRow src = loadRequestRowForUpdate(requestId);
-        boolean isOwnerOrAdmin = actor.getRole() == UserRole.ADMIN || actor.getId().equals(src.requesterId());
-        boolean isApprovedTemplate = src.status() == RequestStatus.PUBLISH_PENDING
-                || src.status() == RequestStatus.PUBLISHED;
-        if (!isOwnerOrAdmin && !isApprovedTemplate) {
+        boolean isOwnerOrReviewerOrAdmin = actor.getRole() == UserRole.ADMIN
+                || actor.getId().equals(src.requesterId())
+                || canViewAllRequests(actor);
+        boolean isPublishedTemplate = src.status() == RequestStatus.PUBLISHED;
+        if (!isOwnerOrReviewerOrAdmin && !isPublishedTemplate) {
             throw new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN",
-                    "본인이 작성한 영상 또는 승인 완료된 우수 영상만 다른 학과 버전으로 복제할 수 있습니다.");
+                    "본인이 작성한 영상 또는 공개 배포 완료된 우수 영상만 다른 학과 버전으로 복제할 수 있습니다.");
         }
 
         String targetDept = CampusMediaService.canonicalDepartmentName(dto.targetDept().trim());
         boolean autoSwapPhotos = dto.autoSwapOfficialPhotos() == null || dto.autoSwapOfficialPhotos();
-        boolean autoAdaptScript = dto.autoAdaptScript() == null || dto.autoAdaptScript();
+        // v6.1 BOLA 차단: 타인 요청을 템플릿 복제할 때는 원본 제목·기획의도·대본을 절대 복사하지 않고 대상 학과 DNA로 강제 전환
+        boolean autoAdaptScript = !isOwnerOrReviewerOrAdmin
+                || dto.autoAdaptScript() == null
+                || dto.autoAdaptScript();
 
         DepartmentDnaResponseDto dna = campusMediaService.getDepartmentDna(targetDept);
         String newTitle;
@@ -999,6 +1017,10 @@ public class ContentRequestService {
                     "SELECT video_s3_key FROM video_versions WHERE request_id = ? AND video_s3_key IS NOT NULL",
                     String.class, id);
             candidateFiles.addAll(versionVideoKeys);
+            // v6.1 디스크 누수 차단: RVM 인물 분리 매트(-matte.mp4)도 함께 정리 대상에 포함
+            candidateFiles.addAll(jdbcTemplate.queryForList(
+                    "SELECT matte_video_key FROM video_versions WHERE request_id = ? AND matte_video_key IS NOT NULL",
+                    String.class, id));
             for (String videoKey : versionVideoKeys) {
                 String thumbKey = FfmpegVideoComposerService.extractThumbnailKey(videoKey);
                 if (thumbKey != null) {
@@ -1033,6 +1055,21 @@ public class ContentRequestService {
                 candidateFiles.add("videos/req-" + id + "-v" + ver + ".srt");
                 candidateFiles.add("videos/req-" + id + "-v" + ver + "-tts.mp3");
                 candidateFiles.add("bgm/req-" + id + "-v" + ver + ".wav");
+            }
+            // v6.1 디스크 누수 차단: v6.0 버전 무관 캐시 BGM WAV(bgm/req-{id}-*.wav) 일괄 수집
+            try {
+                Path bgmDir = storageService.rootDirectory().resolve("bgm");
+                if (java.nio.file.Files.isDirectory(bgmDir)) {
+                    String prefix = "req-" + id + "-";
+                    try (var stream = java.nio.file.Files.list(bgmDir)) {
+                        stream.filter(java.nio.file.Files::isRegularFile)
+                                .map(p -> p.getFileName().toString())
+                                .filter(name -> name.startsWith(prefix) && name.endsWith(".wav"))
+                                .forEach(name -> candidateFiles.add("bgm/" + name));
+                    }
+                }
+            } catch (Exception ignored) {
+                // 스토리지 미초기화 환경에서는 기존 키 목록만 정리
             }
             List<String> audioUrls = jdbcTemplate.queryForList(
                     "SELECT audio_preview_url FROM job_steps WHERE request_id = ? AND audio_preview_url IS NOT NULL",
@@ -1651,25 +1688,33 @@ public class ContentRequestService {
             Long requestId,
             String proposalId
     ) {
-        TransactionTemplate readTx = new TransactionTemplate(transactionManager);
-        readTx.setReadOnly(true);
-        record AuditCtx(RequestRow row, ProposalVariantDto proposal) {}
-        AuditCtx ctx = readTx.execute(status -> {
-            User actor = loadActiveUser(actorId);
-            requireCreatorRole(actor);
-            RequestRow row = loadRequestRow(requestId);
-            enforceCanView(actor, row);
-            ProposalVariantDto proposal = loadProposals(requestId).stream()
-                    .filter(p -> p.id().equals(proposalId))
-                    .findFirst()
-                    .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
-                            "시안을 찾을 수 없습니다."));
-            return new AuditCtx(row, proposal);
-        });
+        if (!activeProposalAiRequests.add(requestId)) {
+            throw new ApiException(HttpStatus.CONFLICT, "PROPOSAL_AI_IN_PROGRESS",
+                    "해당 요청의 AI 사전 심사 또는 스토리 강화가 이미 진행 중입니다. 잠시 후 다시 시도해 주세요.");
+        }
+        try {
+            TransactionTemplate readTx = new TransactionTemplate(transactionManager);
+            readTx.setReadOnly(true);
+            record AuditCtx(RequestRow row, ProposalVariantDto proposal) {}
+            AuditCtx ctx = readTx.execute(status -> {
+                User actor = loadActiveUser(actorId);
+                requireCreatorRole(actor);
+                RequestRow row = loadRequestRow(requestId);
+                enforceCanView(actor, row);
+                ProposalVariantDto proposal = loadProposals(requestId).stream()
+                        .filter(p -> p.id().equals(proposalId))
+                        .findFirst()
+                        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "PROPOSAL_NOT_FOUND",
+                                "시안을 찾을 수 없습니다."));
+                return new AuditCtx(row, proposal);
+            });
 
-        VisualFrameQaService.PreFlightProposalAudit audit = visualFrameQaService.evaluateProposalPreFlight(
-                ctx.row().dept(), ctx.row().title(), ctx.row().durationSec(), ctx.proposal().scenes());
-        return toProposalAuditDto(proposalId, audit);
+            VisualFrameQaService.PreFlightProposalAudit audit = visualFrameQaService.evaluateProposalPreFlight(
+                    ctx.row().dept(), ctx.row().title(), ctx.row().durationSec(), ctx.proposal().scenes());
+            return toProposalAuditDto(proposalId, audit);
+        } finally {
+            activeProposalAiRequests.remove(requestId);
+        }
     }
 
     /**
@@ -1679,6 +1724,22 @@ public class ContentRequestService {
      * DB에 즉시 저장한 뒤 강화 전/후 점수 변화를 함께 반환합니다.
      */
     public ProposalStoryBoostResponseDto boostProposalStory(
+            Long actorId,
+            Long requestId,
+            String proposalId
+    ) {
+        if (!activeProposalAiRequests.add(requestId)) {
+            throw new ApiException(HttpStatus.CONFLICT, "PROPOSAL_AI_IN_PROGRESS",
+                    "해당 요청의 AI 사전 심사 또는 스토리 강화가 이미 진행 중입니다. 잠시 후 다시 시도해 주세요.");
+        }
+        try {
+            return executeBoostProposalStory(actorId, requestId, proposalId);
+        } finally {
+            activeProposalAiRequests.remove(requestId);
+        }
+    }
+
+    private ProposalStoryBoostResponseDto executeBoostProposalStory(
             Long actorId,
             Long requestId,
             String proposalId
@@ -1731,19 +1792,24 @@ public class ContentRequestService {
                         beforeAudit.topImprovements()
                 ));
 
-        // 3) 짧은 쓰기 TX로 강화된 컷 대본·영문 연출·L-Cut·사진 매칭 영속화
+        // 3) 짧은 쓰기 TX로 강화된 컷 대본·영문 연출·L-Cut·사진 매칭 영속화 (낙관적 버전 확인 + 서명 쿼리 제거)
         TransactionTemplate writeTx = new TransactionTemplate(transactionManager);
         ProposalVariantDto savedProposal = writeTx.execute(status -> {
             User actor = loadActiveUser(actorId);
             requireCreatorRole(actor);
             RequestRow locked = loadRequestRowForUpdate(requestId);
             enforceCanEdit(actor, locked);
+            if (ctx.row().updatedAt() != null && locked.updatedAt() != null
+                    && !ctx.row().updatedAt().equals(locked.updatedAt())) {
+                throw new ApiException(HttpStatus.CONFLICT, "VERSION_CONFLICT",
+                        "스토리 강화 도중 요청 내용이 변경되었습니다. 최신 시안을 확인한 뒤 다시 시도해 주세요.");
+            }
 
             Map<String, String> photoUrlById = new HashMap<>();
             jdbcTemplate.query(
                     "SELECT id, image_url, storage_key FROM request_assets WHERE request_id = ?",
                     rs -> {
-                        String imgUrl = rs.getString("image_url");
+                        String imgUrl = MediaUrlSigner.stripSignatureQuery(rs.getString("image_url"));
                         String storageKey = rs.getString("storage_key");
                         String resolved = (imgUrl != null && !imgUrl.isBlank())
                                 ? imgUrl
@@ -1757,7 +1823,9 @@ public class ContentRequestService {
             for (ProposalSceneDto sc : boostedScenes) {
                 String safePhotoId = sc.photoId() != null && photoUrlById.containsKey(sc.photoId())
                         ? sc.photoId() : null;
-                String syncedUrl = safePhotoId == null ? sc.imageUrl() : photoUrlById.get(safePhotoId);
+                String rawFallbackUrl = MediaUrlSigner.stripSignatureQuery(sc.imageUrl());
+                String safeFallbackUrl = isSafeImageUrl(rawFallbackUrl) ? rawFallbackUrl : null;
+                String syncedUrl = safePhotoId == null ? safeFallbackUrl : photoUrlById.get(safePhotoId);
                 String safeVisual = (sc.visualPromptEn() == null || sc.visualPromptEn().isBlank())
                         ? null : enforceVisualPromptSafety(sc.visualPromptEn(), locked.aspectRatio());
                 String normSpk = normalizeProposalSpeaker(sc.speaker());
@@ -2287,6 +2355,7 @@ public class ContentRequestService {
         final String finalQaJson = speechQaJsonToPersist;
 
         String[] oldKeyToDelete = { null };
+        String[] oldMatteToDelete = { null };
         ContentRequestResponseDto response;
         try {
             response = txTemplate.execute(status -> {
@@ -2324,6 +2393,10 @@ public class ContentRequestService {
                         if (res.thumbnailStorageKey() != null) {
                             newThumbUrl = "/api/v1/files/" + res.thumbnailStorageKey();
                         }
+                    }
+                    if (pre.existingMatteKey() != null && res.matteVideoKey() != null
+                            && !Objects.equals(pre.existingMatteKey(), res.matteVideoKey())) {
+                        oldMatteToDelete[0] = pre.existingMatteKey();
                     }
                 } else {
                     jdbcTemplate.update(
@@ -2367,13 +2440,18 @@ public class ContentRequestService {
                 log.warn("Failed to rewrite SRT after unified remaster #{} v{}: {}", requestId, version, e.getMessage());
             }
         }
-        if (oldKeyToDelete[0] != null) {
+        if (oldKeyToDelete[0] != null || oldMatteToDelete[0] != null) {
             Set<String> oldFiles = new LinkedHashSet<>();
-            oldFiles.add(oldKeyToDelete[0]);
-            String oldThumb = FfmpegVideoComposerService.extractThumbnailKey(oldKeyToDelete[0]);
-            if (oldThumb != null) oldFiles.add(oldThumb);
-            String oldRaw = FfmpegVideoComposerService.extractRawMasterKey(oldKeyToDelete[0]);
-            if (oldRaw != null) oldFiles.add(oldRaw);
+            if (oldKeyToDelete[0] != null) {
+                oldFiles.add(oldKeyToDelete[0]);
+                String oldThumb = FfmpegVideoComposerService.extractThumbnailKey(oldKeyToDelete[0]);
+                if (oldThumb != null) oldFiles.add(oldThumb);
+                String oldRaw = FfmpegVideoComposerService.extractRawMasterKey(oldKeyToDelete[0]);
+                if (oldRaw != null) oldFiles.add(oldRaw);
+            }
+            if (oldMatteToDelete[0] != null) {
+                oldFiles.add(oldMatteToDelete[0]);
+            }
             filterUnreferencedStorageKeys(oldFiles).forEach(storageService::deleteQuietly);
         }
         return response;
@@ -2418,6 +2496,7 @@ public class ContentRequestService {
                 List<String> selectedFacts,
                 String existingVideoKey,
                 String existingMatteKey,
+                String existingPlanSnapshotJson,
                 TvcfTemplateCode template,
                 SubtitleStyleCode subtitleStyle,
                 boolean includeEndingCard,
@@ -2438,8 +2517,17 @@ public class ContentRequestService {
             RequestRow row = loadRequestRowForUpdate(requestId);
             enforceCanView(actor, row);
             requirePostProductionAccess(actor, row, true);
+            ensureNoActivePipelineJob(requestId);
+            Integer versionCount = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM video_versions WHERE request_id = ?",
+                    Integer.class, requestId);
+            if (versionCount != null && versionCount >= MAX_VERSIONS_PER_REQUEST) {
+                throw new ApiException(HttpStatus.CONFLICT, "VERSION_LIMIT_REACHED",
+                        "요청당 최대 버전 수(" + MAX_VERSIONS_PER_REQUEST + "개)에 도달했습니다.");
+            }
             List<Map<String, Object>> verRows = jdbcTemplate.queryForList(
-                    "SELECT video_s3_key, matte_video_key, cues_json::text AS cues_json, motion_spec_json::text AS motion_spec_json "
+                    "SELECT video_s3_key, matte_video_key, cues_json::text AS cues_json, "
+                            + "motion_spec_json::text AS motion_spec_json, plan_snapshot_json::text AS plan_snapshot_json "
                             + "FROM video_versions WHERE request_id = ? AND version = ?",
                     requestId, version);
             if (verRows.isEmpty()) {
@@ -2450,6 +2538,7 @@ public class ContentRequestService {
             String existingKey = (String) vr.get("video_s3_key");
             String existingMatte = (String) vr.get("matte_video_key");
             String existingVerSpecJson = (String) vr.get("motion_spec_json");
+            String existingPlanJson = (String) vr.get("plan_snapshot_json");
             List<SubtitleCueDto> cues = parseCueList((String) vr.get("cues_json"));
             Map<String, Object> mergedSpec = mergeMotionSpec(
                     row.motionSpecJson(), existingVerSpecJson, null, null, null);
@@ -2479,7 +2568,7 @@ public class ContentRequestService {
                     actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
                     row.resolution(), row.desiredPublishDate().toString(),
                     parseStringList(row.selectedFactsJson()),
-                    existingKey, existingMatte, row.tvcfTemplate(), row.subtitleStyle(),
+                    existingKey, existingMatte, existingPlanJson, row.tvcfTemplate(), row.subtitleStyle(),
                     includeEnding, sfxEnabled, row.bgmPreset(), showWatermark, policy.aiWatermarkText(),
                     mergedSpec, extractEndingCardMap(mergedSpec), cues, dto.targetAspectRatio(), upscale, nextVer);
         });
@@ -2545,6 +2634,7 @@ public class ContentRequestService {
         String versionNote = truncate(ratioLabel + " (v" + version + " 기반 · $0)", 255);
         String resCode = pre.upscale1080p() ? "1080p" : pre.resolution().getCode();
 
+        final int[] committedVersion = { pre.nextVersion() };
         ContentRequestResponseDto response;
         try {
             response = txTemplate.execute(status -> {
@@ -2552,17 +2642,40 @@ public class ContentRequestService {
                 RequestRow lockedRow = loadRequestRowForUpdate(requestId);
                 enforceCanView(actor, lockedRow);
                 requirePostProductionAccess(actor, lockedRow, true);
+                ensureNoActivePipelineJob(requestId);
+                Integer curCount = jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM video_versions WHERE request_id = ?",
+                        Integer.class, requestId);
+                if (curCount != null && curCount >= MAX_VERSIONS_PER_REQUEST) {
+                    throw new ApiException(HttpStatus.CONFLICT, "VERSION_LIMIT_REACHED",
+                            "요청당 최대 버전 수(" + MAX_VERSIONS_PER_REQUEST + "개)에 도달했습니다.");
+                }
+                // v6.1 동시성 보호: Step 3 FOR UPDATE 트랜잭션 안에서 최신 버전 번호를 재계산해 partial-regen과의 충돌 원천 차단
+                Integer curMaxVer = jdbcTemplate.queryForObject(
+                        "SELECT COALESCE(MAX(version), 0) FROM video_versions WHERE request_id = ?",
+                        Integer.class, requestId);
+                int actualNextVer = Math.max(lockedRow.currentVersion(), curMaxVer == null ? 0 : curMaxVer) + 1;
+                committedVersion[0] = actualNextVer;
                 jdbcTemplate.update(
-                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note, matte_video_key, motion_spec_json) "
-                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?::jsonb)",
-                        requestId, pre.nextVersion(), resCode,
+                        "INSERT INTO video_versions (request_id, version, resolution, video_s3_key, video_url, cues_json, note, matte_video_key, motion_spec_json, plan_snapshot_json) "
+                                + "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?::jsonb, CAST(? AS jsonb))",
+                        requestId, actualNextVer, resCode,
                         res.videoStorageKey(), res.videoPublicUrl(),
-                        toJson(finalCues), versionNote, res.matteVideoKey(), resolvedSpecJson);
-                jdbcTemplate.update(
-                        "UPDATE content_requests SET current_version = ?, updated_at = NOW() WHERE id = ?",
-                        pre.nextVersion(), requestId);
+                        toJson(finalCues), versionNote, res.matteVideoKey(), resolvedSpecJson, pre.existingPlanSnapshotJson());
+                // v6.1 직무분리(SoD) 무결성 보호: 승인 완료(PUBLISH_PENDING/PUBLISHED) 상태에서 일반 작성자가 변환한 경우
+                // 검수자가 승인한 대표 마스터(current_version)를 덮어쓰지 않고 파생 버전으로만 등록
+                boolean postApproved = lockedRow.status() == RequestStatus.PUBLISH_PENDING
+                        || lockedRow.status() == RequestStatus.PUBLISHED;
+                boolean isReviewerOrAdmin = policyService.hasPermission(actor.getRole(), RolePermissionsDto.FEATURE_REVIEW_VIDEO);
+                if (!postApproved || isReviewerOrAdmin) {
+                    jdbcTemplate.update(
+                            "UPDATE content_requests SET current_version = ?, updated_at = NOW() WHERE id = ?",
+                            actualNextVer, requestId);
+                } else {
+                    jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
+                }
                 auditLogService.record(actor.getId(), actor.getName(), ratioLabel + " ($0)",
-                        "#" + requestId + " v" + version + " → v" + pre.nextVersion() + " (" + pre.targetAspect().getCode() + ")");
+                        "#" + requestId + " v" + version + " → v" + actualNextVer + " (" + pre.targetAspect().getCode() + ")");
                 return hydrateOne(loadRequestRow(requestId));
             });
         } catch (RuntimeException e) {
@@ -2576,10 +2689,10 @@ public class ContentRequestService {
         }
         if (finalCues != null && !finalCues.isEmpty()) {
             try {
-                Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + pre.nextVersion() + ".srt");
+                Path srtPath = storageService.resolveManagedPath("videos/req-" + requestId + "-v" + committedVersion[0] + ".srt");
                 subtitleSrtService.writeSrtFile(srtPath, finalCues);
             } catch (Exception e) {
-                log.warn("Failed to write SRT for reframed #{} v{}: {}", requestId, pre.nextVersion(), e.getMessage());
+                log.warn("Failed to write SRT for reframed #{} v{}: {}", requestId, committedVersion[0], e.getMessage());
             }
         }
         return response;
@@ -2592,6 +2705,18 @@ public class ContentRequestService {
      * 분석 결과를 {@code video_versions.speech_qa_json}에 저장해 검수실 QA 배너와 2차 Video-Aware 수정에 즉시 활용합니다.</p>
      */
     public ContentRequestResponseDto runVersionQa(Long actorId, Long requestId, int version) {
+        if (!activeQaRequests.add(requestId)) {
+            throw new ApiException(HttpStatus.CONFLICT, "QA_IN_PROGRESS",
+                    "해당 요청의 AI 음성·화면 정밀 검수가 이미 진행 중입니다. 잠시 후 다시 시도해 주세요.");
+        }
+        try {
+            return executeRunVersionQa(actorId, requestId, version);
+        } finally {
+            activeQaRequests.remove(requestId);
+        }
+    }
+
+    private ContentRequestResponseDto executeRunVersionQa(Long actorId, Long requestId, int version) {
         TransactionTemplate txTemplate = new TransactionTemplate(transactionManager);
         record QaPrecheck(
                 Long actorIdVal,
@@ -3595,6 +3720,10 @@ public class ContentRequestService {
         double prevEndSec = 0.0;
         for (int i = 0; i < rawCues.size(); i++) {
             SubtitleCueDto cue = rawCues.get(i);
+            if (cue == null) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SUBTITLE_TEXT",
+                        (i + 1) + "컷 자막 항목이 비어 있습니다.");
+            }
             String rawText = cue.text() == null ? "" : cue.text();
             String rawLabel = cue.sceneLabel() == null ? "" : cue.sceneLabel();
             String rawSpeaker = cue.speaker() == null ? "" : cue.speaker();
@@ -3657,20 +3786,52 @@ public class ContentRequestService {
         merged.putAll(tvcfMotionOrchestratorService.parseMotionSpecJson(versionMotionSpecJson));
         if (incomingOverride != null && !incomingOverride.isEmpty()) {
             for (Map.Entry<String, Object> entry : incomingOverride.entrySet()) {
-                if (entry.getKey() != null && entry.getValue() != null) {
-                    merged.put(entry.getKey(), entry.getValue());
+                String key = entry.getKey();
+                Object val = entry.getValue();
+                if (key == null || val == null || !ALLOWED_MOTION_SPEC_KEYS.contains(key)) {
+                    continue;
                 }
+                // v6.1 CSS 인젝션·Chromium Blind SSRF 차단: accentColor는 엄격 #RRGGBB Hex만 허용
+                if ("accentColor".equals(key)) {
+                    String hex = String.valueOf(val).trim();
+                    if (STRICT_HEX_COLOR_PATTERN.matcher(hex).matches()) {
+                        merged.put(key, hex);
+                    }
+                    continue;
+                }
+                if (("deptBadge".equals(key) || "brandTitle".equals(key) || "colorLook".equals(key))
+                        && val instanceof String sv) {
+                    merged.put(key, truncate(sv.trim(), 80));
+                    continue;
+                }
+                if ("beats".equals(key) && val instanceof List<?> rawBeats) {
+                    merged.put(key, rawBeats.size() > 8 ? rawBeats.subList(0, 8) : rawBeats);
+                    continue;
+                }
+                merged.put(key, val);
             }
         }
         if (endingCardOverride != null && !endingCardOverride.isEmpty()) {
             Map<String, String> ec = new LinkedHashMap<>(extractEndingCardMap(merged));
             for (Map.Entry<String, String> entry : endingCardOverride.entrySet()) {
                 if (entry.getKey() != null && entry.getValue() != null) {
+                    String k = entry.getKey().trim();
                     String cleanVal = entry.getValue().trim();
+                    if ("accentColor".equals(k)) {
+                        if (cleanVal.isEmpty()) {
+                            ec.remove(k);
+                        } else if (STRICT_HEX_COLOR_PATTERN.matcher(cleanVal).matches()) {
+                            ec.put(k, cleanVal);
+                        }
+                        continue;
+                    }
+                    if (!Set.of("badge", "headline", "subline", "cta").contains(k)) {
+                        continue;
+                    }
                     if (cleanVal.isEmpty()) {
-                        ec.remove(entry.getKey());
+                        ec.remove(k);
                     } else {
-                        ec.put(entry.getKey(), cleanVal);
+                        ec.put(k, truncate(cleanVal, 120));
                     }
                 }
             }
@@ -3679,6 +3840,11 @@ public class ContentRequestService {
             } else {
                 merged.remove("endingCard");
             }
+        }
+        // 기존 저장분에서도 비정상 accentColor가 내려오지 않도록 최종 정화
+        if (merged.get("accentColor") != null
+                && !STRICT_HEX_COLOR_PATTERN.matcher(String.valueOf(merged.get("accentColor")).trim()).matches()) {
+            merged.remove("accentColor");
         }
         if (foleyEnabledOverride != null) {
             merged.put("foleyEnabled", foleyEnabledOverride);
@@ -4640,6 +4806,7 @@ public class ContentRequestService {
                             + "(SELECT COUNT(*) FROM request_documents WHERE storage_key = ?) + "
                             + "(SELECT COUNT(*) FROM request_assets WHERE storage_key = ?) + "
                             + "(SELECT COUNT(*) FROM video_versions WHERE video_s3_key = ?) + "
+                            + "(SELECT COUNT(*) FROM video_versions WHERE matte_video_key = ?) + "
                             + "(SELECT COUNT(*) FROM job_cut_tasks WHERE clip_s3_key = ?) + "
                             + "(SELECT COUNT(*) FROM pipeline_jobs WHERE source_video_key = ?) + "
                             + "(SELECT COUNT(*) FROM content_requests WHERE thumb_image_url = ?) + "
@@ -4647,7 +4814,7 @@ public class ContentRequestService {
                             + "(SELECT COUNT(*) FROM scenario_presets sp WHERE EXISTS ("
                             + "SELECT 1 FROM jsonb_array_elements(sp.preset_photos_json) elem "
                             + "WHERE elem->>'imageUrl' = ?))",
-                    Integer.class, key, key, key, key, key, publicThumbRef, publicThumbRef, publicThumbRef);
+                    Integer.class, key, key, key, key, key, key, publicThumbRef, publicThumbRef, publicThumbRef);
             if (refs == null || refs == 0) {
                 unreferenced.add(key);
             }

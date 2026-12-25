@@ -16,7 +16,7 @@ export const EndingCard: React.FC<EndingCardProps> = ({
   const { fps, width, height, durationInFrames } = useVideoConfig();
   const portrait = height > width;
   const s = Math.max(0.85, (portrait ? width : height) / 720);
-  const gold = accentColor || "#E8D28A";
+  const gold = accentColor && /^#[0-9a-fA-F]{6}$/.test(accentColor) ? accentColor : "#E8D28A";
 
   const frameEnter = spring({ frame, fps, config: { damping: 18, stiffness: 120 } });
   const lineSpring = spring({ frame: Math.max(0, frame - 3), fps, config: { damping: 16, stiffness: 140 } });
@@ -32,9 +32,10 @@ export const EndingCard: React.FC<EndingCardProps> = ({
   );
 
   const sweepX = interpolate(frame, [0, durationInFrames], [-35, 115]);
-  const padX = Math.round((portrait ? 42 : 72) * s);
+  // v6.1: StudioFrame과 외곽 프레임 여백·라운드를 픽셀 단위로 완벽 일치시켜 본편→엔딩 전환 점프 제거
+  const padX = Math.round((portrait ? 30 : 42) * s);
   const padTop = Math.round((portrait ? 112 : 54) * s);
-  const padBottom = Math.round((portrait ? 270 : 54) * s);
+  const padBottom = Math.round((portrait ? 270 : 28) * s);
 
   const headUnits = Math.max(6, (headline || "충남도립대학교").length);
   const maxHeadPx = Math.floor(((width - padX * 2 - Math.round(48 * s)) * 0.92) / headUnits);
@@ -42,7 +43,11 @@ export const EndingCard: React.FC<EndingCardProps> = ({
     Math.round((portrait ? 40 : 46) * s),
     Math.min(Math.round((portrait ? 62 : 70) * s), maxHeadPx)
   );
-  const badgeSize = Math.round((portrait ? 20 : 24) * s);
+  const badgeText = badge || "충남도립대학교";
+  const badgeMaxFit = Math.floor(((width - padX * 2 - Math.round(80 * s)) * 1.15) / Math.max(12, badgeText.length));
+  const badgeSize = portrait
+    ? Math.max(Math.round(14 * s), Math.min(Math.round(19 * s), badgeMaxFit))
+    : Math.round(24 * s);
   const subSize = Math.round((portrait ? 27 : 26) * s);
   const ctaSize = Math.round((portrait ? 24 : 22) * s);
 
@@ -76,7 +81,7 @@ export const EndingCard: React.FC<EndingCardProps> = ({
           left: padX,
           right: padX,
           bottom: padBottom,
-          borderRadius: Math.round(24 * s),
+          borderRadius: Math.round(26 * s),
           border: `${Math.max(1.5, Math.round(2 * s))}px solid rgba(232, 210, 138, 0.36)`,
           boxShadow: "inset 0 0 0 1px rgba(255, 255, 255, 0.08)",
           transform: `scale(${interpolate(frameEnter, [0, 1], [1.04, 1])})`,
@@ -106,14 +111,15 @@ export const EndingCard: React.FC<EndingCardProps> = ({
               fontFamily: "'Pretendard', sans-serif",
               fontWeight: 700,
               fontSize: badgeSize,
-              letterSpacing: portrait ? "0.08em" : "0.14em",
+              letterSpacing: portrait ? "0.04em" : "0.14em",
               color: gold,
-              whiteSpace: portrait ? "nowrap" : undefined,
+              maxWidth: "100%",
+              wordBreak: "keep-all",
               transform: `translateY(${interpolate(frameEnter, [0, 1], [Math.round(18 * s), 0])}px)`,
               opacity: frameEnter,
             }}
           >
-            {badge || "충남도립대학교"}
+            {badgeText}
           </div>
 
           <div

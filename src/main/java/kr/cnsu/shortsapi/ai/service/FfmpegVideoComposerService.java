@@ -2356,19 +2356,32 @@ public class FfmpegVideoComposerService {
                 p.getOutputStream().close();
             } catch (IOException ignored) {
             }
-            // 최대 1.6MB (약 100초 분량 8kHz mono s16le) 제한으로 OOM 안전 보장
+            // 최대 1.6MB (약 100초 분량 8kHz mono s16le) 제한 + 비동기 리더 스레드로 FFmpeg 행 시 waitFor 타임아웃 데드락 방지
             int maxBytes = 1_600_000;
             java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(65536);
-            byte[] buf = new byte[8192];
-            try (InputStream in = p.getInputStream()) {
-                int n;
-                while ((n = in.read(buf)) != -1 && baos.size() < maxBytes) {
-                    baos.write(buf, 0, Math.min(n, maxBytes - baos.size()));
+            final Process procRef = p;
+            Thread reader = new Thread(() -> {
+                byte[] buf = new byte[8192];
+                try (InputStream in = procRef.getInputStream()) {
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (baos.size() < maxBytes) {
+                            baos.write(buf, 0, Math.min(n, maxBytes - baos.size()));
+                        }
+                    }
+                } catch (IOException ignored) {
                 }
-            }
+            }, "ffmpeg-pcm-reader");
+            reader.setDaemon(true);
+            reader.start();
             boolean finished = p.waitFor(10L, TimeUnit.SECONDS);
-            if (!finished || p.exitValue() != 0) {
+            if (!finished) {
                 destroyProcessTreeQuietly(p, null);
+                reader.join(1000L);
+                return List.of();
+            }
+            reader.join(2000L);
+            if (p.exitValue() != 0) {
                 return List.of();
             }
             byte[] pcm = baos.toByteArray();

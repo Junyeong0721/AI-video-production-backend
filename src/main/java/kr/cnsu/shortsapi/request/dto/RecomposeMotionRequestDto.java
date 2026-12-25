@@ -1,6 +1,7 @@
 package kr.cnsu.shortsapi.request.dto;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import java.util.List;
 import java.util.Map;
@@ -23,7 +24,7 @@ public record RecomposeMotionRequestDto(
         Boolean sfxEnabled,
         Boolean refreshMatte,
         BgmPresetCode bgmPreset,
-        @Size(max = 12) List<@Valid SubtitleCueDto> cues,
+        @Size(max = 30) List<@NotNull @Valid SubtitleCueDto> cues,
         Boolean autoAlignTiming,
         Map<String, String> endingCard,
         Boolean foleyEnabled

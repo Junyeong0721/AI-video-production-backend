@@ -21,7 +21,7 @@ export const RelayGame: React.FC<TvcfOverlayProps> = ({
   const sec = frame / fps;
   const portrait = height > width;
   const s = Math.max(0.85, (portrait ? width : height) / 720);
-  const primary = accentColor || "#F59E0B";
+  const primary = accentColor && /^#[0-9a-fA-F]{6}$/.test(accentColor) ? accentColor : "#F59E0B";
   const energy = sampleAudioEnergy(audioEnvelope, sec);
 
   const activeIdx = beats.findIndex((b) => sec >= b.startSec && sec < b.endSec);
@@ -35,7 +35,7 @@ export const RelayGame: React.FC<TvcfOverlayProps> = ({
     const pop = spring({ frame: localFrame, fps, config: { damping: 12, stiffness: 220 } });
     const numSize = portrait ? Math.round(width * 0.42) : Math.round(height * 0.48);
 
-    return (
+  return (
       <AbsoluteFill
         style={{
           backgroundColor: "transparent",
@@ -73,6 +73,7 @@ export const RelayGame: React.FC<TvcfOverlayProps> = ({
     ? formatKineticHeadline(activeBeat.headline, localFrame, fps)
     : { text: "", isCounting: false, hitBoost: 0 };
 
+  const safePrimary = primary && /^#[0-9a-fA-F]{6}$/.test(primary) ? primary : "#F59E0B";
   return (
     <AbsoluteFill style={{ backgroundColor: "transparent", pointerEvents: "none" }}>
       <CinemaLightLeakLayer cutPointsSec={cutPointsSec} accentColor={primary} />

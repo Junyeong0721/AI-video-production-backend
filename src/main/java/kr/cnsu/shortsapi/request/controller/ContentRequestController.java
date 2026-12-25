@@ -284,7 +284,7 @@ public class ContentRequestController {
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable Long id,
             @PathVariable String proposalId,
-            @RequestBody(required = false) SelectProposalRequestDto request
+            @Valid @RequestBody(required = false) SelectProposalRequestDto request
     ) {
         return requestService.selectProposal(actorId(jwt), id, proposalId, request);
     }

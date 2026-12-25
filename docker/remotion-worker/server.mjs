@@ -18,6 +18,36 @@ const RENDER_CONCURRENCY = Math.max(
   2,
   Math.min(8, Number(process.env.REMOTION_CONCURRENCY) || Math.max(2, os.cpus().length - 1))
 );
+const MAX_CONCURRENT_RENDERS = Math.max(1, Math.min(4, Number(process.env.REMOTION_MAX_CONCURRENT_RENDERS || 2)));
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+let activeRenders = 0;
+const renderWaiters = [];
+
+async function acquireRenderSlot() {
+  if (activeRenders < MAX_CONCURRENT_RENDERS) {
+    activeRenders++;
+    return;
+  }
+  await new Promise((resolve) => renderWaiters.push(resolve));
+  activeRenders++;
+}
+
+function releaseRenderSlot() {
+  activeRenders = Math.max(0, activeRenders - 1);
+  const next = renderWaiters.shift();
+  if (next) next();
+}
+
+function safeHexColor(val, fallback) {
+  const s = typeof val === "string" ? val.trim() : "";
+  return HEX_COLOR_RE.test(s) ? s : fallback;
+}
+
+function safeStr(val, maxLen, fallback = "") {
+  const s = typeof val === "string" ? val.trim() : "";
+  return s ? s.slice(0, maxLen) : fallback;
+}
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
@@ -110,35 +140,51 @@ function pickOverlayVisualProps(props) {
     renderW = Math.max(320, Math.round((rawW * ratio) / 2) * 2);
     renderH = Math.max(320, Math.round((rawH * ratio) / 2) * 2);
   }
+  const rawDur = Number(props.durationSec || 15);
+  const safeDur = Number.isFinite(rawDur) ? Math.max(3, Math.min(60, Math.round(rawDur * 100) / 100)) : 15;
+  const safeBeats = Array.isArray(props.beats)
+    ? props.beats.slice(0, 8).map((b) => ({
+        startSec: Number.isFinite(Number(b?.startSec)) ? Number(b.startSec) : 0,
+        endSec: Number.isFinite(Number(b?.endSec)) ? Number(b.endSec) : 5,
+        headline: safeStr(b?.headline, 40),
+        subline: safeStr(b?.subline, 80),
+        accentWord: safeStr(b?.accentWord, 32),
+        placement: b?.placement === "behind" ? "behind" : b?.placement === "front_side" ? "front_side" : undefined,
+      }))
+    : [];
   return {
-    template: props.template || "neon_pop",
+    template: safeStr(props.template, 32, "neon_pop"),
     layer: props.layer === "behind" ? "behind" : "front",
     width: renderW,
     height: renderH,
     fps: Math.max(15, Math.min(60, Math.round(Number(props.fps || 24)))),
-    durationSec: Math.round(Number(props.durationSec || 15) * 100) / 100,
-    deptBadge: props.deptBadge || "",
-    brandTitle: props.brandTitle || "",
-    accentColor: props.accentColor || "",
-    beats: Array.isArray(props.beats) ? props.beats : [],
-    cutPointsSec: Array.isArray(props.cutPointsSec) ? props.cutPointsSec : [],
+    durationSec: safeDur,
+    deptBadge: safeStr(props.deptBadge, 80),
+    brandTitle: safeStr(props.brandTitle, 80),
+    accentColor: safeHexColor(props.accentColor, ""),
+    beats: safeBeats,
+    cutPointsSec: Array.isArray(props.cutPointsSec)
+      ? props.cutPointsSec.slice(0, 20).map((n) => Math.round(Number(n || 0) * 100) / 100)
+      : [],
     audioEnvelope: Array.isArray(props.audioEnvelope)
-      ? props.audioEnvelope.map((v) => Math.round(Number(v || 0) * 10) / 10)
+      ? props.audioEnvelope.slice(0, 600).map((v) => Math.round(Number(v || 0) * 10) / 10)
       : [],
   };
 }
 
 function pickEndingCardProps(props) {
+  const rawDur = Number(props.durationSec || 2.5);
+  const safeDur = Number.isFinite(rawDur) ? Math.max(1, Math.min(10, Math.round(rawDur * 100) / 100)) : 2.5;
   return {
     width: Math.max(320, Math.min(1920, Math.round(Number(props.width || 1280)))),
     height: Math.max(320, Math.min(1920, Math.round(Number(props.height || 720)))),
     fps: Math.max(15, Math.min(60, Math.round(Number(props.fps || 24)))),
-    durationSec: Math.round(Number(props.durationSec || 2.5) * 100) / 100,
-    badge: props.badge || "충남도립대학교",
-    headline: props.headline || "충남도립대학교",
-    subline: props.subline || "",
-    cta: props.cta || "",
-    accentColor: props.accentColor || "#E8D28A",
+    durationSec: safeDur,
+    badge: safeStr(props.badge, 120, "충남도립대학교"),
+    headline: safeStr(props.headline, 120, "충남도립대학교"),
+    subline: safeStr(props.subline, 160),
+    cta: safeStr(props.cta, 120),
+    accentColor: safeHexColor(props.accentColor, "#E8D28A"),
   };
 }
 
@@ -225,42 +271,47 @@ function resolveAlphaRenderProfile() {
 }
 
 async function renderWithWarmBrowser(compositionId, props, renderOpts, outFile) {
-  const serveUrl = await ensureBundle();
-  const browserExecutable = process.env.REMOTION_CHROME_EXECUTABLE || undefined;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let puppeteerInstance = undefined;
-    try {
-      puppeteerInstance = await ensureBrowser(attempt > 0);
-    } catch (e) {
-      console.warn("[remotion-worker] warm browser fallback to per-call launch:", e?.message || e);
-      puppeteerInstance = undefined;
-    }
-    try {
-      const composition = await selectComposition({
-        serveUrl,
-        id: compositionId,
-        inputProps: props,
-        browserExecutable,
-        puppeteerInstance,
-      });
-      await renderMedia({
-        composition,
-        serveUrl,
-        ...renderOpts,
-        outputLocation: outFile,
-        inputProps: props,
-        browserExecutable,
-        puppeteerInstance,
-        concurrency: RENDER_CONCURRENCY,
-      });
-      return;
-    } catch (err) {
-      if (attempt === 0 && puppeteerInstance) {
-        console.warn("[remotion-worker] warm browser render retry after error:", err?.message || err);
-        continue;
+  await acquireRenderSlot();
+  try {
+    const serveUrl = await ensureBundle();
+    const browserExecutable = process.env.REMOTION_CHROME_EXECUTABLE || undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let puppeteerInstance = undefined;
+      try {
+        puppeteerInstance = await ensureBrowser(attempt > 0);
+      } catch (e) {
+        console.warn("[remotion-worker] warm browser fallback to per-call launch:", e?.message || e);
+        puppeteerInstance = undefined;
       }
-      throw err;
+      try {
+        const composition = await selectComposition({
+          serveUrl,
+          id: compositionId,
+          inputProps: props,
+          browserExecutable,
+          puppeteerInstance,
+        });
+        await renderMedia({
+          composition,
+          serveUrl,
+          ...renderOpts,
+          outputLocation: outFile,
+          inputProps: props,
+          browserExecutable,
+          puppeteerInstance,
+          concurrency: RENDER_CONCURRENCY,
+        });
+        return;
+      } catch (err) {
+        if (attempt === 0 && puppeteerInstance) {
+          console.warn("[remotion-worker] warm browser render retry after error:", err?.message || err);
+          continue;
+        }
+        throw err;
+      }
     }
+  } finally {
+    releaseRenderSlot();
   }
 }
 
@@ -324,7 +375,7 @@ app.post("/render-layer", async (req, res) => {
     res.status(200).send(bytes);
   } catch (err) {
     console.error("[remotion-worker] render-layer failed:", err);
-    res.status(500).json({ error: String(err?.message || err) });
+    res.status(500).json({ error: "render-layer failed" });
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -374,7 +425,7 @@ app.post("/render-ending-card", async (req, res) => {
     res.status(200).send(bytes);
   } catch (err) {
     console.error("[remotion-worker] render-ending-card failed:", err);
-    res.status(500).json({ error: String(err?.message || err) });
+    res.status(500).json({ error: "render-ending-card failed" });
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }

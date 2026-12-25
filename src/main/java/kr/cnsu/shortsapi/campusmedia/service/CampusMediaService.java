@@ -109,7 +109,7 @@ public class CampusMediaService {
         }
         sql.append("ORDER BY clean_recommended DESC, quality_score DESC, synced_at DESC, id ASC LIMIT ? OFFSET ?");
         int safeLimit = Math.max(1, Math.min(200, limit));
-        int safeOffset = Math.max(0, offset);
+        int safeOffset = Math.max(0, Math.min(10_000, offset));
         params.add(safeLimit);
         params.add(safeOffset);
 
@@ -170,6 +170,10 @@ public class CampusMediaService {
         if (rows.isEmpty()) {
             throw new ApiException(HttpStatus.NOT_FOUND, "CAMPUS_PHOTO_NOT_FOUND", "공식 사진을 찾을 수 없습니다.");
         }
+        // v6.1: 관리자가 비활성화(is_active=FALSE)한 사진은 공개 스트리밍 경로에서도 즉시 차단
+        if (!Boolean.TRUE.equals(rows.get(0).get("is_active"))) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "CAMPUS_PHOTO_NOT_FOUND", "공식 사진을 찾을 수 없습니다.");
+        }
         String storageKey = (String) rows.get(0).get("storage_key");
         String thumbKey = (String) rows.get(0).get("thumb_storage_key");
         String targetKey = (thumb && thumbKey != null && !thumbKey.isBlank()) ? thumbKey : storageKey;
@@ -201,12 +205,24 @@ public class CampusMediaService {
                 new FileSystemResource(managed), managed, MediaType.IMAGE_JPEG, id + ".jpg", true);
     }
 
+    private static final java.util.Set<String> VALID_SCENE_TAGS = java.util.Set.of(
+            "CAMPUS_AERIAL", "CAMPUS_EXTERIOR", "CLASSROOM_LAB", "FACILITY", "CHARACTER", "EVENT");
+    private final java.util.concurrent.atomic.AtomicBoolean syncInProgress = new java.util.concurrent.atomic.AtomicBoolean(false);
+
     /** 관리자 전용: {@code www.cnsu.ac.kr} 공식 사진 동기화를 실행하고 감사 로그를 남깁니다. */
     public CampusMediaSyncResultDto triggerAdminSync(Long actorId, CampusMediaSyncRequestDto req) {
         User admin = adminGuard.requireActiveAdmin(actorId);
-        CampusMediaSyncResultDto result = syncService.syncOfficialPhotos(req);
-        auditLogService.record(admin.getId(), admin.getName(), "공식 사진함 동기화", result.summary());
-        return result;
+        if (!syncInProgress.compareAndSet(false, true)) {
+            throw new ApiException(HttpStatus.CONFLICT, "SYNC_IN_PROGRESS",
+                    "공식 사진함 동기화가 이미 진행 중입니다. 완료 후 다시 시도해 주세요.");
+        }
+        try {
+            CampusMediaSyncResultDto result = syncService.syncOfficialPhotos(req);
+            auditLogService.record(admin.getId(), admin.getName(), "공식 사진함 동기화", result.summary());
+            return result;
+        } finally {
+            syncInProgress.set(false);
+        }
     }
 
     /** 관리자 전용: 공식 사진의 제목·설명·장면태그·추천 여부·활성화를 수정합니다. */
@@ -226,8 +242,15 @@ public class CampusMediaService {
         CampusMediaAssetDto cur = existing.get(0);
         String newTitle = req.title() != null && !req.title().isBlank() ? req.title().trim() : cur.title();
         String newDesc = req.description() != null ? req.description().trim() : cur.description();
-        String newTag = req.sceneTag() != null && !req.sceneTag().isBlank()
-                ? req.sceneTag().trim().toUpperCase(Locale.ROOT) : cur.sceneTag();
+        String newTag = cur.sceneTag();
+        if (req.sceneTag() != null && !req.sceneTag().isBlank()) {
+            String candidateTag = req.sceneTag().trim().toUpperCase(Locale.ROOT);
+            if (!VALID_SCENE_TAGS.contains(candidateTag)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_SCENE_TAG",
+                        "허용되지 않는 장면 태그입니다: " + candidateTag);
+            }
+            newTag = candidateTag;
+        }
         boolean newRec = req.cleanRecommended() != null ? req.cleanRecommended() : cur.cleanRecommended();
         boolean newBanner = req.hasBannerText() != null ? req.hasBannerText() : cur.hasBannerText();
         boolean newActive = req.active() != null ? req.active() : cur.active();

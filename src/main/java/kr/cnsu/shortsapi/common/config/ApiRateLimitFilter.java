@@ -218,21 +218,36 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             return new LimitRule("proposals", proposalsPerMinute);
         }
         if ("POST".equalsIgnoreCase(method)
+                && path.startsWith("/api/v1/requests/")
+                && (path.endsWith("/audit-appeal") || path.endsWith("/boost-story"))) {
+            // v6.0 결제 전 Pre-Flight AI 심사·스토리 강화(LLM 추론 1~3회) 자원 보호
+            return new LimitRule("proposal-ai", proposalsPerMinute);
+        }
+        if ("POST".equalsIgnoreCase(method)
+                && path.startsWith("/api/v1/requests/")
+                && (path.endsWith("/select") || path.endsWith("/retry"))) {
+            // 유료 AI 영상 생성 파이프라인 착수·재시도 폭주 방지
+            return new LimitRule("generate", proposalsPerMinute);
+        }
+        if ("POST".equalsIgnoreCase(method)
                 && path.startsWith("/api/v1/requests/") && path.endsWith("/regenerate")) {
             return new LimitRule("regenerate", proposalsPerMinute);
         }
         if (("PATCH".equalsIgnoreCase(method) && path.startsWith("/api/v1/requests/") && path.endsWith("/subtitles"))
-                || ("POST".equalsIgnoreCase(method) && path.startsWith("/api/v1/requests/") && path.endsWith("/recompose-motion"))) {
-            // 자막 수정·모션 타이포 재합성은 FFmpeg/Remotion 렌더링을 유발하므로 생성 계열과 동일한 한도 적용
+                || ("POST".equalsIgnoreCase(method) && path.startsWith("/api/v1/requests/")
+                        && (path.endsWith("/recompose-motion") || path.endsWith("/export-aspect") || path.endsWith("/run-qa")))) {
+            // 자막 수정·모션 타이포 재합성·멀티포맷 변환·AI 정밀 검수는 GPU/FFmpeg/Remotion 부하를 유발하므로 생성 계열 한도 적용
             return new LimitRule("subtitles", proposalsPerMinute);
         }
         if ("POST".equalsIgnoreCase(method)
-                && path.startsWith("/api/v1/requests/") && path.endsWith("/duplicate")) {
+                && path.startsWith("/api/v1/requests/")
+                && (path.endsWith("/duplicate") || path.endsWith("/clone-for-department"))) {
             return new LimitRule("duplicate", uploadsPerMinute);
         }
-        if ("POST".equalsIgnoreCase(method)
+        if (("POST".equalsIgnoreCase(method)
                 && ("/api/v1/uploads/presign".equals(path)
-                        || (path.startsWith("/api/v1/requests/") && path.endsWith("/documents")))) {
+                        || (path.startsWith("/api/v1/requests/") && path.endsWith("/documents"))))
+                || ("PUT".equalsIgnoreCase(method) && path.startsWith("/api/v1/uploads/direct/"))) {
             return new LimitRule("uploads", uploadsPerMinute);
         }
         if (("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method))

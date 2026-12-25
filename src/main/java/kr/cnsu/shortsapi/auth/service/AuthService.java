@@ -143,7 +143,10 @@ public class AuthService {
             throw new ApiException(HttpStatus.LOCKED, "ACCOUNT_LOCKED", lockedMessage(user, now));
         }
         if (user.getStatus() == UserStatus.INACTIVE) {
-            safeMatches(request.password(), dummyPasswordHash);
+            // 비인증 계정 존재·상태 열거 방지: 비밀번호가 일치할 때만 ACCOUNT_INACTIVE(403) 노출, 오입력 시 401 통일
+            if (!safeMatches(request.password(), user.getPasswordHash())) {
+                throw invalidCredentials();
+            }
             throw new ApiException(HttpStatus.FORBIDDEN, "ACCOUNT_INACTIVE",
                     "사용이 중지된 계정입니다. 시스템 관리자에게 문의해 주세요.");
         }

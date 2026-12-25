@@ -94,10 +94,23 @@ public class BgmAssetResolver {
     private final MediaStorageService storageService;
     private final ObjectMapper objectMapper;
 
-    /** 동일 키 WAV를 여러 요청이 동시에 생성·덮어쓰기하지 못하도록 격리한 락 맵 */
-    private final ConcurrentHashMap<String, Object> presetLocks = new ConcurrentHashMap<>();
+    /** 동일 키 WAV를 여러 요청이 동시에 생성·덮어쓰기하지 못하도록 고정 64-스트라이프 락 풀 사용 (v6.1 메모리 누수 차단) */
+    private static final int LOCK_STRIPES = 64;
+    private final Object[] presetLockStripes = createLockStripes();
     private final Object healthLock = new Object();
     private volatile HealthCache healthCache;
+
+    private static Object[] createLockStripes() {
+        Object[] stripes = new Object[LOCK_STRIPES];
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            stripes[i] = new Object();
+        }
+        return stripes;
+    }
+
+    private Object lockForKey(String key) {
+        return presetLockStripes[Math.floorMod(key.hashCode(), LOCK_STRIPES)];
+    }
 
     private record HealthCache(String url, boolean ready, long expiresAtNano) {}
 
@@ -164,7 +177,7 @@ public class BgmAssetResolver {
         // Tier 3: 오프라인/CPU 환경에서도 프롬프트별로 달라지는 6-변주 앰비언트 WAV 합성
         if (perVideoKey != null) {
             int variantIdx = Math.floorMod(seed, 6);
-            Object lock = presetLocks.computeIfAbsent(perVideoKey, k -> new Object());
+            Object lock = lockForKey(perVideoKey);
             synchronized (lock) {
                 try {
                     byte[] wav = synthesizeAmbientLoopWav(req.preset(), variantIdx);
@@ -191,7 +204,7 @@ public class BgmAssetResolver {
         }
         String code = preset.getCode();
         String storageKey = "bgm/" + code + ".wav";
-        Object lock = presetLocks.computeIfAbsent(code, k -> new Object());
+        Object lock = lockForKey(code);
         synchronized (lock) {
             try {
                 if (!storageService.exists(storageKey) || storageService.sizeBytes(storageKey) < 1024) {
@@ -454,7 +467,7 @@ public class BgmAssetResolver {
                         wav == null ? 0 : wav.length, req.requestId());
                 return null;
             }
-            Object lock = presetLocks.computeIfAbsent(storageKey, k -> new Object());
+            Object lock = lockForKey(storageKey);
             synchronized (lock) {
                 storageService.storeBytes(storageKey, wav);
                 long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;

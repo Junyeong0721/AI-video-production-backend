@@ -1,5 +1,8 @@
 package kr.cnsu.shortsapi.campusmedia.dto;
 
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Size;
 import java.util.List;
 
 /**
@@ -11,8 +14,8 @@ import java.util.List;
  * @param maxGalleryPages 대학 홍보 포토갤러리 수집 페이지 수 (기본 3, 범위 1~5)
  */
 public record CampusMediaSyncRequestDto(
-        List<String> scopes,
-        String deptSlug,
-        Integer maxPostsPerDept,
-        Integer maxGalleryPages
+        @Size(max = 4) List<@Size(max = 32) String> scopes,
+        @Size(max = 64) String deptSlug,
+        @Min(1) @Max(25) Integer maxPostsPerDept,
+        @Min(1) @Max(5) Integer maxGalleryPages
 ) {}

@@ -64,7 +64,7 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
           backgroundColor: "transparent",
           justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.168) : Math.round(height * 0.080),
+          paddingTop: portrait ? Math.round(height * 0.205) : Math.round(height * 0.080),
           paddingLeft: portrait ? 0 : Math.round(width * 0.03),
           opacity: outOpacity,
         }}
@@ -167,14 +167,28 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
           borderRadius: Math.round(26 * s),
           border: `${Math.max(2, Math.round(2.5 * s))}px solid rgba(255, 255, 255, 0.62)`,
           boxShadow: `inset 0 0 0 1px ${accent}66, 0 0 ${Math.round((8 + energy * 14) * s)}px ${accent}22`,
+          overflow: "hidden",
           opacity: enter,
         }}
-      />
+      >
+        {/* v6.1 하단 자막 시인성 확보용 라운드 프레임 내부 소프트 그라데이션 스크림 (밝은 흰 조리복·강의실 배경 대비 향상 + 9:16 경계 100% 정렬) */}
+        <div
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: portrait ? "22%" : "24%",
+            background:
+              "linear-gradient(to top, rgba(4, 10, 22, 0.58) 0%, rgba(4, 10, 22, 0.24) 52%, rgba(4, 10, 22, 0) 100%)",
+          }}
+        />
+      </div>
       {sideCardVisible && sideCardText ? (
         <div
           style={{
             position: "absolute",
-            top: portrait ? topInset + Math.round(108 * s) : topInset + Math.round(16 * s),
+            top: portrait ? topInset + Math.round(138 * s) : topInset + Math.round(16 * s),
             right: sideInset + Math.round(20 * s),
             display: "flex",
             flexDirection: "column",
@@ -227,6 +241,7 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
             borderRadius: 999,
             border: `${Math.max(1.5, Math.round(1.5 * s))}px solid ${accent}`,
             boxShadow: `0 ${Math.round(6 * s)}px ${Math.round(20 * s)}px rgba(0,0,0,0.32)`,
+            maxWidth: portrait ? width - sideInset * 2 - Math.round(40 * s) : Math.round(width * 0.34),
             opacity: enter,
           }}
         >
@@ -237,6 +252,9 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
               fontSize: Math.round((portrait ? 22 : 19) * s),
               color: "#FFFFFF",
               letterSpacing: "0.02em",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
             }}
           >
             {deptBadge || brandTitle || "충남도립대학교"}

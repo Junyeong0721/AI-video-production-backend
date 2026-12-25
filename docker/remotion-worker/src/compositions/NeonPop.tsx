@@ -70,7 +70,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
           backgroundColor: "transparent",
           justifyContent: "flex-start",
           alignItems: "center",
-          paddingTop: portrait ? Math.round(height * 0.172) : Math.round(height * 0.098),
+          paddingTop: portrait ? Math.round(height * 0.205) : Math.round(height * 0.098),
           paddingLeft: portrait ? 0 : Math.round(width * 0.05),
           overflow: "hidden",
           opacity: outOpacity,
@@ -191,7 +191,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
         <div
           style={{
             position: "absolute",
-            top: portrait ? padY + Math.round(108 * s) : padY + Math.round(52 * s),
+            top: portrait ? padY + Math.round(138 * s) : padY + Math.round(52 * s),
             right: padX,
             padding: `${Math.round(10 * s)}px ${Math.round(20 * s)}px`,
             borderRadius: Math.round(16 * s),
@@ -244,6 +244,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
             border: `${Math.max(1.5, Math.round(2 * s))}px solid ${neon}`,
             boxShadow: `0 ${Math.round(8 * s)}px ${Math.round(24 * s)}px rgba(0,0,0,0.34), 0 0 ${Math.round((8 + energy * 14) * s)}px ${neon}44`,
             transform: `translateY(${interpolate(badgeEnter, [0, 1], [-22 * s, 0])}px)`,
+            maxWidth: portrait ? width - padX * 2 : Math.round(width * 0.36),
             opacity: badgeEnter,
           }}
         >
@@ -254,6 +255,7 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
               borderRadius: "50%",
               backgroundColor: neon,
               boxShadow: `0 0 ${Math.round(12 * s)}px ${neon}`,
+              flexShrink: 0,
             }}
           />
           <span
@@ -263,6 +265,9 @@ export const NeonPop: React.FC<TvcfOverlayProps> = ({
               fontSize: Math.round((portrait ? 23 : 20) * s),
               color: "#FFFFFF",
               letterSpacing: "-0.01em",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
             }}
           >
             {deptBadge || "충남도립대학교"}

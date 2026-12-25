@@ -41,6 +41,8 @@ export const CinemaLightLeakLayer: React.FC<CinemaLightLeakLayerProps> = ({
   const opacity = Math.max(0, Math.min(0.30, bell * 0.30));
   const sweepLeft = interpolate(norm, [0, 1], [-28, 72]);
 
+  const safeAccent = accentColor && /^#[0-9a-fA-F]{6}$/.test(accentColor) ? accentColor : "#38BDF8";
+
   return (
     <AbsoluteFill style={{ pointerEvents: "none", overflow: "hidden" }}>
       {/* 사선 골드·액센트 광원 스윕 */}
@@ -52,7 +54,7 @@ export const CinemaLightLeakLayer: React.FC<CinemaLightLeakLayerProps> = ({
           width: "56%",
           height: "136%",
           transform: "rotate(14deg)",
-          background: `linear-gradient(90deg, rgba(255,255,255,0) 0%, ${accentColor}55 38%, rgba(255,248,225,0.72) 52%, ${accentColor}44 68%, rgba(255,255,255,0) 100%)`,
+          background: `linear-gradient(90deg, rgba(255,255,255,0) 0%, ${safeAccent}55 38%, rgba(255,248,225,0.72) 52%, ${safeAccent}44 68%, rgba(255,255,255,0) 100%)`,
           opacity,
           filter: "blur(26px)",
         }}

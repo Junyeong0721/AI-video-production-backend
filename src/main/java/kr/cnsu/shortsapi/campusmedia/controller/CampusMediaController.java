@@ -17,6 +17,7 @@ import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -54,10 +55,12 @@ public class CampusMediaController {
             @RequestParam(required = false, defaultValue = "false") boolean includeInactive,
             @RequestParam(required = false, defaultValue = "120") int limit,
             @RequestParam(required = false, defaultValue = "0") int offset,
-            @AuthenticationPrincipal Jwt jwt
+            Authentication authentication
     ) {
-        boolean allowInactive = includeInactive && jwt != null
-                && "ADMIN".equalsIgnoreCase(jwt.getClaimAsString("role"));
+        // v6.1: 오래된 JWT 클레임 대신 DB에서 최신 권한이 반영된 Security Authentication으로 ADMIN 여부 판정
+        boolean isLiveAdmin = authentication != null && authentication.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+        boolean allowInactive = includeInactive && isLiveAdmin;
         return campusMediaService.listAssets(
                 scope, deptSlug, deptName, sceneTag, recommendedOnly, q, allowInactive, limit, offset);
     }
@@ -92,7 +95,7 @@ public class CampusMediaController {
     @PostMapping("/api/v1/admin/campus-photos/sync")
     public CampusMediaSyncResultDto sync(
             @AuthenticationPrincipal Jwt jwt,
-            @RequestBody(required = false) CampusMediaSyncRequestDto req
+            @Valid @RequestBody(required = false) CampusMediaSyncRequestDto req
     ) {
         return campusMediaService.triggerAdminSync(Long.parseLong(jwt.getSubject()), req);
     }

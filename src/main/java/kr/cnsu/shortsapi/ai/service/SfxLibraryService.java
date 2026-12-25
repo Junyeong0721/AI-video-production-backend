@@ -78,37 +78,57 @@ public class SfxLibraryService {
         Path sfxDir = storageService.rootDirectory().resolve("sfx");
         String verTag = (type == SfxType.RISER) ? "-v3.wav" : "-v2.wav";
         Path wavPath = sfxDir.resolve(type.code() + verTag);
-        try {
-            if (Files.isRegularFile(wavPath) && Files.size(wavPath) > 512L) {
-                return wavPath;
-            }
-            Files.createDirectories(sfxDir);
-            String bin = (aiProperties.getFfmpeg() != null && aiProperties.getFfmpeg().getBinary() != null
-                    && !aiProperties.getFfmpeg().getBinary().isBlank())
-                    ? aiProperties.getFfmpeg().getBinary().trim() : "ffmpeg";
-            List<String> cmd = List.of(
-                    bin, "-nostdin", "-hide_banner", "-y",
-                    "-f", "lavfi", "-i", type.filterGraph(),
-                    "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
-                    wavPath.toString()
-            );
-            ProcessBuilder pb = new ProcessBuilder(cmd);
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
+        synchronized (type) {
+            Path tmpWav = sfxDir.resolve(type.code() + verTag + "." + java.util.UUID.randomUUID().toString().substring(0, 8) + ".tmp.wav");
+            Process p = null;
             try {
-                p.getOutputStream().close();
-            } catch (Exception ignored) {
+                if (Files.isRegularFile(wavPath) && Files.size(wavPath) > 512L) {
+                    return wavPath;
+                }
+                Files.createDirectories(sfxDir);
+                String bin = (aiProperties.getFfmpeg() != null && aiProperties.getFfmpeg().getBinary() != null
+                        && !aiProperties.getFfmpeg().getBinary().isBlank())
+                        ? aiProperties.getFfmpeg().getBinary().trim() : "ffmpeg";
+                List<String> cmd = List.of(
+                        bin, "-nostdin", "-hide_banner", "-y",
+                        "-f", "lavfi", "-i", type.filterGraph(),
+                        "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
+                        tmpWav.toString()
+                );
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                pb.redirectErrorStream(true);
+                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                p = pb.start();
+                try {
+                    p.getOutputStream().close();
+                } catch (Exception ignored) {
+                }
+                boolean finished = p.waitFor(12, TimeUnit.SECONDS);
+                if (!finished) {
+                    p.destroyForcibly();
+                }
+                boolean ok = finished && p.exitValue() == 0;
+                if (ok && Files.isRegularFile(tmpWav) && Files.size(tmpWav) > 512L) {
+                    try {
+                        Files.move(tmpWav, wavPath, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
+                        Files.move(tmpWav, wavPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    return wavPath;
+                }
+                Files.deleteIfExists(tmpWav);
+            } catch (InterruptedException e) {
+                if (p != null) p.destroyForcibly();
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                log.debug("SFX synth skipped for {}: {}", type.code(), e.getMessage());
+            } finally {
+                try {
+                    Files.deleteIfExists(tmpWav);
+                } catch (Exception ignored) {
+                }
             }
-            p.getInputStream().readAllBytes();
-            boolean ok = p.waitFor(12, TimeUnit.SECONDS) && p.exitValue() == 0;
-            if (ok && Files.isRegularFile(wavPath) && Files.size(wavPath) > 512L) {
-                return wavPath;
-            }
-            Files.deleteIfExists(wavPath);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } catch (Exception e) {
-            log.debug("SFX synth skipped for {}: {}", type.code(), e.getMessage());
         }
         return null;
     }

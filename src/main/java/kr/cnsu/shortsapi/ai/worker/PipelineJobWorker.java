@@ -859,17 +859,22 @@ public class PipelineJobWorker {
                         tvcfRes.rawMasterStorageKey(),
                         false,
                         composed.summaryLog() + " · " + tvcfTag);
-            } else if (endingCardSpec != null && endingCardSpec.enabled()) {
-                // TVCF 워커가 오프라인이라 폴백한 경우에만 공식 엔딩카드를 안전하게 부착
-                Path plainPath = storageService.resolveManagedPath(composed.videoStorageKey());
-                Path cardedTmp = plainPath.resolveSibling(plainPath.getFileName().toString() + ".ec.mp4");
-                if (composerService.appendOfficialEndingCard(
-                        plainPath, cardedTmp, endingCardSpec, showWatermark, null,
-                        1280, 720, ctx.durationSec(), null)) {
-                    try {
-                        java.nio.file.Files.move(cardedTmp, plainPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    } catch (Exception ignored) {
-                    }
+            } else if (ctx.bgmPreset() != BgmPresetCode.NONE || (endingCardSpec != null && endingCardSpec.enabled())) {
+                // v6.1 폴백 무결성 보장: TVCF 워커가 오프라인이라 폴백한 경우에도 사용자 BGM과
+                // AI 기본법 필수 고지 워터마크가 포함된 공식 엔딩카드를 누락 없이 재합성
+                var fallbackComposed = composerService.compose(
+                        new FfmpegVideoComposerService.ComposeRequest(
+                                job.requestId(), job.targetVersion(), job.resolution(), ctx.aspectRatio(),
+                                ctx.bgmPreset(), bgmPath,
+                                ttsPath, ctx.subtitleStyle(),
+                                showWatermark, policy.aiWatermarkText(), clipInputs, cues,
+                                endingCardSpec
+                        ));
+                if (fallbackComposed != null && !fallbackComposed.placeholder()) {
+                    storageService.deleteQuietly(composed.videoStorageKey());
+                    storageService.deleteQuietly(composed.thumbnailStorageKey());
+                    storageService.deleteQuietly(composed.rawMasterStorageKey());
+                    composed = fallbackComposed;
                 }
             }
         } else if (willRunTvcfPost) {
@@ -1641,8 +1646,8 @@ public class PipelineJobWorker {
                 return true;
             }
             Integer verRefs = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(*) FROM video_versions WHERE video_s3_key = ?",
-                    Integer.class, storageKey);
+                    "SELECT COUNT(*) FROM video_versions WHERE video_s3_key = ? OR matte_video_key = ?",
+                    Integer.class, storageKey, storageKey);
             if (verRefs != null && verRefs > 0) {
                 return true;
             }
