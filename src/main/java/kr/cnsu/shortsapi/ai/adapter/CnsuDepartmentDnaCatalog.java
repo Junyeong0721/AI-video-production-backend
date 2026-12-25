@@ -209,8 +209,16 @@ public final class CnsuDepartmentDnaCatalog {
     public static String formatDirectorBrief(String dept) {
         DepartmentDna dna = resolve(dept);
         String attireArc = resolvePracticeAttireArcNote(dna.deptName());
+        boolean isPublicServiceDept = dna.deptName().contains("행정") || dna.deptName().contains("경찰")
+                || dna.deptName().contains("소방") || dna.deptName().contains("토지")
+                || dna.deptName().contains("건설") || dna.deptName().contains("환경")
+                || dna.deptName().equals("충남도립대학교");
+        String uniFacts = isPublicServiceDept
+                ? UNIVERSITY_KILLER_FACTS_KO
+                : "충청남도 설립 공립대학 · 신입생 등록금 전액장학금(실부담 0원) · 취업률 73%+ 최상위권 · "
+                        + "신입생 우선 배정 열정관(2인1실)/청춘관 기숙사 + 연 100만 원 주거장학금 · 주말 무료 통학버스 · 칠갑산 청양 힐링 캠퍼스";
         return "[충남도립대학교 & 학과 스토리텔링 DNA]\n"
-                + "- 대학 공통 킬러 팩트: " + UNIVERSITY_KILLER_FACTS_KO + "\n"
+                + "- 대학 공통 킬러 팩트: " + uniFacts + "\n"
                 + "- 대상 학과: " + dna.deptName() + " (" + dna.verifiedDeptFactKo() + ")\n"
                 + "- 수험생 공감 훅 참고: " + dna.teenHookKo() + "\n"
                 + "- 편견 깨기 반전 포인트: " + dna.misconceptionTwistKo() + "\n"

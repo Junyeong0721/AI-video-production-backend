@@ -190,6 +190,13 @@ class V60SpeedAndStoryPreFlightTests extends ApiTestSupport {
         assertThat(prompt).contains("[Protagonist Continuity Lock]");
         assertThat(prompt).containsIgnoringCase("cream knit cardigan");
         assertThat(prompt).doesNotContain("desktop monitors powered ON");
+
+        // v6.0.2: "in Korean, widescreen 16:9"의 16:9 콜론을 빈 대사 콜론으로 오탐해 16:"대사"9로 깨뜨리지 않아야 함
+        String safeRatioPrompt = LiveScriptPlannerAdapter.enforceVisualPromptSafety(
+                "Warm close-up; the same student smiles and speaks calmly in Korean, widescreen 16:9",
+                AspectRatioCode.LANDSCAPE_16_9, true, true, "She",
+                "young Korean female voice", "2027 수시, 충남도립대에서 시작해요!");
+        assertThat(safeRatioPrompt).contains("16:9").doesNotContain("16:\"");
     }
 
     @Test

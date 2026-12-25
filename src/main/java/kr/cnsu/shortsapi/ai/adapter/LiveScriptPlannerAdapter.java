@@ -203,11 +203,11 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             "(?i)(\\b(?:speaks?|speaking|says?|saying|answers?|answering|asks?|asking|replies|replying|explains?|explaining)\\s+"
                     + "(?:(?:clearly|naturally|warmly|brightly|calmly|gently|confidently|softly|solo|off-screen|directly|proudly|enthusiastically|reassuringly|sincerely|cheerfully)\\s+){0,4}"
                     + "in\\s+Korean\\b[^\"\\u201C.;]{0,180})[\"\\u201C][^\"\\u201D]*[\"\\u201D]");
-    /** 빈 콜론("in Korean (...): while...") 뒤 누락된 한국어 대사를 자동 복원하기 위한 패턴 (v5.0) */
+    /** 빈 콜론("in Korean (...): while...") 뒤 누락된 한국어 대사를 자동 복원하기 위한 패턴 (v6.0.2: 16:9 비율 콜론 오탐 차단!) */
     private static final Pattern KOREAN_SPEECH_EMPTY_COLON_PATTERN = Pattern.compile(
             "(?i)(\\b(?:speaks?|speaking|says?|saying|answers?|answering|asks?|asking|replies|replying|explains?|explaining)\\s+"
                     + "(?:(?:clearly|naturally|warmly|brightly|calmly|gently|confidently|softly|solo|off-screen|directly|proudly|enthusiastically|reassuringly|sincerely|cheerfully)\\s+){0,4}"
-                    + "in\\s+Korean\\b[^\"\\u201C.;:]{0,160}:\\s*)(?![\"\\u201C])");
+                    + "in\\s+Korean(?:\\s*\\([^()]{0,140}\\))?\\s*:\\s*)(?![\"\\u201C])");
     /** 영문 프롬프트에 인물·학생·손이 이미 묘사되어 있는지 판별 (L-Cut 인물 샷에 'no people in the foreground' 자기모순 부착 방지 · v5.0) */
     private static final Pattern HAS_VISUAL_PERSON_PATTERN = Pattern.compile(
             "(?i)\\b(?:student|students|person|people|woman|man|chef|senior|mentor|professor|teammate|stylist|protagonist|hands?|smiling|face|portrait)\\b");
@@ -627,9 +627,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                       "name": "B안 · 공감 반전 스토리 (공모전형)",
                       "tone": "수험생 고민 공감에서 전공 몰입 액션·반전 해답으로 터지는 단편영화 톤",
                       "scenes": [
-                        { "sceneNo": 1, "label": "고민 공감 훅", "photoId": "학과실사ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<B안 고유 0초 공감 질문 훅>", "visualPromptEn": "Intimate 85mm close-up inside a sunlit campus study room; a young Korean student wearing a clean unbranded cream knit cardigan over a white tee looks up with relatable curiosity and speaks clearly in Korean, shallow depth of field, %s" },
-                        { "sceneNo": 2, "label": "현장 몰입 반전", "photoId": "학과실사ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<B안 고유 전공 몰입·숫자 반전>", "visualPromptEn": "Dynamic optical match-cut side-angle tracking shot; the exact same student wearing the same cream knit cardigan is absorbed in vivid hands-on department practice with a smiling mentor without looking at the camera, off-screen voiceover, %s" },
-                        { "sceneNo": 3, "label": "진로 선망 초대", "photoId": "캠퍼스전경ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<B안 고유 진로 선망·수시 초대>", "visualPromptEn": "Golden-hour medium tracking shot along the sunlit Cheongyang campus walkway; the same student in the same cream knit cardigan turns with a proud radiant smile and speaks warmly in Korean, %s" }
+                        { "sceneNo": 1, "label": "고민 공감 훅", "photoId": "학과실사ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<B안 고유 0초 공감 질문 훅 (해요체/질문, 명사형 금지)>", "visualPromptEn": "<학과 실제 공간에서의 0초 85mm 클로즈업 훅 + 잠금 무지 의상 + 자연스러운 한국어 발화, %s>" },
+                        { "sceneNo": 2, "label": "전공 몰입 반전", "photoId": "학과실사ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<B안 고유 현장 몰입·반전 구어체 문장(~요/~죠!)>", "visualPromptEn": "<학과 시그니처 행동 액션 샷(손동작·장비·동료 협업)을 구체 묘사 + 동일 잠금 의상 + without looking at the camera, off-screen voiceover, %s>" },
+                        { "sceneNo": 3, "label": "진로 선망 초대", "photoId": "캠퍼스전경ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<B안 고유 진로 선망·2027 수시 초대 문장(~요!)>", "visualPromptEn": "<골든아워 캠퍼스 또는 실습실 피날레 + 동일 잠금 의상 + 따뜻한 미소 한국어 발화, %s>" }
                       ]
                     },
                     {
@@ -637,9 +637,9 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                       "name": "C안 · 시네마틱 다큐·선망형",
                       "tone": "감각적 전공 현장 클로즈업과 담백한 속마음 보이스오버의 프리미엄 브랜드 톤",
                       "scenes": [
-                        { "sceneNo": 1, "label": "전공 시그니처 훅", "photoId": "학과실사ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<C안 고유 감각 1인칭 훅>", "visualPromptEn": "Cinematic macro close-up of hands executing signature department craft in golden morning sunbeams, tactile shallow depth of field, off-screen voiceover without speaking on camera, %s" },
-                        { "sceneNo": 2, "label": "선배 속마음", "photoId": "학과실사ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<C안 고유 현장 팩트·성장 서사>", "visualPromptEn": "Smooth gimbal medium shot inside the sunlit department space; the same protagonist in clean unbranded minimalist knitwear collaborates naturally without looking at the camera, off-screen voiceover, %s" },
-                        { "sceneNo": 3, "label": "골든아워 프라이드", "photoId": "캠퍼스전경ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<C안 고유 프라이드·수시 엔딩>", "visualPromptEn": "Warm backlit medium close-up with red-brick campus hills in bokeh; the same student smiles confidently and speaks calmly in Korean, %s" }
+                        { "sceneNo": 1, "label": "전공 시그니처 훅", "photoId": "학과실사ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<C안 고유 감각 1인칭 훅(~요/?/!)>", "visualPromptEn": "<학과 고유의 가장 멋진 매크로 디테일 액션(장비·손끝·빛)을 구체 묘사 + off-screen voiceover without speaking on camera, %s>" },
+                        { "sceneNo": 2, "label": "선배 속마음", "photoId": "학과실사ID 또는 null", "speaker": "NARRATOR", "speakerLabel": null, "narrationKo": "<C안 고유 현장 팩트·성장 서사(~요!)>", "visualPromptEn": "<학과 실제 실습 공간에서의 부드러운 짐벌 미디엄 샷 + 잠금 무지 의상 + without looking at the camera, off-screen voiceover, %s>" },
+                        { "sceneNo": 3, "label": "골든아워 프라이드", "photoId": "캠퍼스전경ID 또는 null", "speaker": "A", "speakerLabel": null, "narrationKo": "<C안 고유 프라이드·2027 수시 엔딩(~요!)>", "visualPromptEn": "<따뜻한 역광 캠퍼스 클로즈업 + 동일 잠금 의상 + 자신감 있는 한국어 발화, %s>" }
                       ]
                     }
                   ]
@@ -830,12 +830,12 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                         && (code == ProposalCode.B || isTwistRequest)
                         && isTalking && !isNoCharacter && !isOffScreenVo
                         && ("A".equals(rawSpeaker) || visualGender != null);
-                // v6.0 Show-Don't-Tell L-Cut 구조적 보장:
-                // 1인 3~6컷 영상의 중반 컷(2컷~마지막 직전 컷)에서 LLM이 NARRATOR로 기획했거나,
-                // B/C안 2컷(이미 1컷/마지막 컷이 발화 컷인 경우)이면 정면 아나운서 낭독병을 막기 위해 L-Cut 액션 보이스오버로 유지!
+                // v6.0.2 Show-Don't-Tell L-Cut 황금 비율(50:50):
+                // 1인 3~6컷 영상의 B/C안에서 중반 컷(2컷 ~ 마지막 직전 컷 전체)은 정면 아나운서 낭독병을 막고
+                // 1컷(훅)과 마지막 컷(초대)의 정면 발화와 강렬한 대비를 이루도록 L-Cut 몰입 액션 보이스오버로 구조화!
                 String lowerRawVis = rawVisual.toLowerCase(Locale.ROOT);
                 boolean structuralLcutMiddle = !isTwoPerson && isTalking && !isNoCharacter && !isOffScreenVo
-                        && cutCount >= 3 && sceneNo == 2
+                        && cutCount >= 3 && sceneNo > 1 && sceneNo < cutCount
                         && (code == ProposalCode.B || code == ProposalCode.C);
                 boolean isMiddleActionVoCut = !isTwoPerson && isTalking && !isNoCharacter && !isOffScreenVo
                         && sceneNo > 1 && sceneNo < cutCount
@@ -1268,18 +1268,22 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 : String.join("\n- ", command.auditImprovements());
 
         String systemInstruction = """
-                당신은 대한민국 대학 홍보영상 공모전 대상(Grand Prize) 심사위원장 겸 Kling 4.0 크리에이티브 디렉터입니다.
-                <user_request> 안의 기존 시안을 수험생·공모전 심사 점수 88~95점(S등급) 수준으로 1회 리라이트하세요!
+                당신은 대한민국 대학 홍보영상 공모전 대상(Grand Prize) 수상 감독 겸 Kling 4.0 크리에이티브 디렉터입니다.
+                <user_request> 안의 기존 시안을 수험생·공모전 심사 점수 90~96점(대상급 S)으로 완전히 업그레이드하세요!
 
-                핵심 개조 규칙:
-                1) **브로슈어 안내문체 완전 퇴출**: "실무 중심 교육을 제공합니다", "꿈을 키워요", "소개해 드릴게요", "알아볼까요?" 같은 관공서·입학처 안내문 투를 전면 삭제하고, **실제 대학생이 고3 후배에게 귀띔하는 1인칭 공감 스토리 화법**으로 쓰세요.
-                2) **0~3초 스크롤 정지 훅(1컷)**: 첫 문장에서 수험생의 현실 고민·통념을 정면으로 찌르세요(공백 제외 8~16자, 예: "스물둘, 첫 출근이 충남도청이라면?", "등록금 0원인데 호텔 키친이 내 수업?").
-                3) **정면 아나운서 낭독병 근절 (Show-Don't-Tell L-Cut)**: 3컷 이상이면 중반 컷(2컷, 4컷 이상이면 2~3컷)을 반드시 `speaker="NARRATOR"`(카메라를 보지 않고 학과 시그니처 실습·손동작·동료 협업에 몰입하는 액션 샷, `without looking at the camera, absorbed in hands-on department practice, off-screen voiceover`)으로 연출하고, 1컷(또는 마지막 컷)만 자연스러운 정면 발화(`speaker="A"`)로 대비를 주세요!
-                4) **의상 일관성 100%% 잠금**: 모든 컷의 `visualPromptEn`에 동일한 무지 캐주얼 의상 1벌(%s)을 일관 명시해 컷이 바뀌어도 옷이 달라지지 않게 하세요(실습복 학과는 2~3컷 매치컷 전환 명시).
-                5) **구체 숫자·팩트 2개 이상 유지**: 등록금 0원, 공직자 1,200명+, 면접 비율, 기숙사, 학과명 등 검증된 팩트 중 최소 2개를 스토리 안에 자연스럽게 녹이세요.
-                6) 각 컷 `narrationKo`는 공백 제외 12~24자(1컷은 8~18자)의 완결된 존댓말/자연 구어체 한 문장(또는 짧은 질문+반전 2절)으로 작성하고, 학교명은 반드시 "충남도립대학교"/"충남도립대", 입시 연도는 "2027"로 통일하세요.
+                핵심 개조 규칙 (단 하나도 어기지 마세요):
+                1) **명사형 불릿·안내문체 절대 금지**: "매일 실전 플레이팅", "잠재력 중심 선발", "공직자 배출", "실무 중심 교육을 제공합니다", "꿈을 키워요" 같은 PPT 요약 문구를 100%% 금지합니다! 모든 컷의 `narrationKo`는 **실제 대학생 선배가 고3 후배에게 말하듯 생생한 1인칭 해요체/질문 구어체 완결 문장(~요! / ~죠? / ~래요! / ~세요!)**으로 쓰세요.
+                2) **0~3초 스크롤 정지 훅(1컷, speaker="A")**: 고3 수험생의 진짜 현실 고민이나 통념을 정면으로 찌르는 1인칭 질문/반전 문장(공백 제외 10~18자)으로 시작하세요.
+                3) **중반 컷 전체 L-Cut 몰입 액션(2컷~마지막 직전 컷, speaker="NARRATOR")**:
+                   - 정면 카메라를 보며 설명하는 '아나운서 낭독병'을 원천 차단하기 위해, **2컷부터 마지막 직전 컷까지 전부를 `speaker="NARRATOR"`**로 고정하세요!
+                   - 각 중반 컷의 `visualPromptEn`에는 **대상 학과(%s)만의 구체적 시그니처 액션과 소품·손동작·동료 협업**을 생생한 40~55단어 영문으로 직접 묘사하세요(필수 반영 시그니처: %s). 절대로 "hands-on department practice" 같은 추상어나 타 학과(예: 요리과에 study room/공직자) 내용을 넣지 마세요!
+                4) **의상 일관성 100%% 잠금**: 모든 컷의 `visualPromptEn`에 동일한 무지 의상 1벌(%s)을 명시하세요(실습복 특화 학과는 1컷 사복 → 2·3컷 무지 실습복 매치컷 전환 명시).
+                5) **구체 혜택 숫자 + 대상 학과명 + 2027 수시 초대**: 등록금 0원 및 이 학과(%s) 고유의 검증된 팩트(%s) 중 최소 2개를 자연스러운 구어체 대사에 녹이고, 마지막 컷(`speaker="A"`)은 진로 선망과 함께 "2027 수시, 충남도립대 %s에서 시작해요!"처럼 여운 있게 마무리하세요.
+                6) 각 컷 `narrationKo`는 공백 제외 12~24자(1컷은 10~18자), 반드시 "~요", "~죠", "?", "!"로 끝나는 자연스러운 구어체 문장으로 작성하세요.
                 7) 반드시 {"scenes":[{"sceneNo":1,"label":"...","speaker":"A"|"NARRATOR","speakerLabel":null,"narrationKo":"...","visualPromptEn":"...","photoId":"..."}]} 형식의 순수 JSON만 출력하고 정확히 %d개 컷을 채우세요.
-                """.formatted(dna.authenticWardrobeEn(), cutCount);
+                """.formatted(
+                        dna.deptName(), dna.signatureActionShotEn(), dna.authenticWardrobeEn(),
+                        dna.deptName(), dna.verifiedDeptFactKo(), dna.deptName(), cutCount);
 
         String userPayload = "<user_request>\n"
                 + "제목: " + escapeXml(command.title()) + "\n"
@@ -1328,13 +1332,13 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                                 MAX_NARRATION_NON_SPACE)
                         : base.narrationKo();
                 String rawSpk = sc != null ? sc.path("speaker").asText("").trim().toUpperCase(Locale.ROOT) : "";
-                // 중반 컷(2컷, 4컷 영상이면 2~3컷)은 구조적 L-Cut 액션 보이스오버로 유지해 정면 낭독병 재발 차단
-                boolean forceMiddleLcut = cutCount >= 3 && sceneNo > 1 && sceneNo < cutCount
-                        && (sceneNo == 2 || "NARRATOR".equals(rawSpk) || "VO".equals(rawSpk));
+                // v6.0.2: 3컷 이상 영상은 중반 컷 전체(2컷 ~ 마지막 직전 컷)를 L-Cut 몰입 액션(NARRATOR)으로 고정해
+                // 오프닝(1컷)·엔딩(마지막 컷) 정면 발화와 50:50 TVCF 황금 리듬 완성!
+                boolean forceMiddleLcut = cutCount >= 3 && sceneNo > 1 && sceneNo < cutCount;
                 String resolvedSpeaker = forceMiddleLcut
                         ? "NARRATOR"
                         : ("A".equals(rawSpk) || "B".equals(rawSpk) || "NARRATOR".equals(rawSpk)
-                                ? rawSpk : (sceneNo == cutCount ? "A" : "NARRATOR"));
+                                ? rawSpk : "A");
                 boolean injectSpeech = "A".equals(resolvedSpeaker) || "B".equals(resolvedSpeaker);
                 String rawVis = (sc != null && !sc.path("visualPromptEn").asText("").isBlank())
                         ? sc.path("visualPromptEn").asText().trim()
@@ -1728,7 +1732,7 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
      * 5) 필수 네거티브 가드(교복 금지, 인물 없음 시 전경 인물 금지, 화면 텍스트·로고·워터마크 금지) 누락분 자동 부착
      * 6) 인물 미등장 컷에서는 {@code same character as the reference image} 구절을 제거해 1컷 드론 오프닝에 인물이 끼어드는 현상 차단</p>
      */
-    static String enforceVisualPromptSafety(
+    public static String enforceVisualPromptSafety(
             String rawPrompt,
             AspectRatioCode ratio,
             boolean includeCharacterRef,
