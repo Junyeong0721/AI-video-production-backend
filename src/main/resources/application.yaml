@@ -170,6 +170,7 @@ app:
       voice-mastering-enabled: ${APP_TVCF_VOICE_MASTERING:true}
       upscale-to-1080p: ${APP_TVCF_UPSCALE_1080P:true}
       foley-enabled: ${APP_TVCF_FOLEY_ENABLED:true}
+      internal-worker-token: ${APP_AI_INTERNAL_WORKER_TOKEN:}
 
   # ----------------------------------------------------------------------------
   # 3-3. API 요청 속도 제한(Rate Limit) — 분당 클라이언트 IP별 허용 횟수

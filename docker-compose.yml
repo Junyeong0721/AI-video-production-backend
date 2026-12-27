@@ -58,6 +58,7 @@ services:
       APP_REMOTION_API_URL: ${APP_REMOTION_API_URL:-}
       APP_RVM_API_URL: ${APP_RVM_API_URL:-}
       APP_FOLEY_API_URL: ${APP_FOLEY_API_URL:-}
+      APP_AI_INTERNAL_WORKER_TOKEN: ${INTERNAL_WORKER_TOKEN:-}
     ports:
       # 기본값 127.0.0.1 바인딩(터널/리버스프록시 전용). 교내 LAN 직접 노출 시에만 API_BIND_HOST=0.0.0.0 지정
       - "${API_BIND_HOST:-127.0.0.1}:${PORT:-8080}:8080"
@@ -99,6 +100,7 @@ services:
       PORT: 8103
       REMOTION_ALPHA_CODEC: ${REMOTION_ALPHA_CODEC:-vp8}
       REMOTION_OVERLAY_MAX_LONG_SIDE: ${REMOTION_OVERLAY_MAX_LONG_SIDE:-1280}
+      INTERNAL_WORKER_TOKEN: ${INTERNAL_WORKER_TOKEN:-}
     ports:
       - "127.0.0.1:8103:8103"
 
@@ -116,6 +118,7 @@ services:
     mem_limit: 4g
     environment:
       RVM_BACKBONE: ${RVM_BACKBONE:-auto}
+      INTERNAL_WORKER_TOKEN: ${INTERNAL_WORKER_TOKEN:-}
     deploy:
       resources:
         reservations:
@@ -143,6 +146,7 @@ services:
       MMAUDIO_STEPS: ${MMAUDIO_STEPS:-20}
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
       OLLAMA_API_URL: http://ollama:11434
+      INTERNAL_WORKER_TOKEN: ${INTERNAL_WORKER_TOKEN:-}
     deploy:
       resources:
         reservations:

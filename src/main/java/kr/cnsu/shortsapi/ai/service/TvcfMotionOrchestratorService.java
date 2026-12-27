@@ -700,9 +700,11 @@ public class TvcfMotionOrchestratorService {
 
             URI endpoint = uri.resolve("/foley");
             int timeoutSec = Math.max(30, Math.min(180, aiProperties.getTvcf().getTimeoutSeconds()));
-            HttpRequest httpReq = HttpRequest.newBuilder(endpoint)
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(endpoint)
                     .timeout(Duration.ofSeconds(timeoutSec))
-                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary);
+            attachInternalWorkerToken(reqBuilder);
+            HttpRequest httpReq = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
                     .build();
             BoundedHttpReader.BoundedResponse resp =
@@ -757,9 +759,11 @@ public class TvcfMotionOrchestratorService {
 
             URI endpoint = uri.resolve("/matte");
             int timeoutSec = Math.max(30, aiProperties.getTvcf().getTimeoutSeconds());
-            HttpRequest httpReq = HttpRequest.newBuilder(endpoint)
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(endpoint)
                     .timeout(Duration.ofSeconds(timeoutSec))
-                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary);
+            attachInternalWorkerToken(reqBuilder);
+            HttpRequest httpReq = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray()))
                     .build();
             BoundedHttpReader.BoundedResponse resp =
@@ -788,9 +792,11 @@ public class TvcfMotionOrchestratorService {
             String json = objectMapper.writeValueAsString(props);
             URI endpoint = uri.resolve("/render-layer");
             int timeoutSec = Math.max(30, aiProperties.getTvcf().getTimeoutSeconds());
-            HttpRequest httpReq = HttpRequest.newBuilder(endpoint)
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(endpoint)
                     .timeout(Duration.ofSeconds(timeoutSec))
-                    .header("Content-Type", "application/json")
+                    .header("Content-Type", "application/json");
+            attachInternalWorkerToken(reqBuilder);
+            HttpRequest httpReq = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
                     .build();
             BoundedHttpReader.BoundedResponse resp =
@@ -838,9 +844,11 @@ public class TvcfMotionOrchestratorService {
             String json = objectMapper.writeValueAsString(props);
             URI endpoint = uri.resolve("/render-ending-card");
             int timeoutSec = Math.max(20, Math.min(60, aiProperties.getTvcf().getTimeoutSeconds()));
-            HttpRequest httpReq = HttpRequest.newBuilder(endpoint)
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(endpoint)
                     .timeout(Duration.ofSeconds(timeoutSec))
-                    .header("Content-Type", "application/json")
+                    .header("Content-Type", "application/json");
+            attachInternalWorkerToken(reqBuilder);
+            HttpRequest httpReq = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
                     .build();
             BoundedHttpReader.BoundedResponse resp =
@@ -858,6 +866,17 @@ public class TvcfMotionOrchestratorService {
             log.info("Remotion ending card skipped ({}) — falling back to FFmpeg card", e.getMessage());
         }
         return null;
+    }
+
+    /** v6.2: 내부 사이드카 공용 토큰이 설정된 경우 모든 내부 HTTP 호출에 X-Internal-Worker-Token 헤더 부착 */
+    private void attachInternalWorkerToken(HttpRequest.Builder builder) {
+        if (aiProperties == null || aiProperties.getTvcf() == null) {
+            return;
+        }
+        String token = aiProperties.getTvcf().getInternalWorkerToken();
+        if (token != null && !token.isBlank()) {
+            builder.header("X-Internal-Worker-Token", token.trim());
+        }
     }
 
     public Map<String, Object> parseMotionSpecJson(String json) {

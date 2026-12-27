@@ -124,6 +124,12 @@ def health():
     }
 
 
+import hmac
+from fastapi import Header
+
+_INTERNAL_WORKER_TOKEN = os.environ.get("INTERNAL_WORKER_TOKEN", "").strip()
+
+
 @app.post("/foley")
 def generate_foley(
     video: UploadFile = File(...),
@@ -131,7 +137,13 @@ def generate_foley(
     duration: float = Form(10.0),
     negative_prompt: str = Form(DEFAULT_NEG_PROMPT),
     mode: str = Form("ambient"),
+    x_internal_worker_token: Optional[str] = Header(default=None),
 ):
+    if _INTERNAL_WORKER_TOKEN:
+        if not x_internal_worker_token or not hmac.compare_digest(
+            x_internal_worker_token.strip(), _INTERNAL_WORKER_TOKEN
+        ):
+            raise HTTPException(status_code=401, detail="Unauthorized")
     max_upload_bytes = 250 * 1024 * 1024
     video_bytes = video.file.read(max_upload_bytes + 1)
     if len(video_bytes) > max_upload_bytes:

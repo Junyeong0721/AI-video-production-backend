@@ -261,5 +261,7 @@ public class AiPipelineProperties {
         private String foleyApiUrl = "";
         /** v3.0 Phase 3C: MMAudio 현장 Foley 자동 믹싱 활성화 여부 */
         private boolean foleyEnabled = true;
+        /** v6.2: 내부 AI/렌더 사이드카(Remotion·RVM·MMAudio·MusicGen) 공용 인증 토큰 (X-Internal-Worker-Token) */
+        private String internalWorkerToken = "";
     }
 }

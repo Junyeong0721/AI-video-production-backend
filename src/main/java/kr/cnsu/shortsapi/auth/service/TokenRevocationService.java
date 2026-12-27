@@ -12,6 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -391,6 +392,20 @@ public class TokenRevocationService {
     public void clearInMemoryCache() {
         userRevocations.clear();
         revokedUntil.clear();
+    }
+
+    /** v6.2: 매시간 만료된 로그아웃 토큰 행을 DB 및 인메모리에서 자동 정리해 테이블 비대화 방지 */
+    @Scheduled(fixedDelayString = "PT1H", initialDelayString = "PT10M")
+    public void purgeExpiredRevokedTokens() {
+        Instant now = Instant.now();
+        revokedUntil.entrySet().removeIf(e -> now.isAfter(e.getValue()));
+        if (jdbcTemplate != null) {
+            try {
+                jdbcTemplate.update("DELETE FROM revoked_tokens WHERE expires_at <= NOW()");
+            } catch (RuntimeException ignored) {
+                // 단위 테스트 등 DB 미초기화 환경 폴백
+            }
+        }
     }
 
     /** JWT에서 밀리초 정밀도의 발급 시각({@code iat_ms})을 추출하고, 구형 토큰이면 표준 {@code iat}로 폴백합니다. */

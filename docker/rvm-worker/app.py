@@ -290,17 +290,26 @@ def health():
     }
 
 
+import hmac
 import threading
+from fastapi import Header
 
 _GPU_SEM = threading.Semaphore(1)
 _MAX_UPLOAD_BYTES = 250 * 1024 * 1024
+_INTERNAL_WORKER_TOKEN = os.environ.get("INTERNAL_WORKER_TOKEN", "").strip()
 
 
 @app.post("/matte")
 def extract_matte(
     video: UploadFile = File(...),
     downsample_ratio: Optional[float] = Form(default=None),
+    x_internal_worker_token: Optional[str] = Header(default=None),
 ):
+    if _INTERNAL_WORKER_TOKEN:
+        if not x_internal_worker_token or not hmac.compare_digest(
+            x_internal_worker_token.strip(), _INTERNAL_WORKER_TOKEN
+        ):
+            raise HTTPException(status_code=401, detail="Unauthorized")
     tmp_dir = Path(tempfile.mkdtemp(prefix="cnsu-rvm-"))
     in_path = tmp_dir / "input.mp4"
     out_path = tmp_dir / "matte.mp4"

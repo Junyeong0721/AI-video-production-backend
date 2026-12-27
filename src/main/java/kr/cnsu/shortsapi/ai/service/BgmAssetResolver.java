@@ -447,9 +447,14 @@ public class BgmAssetResolver {
             body.put("seed", seed);
             body.put("guidanceScale", 3.2);
 
-            HttpRequest httpReq = HttpRequest.newBuilder(uri)
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(timeoutSec))
-                    .header("Content-Type", "application/json")
+                    .header("Content-Type", "application/json");
+            String workerToken = (aiProperties.getTvcf() != null) ? aiProperties.getTvcf().getInternalWorkerToken() : null;
+            if (workerToken != null && !workerToken.isBlank()) {
+                reqBuilder.header("X-Internal-Worker-Token", workerToken.trim());
+            }
+            HttpRequest httpReq = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8))
                     .build();
 

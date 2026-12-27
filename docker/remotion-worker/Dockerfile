@@ -27,5 +27,9 @@ COPY public ./public
 COPY src ./src
 COPY server.mjs ./server.mjs
 
+# v6.2: 헤드리스 Chromium을 root 대신 비권한 node 사용자로 실행해 컨테이너 탈출 위험 최소화
+RUN chown -R node:node /app
+USER node
+
 EXPOSE 8103
 CMD ["node", "server.mjs"]

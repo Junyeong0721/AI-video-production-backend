@@ -19,6 +19,7 @@ const RENDER_CONCURRENCY = Math.max(
   Math.min(8, Number(process.env.REMOTION_CONCURRENCY) || Math.max(2, os.cpus().length - 1))
 );
 const MAX_CONCURRENT_RENDERS = Math.max(1, Math.min(4, Number(process.env.REMOTION_MAX_CONCURRENT_RENDERS || 2)));
+const INTERNAL_WORKER_TOKEN = (process.env.INTERNAL_WORKER_TOKEN || "").trim();
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
 let activeRenders = 0;
@@ -51,6 +52,20 @@ function safeStr(val, maxLen, fallback = "") {
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
+
+// v6.2: INTERNAL_WORKER_TOKEN 설정 시 POST 렌더 엔드포인트에 상수시간 토큰 인증 강제 (/health는 헬스체크 허용)
+app.use((req, res, next) => {
+  if (!INTERNAL_WORKER_TOKEN || req.method === "GET" && req.path === "/health") {
+    return next();
+  }
+  const provided = String(req.header("X-Internal-Worker-Token") || "");
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(INTERNAL_WORKER_TOKEN, "utf8");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: "unauthorized" });
+  }
+  return next();
+});
 
 let cachedBundleUrl = null;
 let bundlingPromise = null;

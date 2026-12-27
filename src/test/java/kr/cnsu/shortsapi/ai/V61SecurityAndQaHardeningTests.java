@@ -175,6 +175,18 @@ class V61SecurityAndQaHardeningTests extends ApiTestSupport {
         // 서버 재시작 시뮬레이션: 인메모리 캐시를 완전히 비워도 DB revoked_tokens에서 차단 유지
         tokenRevocationService.clearInMemoryCache();
         assertThat(tokenRevocationService.isRevoked(fakeJwt)).isTrue();
+
+        // v6.2: 만료 행만 정리되고 활성 폐기 토큰은 유지되는지 검증
+        jdbcTemplate.update(
+                "INSERT INTO revoked_tokens (token_digest, expires_at) VALUES (?, NOW() - INTERVAL '2 hours') "
+                        + "ON CONFLICT (token_digest) DO UPDATE SET expires_at = NOW() - INTERVAL '2 hours'",
+                "expired-digest-v62");
+        tokenRevocationService.purgeExpiredRevokedTokens();
+        Integer expiredRemaining = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM revoked_tokens WHERE token_digest = 'expired-digest-v62'",
+                Integer.class);
+        assertThat(expiredRemaining).isEqualTo(0);
+        assertThat(tokenRevocationService.isRevoked(fakeJwt)).isTrue();
     }
 
     @Test

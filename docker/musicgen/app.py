@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import io
 import logging
 import os
@@ -22,7 +23,7 @@ from contextlib import asynccontextmanager
 import numpy as np
 import scipy.io.wavfile
 import torch
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 from transformers import AutoProcessor, MusicgenForConditionalGeneration
 
@@ -116,8 +117,19 @@ def _generate_wav_bytes(prompt: str, duration_sec: int, seed: int, guidance_scal
     return buf.getvalue()
 
 
+_INTERNAL_WORKER_TOKEN = os.environ.get("INTERNAL_WORKER_TOKEN", "").strip()
+
+
 @app.post("/generate")
-async def generate(req: GenerateRequest):
+async def generate(
+    req: GenerateRequest,
+    x_internal_worker_token: str | None = Header(default=None),
+):
+    if _INTERNAL_WORKER_TOKEN:
+        if not x_internal_worker_token or not hmac.compare_digest(
+            x_internal_worker_token.strip(), _INTERNAL_WORKER_TOKEN
+        ):
+            raise HTTPException(status_code=401, detail="Unauthorized")
     if _model is None or _processor is None:
         raise HTTPException(status_code=503, detail="MusicGen model is still loading")
 
