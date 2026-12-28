@@ -567,13 +567,20 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
 
         String lockedWardrobeEn = resolveLockedProtagonistWardrobe(scenes);
-        String protagonistContract = anyTwoPerson
-                ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, locked outfits across all cuts, and shot-reverse-shot over-the-shoulder framing; NEVER copy bystander clothing from any @ref photo; NEVER let both speak at once, natural micro-acting with organic blinks/head tilts, crisp 0.35s reaction beat between turns)"
-                : "[Protagonist Continuity Lock] ONE identical Korean university protagonist with exact same face, hairstyle, AND LOCKED IDENTICAL OUTFIT (" + lockedWardrobeEn + ") from first appearance to final shot — NEVER copy or drift into shirt/jacket colors of any real people visible inside background @ref photos; change outfit ONLY when an explicit department uniform/practice attire match-cut is directed; natural cinematic micro-acting, NEVER a frozen static news anchor";
-        String cinemaGrammar = "Cinematography rule: award-winning K-commercial short film craft — 1 shot = 1 deliberate camera move (slow dolly-in, smooth gimbal glide, macro detail push, or gentle rack-focus), optical match-cuts linking motion and light across shots, unified warm directional key light, authentic 35mm/50mm optical bokeh, zero jittery hyper-zoom, fluid L-cut audio bridges";
-        String intro = command.storyScenarioMode()
-                ? "[Single Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Direct as ONE seamless unbroken short film with dynamic commercial pacing (fast 3-second opening hook -> immersive story beats -> warm resolution; NOT flat disconnected 5-second clips); " + cinemaGrammar + ", " + protagonistContract + ". "
-                : "[Single Continuous Commercial Film — " + clampedDurationSec + "s, 24fps, cinematic TVCF grade] Direct as ONE cohesive seamless commercial with dynamic TVCF pacing (punchy 3-second opening hook -> rich visual proof -> warm smile CTA; NOT flat stitched 5-second slides); " + cinemaGrammar + ", " + protagonistContract + ". ";
+        boolean fastCutCinemaMode = !command.anyTalkingScene();
+        String protagonistContract = fastCutCinemaMode
+                ? "[Visual Cinema Cast Lock] Expressive Korean university student(s) with consistent face, hairstyle, AND LOCKED IDENTICAL OUTFIT (" + lockedWardrobeEn + ") absorbed naturally in hands-on campus & lab action — NEVER stare blankly at camera, NEVER move lips to speak, ZERO news-anchor posing; NEVER copy bystander clothing from any @ref photo"
+                : (anyTwoPerson
+                        ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, locked outfits across all cuts, and shot-reverse-shot over-the-shoulder framing; NEVER copy bystander clothing from any @ref photo; NEVER let both speak at once, natural micro-acting with organic blinks/head tilts, crisp 0.35s reaction beat between turns)"
+                        : "[Protagonist Continuity Lock] ONE identical Korean university protagonist with exact same face, hairstyle, AND LOCKED IDENTICAL OUTFIT (" + lockedWardrobeEn + ") from first appearance to final shot — NEVER copy or drift into shirt/jacket colors of any real people visible inside background @ref photos; change outfit ONLY when an explicit department uniform/practice attire match-cut is directed; natural cinematic micro-acting, NEVER a frozen static news anchor");
+        String cinemaGrammar = fastCutCinemaMode
+                ? "Cinematography rule (v7.0 Fast-Cut Commercial Master): award-winning K-TVCF high-energy visual rhythm — pack crisp 2-3 second micro-beats inside each scene via dynamic camera moves (snappy whip-pan, low-angle gimbal push-in, macro hands/equipment detail pull-back, sunlit rack-focus reveal), optical match-cuts linking motion across shots, unified warm golden-hour key light, authentic 35mm/50mm optical bokeh, pure visual storytelling with zero talking-head stiffness"
+                : "Cinematography rule: award-winning K-commercial short film craft — 1 shot = 1 deliberate camera move (slow dolly-in, smooth gimbal glide, macro detail push, or gentle rack-focus), optical match-cuts linking motion and light across shots, unified warm directional key light, authentic 35mm/50mm optical bokeh, zero jittery hyper-zoom, fluid L-cut audio bridges";
+        String intro = fastCutCinemaMode
+                ? "[Single Continuous Fast-Cut Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm TVCF grade] Direct as ONE seamless high-energy silent commercial reel with punchy 2-3s fast-cut visual beats (thumb-stopping macro/action opening hook -> rapid vivid hands-on proof -> triumphant sunlit campus hero reveal; NOT slow static slides); " + cinemaGrammar + ", " + protagonistContract + ". "
+                : (command.storyScenarioMode()
+                        ? "[Single Continuous Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm filmic grade] Direct as ONE seamless unbroken short film with dynamic commercial pacing (fast 3-second opening hook -> immersive story beats -> warm resolution; NOT flat disconnected 5-second clips); " + cinemaGrammar + ", " + protagonistContract + ". "
+                        : "[Single Continuous Commercial Film — " + clampedDurationSec + "s, 24fps, cinematic TVCF grade] Direct as ONE cohesive seamless commercial with dynamic TVCF pacing (punchy 3-second opening hook -> rich visual proof -> warm smile CTA; NOT flat stitched 5-second slides); " + cinemaGrammar + ", " + protagonistContract + ". ");
         String voiceHeader = "";
         if (command.anyTalkingScene() && "kling-native".equalsIgnoreCase(command.lipsyncMode())) {
             voiceHeader = anyTwoPerson
@@ -644,7 +651,18 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             }
             String spkKey = openingPersonHook ? explicitSpk : resolveStructuredSpeakerKey(sc, rawVisual, anyTwoPerson);
             StringBuilder prefix = new StringBuilder();
-            if (idx == 0) {
+            if (fastCutCinemaMode) {
+                if (idx == 0) {
+                    prefix.append("Shot 1 (").append(rangeLabel)
+                            .append(", punchy 2-3s fast-cut visual hook — dynamic macro/action opener with energetic camera push-in, pure visual cinema, zero speaking): ");
+                } else {
+                    String moveCue = (idx % 2 == 1)
+                            ? "snappy whip-pan match-cut into vivid hands-on action (2-3s micro-beat cut inside shot, pure visual energy, zero lip movement)"
+                            : "smooth low-angle gimbal glide & rack-focus detail reveal (dynamic 2-3s visual rhythm, natural genuine smile, zero speaking to camera)";
+                    prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
+                            .append(", ").append(moveCue).append("): ");
+                }
+            } else if (idx == 0) {
                 prefix.append("Shot 1 (").append(rangeLabel)
                         .append(openingPersonHook
                                 ? ", punchy 3s thumb-stop opening hook — medium chest-up framing with generous clean top 32% headroom above head, natural micro-acting (lively expressive eyes, slight head tilt, genuine emotion), start speaking warmly at 0.2s): "

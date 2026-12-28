@@ -126,8 +126,8 @@ public class LocalFileStorageService implements MediaStorageService {
     /** 공개 미디어 엔드포인트(/api/v1/files/**)는 사진·영상만 허용 (docs 및 .srt/.txt 비인증 노출 차단) */
     private static final Set<String> ALLOWED_PUBLIC_CATEGORIES = Set.of("photos", "videos");
     private static final Set<String> ALLOWED_PUBLIC_PHOTO_EXTS = Set.of(".jpg", ".jpeg", ".png", ".webp");
-    /** videos/ 하위 공개 허용 확장자: UUID 기반 최종 MP4/WebM · 자동 추출 썸네일(.jpg) · TTS 미리듣기(.mp3). .srt/.wm.txt/docs는 차단 유지 */
-    private static final Set<String> ALLOWED_PUBLIC_VIDEO_EXTS = Set.of(".mp4", ".webm", ".jpg", ".mp3");
+    /** videos/ 하위 공개 허용 확장자: UUID 기반 최종 MP4/WebM · 자동 추출 썸네일(.jpg) · TTS 미리듣기(.mp3/.wav). .srt/.wm.txt/docs는 차단 유지 */
+    private static final Set<String> ALLOWED_PUBLIC_VIDEO_EXTS = Set.of(".mp4", ".webm", ".jpg", ".mp3", ".wav");
     private static final Pattern SAFE_FILENAME_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,120}$");
     /** 문서 팩트 라인 추출 시 앞쪽 불릿/마크다운 기호(#, *, -, >, • 등)를 정리하는 정규식 */
     private static final Pattern LINE_BULLET_PREFIX = Pattern.compile("^[#*\\->•▪▫\\s]+");
@@ -552,6 +552,7 @@ public class LocalFileStorageService implements MediaStorageService {
             case ".mp4" -> MediaType.parseMediaType("video/mp4");
             case ".webm" -> MediaType.parseMediaType("video/webm");
             case ".mp3" -> MediaType.parseMediaType("audio/mpeg");
+            case ".wav" -> MediaType.parseMediaType("audio/wav");
             default -> MediaType.APPLICATION_OCTET_STREAM;
         };
         return new LoadedFile(new FileSystemResource(target), target, mediaType, fileName, true);

@@ -172,6 +172,24 @@ public record SystemStatusResponseDto(
             boolean upscale1080pEnabled,
             String defaultColorLook,
             boolean sfxEnabled,
-            long contestPresetCount
-    ) {}
+            long contestPresetCount,
+            boolean ttsVoiceoverConfigured,
+            boolean ttsVoiceoverReady
+    ) {
+        /** 기존 14-인자 호환 생성자. */
+        public StudioStatus(
+                boolean remotionConfigured, boolean remotionReady,
+                boolean rvmConfigured, boolean rvmReady,
+                boolean foleyConfigured, boolean foleyReady, boolean foleyEnabled,
+                boolean visionQaEnabled, boolean visionQaReady, String visionModel,
+                boolean upscale1080pEnabled, String defaultColorLook,
+                boolean sfxEnabled, long contestPresetCount
+        ) {
+            this(remotionConfigured, remotionReady, rvmConfigured, rvmReady,
+                    foleyConfigured, foleyReady, foleyEnabled,
+                    visionQaEnabled, visionQaReady, visionModel,
+                    upscale1080pEnabled, defaultColorLook, sfxEnabled, contestPresetCount,
+                    false, false);
+        }
+    }
 }

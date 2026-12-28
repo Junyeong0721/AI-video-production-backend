@@ -58,6 +58,7 @@ services:
       APP_REMOTION_API_URL: ${APP_REMOTION_API_URL:-}
       APP_RVM_API_URL: ${APP_RVM_API_URL:-}
       APP_FOLEY_API_URL: ${APP_FOLEY_API_URL:-}
+      APP_TTS_API_URL: ${APP_TTS_API_URL:-}
       APP_AI_INTERNAL_WORKER_TOKEN: ${INTERNAL_WORKER_TOKEN:-}
     ports:
       # 기본값 127.0.0.1 바인딩(터널/리버스프록시 전용). 교내 LAN 직접 노출 시에만 API_BIND_HOST=0.0.0.0 지정
@@ -159,7 +160,31 @@ services:
     ports:
       - "127.0.0.1:8104:8104"
 
+  # v7.0: 오픈소스 Supertone Supertonic 3 방송 성우 TTS 사이드카 ($0 무료 로컬, CPU ONNX · GPU VRAM 0 MiB):
+  # docker compose --profile tvcf up -d tts-worker
+  tts-worker:
+    build:
+      context: ./docker/tts-worker
+      dockerfile: Dockerfile
+    container_name: cnsu-shorts-tts
+    profiles: ["tvcf", "gpu"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 2g
+    environment:
+      SUPERTONIC_MODEL_DIR: /models/supertonic
+      SUPERTONIC_STEPS: ${SUPERTONIC_STEPS:-8}
+      INTERNAL_WORKER_TOKEN: ${INTERNAL_WORKER_TOKEN:-}
+    volumes:
+      - tts_cache:/models
+    ports:
+      - "127.0.0.1:8105:8105"
+
 volumes:
   pgdata:
   uploads:
   mmaudio_cache:
+  tts_cache:

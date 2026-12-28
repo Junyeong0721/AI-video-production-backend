@@ -36,6 +36,8 @@ import kr.cnsu.shortsapi.admin.dto.SystemPolicyDto;
 import kr.cnsu.shortsapi.admin.service.AdminGuard;
 import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
 import kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter;
+import kr.cnsu.shortsapi.ai.adapter.SupertonicTtsAdapter;
+import kr.cnsu.shortsapi.ai.adapter.TtsSynthesizerAdapter;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
 import kr.cnsu.shortsapi.ai.service.FfmpegVideoComposerService;
 import kr.cnsu.shortsapi.ai.service.SubtitleSrtService;
@@ -216,6 +218,7 @@ public class ContentRequestService {
     private final MediaStorageService storageService;
     private final MediaUrlSigner mediaUrlSigner;
     private final ScriptPlannerAdapter scriptPlannerAdapter;
+    private final TtsSynthesizerAdapter ttsSynthesizerAdapter;
     private final SubtitleSrtService subtitleSrtService;
     private final SubtitleTimingAlignerService subtitleTimingAlignerService;
     private final FfmpegVideoComposerService composerService;
@@ -2212,7 +2215,9 @@ public class ContentRequestService {
                 Map<String, String> endingCardOverrides,
                 List<SubtitleCueDto> cues,
                 boolean cuesSupplied,
-                boolean autoAlignRequested
+                boolean autoAlignRequested,
+                boolean reRecordVoiceoverRequested,
+                String targetTtsVoice
         ) {}
 
         MotionPrecheck pre = txTemplate.execute(status -> {
@@ -2277,19 +2282,78 @@ public class ContentRequestService {
             SystemPolicyDto policy = policyService.get();
             boolean showWatermark = policy.enforceAiWatermark() || row.showAiWatermark();
 
+            boolean reRecordVoiceoverRequested = Boolean.TRUE.equals(dto.reRecordVoiceover());
+            String requestedVoice = (dto.ttsVoice() != null && !dto.ttsVoice().isBlank())
+                    ? dto.ttsVoice().trim()
+                    : (SupertonicTtsAdapter.isExternalVoiceoverVoice(row.ttsVoice()) ? row.ttsVoice() : "supertonic_f1");
+            if (reRecordVoiceoverRequested && !SupertonicTtsAdapter.isExternalVoiceoverVoice(requestedVoice)) {
+                requestedVoice = "supertonic_f1";
+            }
+
             return new MotionPrecheck(
                     actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
                     versionAspect, row.resolution(),
                     row.desiredPublishDate().toString(), parseStringList(row.selectedFactsJson()),
                     existingKey, existingMatte, sourceAudioKey, targetTemplate, targetStyle, targetEnding,
                     sfxEnabled, refreshMatte, effectiveBgm, showWatermark, policy.aiWatermarkText(),
-                    mergedSpec, endingCardOverrides, cues, cuesSupplied, Boolean.TRUE.equals(dto.autoAlignTiming()));
+                    mergedSpec, endingCardOverrides, cues, cuesSupplied, Boolean.TRUE.equals(dto.autoAlignTiming()),
+                    reRecordVoiceoverRequested, requestedVoice);
         });
 
-        // 2단계(TX 밖): 선택적 음성 싱크 자동 정렬 + 단일 패스 $0 TVCF/색보정/1080p/자막/BGM/엔딩카드 리마스터
+        // 2단계(TX 밖): v7.0 선택적 $0 방송 성우 재녹음(Supertonic 3) + 음성 싱크 정렬 + 단일 패스 $0 리마스터
         List<SubtitleCueDto> finalCues = pre.cues();
         String speechQaJsonToPersist = null;
-        if (pre.autoAlignRequested() && finalCues != null && !finalCues.isEmpty()) {
+        String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
+        String sourceKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.existingVideoKey();
+        String tempRedubWavKey = null;
+        String tempRedubRawKey = null;
+        boolean voiceoverRedubbed = false;
+
+        try {
+        if (pre.reRecordVoiceoverRequested()) {
+            if (finalCues == null || finalCues.isEmpty()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "EMPTY_SUBTITLES",
+                        "음성을 다시 녹음할 자막 대본이 없습니다.");
+            }
+            List<TtsSynthesizerAdapter.CutNarration> cutNarrations = new ArrayList<>(finalCues.size());
+            for (SubtitleCueDto c : finalCues) {
+                double span = Math.max(1.0, c.endSec() - c.startSec());
+                cutNarrations.add(new TtsSynthesizerAdapter.CutNarration(c.index(), c.text(), span));
+            }
+            TtsSynthesizerAdapter.TimedTtsResult redub = ttsSynthesizerAdapter.synthesizeCuts(
+                    requestId, version, pre.targetTtsVoice(), cutNarrations, pre.durationSec());
+            if (!redub.externalVoiceover() || redub.audioStorageKey() == null
+                    || !storageService.exists(redub.audioStorageKey())) {
+                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "TTS_WORKER_UNAVAILABLE",
+                        "방송 성우 음성 서버가 준비 중입니다. '음성 재녹음' 체크를 해제하면 자막·스타일만 무료로 즉시 반영할 수 있습니다.");
+            }
+            tempRedubWavKey = redub.audioStorageKey();
+            Path wavPath = storageService.resolveManagedPath(tempRedubWavKey);
+            Optional<String> swappedRawOpt = composerService.replaceVideoAudioTrack(sourceKey, wavPath, pre.durationSec());
+            if (swappedRawOpt.isPresent()) {
+                tempRedubRawKey = swappedRawOpt.get();
+                sourceKey = tempRedubRawKey;
+                voiceoverRedubbed = true;
+                if (redub.exactCues() != null && !redub.exactCues().isEmpty()) {
+                    List<SubtitleCueDto> exactList = new ArrayList<>(redub.exactCues().size());
+                    int seq = 1;
+                    for (TtsSynthesizerAdapter.TimedCutCue tc : redub.exactCues()) {
+                        double st = Math.max(0.0, Math.min(pre.durationSec() - 0.4, tc.startSec()));
+                        double en = Math.max(st + 0.4, Math.min(pre.durationSec(), tc.endSec()));
+                        SubtitleCueDto orig = (seq - 1 < finalCues.size()) ? finalCues.get(seq - 1) : null;
+                        String sceneLabel = (orig != null && orig.sceneLabel() != null && !orig.sceneLabel().isBlank())
+                                ? orig.sceneLabel()
+                                : ("컷 " + seq);
+                        String speaker = orig != null ? orig.speaker() : null;
+                        exactList.add(new SubtitleCueDto(seq, st, en, sceneLabel, tc.text(), speaker));
+                        seq++;
+                    }
+                    finalCues = exactList;
+                }
+            }
+        }
+
+        if (!voiceoverRedubbed && pre.autoAlignRequested() && finalCues != null && !finalCues.isEmpty()) {
             String audioKey = pre.sourceAudioKey();
             if (audioKey != null && storageService.sizeBytes(audioKey) > 256L && composerService.isFfmpegAvailable()) {
                 double probedSec = composerService.probeClipDurationSec(
@@ -2319,8 +2383,6 @@ public class ContentRequestService {
             }
         }
 
-        String rawKey = FfmpegVideoComposerService.extractRawMasterKey(pre.existingVideoKey());
-        String sourceKey = (rawKey != null && storageService.sizeBytes(rawKey) > 256L) ? rawKey : pre.existingVideoKey();
         FfmpegVideoComposerService.EndingCardSpec endingSpec = pre.includeEndingCard()
                 ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
                         pre.dept(), pre.selectedFacts(), pre.desiredPublishDate())
@@ -2348,11 +2410,14 @@ public class ContentRequestService {
                 && renderedOpt.get().resolvedCues() != null && !renderedOpt.get().resolvedCues().isEmpty())
                 ? renderedOpt.get().resolvedCues() : finalCues;
         String bgmNote = (pre.effectiveBgmPreset() != null && pre.effectiveBgmPreset() != BgmPresetCode.NONE)
-                ? ", AI덕킹BGM " + pre.effectiveBgmPreset().getCode() : "";
-        String cueNote = pre.cuesSupplied() ? " + 자막 교정" : "";
-        String versionNote = truncate("통합 리마스터 (" + pre.template().getCode()
+                ? ", 배경음악 " + pre.effectiveBgmPreset().getCode() : "";
+        String cueNote = voiceoverRedubbed
+                ? " + 성우 재녹음·자막"
+                : (pre.cuesSupplied() ? " + 자막 교정" : "");
+        String versionNote = truncate("무료 리마스터 (" + pre.template().getCode()
                 + ", 자막 " + pre.subtitleStyle().getCode() + cueNote + bgmNote + ") ($0)", 255);
         final String finalQaJson = speechQaJsonToPersist;
+        final boolean persistVoice = voiceoverRedubbed;
 
         String[] oldKeyToDelete = { null };
         String[] oldMatteToDelete = { null };
@@ -2414,10 +2479,11 @@ public class ContentRequestService {
                         : lockedRow.bgmPreset().getCode();
                 jdbcTemplate.update(
                         "UPDATE content_requests SET tvcf_template = ?, motion_spec_json = ?::jsonb, "
-                                + "subtitle_style = ?, bgm_preset = ?, clarify_answers_json = ?::jsonb, "
+                                + "subtitle_style = ?, bgm_preset = ?, tts_voice = COALESCE(?, tts_voice), "
+                                + "clarify_answers_json = ?::jsonb, "
                                 + "thumb_image_url = COALESCE(?, thumb_image_url), updated_at = NOW() WHERE id = ?",
                         pre.template().getCode(), resolvedSpecJson, pre.subtitleStyle().toDbColumnCode(),
-                        effectiveBgmCode,
+                        effectiveBgmCode, persistVoice ? pre.targetTtsVoice() : null,
                         updatedClarifyJson == null || updatedClarifyJson.isBlank() ? "{}" : updatedClarifyJson,
                         newThumbUrl, requestId);
                 auditLogService.record(actor.getId(), actor.getName(), versionNote,
@@ -2455,6 +2521,14 @@ public class ContentRequestService {
             filterUnreferencedStorageKeys(oldFiles).forEach(storageService::deleteQuietly);
         }
         return response;
+        } finally {
+            if (tempRedubWavKey != null) {
+                storageService.deleteQuietly(tempRedubWavKey);
+            }
+            if (tempRedubRawKey != null) {
+                storageService.deleteQuietly(tempRedubRawKey);
+            }
+        }
     }
 
     /**

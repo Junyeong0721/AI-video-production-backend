@@ -2640,6 +2640,53 @@ public class FfmpegVideoComposerService {
         }
     }
 
+    /**
+     * v7.0 검수실 $0 방송 성우 음성 교체: 클린 마스터({@code -raw.mp4})의 비디오 스트림을 {@code -c:v copy} 무손실 유지한 채
+     * 새로 녹음한 Supertonic 3 보이스오버 WAV로 오디오 트랙만 1초 이내로 교체합니다.
+     */
+    public Optional<String> replaceVideoAudioTrack(String sourceRawKey, Path newVoiceoverWav, double fallbackDurationSec) {
+        if (sourceRawKey == null || sourceRawKey.isBlank()
+                || newVoiceoverWav == null || !Files.isRegularFile(newVoiceoverWav)
+                || storageService.sizeBytes(sourceRawKey) <= 256L || !isFfmpegAvailable()) {
+            return Optional.empty();
+        }
+        Path rawPath = storageService.resolveManagedPath(sourceRawKey);
+        double videoDur = Math.max(2.0, probeClipDurationSec(rawPath, Math.max(5, (int) Math.round(fallbackDurationSec))));
+        String durStr = String.format(Locale.US, "%.2f", videoDur);
+        String outRawKey = "videos/" + newPhysicalMediaToken() + "-redub-raw.mp4";
+        Path outRawPath = storageService.resolveManagedPath(outRawKey);
+        try {
+            Files.createDirectories(outRawPath.getParent());
+            String voiceChain = isVoiceMasteringEnabled() ? ("," + BROADCAST_VOICE_EQ_FILTER) : "";
+            String audioFilter = AUDIO_NORM_FILTER + voiceChain
+                    + ",apad=whole_dur=" + durStr
+                    + ",atrim=0:" + durStr
+                    + ",asetpts=PTS-STARTPTS," + AUDIO_MASTER_FILTER;
+            List<String> cmd = List.of(
+                    ffmpegBinary(), "-nostdin", "-y",
+                    "-i", rawPath.toAbsolutePath().toString(),
+                    "-i", newVoiceoverWav.toAbsolutePath().toString(),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-c:v", "copy",
+                    "-af", audioFilter,
+                    "-c:a", "aac",
+                    "-b:a", AUDIO_BITRATE,
+                    "-movflags", "+faststart",
+                    outRawPath.toAbsolutePath().toString()
+            );
+            if (executeFfmpeg(cmd) && Files.isRegularFile(outRawPath) && Files.size(outRawPath) > 512L) {
+                return Optional.of(outRawKey);
+            }
+            storageService.deleteQuietly(outRawKey);
+            return Optional.empty();
+        } catch (Exception e) {
+            log.warn("Failed to replace audio track for {}: {}", sourceRawKey, e.getMessage());
+            storageService.deleteQuietly(outRawKey);
+            return Optional.empty();
+        }
+    }
+
     /** 타임스탬프 기반 효과음(SFX) 믹싱 트리거 레코드. */
     public record SfxTrigger(Path wavPath, double atSec, double gain) {}
 

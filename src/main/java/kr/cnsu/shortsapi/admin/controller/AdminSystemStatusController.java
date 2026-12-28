@@ -196,12 +196,15 @@ public class AdminSystemStatusController {
         String remotionUrl = tvcf != null ? tvcf.getRemotionApiUrl() : "";
         String rvmUrl = tvcf != null ? tvcf.getRvmApiUrl() : "";
         String foleyUrl = tvcf != null ? tvcf.getFoleyApiUrl() : "";
+        String ttsUrl = aiProperties.getTts() != null ? aiProperties.getTts().getApiUrl() : "";
         boolean remotionConfigured = isPresent(remotionUrl);
         boolean rvmConfigured = isPresent(rvmUrl);
         boolean foleyConfigured = isPresent(foleyUrl);
+        boolean ttsConfigured = isPresent(ttsUrl);
         boolean remotionReady = remotionConfigured && probeInternalWorkerHealth(remotionUrl);
         boolean rvmReady = rvmConfigured && probeInternalWorkerHealth(rvmUrl);
         boolean foleyReady = foleyConfigured && probeInternalWorkerHealth(foleyUrl);
+        boolean ttsReady = ttsConfigured && probeInternalWorkerHealth(ttsUrl);
         boolean visionQaEnabled = aiProperties.getLlm().isVisionQaEnabled();
         String visionModel = blankToDefault(aiProperties.getLlm().getVisionModel(), "qwen2.5vl:7b");
         boolean visionQaReady = visionQaEnabled && "ollama".equals(llmProvider) && llmConfigured;
@@ -221,7 +224,9 @@ public class AdminSystemStatusController {
                 tvcf == null || tvcf.isUpscaleTo1080p(),
                 blankToDefault(tvcf != null ? tvcf.getDefaultColorLook() : null, "auto"),
                 tvcf == null || tvcf.isSfxEnabled(),
-                contestPresetCount
+                contestPresetCount,
+                ttsConfigured,
+                ttsReady
         );
 
         return new SystemStatusResponseDto(

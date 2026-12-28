@@ -28,6 +28,12 @@ public class KlingNativeAudioAdapter implements TtsSynthesizerAdapter {
     public static String describeVoiceProfile(String ttsVoice) {
         String code = ttsVoice == null ? "" : ttsVoice.trim().toLowerCase(Locale.ROOT);
         return switch (code) {
+            case "supertonic_f1" -> "방송 성우 · 밝은 여성 (추천)";
+            case "supertonic_f2" -> "방송 성우 · 차분한 여성";
+            case "supertonic_f3" -> "방송 성우 · 또렷한 여성 아나운서";
+            case "supertonic_m1" -> "방송 성우 · 신뢰감 남성";
+            case "supertonic_m2" -> "방송 성우 · 에너제틱 남성";
+            case "kling_native" -> "영상 인물 직접 말하기(립싱크)";
             case "ko_male_trust" -> "신뢰감 있는 한국어 남성 음성";
             case "ko_female_anchor" -> "또렷한 한국어 여성 아나운서 음성";
             case "ko_female_calm" -> "차분하고 따뜻한 한국어 여성 음성";

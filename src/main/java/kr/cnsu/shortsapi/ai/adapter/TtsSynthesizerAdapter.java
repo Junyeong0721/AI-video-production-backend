@@ -1,37 +1,85 @@
 package kr.cnsu.shortsapi.ai.adapter;
 
 import java.math.BigDecimal;
+import java.util.List;
 
 /**
- * STEP 2: 음성·발화 구성 어댑터 인터페이스 (v2.13 — Kling 네이티브 한국어 음성 단일 확정).
+ * STEP 2: 음성·발화 구성 어댑터 인터페이스 (v7.0 — 방송 성우 보이스오버 Supertonic 3 + Kling 네이티브 립싱크 이원화).
  *
  * <p>영상 제작 파이프라인에서 1단계(대본·시안 기획)와 3단계(Kling 영상 생성) 사이의
- * 음성·발화 메타데이터 계약을 정의합니다.
+ * 음성·발화 메타데이터 및 선택적 방송 성우 보이스오버 WAV 합성 계약을 정의합니다.
  * <ul>
- *   <li>아키텍처 정책: 별도 외부 TTS 합성 대신 Kling 4.0 네이티브 한국어 음성 동시 생성
- *       ({@code settings.audio = "native"})을 단일 표준으로 채택함에 따라,
- *       파이프라인 단계 호환성과 비용·길이 집계를 유지하는 추상화 계층 역할을 합니다.</li>
- *   <li>호출 주체: 영상 생성 오케스트레이터/파이프라인 서비스에서 STEP 2 단계로 호출합니다.</li>
+ *   <li><b>방송 성우 보이스오버 모드(v7.0 기본 추천, $0)</b>: {@code supertonic_f1..m2} 선택 시
+ *       로컬 CPU ONNX {@code Supertonic 3} 워커로 컷별 정밀 타임코드 WAV를 합성하고,
+ *       Kling은 무음 순수 시네마 영상 생성에만 집중합니다.</li>
+ *   <li><b>직접 말하기·립싱크 모드(기존 호환, $0)</b>: {@code kling_native} 또는 레거시 보이스 선택 시
+ *       (또는 TTS 워커 미연결 시 자동 폴백) Kling 4.0 네이티브 음성을 그대로 사용합니다.</li>
  * </ul>
  */
 public interface TtsSynthesizerAdapter {
 
     /**
      * 전체 내레이션 대본과 목표 길이를 바탕으로 음성·발화 구성을 수행하고 결과 메타데이터를 반환합니다.
-     *
-     * @param command 요청 ID, 버전, 음성 프로필, 전체 한국어 내레이션, 목표 길이(초)를 담은 명령
-     * @return 생성·연동된 오디오 스토리지 키, 공개 URL, 길이(초), USD 비용, 요약 로그
      */
     TtsResult synthesize(TtsCommand command);
 
     /**
-     * STEP 2 음성·발화 구성 입력 명령.
+     * v7.0 컷별 대본을 방송 성우 보이스오버 WAV로 합성하고 샘플 정밀도 자막 타임코드를 함께 반환합니다.
+     * (기본 구현은 기존 {@link #synthesize(TtsCommand)}로 위임해 하위 호환성을 유지합니다.)
+     */
+    default TimedTtsResult synthesizeCuts(
+            Long requestId,
+            int version,
+            String ttsVoice,
+            List<CutNarration> cuts,
+            int targetDurationSec
+    ) {
+        String combined = cuts == null ? "" : cuts.stream()
+                .map(c -> c == null || c.text() == null ? "" : c.text().trim())
+                .filter(s -> !s.isBlank())
+                .reduce((a, b) -> a + " " + b)
+                .orElse("");
+        TtsResult base = synthesize(new TtsCommand(requestId, version, ttsVoice, combined, targetDurationSec));
+        return new TimedTtsResult(
+                base.audioStorageKey(),
+                base.audioPublicUrl(),
+                base.durationSec(),
+                base.costUsd(),
+                base.summaryLog(),
+                List.of(),
+                base.audioStorageKey() != null && !base.audioStorageKey().isBlank()
+        );
+    }
+
+    /** v7.0 컷별 보이스오버 합성 입력 항목. */
+    record CutNarration(int index, String text, double targetSec) {}
+
+    /** v7.0 샘플 정밀도로 계산된 컷별 음성·자막 동기화 타임코드. */
+    record TimedCutCue(int index, double startSec, double endSec, String text) {}
+
+    /**
+     * v7.0 컷별 보이스오버 합성 결과.
      *
-     * @param requestId         영상 제작 요청 ID
-     * @param version           제작 버전 번호 (재생성 시 증가)
-     * @param ttsVoice          선택된 음성 프로필·화자 톤 식별자
-     * @param fullNarrationKo   전체 컷을 합친 한국어 내레이션 대본
-     * @param targetDurationSec 영상 목표 길이 (초 단위, 예: 15·20·30)
+     * @param audioStorageKey   스토리지 내부 WAV 키 (Kling 네이티브 모드/폴백 시 null)
+     * @param audioPublicUrl    프론트엔드 미리듣기 URL (없으면 null)
+     * @param durationSec       실측 생성 오디오 길이(초)
+     * @param costUsd           발생 비용 ($0.0000)
+     * @param summaryLog        파이프라인 이력에 기록할 요약 문구
+     * @param exactCues         워커가 반환한 샘플 정밀도 컷별 타임코드 (외부 보이스오버 시 100% 싱크)
+     * @param externalVoiceover 실제 외부 방송 성우 WAV 트랙이 합성되었는지 여부
+     */
+    record TimedTtsResult(
+            String audioStorageKey,
+            String audioPublicUrl,
+            double durationSec,
+            BigDecimal costUsd,
+            String summaryLog,
+            List<TimedCutCue> exactCues,
+            boolean externalVoiceover
+    ) {}
+
+    /**
+     * STEP 2 음성·발화 구성 입력 명령.
      */
     record TtsCommand(
             Long requestId,
@@ -43,12 +91,6 @@ public interface TtsSynthesizerAdapter {
 
     /**
      * STEP 2 음성·발화 구성 결과.
-     *
-     * @param audioStorageKey 스토리지 내부 오디오 키 (Kling 네이티브 음성 전용 모드에서는 비어 있거나 스텁 키 사용)
-     * @param audioPublicUrl  프론트엔드/다운로드용 공개 URL 경로
-     * @param durationSec     실제 또는 산정된 오디오 길이 (초 단위)
-     * @param costUsd         발생 비용 (USD, 소수점 4자리 정산 기준)
-     * @param summaryLog      파이프라인 실행 이력·감사 로그에 남길 요약 문자열
      */
     record TtsResult(
             String audioStorageKey,

@@ -159,6 +159,12 @@ app:
       api-url: ${APP_BGM_API_URL:}
       timeout-seconds: ${APP_BGM_TIMEOUT_SECONDS:90}
 
+    # [TTS] v7.0 방송 성우 보이스오버 (Supertone Supertonic 3 ONNX CPU · $0 무료 로컬, GPU VRAM 0 MiB)
+    tts:
+      api-url: ${APP_TTS_API_URL:}
+      timeout-seconds: ${APP_TTS_TIMEOUT_SECONDS:60}
+      default-voice: ${APP_TTS_DEFAULT_VOICE:supertonic_f1}
+
     # [TVCF Motion Engine] Remotion 키네틱 타이포그래피 + 학교 RTX 4090 RobustVideoMatting 인물 분리 + SFX + v3.0 시네마 마스터링 ($0 무료 로컬)
     tvcf:
       remotion-api-url: ${APP_REMOTION_API_URL:}

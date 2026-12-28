@@ -50,6 +50,8 @@ public class AiPipelineProperties {
     private FfmpegProperties ffmpeg = new FfmpegProperties();
     /** 배경음악(BGM) 외부 프리셋 디렉터리 설정 */
     private BgmProperties bgm = new BgmProperties();
+    /** v7.0 방송 성우 보이스오버(Supertonic 3 ONNX CPU · $0 무료 로컬) 설정 */
+    private TtsProperties tts = new TtsProperties();
     /** TVCF 모션 그래픽 엔진(Remotion 키네틱 타이포 + 학교 RTX 4090 RVM 인물 분리 + SFX · $0 로컬) 설정 */
     private TvcfProperties tvcf = new TvcfProperties();
 
@@ -235,6 +237,20 @@ public class AiPipelineProperties {
         private String apiUrl = "";
         /** MusicGen HTTP 작곡 요청 타임아웃(초, 기본 90초) */
         private int timeoutSeconds = 90;
+    }
+
+    /**
+     * v7.0 방송 성우 보이스오버(Supertonic 3 ONNX CPU · $0 무료 로컬) 설정 (`app.ai.tts.*`).
+     */
+    @Getter
+    @Setter
+    public static class TtsProperties {
+        /** 로컬/Docker Supertonic 3 HTTP 엔드포인트 (예: http://tts-worker:8105 · 미지정 시 Kling 네이티브 음성 자동 폴백) */
+        private String apiUrl = "";
+        /** TTS HTTP 합성 타임아웃(초, 기본 60초) */
+        private int timeoutSeconds = 60;
+        /** 방송 성우 기본 보이스 ID (supertonic_f1: 밝은 여성 · supertonic_f2: 차분한 여성 · supertonic_m1: 신뢰감 남성 · supertonic_m2: 에너제틱 남성) */
+        private String defaultVoice = "supertonic_f1";
     }
 
     /**

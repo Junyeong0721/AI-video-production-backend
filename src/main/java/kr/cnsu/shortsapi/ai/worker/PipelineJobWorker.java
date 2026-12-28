@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import kr.cnsu.shortsapi.admin.dto.SystemPolicyDto;
 import kr.cnsu.shortsapi.admin.service.AdminPolicyService;
+import kr.cnsu.shortsapi.ai.adapter.SupertonicTtsAdapter;
 import kr.cnsu.shortsapi.ai.adapter.TtsSynthesizerAdapter;
 import kr.cnsu.shortsapi.ai.adapter.VideoGeneratorAdapter;
 import kr.cnsu.shortsapi.ai.config.AiPipelineProperties;
@@ -495,24 +496,43 @@ public class PipelineJobWorker {
                     "장면별 대본 나누기 완료", preview, null));
         }
 
-        // STEP 2: TTS (v2.13 — Kling 네이티브 한국어 음성 구성 · 별도 외부 유료 TTS 미사용)
+        // STEP 2: TTS (v7.0 — 방송 성우 Supertonic 3 보이스오버 $0 또는 Kling 네이티브 음성 자동 분기)
         // startIdx > 1(CLIPS/SUBTITLE/COMPOSE 재시도 또는 부분 재생성)이면 기존 job_steps에 기록된 오디오 키만 읽어 재사용
         String ttsAudioKey = null;
+        boolean useExternalVoiceover = false;
+        List<TtsSynthesizerAdapter.TimedCutCue> exactVoiceoverCues = List.of();
         if (startIdx <= 1) {
             activeStep.set(PipelineStep.TTS);
+            boolean wantsBroadcastVoiceover = SupertonicTtsAdapter.isExternalVoiceoverVoice(ctx.ttsVoice());
             txTemplate.executeWithoutResult(s -> markStepRunning(
-                    job.requestId(), job.id(), PipelineStep.TTS, "자연어 통합 한국어 음성·대사 규칙을 구성 중입니다."));
-            String fullNarration = scenes.stream()
-                    .map(s -> s.narrationKo() == null ? "" : s.narrationKo().trim())
-                    .filter(s -> !s.isEmpty())
-                    .reduce((a, b) -> a + " " + b)
-                    .orElse(ctx.title());
-            TtsSynthesizerAdapter.TtsResult tts = ttsAdapter.synthesize(new TtsSynthesizerAdapter.TtsCommand(
-                    job.requestId(), job.targetVersion(), ctx.ttsVoice(), fullNarration, ctx.durationSec()));
+                    job.requestId(), job.id(), PipelineStep.TTS,
+                    wantsBroadcastVoiceover
+                            ? "방송 성우 보이스오버 음성을 합성 중입니다 ($0)."
+                            : "자연어 통합 한국어 음성·대사 규칙을 구성 중입니다."));
+            List<TtsSynthesizerAdapter.CutNarration> cutNarrations = new ArrayList<>();
+            for (ProposalSceneDto sc : scenes) {
+                String line = sc.narrationKo() == null ? "" : sc.narrationKo().trim();
+                double targetSec = (sc.durationSec() != null && sc.durationSec() > 0) ? sc.durationSec() : 5.0;
+                cutNarrations.add(new TtsSynthesizerAdapter.CutNarration(sc.sceneNo(), line, targetSec));
+            }
+            if (cutNarrations.stream().allMatch(c -> c.text() == null || c.text().isBlank())) {
+                cutNarrations = List.of(new TtsSynthesizerAdapter.CutNarration(1, ctx.title(), ctx.durationSec()));
+            }
+            TtsSynthesizerAdapter.TimedTtsResult tts = ttsAdapter.synthesizeCuts(
+                    job.requestId(), job.targetVersion(), ctx.ttsVoice(), cutNarrations, ctx.durationSec());
             ttsAudioKey = tts.audioStorageKey();
+            useExternalVoiceover = tts.externalVoiceover()
+                    && ttsAudioKey != null && !ttsAudioKey.isBlank()
+                    && storageService.exists(ttsAudioKey);
+            if (useExternalVoiceover && tts.exactCues() != null) {
+                exactVoiceoverCues = tts.exactCues();
+            }
             BigDecimal ttsCost = tts.costUsd() == null ? BigDecimal.ZERO : tts.costUsd().setScale(4, RoundingMode.HALF_UP);
             String replacedTtsKey;
             try {
+                final String stepDoneTitle = useExternalVoiceover
+                        ? "방송 성우 보이스오버 녹음 완료"
+                        : "자연어 통합 한국어 음성 설정 완료";
                 replacedTtsKey = txTemplate.execute(s -> {
                     touchJobHeartbeat(job.id());
                     List<String> prevUrls = jdbcTemplate.queryForList(
@@ -522,7 +542,7 @@ public class PipelineJobWorker {
                             && prevUrls.get(0).trim().startsWith("/api/v1/files/"))
                             ? prevUrls.get(0).trim().substring("/api/v1/files/".length()) : null;
                     markStepDone(job.requestId(), job.id(), PipelineStep.TTS, ttsCost, 1,
-                            "자연어 통합 한국어 음성 설정 완료", tts.summaryLog(), tts.audioPublicUrl());
+                            stepDoneTitle, tts.summaryLog(), tts.audioPublicUrl());
                     if (ttsCost.compareTo(BigDecimal.ZERO) > 0) {
                         // 유료 TTS가 활성화된 어댑터일 때만 요청 누적 비용과 비용 원장(ai_cost_ledger)을 원자적 반영
                         jdbcTemplate.update(
@@ -554,6 +574,8 @@ public class PipelineJobWorker {
                 String url = urls.get(0).trim();
                 return url.startsWith("/api/v1/files/") ? url.substring("/api/v1/files/".length()) : null;
             });
+            useExternalVoiceover = ttsAudioKey != null && storageService.exists(ttsAudioKey)
+                    && SupertonicTtsAdapter.isExternalVoiceoverVoice(ctx.ttsVoice());
         }
 
         // STEP 3: CLIPS (Kling 4.0 연속 멀티샷 생성 또는 5초 컷별 병렬 생성 · 부분 재생성/재시도 시 정상 컷 $0 재사용)
@@ -600,7 +622,7 @@ public class PipelineJobWorker {
                 txTemplate.executeWithoutResult(s -> markStepRunning(
                         job.requestId(), job.id(), PipelineStep.CLIPS, startMsg));
                 ContinuousBatchOutcome outcome = executeContinuousSegments(
-                        job, ctx, photoRefs, explicitCharRefKey, prevCuts, targetVersionDoneCuts, continuousSegments);
+                        job, ctx, photoRefs, explicitCharRefKey, prevCuts, targetVersionDoneCuts, continuousSegments, useExternalVoiceover);
                 clipInputs.addAll(outcome.clipInputs());
                 ephemeralSegmentKeys.addAll(outcome.ephemeralSegmentKeys());
                 txTemplate.executeWithoutResult(s -> markStepDone(
@@ -625,7 +647,7 @@ public class PipelineJobWorker {
                     for (int slot = 0; slot < scenes.size(); slot++) {
                         ProposalSceneDto sc = scenes.get(slot);
                         int cutDur = sc.durationSec() != null && sc.durationSec() > 0 ? Math.min(sc.durationSec(), 5) : 5;
-                        boolean talking = isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn());
+                        boolean talking = !useExternalVoiceover && isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn());
                         // 동일 버전에서 이미 DONE 처리·과금 완료된 컷은 재시도 시 중복 생성·이중 과금 없이 그대로 재사용
                         PreviousCut alreadyDone = targetVersionDoneCuts == null ? null : targetVersionDoneCuts.get(sc.sceneNo());
                         if (alreadyDone != null) {
@@ -743,28 +765,46 @@ public class PipelineJobWorker {
                 && carriedCues.stream().allMatch(c ->
                         c != null && c.index() >= 1 && c.text() != null && !c.text().isBlank()
                                 && c.startSec() >= 0.0 && c.endSec() > c.startSec() && c.endSec() <= ctx.durationSec() + 1.0);
-        cues = validCarriedCues
-                ? subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, carriedCues, ctx.durationSec())
-                : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec(), ctx.twoPersonDialogue());
         String alignSuffix = "";
-        if ((!validCarriedCues || clipsRegeneratedThisJob) && !clipInputs.isEmpty()) {
-            if (startIdx <= 3) {
-                SubtitleTimingAlignerService.AlignmentResult aligned =
-                        subtitleTimingAlignerService.alignCuesToClips(clipInputs, cues, ctx.durationSec());
-                cues = aligned.cues();
-                if (aligned.speechQa() != null) {
-                    try {
-                        speechQaJson = objectMapper.writeValueAsString(aligned.speechQa());
-                    } catch (Exception ignored) {
+        if (useExternalVoiceover && !exactVoiceoverCues.isEmpty() && !validCarriedCues) {
+            // v7.0: Supertonic 3 방송 성우가 반환한 0.01초 단위 샘플 정밀 타임코드를 그대로 자막에 적용 (Whisper 추측 오차 0초!)
+            List<SubtitleCueDto> voCues = new ArrayList<>(exactVoiceoverCues.size());
+            int seq = 1;
+            for (TtsSynthesizerAdapter.TimedCutCue tc : exactVoiceoverCues) {
+                double st = Math.max(0.0, Math.min(ctx.durationSec() - 0.4, tc.startSec()));
+                double en = Math.max(st + 0.4, Math.min(ctx.durationSec(), tc.endSec()));
+                String sceneLabel = (seq - 1 < scenes.size() && scenes.get(seq - 1).label() != null
+                        && !scenes.get(seq - 1).label().isBlank())
+                        ? scenes.get(seq - 1).label()
+                        : ("컷 " + seq);
+                voCues.add(new SubtitleCueDto(seq, st, en, sceneLabel, tc.text()));
+                seq++;
+            }
+            cues = voCues;
+            alignSuffix = " · 방송 성우 정밀 타임코드 100% 동기화";
+        } else {
+            cues = validCarriedCues
+                    ? subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, carriedCues, ctx.durationSec())
+                    : subtitleSrtService.buildCuesFromScenes(scenes, ctx.durationSec(), ctx.twoPersonDialogue());
+            if ((!validCarriedCues || clipsRegeneratedThisJob) && !clipInputs.isEmpty()) {
+                if (startIdx <= 3) {
+                    SubtitleTimingAlignerService.AlignmentResult aligned =
+                            subtitleTimingAlignerService.alignCuesToClips(clipInputs, cues, ctx.durationSec());
+                    cues = aligned.cues();
+                    if (aligned.speechQa() != null) {
+                        try {
+                            speechQaJson = objectMapper.writeValueAsString(aligned.speechQa());
+                        } catch (Exception ignored) {
+                        }
                     }
+                    if (!"planned-fixed".equals(aligned.method())) {
+                        String qaPart = (aligned.speechQaNote() != null && !aligned.speechQaNote().isBlank())
+                                ? " · " + aligned.speechQaNote() : "";
+                        alignSuffix = " · 음성 싱크 자동 정렬(" + aligned.method() + qaPart + ")";
+                    }
+                } else {
+                    cues = subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, cues, ctx.durationSec());
                 }
-                if (!"planned-fixed".equals(aligned.method())) {
-                    String qaPart = (aligned.speechQaNote() != null && !aligned.speechQaNote().isBlank())
-                            ? " · " + aligned.speechQaNote() : "";
-                    alignSuffix = " · 음성 싱크 자동 정렬(" + aligned.method() + qaPart + ")";
-                }
-            } else {
-                cues = subtitleTimingAlignerService.clampCuesToClipsDuration(clipInputs, cues, ctx.durationSec());
             }
         }
         if (startIdx <= 3) {
@@ -798,8 +838,9 @@ public class PipelineJobWorker {
                 ctx.durationSec(),
                 narrationSnippets
         ));
-        // Kling 네이티브 립싱크 말하는 영상은 클립 자체 오디오 트랙에 대사가 이미 들어 있으므로 별도 TTS 트랙을 겹치지 않음
-        boolean attachTtsTrack = (!ctx.talkingVideo()
+        // v7.0: 방송 성우 보이스오버 모드(useExternalVoiceover) 또는 비발화 영상은 합성된 TTS WAV 트랙을 마스터에 믹싱!
+        boolean attachTtsTrack = (useExternalVoiceover
+                || !ctx.talkingVideo()
                 || !"kling-native".equalsIgnoreCase(aiProperties.getLipsyncMode()))
                 && ttsAudioKey != null
                 && storageService.exists(ttsAudioKey);
@@ -824,7 +865,11 @@ public class PipelineJobWorker {
         if (willRunTvcfPost
                 && composed != null && !composed.placeholder()
                 && composed.rawMasterStorageKey() != null && !composed.rawMasterStorageKey().isBlank()) {
-            Map<String, Object> specOverride = tvcfMotionOrchestratorService.parseMotionSpecJson(ctx.motionSpecJson());
+            Map<String, Object> specOverride = new LinkedHashMap<>(
+                    tvcfMotionOrchestratorService.parseMotionSpecJson(ctx.motionSpecJson()));
+            if (useExternalVoiceover) {
+                specOverride.put("voiceoverMode", true);
+            }
             var tvcfOpt = tvcfMotionOrchestratorService.renderTvcfMaster(
                     new TvcfMotionOrchestratorService.TvcfRenderRequest(
                             job.requestId(), job.targetVersion(),
@@ -1195,7 +1240,8 @@ public class PipelineJobWorker {
             String explicitCharRefKey,
             Map<Integer, PreviousCut> prevCuts,
             Map<Integer, PreviousCut> targetVersionDoneCuts,
-            List<List<ProposalSceneDto>> segments
+            List<List<ProposalSceneDto>> segments,
+            boolean useExternalVoiceover
     ) {
         List<FfmpegVideoComposerService.ClipInput> clipInputs = new ArrayList<>();
         List<String> sourceTaskIds = new ArrayList<>();
@@ -1218,7 +1264,7 @@ public class PipelineJobWorker {
                 boolean anyTalking = false;
                 for (ProposalSceneDto sc : segScenes) {
                     segDurationSec += (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
-                    if (isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn())) {
+                    if (!useExternalVoiceover && isTalkingCut(ctx.talkingVideo(), sc.sceneNo(), sc.visualPromptEn())) {
                         anyTalking = true;
                     }
                 }
@@ -1316,7 +1362,8 @@ public class PipelineJobWorker {
                     }
                 };
 
-                boolean allowNativeBgm = ctx.bgmPreset() == null || ctx.bgmPreset() == BgmPresetCode.NONE;
+                boolean allowNativeBgm = !useExternalVoiceover
+                        && (ctx.bgmPreset() == null || ctx.bgmPreset() == BgmPresetCode.NONE);
                 VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateContinuous(
                         new VideoGeneratorAdapter.ContinuousGenerationCommand(
                                 job.requestId(),
@@ -1971,7 +2018,8 @@ public class PipelineJobWorker {
                 txTemplate.executeWithoutResult(s -> touchJobHeartbeat(job.id()));
             }
         };
-        boolean allowNativeBgm = ctx.bgmPreset() == null || ctx.bgmPreset() == BgmPresetCode.NONE;
+        boolean allowNativeBgm = !SupertonicTtsAdapter.isExternalVoiceoverVoice(ctx.ttsVoice())
+                && (ctx.bgmPreset() == null || ctx.bgmPreset() == BgmPresetCode.NONE);
         boolean partialRegenCut = "PARTIAL_REGEN".equals(job.jobType());
         VideoGeneratorAdapter.CutGenerationResult generated = videoGeneratorAdapter.generateCut(
                 new VideoGeneratorAdapter.CutGenerationCommand(
