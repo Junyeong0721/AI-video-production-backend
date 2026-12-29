@@ -27,7 +27,8 @@ MODEL_DIR = os.environ.get("SUPERTONIC_MODEL_DIR", "/models/supertonic").strip()
 DEFAULT_STEPS = max(5, min(12, int(os.environ.get("SUPERTONIC_STEPS", "8"))))
 TTS_ENGINE_PREF = os.environ.get("TTS_ENGINE", "auto").strip().lower() or "auto"
 QWEN_TTS_MODEL = os.environ.get("QWEN_TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice").strip()
-IDLE_UNLOAD_SECONDS = max(30, int(os.environ.get("TTS_IDLE_UNLOAD_SECONDS", "150")))
+IDLE_UNLOAD_SECONDS = max(60, int(os.environ.get("TTS_IDLE_UNLOAD_SECONDS", "900")))
+PRELOAD_GPU_MODEL = os.environ.get("TTS_PRELOAD", "true").strip().lower() not in ("0", "false", "no")
 MIN_FREE_VRAM_GB = float(os.environ.get("TTS_MIN_FREE_VRAM_GB", "5.0"))
 OLLAMA_API_URL = os.environ.get("OLLAMA_API_URL", "http://ollama:11434").rstrip("/")
 _INTERNAL_WORKER_TOKEN = os.environ.get("INTERNAL_WORKER_TOKEN", "").strip()
@@ -231,6 +232,21 @@ def _idle_vram_reaper() -> None:
 
 _reaper_thread = threading.Thread(target=_idle_vram_reaper, daemon=True, name="qwen3-vram-reaper")
 _reaper_thread.start()
+
+
+def _background_preload() -> None:
+    """컨테이너 기동 직후 백그라운드에서 Qwen3-TTS 1.7B를 미리 올려 첫 요청 대기 시간을 제거합니다."""
+    if not PRELOAD_GPU_MODEL or not _can_use_qwen_gpu():
+        return
+    try:
+        with _lock:
+            _ensure_qwen_model()
+    except Exception as exc:
+        log.warning("Background Qwen3-TTS preload skipped: %s", exc)
+
+
+if PRELOAD_GPU_MODEL:
+    threading.Thread(target=_background_preload, daemon=True, name="qwen3-preload").start()
 
 
 def _verify_token(x_internal_worker_token: Optional[str]) -> None:
