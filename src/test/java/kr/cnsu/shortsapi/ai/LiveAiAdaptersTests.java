@@ -779,13 +779,17 @@ class LiveAiAdaptersTests {
                     .contains("speaks clearly in Korean")
                     .contains("2027 수시 지금 지원하세요!");
 
-            // 문장 경계·어절 경계 깔끔 절단 검증 (단어 중간 잘림 방지)
+            // 문장 경계·어절 경계 깔끔 절단 검증 (짧은 초과 문장은 어미 보존, 과도한 장문은 어절 단위 깔끔 절단)
             assertThat(LiveScriptPlannerAdapter.clampKoreanNarration(
                     "높은 IT 취업률로 당신의 미래를 열어드립니다. 2027 수시 지금 시작하세요!", 24))
                     .isEqualTo("높은 IT 취업률로 당신의 미래를 열어드립니다.");
             assertThat(LiveScriptPlannerAdapter.clampKoreanNarration(
                     "등록금 0원 전액장학금으로 컴퓨터공학과를 지금 만나보세요", 24))
-                    .isEqualTo("등록금 0원 전액장학금으로 컴퓨터공학과를 지금");
+                    .isEqualTo("등록금 0원 전액장학금으로 컴퓨터공학과를 지금 만나보세요");
+            assertThat(LiveScriptPlannerAdapter.clampKoreanNarration(
+                    "등록금 0원 전액장학금으로 충남도립대학교 컴퓨터공학과 최첨단 실습실에서 지금 바로 만나보세요", 24))
+                    .doesNotEndWith("컴퓨터공학")
+                    .hasSizeLessThanOrEqualTo(34);
 
             // '남색 과잠'·'충남' 오인 방지 및 'Chungnam National University' 오번역 자동 교정 검증
             assertThat(LiveScriptPlannerAdapter.isMaleProtagonist("남색 과잠 입은 밝은 한국 여대생 선배")).isFalse();

@@ -160,12 +160,12 @@ services:
     ports:
       - "127.0.0.1:8104:8104"
 
-  # v7.0: 오픈소스 Supertone Supertonic 3 방송 성우 TTS 사이드카 ($0 무료 로컬, CPU ONNX · GPU VRAM 0 MiB):
+  # v1.0.5: 오픈소스 방송 성우 TTS 사이드카 ($0 무료 로컬 · GPU 서버는 Dockerfile.gpu로 Qwen3-TTS 1.7B 가속, CPU 환경은 Supertonic 3 자동 폴백):
   # docker compose --profile tvcf up -d tts-worker
   tts-worker:
     build:
       context: ./docker/tts-worker
-      dockerfile: Dockerfile
+      dockerfile: ${TTS_DOCKERFILE:-Dockerfile}
     container_name: cnsu-shorts-tts
     profiles: ["tvcf", "gpu"]
     restart: unless-stopped
@@ -173,10 +173,14 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 2g
+    mem_limit: ${TTS_MEM_LIMIT:-2g}
     environment:
       SUPERTONIC_MODEL_DIR: /models/supertonic
       SUPERTONIC_STEPS: ${SUPERTONIC_STEPS:-8}
+      TTS_ENGINE: ${TTS_ENGINE:-auto}
+      QWEN_TTS_MODEL: ${QWEN_TTS_MODEL:-Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice}
+      TTS_IDLE_UNLOAD_SECONDS: ${TTS_IDLE_UNLOAD_SECONDS:-150}
+      OLLAMA_API_URL: http://ollama:11434
       INTERNAL_WORKER_TOKEN: ${INTERNAL_WORKER_TOKEN:-}
     volumes:
       - tts_cache:/models

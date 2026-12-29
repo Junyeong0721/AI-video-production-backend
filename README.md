@@ -1,6 +1,6 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v1.0.4`** — 백엔드 API **`v1.0.4`** · 프론트엔드 **`v1.0.4`**, SemVer `MAJOR.MINOR.PATCH` 기준)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v1.0.5`** — 백엔드 API **`v1.0.5`** · 프론트엔드 **`v1.0.5`**, SemVer `MAJOR.MINOR.PATCH` 기준)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
 > **처음 내려받는 팀원·개발자라면?**
 > GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
@@ -11,19 +11,20 @@
 
 | 영역 | 저장소 / URL | 기술 스택 |
 | --- | --- | --- |
-| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V17`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `qwen2.5:14b` / `exaone3.5:7.8b`) + 로컬 VLM(`qwen2.5vl:7b` Vision QA + `qwen2.5:14b` 매력도 심사), GPU `whisper.cpp` CUDA(`0.27s`), GPU `MusicGen` CUDA + 방송 `sidechaincompress` 덕킹, GPU `RVM` 인물 분리·9:16 스마트 리프레임, GPU `MMAudio` 44.1kHz Foley, `Remotion` VP8 720p LRU 캐시(5.7배 가속), `Supertonic 3` CPU ONNX 방송 성우(`0 MiB VRAM`), `Kling 4.0 / 4.0 Flash` 연속 멀티샷, `FFmpeg` 단일 패스 마스터링 |
+| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V17`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `qwen2.5:14b` / `exaone3.5:7.8b`) + 로컬 VLM(`qwen2.5vl:7b` Vision QA + `qwen2.5:14b` 매력도 심사), GPU `whisper.cpp` CUDA(`0.27s`), GPU `MusicGen` CUDA + 방송 `sidechaincompress` 덕킹, GPU `RVM` 인물 분리·9:16 스마트 리프레임, GPU `MMAudio` 44.1kHz Foley, `Remotion` VP8 720p LRU 캐시(5.7배 가속), RTX 4090 GPU `Qwen3-TTS 1.7B` 방송 성우(유휴 `0 MiB VRAM` 자동 해제 · CPU `Supertonic 3` 폴백), `Kling 4.5 Preview / 4.0 / 4.0 Flash` 연속 멀티샷, `FFmpeg` 단일 패스 마스터링 |
 | **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`45/45` 통과) |
 | **Frontend 미리보기** | https://admission-shorts-studio.vercel.app | Vercel 자동 배포 |
 
 ---
 
-## 버전 관리 정책 및 변경 이력 (SemVer `v1.0.4`)
+## 버전 관리 정책 및 변경 이력 (SemVer `v1.0.5`)
 
 > **버전 규칙 (`MAJOR.MINOR.PATCH`)**: 과제 목표 1차 완성 = **`v1.0.0`** · 주요 기능/마일스톤 = **2자리(`0.Y.0`, `1.Y.0`)** · 소규모 품질 패치/수정 = **3자리(`1.0.Z`)**. 전체 상세 이력은 [`CHANGELOG.md`](./CHANGELOG.md) 참고.
 
 | 버전 | 날짜 | 구분 | 핵심 내용 |
 | :---: | :---: | :---: | --- |
-| **`v1.0.4`** | 2026-12-29 | 패치 (3자리) | **현재 운영 버전** — 학과 추천 4장 내 신축 기숙사(열정관 `FACILITY`) 자동 포함·강제 매칭, 방안 B 학과 DNA/실습 액션 강화(`#37 60→71점`), 매력도 심사 객관화, 전 시스템·산출물 SemVer 통일 |
+| **`v1.0.5`** | 2026-12-29 | 패치 (3자리) | **현재 운영 버전** — 방송 성우 TTS RTX 4090 GPU `Qwen3-TTS 1.7B`(`Sohee`/`Ryan` 감정 연출 · 유휴 `0 MiB VRAM` · CPU 폴백) 업그레이드, BGM 덕킹·보이스 EQ 자연화, `Kling 4.5 Preview`(`kling-4.5-preview` `/image-to-video`·45초·1080p) 정식 지원 |
+| **`v1.0.4`** | 2026-12-29 | 패치 (3자리) | 학과 추천 4장 내 신축 기숙사(열정관 `FACILITY`) 자동 포함·강제 매칭, 방안 B 학과 DNA/실습 액션 강화(`#37 60→71점`), 매력도 심사 객관화, 전 시스템·산출물 SemVer 통일 |
 | **`v1.0.3`** | 2026-12-29 | 패치 (3자리) | Pre-Flight 스토리 강화 단조 비하락(Non-Regression) 가드(뷰티 페르소나 `60→82점`), 인접 컷 어미 반복 차단, `'~해?'` 존댓말 교정 |
 | **`v1.0.2`** | 2026-12-29 | 패치 (3자리) | 한국어 반말(`~할까?`/`~보자!`)·말줄임표 자동 교정 + 14개 학과 영문 약어(`3D/AI/VR/CAD/PLC/CPR` 등) Supertonic 3 발음 정규화 |
 | **`v1.0.1`** | 2026-12-29 | 패치 (3자리) | 시네마 무테두리 흰 자막 기본화, 방안 B 메타 지문·따옴표 제거, `CAMPUS_EXTERIOR` 가짜 영문 간판 생성 차단 |

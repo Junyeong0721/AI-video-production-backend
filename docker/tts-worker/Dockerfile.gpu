@@ -1,0 +1,49 @@
+# =============================================================================
+# CNSU RTX 4090 GPU Broadcast Voiceover Worker (v1.0.5)
+# - Primary: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice (CUDA bf16, ~3.9GB VRAM, auto idle unload -> 0 MiB)
+# - Fallback: Supertone Supertonic 3 CPU ONNX
+# =============================================================================
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/models \
+    HF_HOME=/models/hf \
+    SUPERTONIC_MODEL_DIR=/models/supertonic \
+    SUPERTONIC_STEPS=8 \
+    TTS_ENGINE=auto \
+    QWEN_TTS_MODEL=Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+    TTS_IDLE_UNLOAD_SECONDS=150 \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    OMP_NUM_THREADS=4
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    sox \
+    libsox-fmt-all \
+    libsndfile1 \
+    ffmpeg \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 1000 -s /usr/sbin/nologin appuser
+
+RUN pip install --no-cache-dir \
+    "qwen-tts" \
+    "supertonic>=1.0.0" \
+    "fastapi>=0.115,<1.0" \
+    "uvicorn[standard]>=0.32,<1.0" \
+    "numpy>=1.26,<3.0" \
+    "scipy>=1.13" \
+    "soundfile>=0.12" \
+    "onnxruntime>=1.19"
+
+COPY app.py /app/app.py
+
+RUN mkdir -p /models/hf /models/supertonic \
+    && chown -R appuser:appuser /app /models
+
+USER appuser
+
+EXPOSE 8105
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8105", "--workers", "1"]

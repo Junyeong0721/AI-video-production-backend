@@ -177,7 +177,7 @@ class MediaAndFfmpegPipelineTests {
         assertThat(filterArg).contains("[2:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[atts]");
         assertThat(filterArg).contains("volume=0.30,afade=t=in:st=0:d=0.35,afade=t=out:");
         assertThat(filterArg).contains("curve=qsin[abgm_pre]");
-        assertThat(filterArg).contains("sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm]");
+        assertThat(filterArg).contains("sidechaincompress=threshold=0.035:ratio=2.6:attack=40:release=550:makeup=1[abgm]");
         assertThat(filterArg).contains("[aspeech][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
         assertThat(filterArg).contains("[amixed]loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.82:level=disabled:attack=5:release=50[aout]");
         assertThat(ttsMixCmd).contains("192k");

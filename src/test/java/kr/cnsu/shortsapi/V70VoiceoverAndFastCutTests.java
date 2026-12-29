@@ -55,6 +55,7 @@ class V70VoiceoverAndFastCutTests {
                     "sampleRate", 44100,
                     "durationSec", 15.0,
                     "voiceUsed", "F1",
+                    "engineUsed", "qwen3-tts-1.7b",
                     "cues", List.of(
                             Map.of("index", 1, "startSec", 0.22, "endSec", 4.10, "text", "등록금 0원, 충남도립대!"),
                             Map.of("index", 2, "startSec", 4.40, "endSec", 9.20, "text", "실무 중심 컴퓨터공학과에서 미래를 코딩하세요.")
@@ -93,6 +94,7 @@ class V70VoiceoverAndFastCutTests {
             assertThat(result.exactCues()).hasSize(2);
             assertThat(result.exactCues().get(0).startSec()).isEqualTo(0.22);
             assertThat(result.exactCues().get(1).endSec()).isEqualTo(9.20);
+            assertThat(result.summaryLog()).contains("Qwen3-TTS GPU");
         } finally {
             server.stop(0);
         }
@@ -175,6 +177,94 @@ class V70VoiceoverAndFastCutTests {
         RecomposeMotionRequestDto parsed = MAPPER.readValue(json, RecomposeMotionRequestDto.class);
         assertThat(parsed.reRecordVoiceover()).isTrue();
         assertThat(parsed.ttsVoice()).isEqualTo("supertonic_m1");
+    }
+
+    @Test
+    @DisplayName("v1.0.5 Kling 4.5 Preview: /image-to-video 라우팅, 45초 단일 패스, 1080p 해상도 보정 및 단가 계산 검증")
+    void kling45PreviewRoutesToImageToVideoWith1080pAnd45sCap(@TempDir Path tempDir) throws Exception {
+        AiPipelineProperties props = new AiPipelineProperties();
+        props.getKling().setModel("kling-4.5-preview");
+        assertThat(AiPipelineProperties.KlingProperties.isPathBasedModel("kling-4.5-preview")).isTrue();
+        assertThat(AiPipelineProperties.KlingProperties.isKling45Model("kling-4.5-preview")).isTrue();
+        assertThat(props.getKling().resolveMaxSingleClipSec(VideoResolution.P720)).isEqualTo(45);
+        assertThat(props.getKling().ratePerSecUsd(VideoResolution.P720)).isEqualByComparingTo("0.246");
+
+        AtomicReference<String> hitPath = new AtomicReference<>();
+        AtomicReference<String> submitBody = new AtomicReference<>();
+        byte[] fakeMp4 = new byte[] {
+                0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p',
+                'i', 's', 'o', 'm', 0x00, 0x00, 0x02, 0x00,
+                'i', 's', 'o', 'm', 'i', 's', 'o', '2'
+        };
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        int port = server.getAddress().getPort();
+        server.createContext("/image-to-video/kling-4.5-preview", exchange -> {
+            hitPath.set(exchange.getRequestURI().getPath());
+            submitBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            byte[] out = """
+                    {"code":0,"message":"SUCCEED","data":{"id":"k45-task-1","status":"submitted"}}
+                    """.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.createContext("/tasks", exchange -> {
+            String resp = "{\"code\":0,\"data\":[{\"id\":\"k45-task-1\",\"status\":\"succeeded\","
+                    + "\"outputs\":[{\"type\":\"video\",\"url\":\"http://127.0.0.1:" + port + "/k45.mp4\"}],"
+                    + "\"billing\":[{\"charge_type\":\"unit\",\"amount\":\"31.4\"}]}]}";
+            byte[] out = resp.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.createContext("/k45.mp4", exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "video/mp4");
+            exchange.sendResponseHeaders(200, fakeMp4.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(fakeMp4);
+            }
+        });
+        server.start();
+        try {
+            props.getKling().setBaseUrl("http://127.0.0.1:" + port);
+            props.getKling().setApiKey("test-k45-key");
+            props.getKling().setAllowPrivateDownloadUrls(true);
+            props.getKling().setPollIntervalMs(10L);
+
+            LocalFileStorageService storage = new LocalFileStorageService(tempDir.toString());
+            // 320x320 valid PNG reference image so prepareReferenceImageBase64 succeeds
+            java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(320, 320, java.awt.image.BufferedImage.TYPE_INT_RGB);
+            ByteArrayOutputStream pngBuf = new ByteArrayOutputStream();
+            javax.imageio.ImageIO.write(img, "png", pngBuf);
+            storage.storeBytes("photos/campus.png", pngBuf.toByteArray());
+
+            LiveVideoGeneratorAdapter adapter = new LiveVideoGeneratorAdapter(props, storage, MAPPER);
+            List<ProposalSceneDto> scenes = List.of(
+                    new ProposalSceneDto(1, 10, "00:00~00:10", "오프닝", "#111827", null, "등록금 0원 충남도립대", "Campus sunlit view", null, "NARRATOR", null),
+                    new ProposalSceneDto(2, 10, "00:10~00:20", "엔딩", "#111827", null, "지금 지원하세요", "Students smiling", null, "A", null)
+            );
+            var result = adapter.generateContinuous(
+                    new VideoGeneratorAdapter.ContinuousGenerationCommand(
+                            45L, 1, 1, 20, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                            scenes,
+                            List.of(new VideoGeneratorAdapter.MultiShotRefImage("ref_1", "photos/campus.png", "CAMPUS_EXTERIOR", "캠퍼스")),
+                            Map.of(1, "ref_1"),
+                            null, "kling-native", true, true, false
+                    ),
+                    VideoGeneratorAdapter.CutTaskTracker.NONE
+            );
+
+            assertThat(hitPath.get()).isEqualTo("/image-to-video/kling-4.5-preview");
+            assertThat(submitBody.get()).contains("\"resolution\":\"1080p\"").contains("\"refer_image\"");
+            assertThat(result.interactionId()).isEqualTo("k45-task-1");
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static byte[] buildMinimalWavBytes() {

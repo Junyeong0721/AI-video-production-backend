@@ -71,14 +71,15 @@ public class FfmpegVideoComposerService {
     /** 모든 오디오 브랜치(클립·TTS·BGM·무음 소스)를 동일 규격으로 통일해 acrossfade/amix 불일치 오류를 막는 필터 체인 */
     private static final String AUDIO_NORM_FILTER = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo";
     /**
-     * v4.1 방송 성우 보이스 마스터링 EQ·디에서·컴프레서 체인 ($0 FFmpeg):
-     * 85Hz 이하 럼블 정리, 280Hz 먹먹한 공진 감쇄(-1.2dB), 2.8kHz 한국어 자음 명료도 부스트(+2.0dB),
-     * 6.8kHz 치찰음(ㅅ/ㅆ/ㅊ) 완화(-1.8dB), 2.6:1 글루 컴프레서(+1.5x 게인 보정)로 컷 간 음량 편차(LRA)를 밀도 있게 정리합니다.
+     * v1.0.5 방송 성우 보이스 마스터링 EQ·디에서·컴프레서 체인 ($0 FFmpeg):
+     * Qwen3-TTS GPU 성우의 자연스러운 호흡과 중저역 온기를 해치지 않으면서 85Hz 이하 럼블 정리,
+     * 280Hz 탁함 살짝 완화(-1.0dB), 2.8kHz 자음 명료도 보강(+1.2dB), 6.8kHz 치찰음 완화(-1.5dB),
+     * 부드러운 2.0:1 컴프레서로 컷 간 음량만 균일하게 정리합니다.
      */
     static final String BROADCAST_VOICE_EQ_FILTER =
-            "highpass=f=85,equalizer=f=280:t=q:w=1.2:g=-1.2,equalizer=f=2800:t=q:w=1.4:g=2.0,"
-                    + "equalizer=f=6800:t=q:w=2.0:g=-1.8,"
-                    + "acompressor=threshold=-18dB:ratio=2.6:attack=10:release=160:makeup=1.5";
+            "highpass=f=85,equalizer=f=280:t=q:w=1.2:g=-1.0,equalizer=f=2800:t=q:w=1.4:g=1.2,"
+                    + "equalizer=f=6800:t=q:w=2.0:g=-1.5,"
+                    + "acompressor=threshold=-18dB:ratio=2.0:attack=12:release=180:makeup=1.2";
     /**
      * 최종 오디오 마스터링 체인 (v1.0.1):
      * Kling 원본이 -12 LUFS / -0.1 dBFS로 과도하게 크게 마스터링되어 AAC 재인코딩 시 치찰음·클리핑이 발생하는 문제를 해소하기 위해
@@ -494,7 +495,7 @@ public class FfmpegVideoComposerService {
                         .append("[avoice][atts]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,asplit=2[aspeech][aspeech_sc];")
                         .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER)
                         .append(",volume=0.30,afade=t=in:st=0:d=0.35").append(bgmFadeOutExpr).append("[abgm_pre];")
-                        .append("[abgm_pre][aspeech_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm];")
+                        .append("[abgm_pre][aspeech_sc]sidechaincompress=threshold=0.035:ratio=2.6:attack=40:release=550:makeup=1[abgm];")
                         .append("[aspeech][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (ttsInputIndex >= 0) {
                 filter.append(";[").append(ttsInputIndex).append(":a]").append(AUDIO_NORM_FILTER).append(",volume=1.0[atts];")
@@ -503,7 +504,7 @@ public class FfmpegVideoComposerService {
                 filter.append(";[avoice]asplit=2[avoice_main][avoice_sc];")
                         .append("[").append(bgmInputIndex).append(":a]").append(AUDIO_NORM_FILTER)
                         .append(",volume=0.30,afade=t=in:st=0:d=0.35").append(bgmFadeOutExpr).append("[abgm_pre];")
-                        .append("[abgm_pre][avoice_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm];")
+                        .append("[abgm_pre][avoice_sc]sidechaincompress=threshold=0.035:ratio=2.6:attack=40:release=550:makeup=1[abgm];")
                         .append("[avoice_main][abgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
             } else if (clips.size() > 1 && req.bgmPreset() == BgmPresetCode.NONE) {
                 // 5초 부분 재생성 등 다중 클립 연결 시 Kling 네이티브 오디오 음량 편차를 부드럽게 평탄화 (v1.0)
@@ -2219,7 +2220,7 @@ public class FfmpegVideoComposerService {
                 fc.append('[').append(bgmIdx).append(":a]").append(AUDIO_NORM_FILTER)
                         .append(",atrim=0:").append(rawDurStr)
                         .append(",asetpts=PTS-STARTPTS,volume=0.30,afade=t=in:st=0:d=0.35").append(bgmFadeOutExpr).append("[abgm_pre];")
-                        .append("[abgm_pre][abase_sc]sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm];");
+                        .append("[abgm_pre][abase_sc]sidechaincompress=threshold=0.035:ratio=2.6:attack=40:release=550:makeup=1[abgm];");
                 mixInputs.append("[abase][abgm]");
                 mixCount += 2;
             } else if (hasAudio) {

@@ -99,7 +99,7 @@ class SubtitleAndFfmpegUnitTests {
         assertThat(joined).contains("acrossfade=d=0.3:c1=tri:c2=tri");
         assertThat(joined).contains("volume=0.30,afade=t=in:st=0:d=0.35,afade=t=out:");
         assertThat(joined).contains("curve=qsin[abgm_pre]");
-        assertThat(joined).contains("sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1[abgm]");
+        assertThat(joined).contains("sidechaincompress=threshold=0.035:ratio=2.6:attack=40:release=550:makeup=1[abgm]");
         assertThat(joined).contains("amix=inputs=2:duration=first:dropout_transition=2:normalize=0[amixed]");
         assertThat(joined).contains("[amixed]loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.82:level=disabled:attack=5:release=50[aout]");
         assertThat(joined).contains("-b:a 192k");

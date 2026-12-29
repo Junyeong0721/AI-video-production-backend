@@ -191,6 +191,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
         boolean pathBased = AiPipelineProperties.KlingProperties.isPathBasedModel(effectiveModel);
         boolean isFlash = AiPipelineProperties.KlingProperties.isFlashModel(effectiveModel);
+        boolean isKling45 = AiPipelineProperties.KlingProperties.isKling45Model(effectiveModel);
 
         String authHeader = resolveAuthHeader(pathBased);
         String primaryRefBase64 = prepareReferenceImageBase64(command.refPhotoStorageKey(), pathBased);
@@ -219,7 +220,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     command, effectiveModel, isFlash, resolution,
                     primaryRefBase64, secondaryRefBase64, promotedCharToRef1);
             submitPath = effectiveRefImage
-                    ? "/omni-video/" + effectiveModel
+                    ? (isKling45 ? "/image-to-video/" : "/omni-video/") + effectiveModel
                     : "/text-to-video/" + effectiveModel;
         } else {
             payload = buildLegacyV1Payload(command, effectiveModel, resolution, primaryRefBase64);
@@ -262,7 +263,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 command.requestId(), command.version(), command.sceneNo(), effectiveModel,
                 modeLabel, clipKey, originalApiFileName, pollResult.billingSummary());
 
-        int billedDuration = clampDurationSec(command.durationSec(), pathBased, isFlash);
+        int billedDuration = clampDurationSec(command.durationSec(), pathBased, isFlash, isKling45);
         BigDecimal fallbackCost = aiProperties.getKling().ratePerSecUsd(resolution)
                 .multiply(BigDecimal.valueOf(billedDuration))
                 .setScale(4, RoundingMode.HALF_UP);
@@ -318,6 +319,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String effectiveModel = aiProperties.getKling().resolveEffectiveModel(resolution);
         boolean pathBased = AiPipelineProperties.KlingProperties.isPathBasedModel(effectiveModel);
         boolean isFlash = AiPipelineProperties.KlingProperties.isFlashModel(effectiveModel);
+        boolean isKling45 = AiPipelineProperties.KlingProperties.isKling45Model(effectiveModel);
         if (!pathBased) {
             return VideoGeneratorAdapter.super.generateContinuous(command, safeTracker);
         }
@@ -355,7 +357,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         Map<String, Object> payload = buildKling4ContinuousPayload(
                 command, effectiveModel, isFlash, resolution, preparedRefs);
         String submitPath = effectiveRefImage
-                ? "/omni-video/" + effectiveModel
+                ? (isKling45 ? "/image-to-video/" : "/omni-video/") + effectiveModel
                 : "/text-to-video/" + effectiveModel;
 
         String taskId = null;
@@ -390,7 +392,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String modeLabel = effectiveRefImage
                 ? (preparedRefs.size() > 1 ? "omni-multishot-" + preparedRefs.size() + "ref" : "omni-multishot-ref")
                 : "t2v-multishot";
-        int billedDuration = clampDurationSec(command.totalDurationSec(), true, isFlash);
+        int billedDuration = clampDurationSec(command.totalDurationSec(), true, isFlash, isKling45);
         log.info("Stored continuous Kling clip req={} v{} seg={} dur={}s model={} mode={} physical={} original={} billing={}",
                 command.requestId(), command.version(), command.segmentIndex(), billedDuration,
                 effectiveModel, modeLabel, clipKey, originalApiFileName, pollResult.billingSummary());
@@ -445,18 +447,19 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             VideoResolution resolution,
             List<PreparedRefImage> preparedRefs
     ) {
-        int duration = clampDurationSec(command.totalDurationSec(), true, isFlash);
+        boolean isKling45 = AiPipelineProperties.KlingProperties.isKling45Model(effectiveModel);
+        int duration = clampDurationSec(command.totalDurationSec(), true, isFlash, isKling45);
         String ratio = command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode();
-        String resCode = isFlash ? "720p" : (resolution == VideoResolution.P1080 ? "1080p" : "720p");
+        String resCode = isFlash ? "720p" : (isKling45 || resolution == VideoResolution.P1080 ? "1080p" : "720p");
         String promptText = buildKling4ContinuousPrompt(command, preparedRefs, duration);
 
         Map<String, Object> settings = new LinkedHashMap<>();
-        // Kling 4.0은 참조 사진 유무(omni-video / text-to-video)와 무관하게 오디오 네이티브 설정을 일관 적용 (0장 누락 버그 수정)
+        // Kling 4.0 / 4.5은 참조 사진 유무와 무관하게 오디오 네이티브 설정을 일관 적용 (0장 누락 버그 수정)
         if (command.anyTalkingScene() || command.allowNativeBgm()) {
             settings.put("audio", "native");
         }
         settings.put("resolution", resCode);
-        if (!isFlash && effectiveModel.toLowerCase(Locale.ROOT).startsWith("kling-4.0")) {
+        if (!isFlash && (effectiveModel.toLowerCase(Locale.ROOT).startsWith("kling-4.0") || isKling45)) {
             settings.put("dynamic_range", "sdr");
         }
         settings.put("aspect_ratio", ratio);
@@ -849,9 +852,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             String secondaryRefBase64,
             boolean promotedCharToRef1
     ) {
-        int duration = clampDurationSec(command.durationSec(), true, isFlash);
+        boolean isKling45 = AiPipelineProperties.KlingProperties.isKling45Model(effectiveModel);
+        int duration = clampDurationSec(command.durationSec(), true, isFlash, isKling45);
         String ratio = command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode();
-        String resCode = isFlash ? "720p" : (resolution == VideoResolution.P1080 ? "1080p" : "720p");
+        String resCode = isFlash ? "720p" : (isKling45 || resolution == VideoResolution.P1080 ? "1080p" : "720p");
         String effectiveTag = promotedCharToRef1 ? "CHARACTER" : command.refSceneTag();
         String promptText = buildKling4Prompt(
                 syncSpeechDirective(enforceOpeningCampusOnly(command.visualPromptEn(), command.sceneNo()),
@@ -865,12 +869,12 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         );
 
         Map<String, Object> settings = new LinkedHashMap<>();
-        // Kling 4.0 단일 컷도 0장 첨부(text-to-video) 포함 오디오 네이티브 설정 일관 적용
+        // Kling 4.0 / 4.5 단일 컷도 0장 첨부(text-to-video) 포함 오디오 네이티브 설정 일관 적용
         if (command.talkingScene() || command.allowNativeBgm()) {
             settings.put("audio", "native");
         }
         settings.put("resolution", resCode);
-        if (!isFlash && effectiveModel.toLowerCase(Locale.ROOT).startsWith("kling-4.0")) {
+        if (!isFlash && (effectiveModel.toLowerCase(Locale.ROOT).startsWith("kling-4.0") || isKling45)) {
             settings.put("dynamic_range", "sdr");
         }
         settings.put("aspect_ratio", ratio);
@@ -1288,13 +1292,13 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
 
     /**
      * 모델별 API 허용 길이 범위로 요청 초(durationSec)를 보정합니다.
-     * 레거시 v1은 최소 5초, Kling 4.0 Flash는 3~20초, Kling 4.0 표준은 3~30초를 지원합니다.
+     * 레거시 v1은 최소 5초, Kling 4.0 Flash는 3~20초, Kling 4.0 표준은 3~30초, Kling 4.5 Preview는 3~45초를 지원합니다.
      */
-    private static int clampDurationSec(int requestedSec, boolean pathBased, boolean isFlash) {
+    private static int clampDurationSec(int requestedSec, boolean pathBased, boolean isFlash, boolean isKling45) {
         if (!pathBased) {
             return Math.max(5, requestedSec);
         }
-        int maxSec = isFlash ? 20 : 30;
+        int maxSec = isKling45 ? 45 : (isFlash ? 20 : 30);
         return Math.max(3, Math.min(maxSec, requestedSec));
     }
 
@@ -1637,7 +1641,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             case 1102 ->
                     "Kling API 리소스 패키지(유닛)가 소진되었거나 만료되었습니다.";
             case 1103 ->
-                    "현재 계정의 리소스 패키지에서 지원하지 않는 모델입니다. (Trial 패키지는 kling-4.0 / kling-4.0-flash 전용)";
+                    "현재 계정의 리소스 패키지에서 지원하지 않는 모델입니다. (Trial 패키지는 kling-4.5-preview / kling-4.0 / kling-4.0-flash 전용)";
             case 1300, 1301 ->
                     "Kling 콘텐츠 안전 정책에 의해 프롬프트 또는 참조 이미지가 차단되었습니다.";
             case 1302, 1303 ->

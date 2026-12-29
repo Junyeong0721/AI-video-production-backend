@@ -54,7 +54,7 @@ class P1P2QualityTests {
         String joined = String.join(" ", cmd);
 
         assertTrue(joined.contains("-stream_loop -1"), "TVCF BGM은 루프 입력으로 연결되어야 함");
-        assertTrue(joined.contains("sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1"),
+        assertTrue(joined.contains("sidechaincompress=threshold=0.035:ratio=2.6:attack=40:release=550:makeup=1"),
                 "TVCF BGM은 방송급 사이드체인 덕킹을 적용해야 함: " + joined);
         assertTrue(joined.contains("loudnorm=I=-16"), "최종 마스터 오디오 -16 LUFS 정규화 유지");
         assertTrue(joined.contains("alimiter=limit=0.82"), "피크 클리핑 방지 리미터 유지");
@@ -162,7 +162,7 @@ class P1P2QualityTests {
                 null);
         List<String> cmd = composer.buildCleanMasterCommand(req, out);
         String joined = String.join(" ", cmd);
-        assertTrue(joined.contains("sidechaincompress=threshold=0.03:ratio=4.5:attack=25:release=320:makeup=1"),
+        assertTrue(joined.contains("sidechaincompress=threshold=0.035:ratio=2.6:attack=40:release=550:makeup=1"),
                 "일반 파이프라인 BGM도 사이드체인 덕킹 적용: " + joined);
     }
 

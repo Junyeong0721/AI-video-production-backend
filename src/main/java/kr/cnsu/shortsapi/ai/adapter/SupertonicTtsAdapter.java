@@ -70,13 +70,14 @@ public class SupertonicTtsAdapter implements TtsSynthesizerAdapter {
                 .build();
     }
 
-    /** 선택된 보이스 코드가 외부 방송 성우 보이스오버(Supertonic 3) 모드인지 판별합니다. */
+    /** 선택된 보이스 코드가 외부 방송 성우 보이스오버(Qwen3-TTS GPU / Supertonic 3) 모드인지 판별합니다. */
     public static boolean isExternalVoiceoverVoice(String ttsVoice) {
         if (ttsVoice == null || ttsVoice.isBlank()) {
             return false;
         }
         String norm = ttsVoice.trim().toLowerCase(Locale.ROOT);
         return norm.startsWith("supertonic_")
+                || norm.startsWith("qwen_")
                 || norm.startsWith("studio_vo_")
                 || norm.startsWith("방송 성우");
     }
@@ -192,7 +193,7 @@ public class SupertonicTtsAdapter implements TtsSynthesizerAdapter {
 
             int timeoutSec = (aiProperties.getTts() != null && aiProperties.getTts().getTimeoutSeconds() > 5)
                     ? aiProperties.getTts().getTimeoutSeconds()
-                    : 60;
+                    : 120;
             String normalizedBase = baseUri.toString().replaceAll("/+$", "");
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(normalizedBase + "/synthesize-cuts"))
                     .timeout(Duration.ofSeconds(timeoutSec))
@@ -250,10 +251,12 @@ public class SupertonicTtsAdapter implements TtsSynthesizerAdapter {
             }
 
             String voiceLabel = KlingNativeAudioAdapter.describeVoiceProfile(ttsVoice);
-            String summary = "방송 성우 보이스오버 합성 완료 (" + voiceLabel + " · "
+            String engineUsed = json.get("engineUsed") instanceof String s && !s.isBlank() ? s.trim() : "supertonic-3";
+            String engineBadge = engineUsed.startsWith("qwen3") ? "Qwen3-TTS GPU" : "Supertonic 3";
+            String summary = "방송 성우 보이스오버 합성 완료 (" + engineBadge + " · " + voiceLabel + " · "
                     + String.format(Locale.US, "%.1f", durationSec) + "초 · " + exactCues.size() + "컷 정밀 싱크 · $0)";
-            log.info("Supertonic 3 voiceover synthesized for req #{} v{}: key={} dur={}s cues={}",
-                    requestId, version, storageKey, String.format(Locale.US, "%.2f", durationSec), exactCues.size());
+            log.info("Broadcast voiceover ({}) synthesized for req #{} v{}: key={} dur={}s cues={}",
+                    engineUsed, requestId, version, storageKey, String.format(Locale.US, "%.2f", durationSec), exactCues.size());
             return new TimedTtsResult(
                     storageKey,
                     publicUrl,

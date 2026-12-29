@@ -137,16 +137,19 @@ public class AiPipelineProperties {
         /** SSRF 방어: 운영에서는 반드시 false. 로컬 Mock HTTP 테스트에서만 true 허용 */
         private boolean allowPrivateDownloadUrls = false;
 
-        /** 요청 해상도·실효 모델 기준 1회 Kling API 호출로 생성 가능한 최대 연속 초수 (Kling 4.0=30초, Flash=20초, 레거시=5초) */
+        /** 요청 해상도·실효 모델 기준 1회 Kling API 호출로 생성 가능한 최대 연속 초수 (Kling 4.5=45초, Kling 4.0=30초, Flash=20초, 레거시=5초) */
         public int resolveMaxSingleClipSec(VideoResolution resolution) {
             String effective = resolveEffectiveModel(resolution);
             if (!isPathBasedModel(effective)) {
                 return 5;
             }
+            if (isKling45Model(effective)) {
+                return 45;
+            }
             return isFlashModel(effective) ? 20 : 30;
         }
 
-        /** 신규 경로 기반 모델(/text-to-video/{model}, /omni-video/{model}, GET /tasks) 여부 판별 */
+        /** 신규 경로 기반 모델(/text-to-video/{model}, /omni-video/{model}, /image-to-video/{model}, GET /tasks) 여부 판별 */
         public static boolean isPathBasedModel(String modelName) {
             if (modelName == null || modelName.isBlank()) {
                 return true;
@@ -155,6 +158,15 @@ public class AiPipelineProperties {
             return m.startsWith("kling-4.")
                     || m.startsWith("kling-3.")
                     || m.startsWith("kling-2.");
+        }
+
+        /**
+         * Kling 4.5 계열({@code kling-4.5-preview} 등) 여부 판별.
+         * Kling 4.5 Preview는 참조 이미지 요청 시 {@code /image-to-video/kling-4.5-preview} 경로를 사용하고,
+         * 480p(Draft 0.42 Units/s) · 1080p(1.57 Units/s) 해상도와 최대 45초 단일 패스를 지원합니다.
+         */
+        public static boolean isKling45Model(String modelName) {
+            return modelName != null && modelName.trim().toLowerCase(Locale.ROOT).startsWith("kling-4.5");
         }
 
         /**
@@ -179,6 +191,7 @@ public class AiPipelineProperties {
 
         /**
          * Kling 공식 API 단가표(2026-12 실측) 기준 초당 USD 단가를 반환합니다.
+         * - kling-4.5-preview (1080p): 1.57 Units/s ($0.246/s) | (480p draft: 0.42 Units/s)
          * - kling-4.0-flash (720p): 0.6 Units/s ($0.094/s)
          * - kling-4.0 (720p): 1.0 Unit/s ($0.157/s) | (1080p): 1.5 Units/s ($0.235/s)
          * - 레거시 kling-v*: 720p $0.084/s | 1080p $0.118/s
@@ -189,6 +202,9 @@ public class AiPipelineProperties {
                 return resolution == VideoResolution.P1080
                         ? new BigDecimal("0.118")
                         : new BigDecimal("0.084");
+            }
+            if (isKling45Model(effective)) {
+                return new BigDecimal("0.246");
             }
             if (isFlashModel(effective)) {
                 return new BigDecimal("0.094");
@@ -240,15 +256,15 @@ public class AiPipelineProperties {
     }
 
     /**
-     * v7.0 방송 성우 보이스오버(Supertonic 3 ONNX CPU · $0 무료 로컬) 설정 (`app.ai.tts.*`).
+     * v1.0.5 방송 성우 보이스오버(RTX 4090 Qwen3-TTS 1.7B GPU + Supertonic 3 CPU 폴백 · $0 무료 로컬) 설정 (`app.ai.tts.*`).
      */
     @Getter
     @Setter
     public static class TtsProperties {
-        /** 로컬/Docker Supertonic 3 HTTP 엔드포인트 (예: http://tts-worker:8105 · 미지정 시 Kling 네이티브 음성 자동 폴백) */
+        /** 로컬/Docker 방송 성우 TTS HTTP 엔드포인트 (예: http://tts-worker:8105 · 미지정 시 Kling 네이티브 음성 자동 폴백) */
         private String apiUrl = "";
-        /** TTS HTTP 합성 타임아웃(초, 기본 60초) */
-        private int timeoutSeconds = 60;
+        /** TTS HTTP 합성 타임아웃(초, 기본 120초 — GPU 콜드 로드 및 6컷 연속 합성 여유) */
+        private int timeoutSeconds = 120;
         /** 방송 성우 기본 보이스 ID (supertonic_f1: 밝은 여성 · supertonic_f2: 차분한 여성 · supertonic_m1: 신뢰감 남성 · supertonic_m2: 에너제틱 남성) */
         private String defaultVoice = "supertonic_f1";
     }
