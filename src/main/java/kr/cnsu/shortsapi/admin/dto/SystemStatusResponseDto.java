@@ -9,7 +9,7 @@ package kr.cnsu.shortsapi.admin.dto;
  *   <li>보안 규칙: API 키 원문·접두사·비밀번호 등 민감 시크릿은 절대 포함하지 않고 연결/설정 여부(boolean)와 모드명만 반환합니다.</li>
  * </ul>
  *
- * @param appVersion    백엔드 배포 버전 문자열 (예: "v2.33")
+ * @param appVersion    백엔드 배포 버전 문자열 (SemVer, 예: "v1.0.4")
  * @param serverTimeKst 응답 생성 시점의 서버 KST 시각 ("yyyy-MM-dd HH:mm:ss")
  * @param javaVersion   실행 중인 JVM 버전
  * @param aiMode        전체 AI 파이프라인 실행 모드 ({@code stub} | {@code live})

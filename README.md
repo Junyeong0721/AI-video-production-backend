@@ -1,6 +1,6 @@
 # AI-video-production-backend (`shortsapi`)
 
-충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 정식 **`v1.0`** — 백엔드 API **`v1.0`** · 프론트엔드 **`v1.0`**)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
+충남도립대학교 입시 홍보영상 자동 제작 포털(**Admission Shorts Studio**, 현재 **`v1.0.4`** — 백엔드 API **`v1.0.4`** · 프론트엔드 **`v1.0.4`**, SemVer `MAJOR.MINOR.PATCH` 기준)의 **Spring Boot 4.2.0 / Java 21 / PostgreSQL 16** 백엔드 API · 비동기 AI 파이프라인 워커 저장소입니다.
 
 > **처음 내려받는 팀원·개발자라면?**
 > GPU나 유료 Kling API 키가 없어도 **`0원` 완전 무료 테스트 모드(`stub`)** 또는 **로컬 GPU `Ollama` 프롬프트 코치만 실연동하는 0원 안전 QA 모드(`APP_AI_MODE=stub` + `APP_LLM_MODE=live`)**로 모든 화면(S01~S08)과 API를 즉시 테스트할 수 있습니다. 아래 [로컬 테스트 빠른 시작 가이드](#로컬-테스트-빠른-시작-가이드-처음부터-실행하기)를 순서대로 따라 하세요.
@@ -11,15 +11,33 @@
 
 | 영역 | 저장소 / URL | 기술 스택 |
 | --- | --- | --- |
-| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V15`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `qwen2.5:14b` · 8GB VRAM 대안 `exaone3.5:7.8b`) + 로컬 VLM(`qwen2.5vl:7b` Vision QA + `qwen2.5:14b` 수험생·공모전 심사 QA), GPU `whisper.cpp` CUDA(`0.27s`), GPU `MusicGen` CUDA(`2.6~3.9s` + 방송 `sidechaincompress` 덕킹), GPU `RVM` 인물 분리·아트디렉터 자동 배치, GPU `MMAudio` 44.1kHz B-roll Foley(`0 MiB` 유휴 VRAM), `Remotion v4.1` 16:9/9:16 쇼츠 안전존 키네틱 모션(`StudioFrame`/`NeonPop`/`RelayGame`/`CinemaTrailer`)·애니메이션 엔딩카드, `Kling 4.0 / 4.0 Flash` (연속 멀티샷 10~30초 · `L-Cut Action-VO` · 의상 전환 아크 · 3회 CDN 재시도 · 네이티브 한국어 음성), `FFmpeg` (`1080p CAS` + 시네마 색보정 + 방송 성우 EQ `LRA 8.5 LU` · **205/205 통과**) |
-| **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`44/44` 통과) |
+| **Backend (본 저장소)** | `https://github.com/Junyeong0721/AI-video-production-backend` | Spring Boot 4.2.0, Java 21, Gradle 9, PostgreSQL `16.16`, Flyway(`V1`~`V17`), Spring Security (JWT), 로컬 GPU LLM(`Ollama` `qwen2.5:14b` / `exaone3.5:7.8b`) + 로컬 VLM(`qwen2.5vl:7b` Vision QA + `qwen2.5:14b` 매력도 심사), GPU `whisper.cpp` CUDA(`0.27s`), GPU `MusicGen` CUDA + 방송 `sidechaincompress` 덕킹, GPU `RVM` 인물 분리·9:16 스마트 리프레임, GPU `MMAudio` 44.1kHz Foley, `Remotion` VP8 720p LRU 캐시(5.7배 가속), `Supertonic 3` CPU ONNX 방송 성우(`0 MiB VRAM`), `Kling 4.0 / 4.0 Flash` 연속 멀티샷, `FFmpeg` 단일 패스 마스터링 |
+| **Frontend** | `https://github.com/tjgksmf1012/AI-video-production-frontend` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, Radix UI, Vitest (`45/45` 통과) |
 | **Frontend 미리보기** | https://admission-shorts-studio.vercel.app | Vercel 자동 배포 |
 
 ---
 
-## 최근 주요 변경 사항 (정식 `v1.0` 기준)
+## 버전 관리 정책 및 변경 이력 (SemVer `v1.0.4`)
 
-| 날짜 | 버전 / PR | 핵심 내용 |
+> **버전 규칙 (`MAJOR.MINOR.PATCH`)**: 과제 목표 1차 완성 = **`v1.0.0`** · 주요 기능/마일스톤 = **2자리(`0.Y.0`, `1.Y.0`)** · 소규모 품질 패치/수정 = **3자리(`1.0.Z`)**. 전체 상세 이력은 [`CHANGELOG.md`](./CHANGELOG.md) 참고.
+
+| 버전 | 날짜 | 구분 | 핵심 내용 |
+| :---: | :---: | :---: | --- |
+| **`v1.0.4`** | 2026-12-29 | 패치 (3자리) | **현재 운영 버전** — 학과 추천 4장 내 신축 기숙사(열정관 `FACILITY`) 자동 포함·강제 매칭, 방안 B 학과 DNA/실습 액션 강화(`#37 60→71점`), 매력도 심사 객관화, 전 시스템·산출물 SemVer 통일 |
+| **`v1.0.3`** | 2026-12-29 | 패치 (3자리) | Pre-Flight 스토리 강화 단조 비하락(Non-Regression) 가드(뷰티 페르소나 `60→82점`), 인접 컷 어미 반복 차단, `'~해?'` 존댓말 교정 |
+| **`v1.0.2`** | 2026-12-29 | 패치 (3자리) | 한국어 반말(`~할까?`/`~보자!`)·말줄임표 자동 교정 + 14개 학과 영문 약어(`3D/AI/VR/CAD/PLC/CPR` 등) Supertonic 3 발음 정규화 |
+| **`v1.0.1`** | 2026-12-29 | 패치 (3자리) | 시네마 무테두리 흰 자막 기본화, 방안 B 메타 지문·따옴표 제거, `CAMPUS_EXTERIOR` 가짜 영문 간판 생성 차단 |
+| **`v1.0.0`** | 2026-12-29 | **1차 정식 완성** | **과제 목표 범위 1차 완성** — 교내 RTX 4090 실서버 10컨테이너 통합 배포, 30초 6컷 플래그십(`#45`)·무료 리마스터(`#38`)·9:16 RVM 변환 검증 및 최종 산출물 5종 완결 |
+| `v0.5.0` | 2026-12-28 | 마일스톤 (2자리) | `Remotion` VP8 LRU 캐시(5.7배 가속)·`RVM` 9:16 리프레임·`MMAudio` Foley·`Supertonic 3` 성우·14개 학과 DNA·Pre-Flight 심사(`V14~V17`) |
+| `v0.4.0` | 2026-12-23 | 마일스톤 (2자리) | RTX 4090 GPU `whisper.cpp` CUDA(`0.27s`)·`MusicGen` AI BGM·공식 사진 6중 정제·버전 스냅샷(`V8~V13`)·중간 시연 |
+| `v0.3.0` | 2026-12-16 | 마일스톤 (2자리) | Kling 4.0 실연동·연속 멀티샷·5초 슬라이스·방안 A/B 재촬영·보안/비용 원장(`V6~V7`)·18라운드 QA |
+| `v0.2.0` | 2026-12-09 | 마일스톤 (2자리) | 포털 `SC-01~SC-08`·백엔드 코어 REST API·Ollama 10항목 코치·권한 매트릭스(`V2~V5`)·중간 설계 확정 |
+| `v0.1.0` | 2026-12-02 | 마일스톤 (2자리) | 초기 기획·AI 모델 비교·PostgreSQL 16 스키마(`V1` 17테이블)·화면설계 와이어프레임 확정 |
+
+<details>
+<summary>세부 개발 스프린트 기록 (2026-12-04 ~ 12-24 원문 보존)</summary>
+
+| 날짜 | 내부 기록 | 핵심 내용 |
 | --- | --- | --- |
 | 2026-12-24 | **`v4.1 ~ v4.1.2` (9:16 세로 쇼츠 안전 존 · 의상 전환 아크 · 발화 밀도 · S08 9종 엔진 진단)** | **YouTube Shorts / Instagram Reels `9:16 (1080×1920)` 완벽 대응 및 실운영 복원력 고도화 (`V1`~`V15` 무변경, 추가 유료 API `$0`)** — ① **`9:16` 크로스플랫폼 공식 세이프존 전면 적용**(Remotion 5종 `StudioFrame`/`NeonPop`/`CinemaTrailer`/`RelayGame`/`EndingCard` 상단 UI·하단 채널 바 회피 및 세로 `sideCard` 수평 충돌 해소 · `EndingCard` 단줄 브랜드 배지 · ASS 자막 `176/176/450` 대칭 중앙 정렬 · AI 워터마크 단변 기준 `24px` 보정) · ② **중반/엔딩 컷 발화 밀도 보정 & 방송 컴프레서(`2.6:1`)**(5~10자 초단문 자동 확장 + `+0.3s` 즉각 발화 + 3안 핵심 숫자·학과명 필수 보존으로 `LRA 20.9 LU → 8.5 LU` 대폭 안정화) · ③ **스토리 연계 전공 실습복 변신 아크(`resolvePracticeAttireArcNote`)**(1컷 사복 → 2·3컷 무로고 셰프복/네이비 소방 안전조끼 매치컷 변신 실연동 검증 `#40`) · ④ **S08 RTX 4090 무료 스튜디오 엔진 실시간 `/health` 진단(`studio.*`)** 신설(`Remotion`·`RVM`·`MMAudio`·`Vision+수험생 QA`·`1080p CAS`·공모전 프리셋 4종) · ⑤ **Kling 해외 CDN 다운로드 3회 자동 재시도** + 소방/실전/팀워크 TVCF 헤드라인 정제 (**205/205 JUnit + 44/44 Vitest 통과**) |
 | 2026-12-24 | **`v4.0 ~ v4.0.2` (공모전 대상급 스토리 · 13개 학과 DNA · 수험생/심사위원 냉정 QA)** | **"아나운서 정면 낭독" 탈피 및 공모전 수상작급 대학 홍보영상 엔진 완결 (`V1`~`V15`, 추가 유료 API `$0`)** — ① **`CnsuDepartmentDnaCatalog`** 신설(충남도립대 전 13개 학과 팩트·수험생 공감 훅·시그니처 행동 액션·무지 복장·진로 선망 DNA 자동 주입 · 사용자 지정 컷 핵심내용 보호) · ② **`L-Cut Action-VO` 하이브리드 영화 연출**(첫 컷 공감 훅 + 중반 전공 몰입 액션 보이스오버 L-Cut + 엔딩 미소 · `2027→이천이십칠`/`0원→영원` Kling 발음 전용 보정 · 상의 로고/자수 차단) · ③ **`V15__contest_story_presets.sql`** 공모전 대상형 20초 4컷 프리셋 4종(컴공·호텔조리·자치행정·소방안전) 추가 · ④ **`VisualFrameQaService` 2단계 수험생·공모전 심사위원 냉정 평가(`viewerAppeal`)** 신설(5대 매력도 지표 100점 + 고3 솔직 한줄평 + 공모전 심사평 + `v2` 2차 개편 자동 주입) · ⑤ **`CinemaTrailer v4.0`** 얼굴 보호(Face-Safe) 우상단 에디토리얼 챕터 타이틀·확장 골드 헤어라인 + 연속 헤드라인 중복 방지 (**204/204 JUnit + 43/43 Vitest 통과**) |
@@ -45,7 +63,9 @@
 | 2026-12-09 | `v2.13` ~ `v2.14` | Google TTS 영구 제거(`Kling` 네이티브 음성 단일화) · 10항목 다중 턴 AI 프롬프트 코치 · HMAC 서명 미디어 URL · 무손실 EXIF/GPS 자동 제거 · MP4 관리자 전용 통제 & `V2` 역할별 체크박스 권한 매트릭스 · S06 컷별 수정 프롬프트(`cutPrompts`) |
 | 2026-12-04 ~ 12-07 | `v2.0` ~ `v2.12` | S01~S08 전체 REST API 100% 완성 · `PipelineJobWorker` 비동기 워커 · D-n 자동 트리거/예약 배포 스케줄러 · PDF/DOCX/HWPX 텍스트 추출 · FFmpeg 클린 마스터(`-raw.mp4`) `$0` 자막 재합성 · Docker Compose 배포 패키지 |
 
-- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 **205/205 통과** (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
+- **자동 검증 현황**: 실제 PostgreSQL 통합·단위 테스트 전수 통과 (테스트 실행 시 `.env`와 자동 격리되어 외부 유료 Kling 호출 `0건` 보장).
+
+</details>
 
 ---
 

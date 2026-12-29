@@ -367,7 +367,7 @@ class V218DeepFeaturesTests extends ApiTestSupport {
         mockMvc.perform(get("/api/v1/admin/system-status")
                         .header("Authorization", adminAuth))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.appVersion").value("v2.0"))
+                .andExpect(jsonPath("$.appVersion").value("v1.0.4"))
                 .andExpect(jsonPath("$.ffmpeg.subtitleAlignMode").isString())
                 .andExpect(jsonPath("$.storage.bgmGenerationMode").isString());
     }
