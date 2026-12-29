@@ -106,10 +106,28 @@ def _normalize_korean_text(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
     # Strip markdown/subtitle formatting brackets without hurting natural punctuation
     cleaned = re.sub(r"\[[^\]]{1,24}\]\s*", "", cleaned).strip()
-    # Fix acronyms & ratios that Korean ONNX G2P otherwise misreads (e.g. "3D" -> "샌디", "73%" -> "74서센트")
-    cleaned = re.sub(r"(?<![A-Za-z0-9])3D(?![A-Za-z0-9])", "쓰리디", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?<![A-Za-z0-9])2D(?![A-Za-z0-9])", "투디", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?<![A-Za-z0-9])4K(?![A-Za-z0-9])", "포케이", cleaned, flags=re.IGNORECASE)
+    # Fix acronyms & ratios across all 14 CNSU departments so ONNX G2P pronounces them cleanly
+    acronym_rules = [
+        (r"(?<![A-Za-z0-9])3D(?![A-Za-z0-9])", "쓰리디"),
+        (r"(?<![A-Za-z0-9])2D(?![A-Za-z0-9])", "투디"),
+        (r"(?<![A-Za-z0-9])4K(?![A-Za-z0-9])", "포케이"),
+        (r"(?<![A-Za-z0-9])VR(?![A-Za-z0-9])", "브이알"),
+        (r"(?<![A-Za-z0-9])AR(?![A-Za-z0-9])", "에이알"),
+        (r"(?<![A-Za-z0-9])XR(?![A-Za-z0-9])", "엑스알"),
+        (r"(?<![A-Za-z0-9])IoT(?![A-Za-z0-9])", "아이오티"),
+        (r"(?<![A-Za-z0-9])CAD(?![A-Za-z0-9])", "캐드"),
+        (r"(?<![A-Za-z0-9])PLC(?![A-Za-z0-9])", "피엘씨"),
+        (r"(?<![A-Za-z0-9])CPR(?![A-Za-z0-9])", "씨피알"),
+        (r"(?<![A-Za-z0-9])SNS(?![A-Za-z0-9])", "에스엔에스"),
+        (r"(?<![A-Za-z0-9])GPT(?![A-Za-z0-9])", "지피티"),
+        (r"(?<![A-Za-z0-9])UI\s*/\s*UX(?![A-Za-z0-9])", "유아이 유엑스"),
+        (r"(?<![A-Za-z0-9])IT(?![A-Za-z0-9])", "아이티"),
+        (r"(?<![A-Za-z0-9])K\s*-\s*뷰티", "케이뷰티"),
+        (r"(?<![A-Za-z0-9])K\s*-\s*푸드", "케이푸드"),
+        (r"(?<![A-Za-z0-9])K\s*-\s*팝", "케이팝"),
+    ]
+    for pat, repl in acronym_rules:
+        cleaned = re.sub(pat, repl, cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"(?<!\d)1\s*:\s*1(?!\d)", "일대일", cleaned)
     cleaned = re.sub(r"(?<!\d)(\d{1,3})(?:\.(\d{1,2}))?\s*%", _percent_to_ko, cleaned)
     cleaned = re.sub(r"(?<!\d)2026(?!\d)", "이천이십육", cleaned)

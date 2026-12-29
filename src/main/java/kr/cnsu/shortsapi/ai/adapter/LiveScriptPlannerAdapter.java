@@ -2327,20 +2327,47 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
         return polishDanglingNarrationEnding(result.replaceAll("[,·\\s]+$", "").trim());
     }
 
-    /** "충남도립대의 아름다운 캠퍼스 전경으로"·"공직의 꿈을"·"달려가!"처럼 미완성 조사/반말로 끝난 대사를 자연스러운 해요체/명사구로 보정합니다 (v5.0). */
+    /** "충남도립대의 아름다운 캠퍼스 전경으로"·"공직의 꿈을"·"쌓아보자!"·"시작할까?"·"전산직 공무원..."처럼 미완성 조사/반말/말줄임표로 끝난 대사를 자연스러운 존댓말로 보정합니다 (v7.3). */
     private static String polishDanglingNarrationEnding(String text) {
         if (text == null || text.isBlank()) {
             return "";
         }
         String s = text.trim();
+        // v7.3: 말줄임표('...', '…')로 뚝 끊기는 미완결 끝맺음 제거
+        boolean hadEllipsis = s.endsWith("...") || s.endsWith("…");
+        if (hadEllipsis) {
+            s = s.replaceAll("(?:\\.{2,}|…)+\\s*$", "").trim();
+            if (s.isEmpty()) return "";
+        }
         String noPunct = s.replaceAll("[.!?~…]+$", "").trim();
+        boolean hadQuestion = s.endsWith("?");
+        // v7.3: 일반화된 반말 청유/의문 어미 존댓말 통일 (~보자→~봐요!, ~하자→~해요!, ~할까?→~할까요?)
+        if (noPunct.endsWith("보자") && noPunct.length() >= 3) {
+            return noPunct.substring(0, noPunct.length() - 2) + "봐요!";
+        }
+        if (noPunct.endsWith("하자") && noPunct.length() >= 3) {
+            return noPunct.substring(0, noPunct.length() - 2) + "해요!";
+        }
+        if (noPunct.matches("^.+(?:할|일|을|볼|갈|올|될|쓸|알)까$")) {
+            return noPunct + "요?";
+        }
+        if (noPunct.endsWith("잖아") && noPunct.length() >= 3) {
+            return noPunct + "요!";
+        }
         if (BANMAL_ENDING_PATTERN.matcher(noPunct).find()) {
             if (noPunct.endsWith("달려가")) return noPunct + "요!";
-            if (noPunct.endsWith("해보자") || noPunct.endsWith("만나자") || noPunct.endsWith("시작하자")
-                    || noPunct.endsWith("가보자") || noPunct.endsWith("알아보자")) {
+            if (noPunct.endsWith("만나자") || noPunct.endsWith("가자") || noPunct.endsWith("떠나자")) {
                 return noPunct.substring(0, noPunct.length() - 1) + "요!";
             }
             if (noPunct.endsWith("해") || noPunct.endsWith("봐")) return noPunct + "요!";
+        }
+        if (hadEllipsis) {
+            char lastChar = s.charAt(s.length() - 1);
+            if (FINISHED_SENTENCE_ENDINGS.indexOf(lastChar) >= 0
+                    && !DANGLING_PARTICLE_END_PATTERN.matcher(noPunct).find()) {
+                return s;
+            }
+            return noPunct + (hadQuestion ? "?" : "!");
         }
         char last = s.charAt(s.length() - 1);
         if (FINISHED_SENTENCE_ENDINGS.indexOf(last) >= 0
