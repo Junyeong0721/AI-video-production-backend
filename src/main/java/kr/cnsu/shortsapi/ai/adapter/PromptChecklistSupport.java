@@ -825,18 +825,28 @@ public final class PromptChecklistSupport {
             String koCtx = ((label == null ? "" : label) + " " + (narrationKo == null ? "" : narrationKo))
                     .toLowerCase(Locale.ROOT);
             boolean wantsLab = containsAny(koCtx, "실습", "강의", "게임", "3d", "iot", "아두이노", "코딩", "예지관", "프로젝트", "장비");
-            boolean wantsSpring = containsAny(koCtx, "봄", "벚꽃", "운동장", "기숙사", "해오름관", "캠퍼스");
-            boolean mismatchLab = wantsLab && !"CLASSROOM_LAB".equals(chosenTag) && !labs.isEmpty();
+            boolean wantsFacility = containsAny(koCtx, "기숙사", "생활관", "열정관", "청춘관", "도서관", "면암관", "복지", "학생회관")
+                    || containsAny(visualPromptEn == null ? "" : visualPromptEn.toLowerCase(Locale.ROOT), "dormitory", "library");
+            boolean wantsSpring = containsAny(koCtx, "봄", "벚꽃", "운동장", "해오름관", "캠퍼스");
+            boolean mismatchFacility = wantsFacility && !"FACILITY".equals(chosenTag) && !facilities.isEmpty();
+            boolean mismatchLab = wantsLab && !wantsFacility && !"CLASSROOM_LAB".equals(chosenTag) && !labs.isEmpty();
             boolean dupConsecutiveLab = cleanedLlm.equals(prevPhotoId) && "CLASSROOM_LAB".equals(chosenTag) && labs.size() >= 2;
             boolean misplacedAerialOnIndoor = !wantsSpring && "CAMPUS_AERIAL".equals(chosenTag)
                     && sceneNo > 1 && sceneNo < cutCount && wantsLab && !labs.isEmpty();
-            if (!mismatchLab && !dupConsecutiveLab && !misplacedAerialOnIndoor) {
+            if (!mismatchFacility && !mismatchLab && !dupConsecutiveLab && !misplacedAerialOnIndoor) {
                 // 실습실이 2개 이상이고 특정 실습실 키워드(3D/게임 vs IoT/아두이노)가 명확히 다른 사진을 가리키면 교정
                 if ("CLASSROOM_LAB".equals(chosenTag) && labs.size() >= 2) {
                     ScriptPlannerAdapter.PhotoContext bestLab = pickBestScoredPhoto(labs, label, narrationKo, visualPromptEn, prevPhotoId);
                     if (bestLab != null && scorePhotoMatch(bestLab, label, narrationKo, visualPromptEn)
                             > scorePhotoMatch(chosen, label, narrationKo, visualPromptEn) + 1) {
                         return bestLab.id();
+                    }
+                }
+                if ("FACILITY".equals(chosenTag) && facilities.size() >= 2) {
+                    ScriptPlannerAdapter.PhotoContext bestFac = pickBestScoredPhoto(facilities, label, narrationKo, visualPromptEn, prevPhotoId);
+                    if (bestFac != null && scorePhotoMatch(bestFac, label, narrationKo, visualPromptEn)
+                            > scorePhotoMatch(chosen, label, narrationKo, visualPromptEn) + 1) {
+                        return bestFac.id();
                     }
                 }
                 return cleanedLlm;
@@ -931,9 +941,9 @@ public final class PromptChecklistSupport {
         String fullCtx = (koCtx + " " + (visualPromptEn == null ? "" : visualPromptEn)).toLowerCase(Locale.ROOT);
         int middleIdx = Math.max(0, sceneNo - 2);
 
-        if (containsAny(koCtx, "기숙사", "생활관", "도서관", "복지")
+        if (containsAny(koCtx, "기숙사", "생활관", "열정관", "청춘관", "도서관", "면암관", "복지", "학생회관")
                 || containsAny(fullCtx, "dormitory", "library", "facility")) {
-            if (!facilities.isEmpty()) return facilities.get(middleIdx % facilities.size()).id();
+            if (!facilities.isEmpty()) return pickBestScoredPhoto(facilities, label, narrationKo, visualPromptEn, prevPhotoId).id();
             if (containsAny(koCtx, "기숙사", "생활관") && aerials.size() >= 2) {
                 return pickPreferredEndingAerial(aerials, prevPhotoId).id();
             }
@@ -1049,7 +1059,9 @@ public final class PromptChecklistSupport {
                 { "3d", "3d", "모델링", "modeling" },
                 { "iot", "iot", "아두이노", "arduino", "예지관", "2211", "센서" },
                 { "여름", "여름", "본관", "summer", "담쟁이" },
-                { "봄", "봄", "벚꽃", "spring", "기숙사", "운동장", "해오름관" },
+                { "봄", "봄", "벚꽃", "spring", "운동장", "해오름관" },
+                { "기숙사", "기숙사", "생활관", "열정관", "청춘관", "dorm", "dormitory" },
+                { "도서관", "도서관", "면암관", "학술정보관", "library" },
                 { "조리", "조리", "주방", "제빵", "kitchen" },
                 { "소방", "소방", "구급", "안전", "fire" },
                 { "경찰", "경찰", "행정", "police" }

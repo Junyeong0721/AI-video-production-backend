@@ -2802,6 +2802,7 @@ public class PipelineJobWorker {
 
         // 2차 패스: photoId가 누락된 장면을 첨부된 실사 학교 사진(비-CHARACTER)에 스마트 자동 연결
         List<RequestPhotoRef> exteriorPhotos = new ArrayList<>();
+        List<RequestPhotoRef> facilityPhotos = new ArrayList<>();
         List<RequestPhotoRef> interiorPhotos = new ArrayList<>();
         List<RequestPhotoRef> allNonCharPhotos = new ArrayList<>();
         for (RequestPhotoRef p : photoRefs.values()) {
@@ -2815,6 +2816,9 @@ public class PipelineJobWorker {
             allNonCharPhotos.add(p);
             if ("CAMPUS_AERIAL".equals(tag) || "CAMPUS_EXTERIOR".equals(tag)) {
                 exteriorPhotos.add(p);
+            } else if ("FACILITY".equals(tag)) {
+                facilityPhotos.add(p);
+                interiorPhotos.add(p);
             } else {
                 interiorPhotos.add(p);
             }
@@ -2823,6 +2827,7 @@ public class PipelineJobWorker {
             return;
         }
         int extCursor = 0;
+        int facCursor = 0;
         int intCursor = 0;
         int allCursor = 0;
         int autoBoundCount = 0;
@@ -2834,12 +2839,17 @@ public class PipelineJobWorker {
             String hint = ((sc.label() == null ? "" : sc.label()) + " "
                     + (sc.visualPromptEn() == null ? "" : sc.visualPromptEn()) + " "
                     + (sc.narrationKo() == null ? "" : sc.narrationKo())).toLowerCase(java.util.Locale.ROOT);
-            boolean wantsExterior = hint.contains("aerial") || hint.contains("drone") || hint.contains("exterior")
+            boolean wantsFacility = hint.contains("기숙사") || hint.contains("생활관") || hint.contains("열정관")
+                    || hint.contains("청춘관") || hint.contains("도서관") || hint.contains("면암관")
+                    || hint.contains("dormitory") || hint.contains("library");
+            boolean wantsExterior = !wantsFacility && (hint.contains("aerial") || hint.contains("drone") || hint.contains("exterior")
                     || hint.contains("campus") || hint.contains("outdoor") || hint.contains("드론")
                     || hint.contains("전경") || hint.contains("캠퍼스") || hint.contains("야외")
-                    || (idx == segScenes.size() - 1 && !exteriorPhotos.isEmpty());
+                    || (idx == segScenes.size() - 1 && !exteriorPhotos.isEmpty()));
             RequestPhotoRef chosen;
-            if (wantsExterior && !exteriorPhotos.isEmpty()) {
+            if (wantsFacility && !facilityPhotos.isEmpty()) {
+                chosen = facilityPhotos.get(facCursor++ % facilityPhotos.size());
+            } else if (wantsExterior && !exteriorPhotos.isEmpty()) {
                 chosen = exteriorPhotos.get(extCursor++ % exteriorPhotos.size());
             } else if (!wantsExterior && !interiorPhotos.isEmpty()) {
                 chosen = interiorPhotos.get(intCursor++ % interiorPhotos.size());

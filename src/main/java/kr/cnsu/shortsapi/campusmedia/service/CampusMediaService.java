@@ -324,7 +324,9 @@ public class CampusMediaService {
         int deptMatched = 0;
 
         if (!isUniversityWide) {
-            int deptTarget = Math.max(1, safeLimit - 1);
+            // v7.5: 4장 이상 추천 시 학과 실사 (limit-2)장 + 캠퍼스 항공 전경 1장 + 공식 신축 기숙사(열정관) 1장을 조합해
+            // 30초 6컷 영상의 "신축 기숙사" 장면이 실습실 사진으로 오매칭되는 사고를 원천 차단
+            int deptTarget = safeLimit >= 4 ? Math.max(1, safeLimit - 2) : Math.max(1, safeLimit - 1);
             List<CampusMediaAssetDto> deptClean = jdbcTemplate.query(
                     "SELECT id, scope, dept_slug, dept_name, title, description, scene_tag, "
                             + "storage_key, thumb_storage_key, source_page_url, width, height, "
@@ -351,12 +353,50 @@ public class CampusMediaService {
                             + "storage_key, thumb_storage_key, source_page_url, width, height, "
                             + "quality_score, clean_recommended, has_banner_text, source_type, is_active, synced_at "
                             + "FROM campus_media_assets "
+                            + "WHERE is_active = TRUE AND scope = 'UNIVERSITY' AND scene_tag = 'CAMPUS_AERIAL' "
+                            + "ORDER BY clean_recommended DESC, quality_score DESC, id ASC LIMIT 1",
+                    (rs, rn) -> mapRow(rs));
+            for (CampusMediaAssetDto item : aerials) {
+                if (selected.size() >= safeLimit) break;
+                if (seenIds.add(item.id())) {
+                    selected.add(item);
+                }
+            }
+        }
+
+        // v7.5: 신축 기숙사(열정관·청춘관) 공식 실사 1장 확보 (30초 기숙사 컷 실사 100% 매칭)
+        if (selected.size() < safeLimit) {
+            List<CampusMediaAssetDto> dorms = jdbcTemplate.query(
+                    "SELECT id, scope, dept_slug, dept_name, title, description, scene_tag, "
+                            + "storage_key, thumb_storage_key, source_page_url, width, height, "
+                            + "quality_score, clean_recommended, has_banner_text, source_type, is_active, synced_at "
+                            + "FROM campus_media_assets "
+                            + "WHERE is_active = TRUE AND scope = 'UNIVERSITY' AND scene_tag = 'FACILITY' "
+                            + "AND (title LIKE '%열정관%' OR title LIKE '%기숙사%' OR title LIKE '%생활관%' OR title LIKE '%청춘관%') "
+                            + "ORDER BY CASE WHEN title LIKE '%열정관 외관%' THEN 0 WHEN title LIKE '%열정관%' THEN 1 ELSE 2 END ASC, "
+                            + "clean_recommended DESC, quality_score DESC, id ASC LIMIT 1",
+                    (rs, rn) -> mapRow(rs));
+            for (CampusMediaAssetDto item : dorms) {
+                if (selected.size() >= safeLimit) break;
+                if (seenIds.add(item.id())) {
+                    selected.add(item);
+                }
+            }
+        }
+
+        // 남은 슬롯이 있으면 학교 전체 공식 항공·주요 시설로 안전 보완
+        if (selected.size() < safeLimit) {
+            List<CampusMediaAssetDto> universityFill = jdbcTemplate.query(
+                    "SELECT id, scope, dept_slug, dept_name, title, description, scene_tag, "
+                            + "storage_key, thumb_storage_key, source_page_url, width, height, "
+                            + "quality_score, clean_recommended, has_banner_text, source_type, is_active, synced_at "
+                            + "FROM campus_media_assets "
                             + "WHERE is_active = TRUE AND scope = 'UNIVERSITY' "
                             + "ORDER BY CASE scene_tag WHEN 'CAMPUS_AERIAL' THEN 0 WHEN 'FACILITY' THEN 1 ELSE 2 END ASC, "
                             + "clean_recommended DESC, quality_score DESC, id ASC LIMIT ?",
                     (rs, rn) -> mapRow(rs),
                     safeLimit);
-            for (CampusMediaAssetDto item : aerials) {
+            for (CampusMediaAssetDto item : universityFill) {
                 if (selected.size() >= safeLimit) break;
                 if (seenIds.add(item.id())) {
                     selected.add(item);
@@ -372,7 +412,7 @@ public class CampusMediaService {
             notice = canonicalDept + "는 현재 대학 홈페이지에 실습 실사가 등록되어 있지 않아 공식 캠퍼스 전경·기숙사 사진 "
                     + selected.size() + "장으로 자동 보완했습니다. 학과 실사가 있다면 내 PC에서 바로 추가해 보세요.";
         } else {
-            notice = canonicalDept + " 공식 DSLR·보도 실사 " + deptMatched + "장 + 캠퍼스 전경 "
+            notice = canonicalDept + " 공식 DSLR·보도 실사 " + deptMatched + "장 + 캠퍼스 전경·기숙사 "
                     + (selected.size() - deptMatched) + "장을 자동 매칭했습니다.";
         }
         return new CampusPhotoRecommendedResponseDto(

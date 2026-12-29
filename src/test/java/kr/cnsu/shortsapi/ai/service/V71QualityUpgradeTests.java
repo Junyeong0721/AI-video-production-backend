@@ -204,4 +204,44 @@ class V71QualityUpgradeTests {
         assertThat(kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.clampKoreanNarration(
                 "뜨거운 선택이 필요해?", 24)).isEqualTo("뜨거운 선택이 필요해요?");
     }
+
+    @Test
+    @DisplayName("v7.5 기숙사 컷 실사 강제 매칭: LLM이 기숙사 컷에 실습실 사진을 잘못 고르더라도 공식 기숙사(FACILITY) 사진으로 교정")
+    void dormitoryCutAlwaysOverridesLabMismatchToRealDormitoryPhoto() {
+        List<kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter.PhotoContext> photos = List.of(
+                new kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter.PhotoContext(
+                        "ph-lab-1", "컴퓨터공학과 게임실습실.jpg", "CLASSROOM_LAB", "3D 게임 실습실", "/api/v1/campus-photos/cs1/image"),
+                new kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter.PhotoContext(
+                        "ph-lab-2", "컴퓨터공학과 IoT실습실.jpg", "CLASSROOM_LAB", "IoT 실습실", "/api/v1/campus-photos/cs2/image"),
+                new kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter.PhotoContext(
+                        "ph-aerial", "충남도립대 캠퍼스 항공 전경.jpg", "CAMPUS_AERIAL", "여름 본관 전경", "/api/v1/campus-photos/air1/image"),
+                new kr.cnsu.shortsapi.ai.adapter.ScriptPlannerAdapter.PhotoContext(
+                        "ph-dorm", "신축 학생생활관 열정관 외관.jpg", "FACILITY", "신축 기숙사 열정관", "/api/v1/campus-photos/cnsu-dorm-passion-1/image")
+        );
+
+        String resolved = kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport.resolveBestPhotoIdForCut(
+                5, 6, "신축 기숙사", "신축 기숙사에서 편안한 생활을 즐겨요!",
+                "Bright modern university dormitory exterior with smiling Korean student",
+                "ph-lab-1", "ph-lab-2", photos, "A");
+        assertThat(resolved).isEqualTo("ph-dorm");
+
+        // PipelineJobWorker 2차 패스에서도 photoId=null인 기숙사 컷은 FACILITY 사진에 자동 바인딩
+        List<kr.cnsu.shortsapi.request.dto.ProposalSceneDto> scenes = List.of(
+                new kr.cnsu.shortsapi.request.dto.ProposalSceneDto(5, 5, "00:20~00:25", "신축 기숙사", "#0F2744", null,
+                        "신축 기숙사에서 편안한 생활을 즐겨요!", "University dormitory exterior", null)
+        );
+        Map<String, kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.RequestPhotoRef> refs = new java.util.LinkedHashMap<>();
+        refs.put("ph-lab-1", new kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.RequestPhotoRef("ph-lab-1", "campus/lab1.jpg", "CLASSROOM_LAB", "실습실"));
+        refs.put("ph-dorm", new kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.RequestPhotoRef("ph-dorm", "campus/dorm.jpg", "FACILITY", "열정관 기숙사"));
+
+        List<kr.cnsu.shortsapi.ai.adapter.VideoGeneratorAdapter.MultiShotRefImage> refImages = new java.util.ArrayList<>();
+        Map<String, String> keyToRef = new java.util.LinkedHashMap<>();
+        Map<Integer, String> sceneRefMap = new java.util.LinkedHashMap<>();
+        kr.cnsu.shortsapi.ai.worker.PipelineJobWorker.bindSegmentReferencePhotos(scenes, refs, refImages, keyToRef, sceneRefMap);
+
+        assertThat(sceneRefMap).containsKey(5);
+        String refId = sceneRefMap.get(5);
+        assertThat(refImages.stream().filter(r -> r.refId().equals(refId)).findFirst().orElseThrow().storageKey())
+                .isEqualTo("campus/dorm.jpg");
+    }
 }

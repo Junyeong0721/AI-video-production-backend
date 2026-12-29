@@ -674,7 +674,7 @@ public class VisualFrameQaService {
                     + "[실제 영상 컷별 화면 분석(Vision AI 관찰)]\n" + String.join("\n", sceneDescriptions) + "\n"
                     + (visualIssues.isEmpty() ? "" : "[감지된 시각 결함]\n" + String.join("\n", visualIssues) + "\n")
                     + "[실제 영상 대본·자막]\n" + (scriptBuf.isEmpty() ? "(자막 없음)\n" : scriptBuf)
-                    + "\n위 실제 화면과 대본만 보고 '이 영상을 본 고3이 우리 대학/학과에 진짜 오고 싶어질까? 공모전 대상감인가?'를 아주 냉정하게 채점해 JSON으로만 답하세요.";
+                    + "\n위 실제 화면과 대본만 보고 '이 영상을 본 고3이 우리 대학/학과에 진짜 오고 싶어질까? 공모전 대상감인가?'를 위 5대 루브릭(각 0~20점) 기준에 따라 공정·객관적으로 채점해 JSON으로만 답하세요.";
 
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("model", textModel);
