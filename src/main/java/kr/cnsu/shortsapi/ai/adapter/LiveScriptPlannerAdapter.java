@@ -1083,14 +1083,15 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                 String rawLabel = scNode != null ? normalizeSchoolName(scNode.path("label").asText("").trim()) : "";
                 String label = (hasHangul(rawLabel) && !containsHanzi(rawLabel)) ? rawLabel : oldSc.label();
                 String rawNarration = scNode != null ? scNode.path("narrationKo").asText("").trim() : "";
+                int cutMaxNonSpace = oldSc.sceneNo() == 1 ? Math.min(18, MAX_NARRATION_NON_SPACE) : MAX_NARRATION_NON_SPACE;
                 String narration = (hasHangul(rawNarration) && !containsHanzi(rawNarration))
                         ? clampKoreanNarration(
                                 normalizeAdmissionYear(
                                         stripInventedNamePrefix(
-                                                normalizeSchoolName(stripSpeakerRolePrefix(stripSurroundingQuotes(rawNarration))),
+                                                normalizeSchoolName(stripSurroundingQuotes(stripSpeakerRolePrefix(stripSurroundingQuotes(rawNarration)))),
                                                 command.title(), command.revisionPrompt()),
                                         command.title(), command.revisionPrompt()),
-                                MAX_NARRATION_NON_SPACE)
+                                cutMaxNonSpace)
                         : oldSc.narrationKo();
                 String rawVisual = scNode != null ? scNode.path("visualPromptEn").asText("").trim() : "";
                 if (rawVisual.isBlank()) {
@@ -2117,12 +2118,20 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             return narration == null ? "" : "";
         }
         String s = narration.trim();
+        // 메타 지문 접두사("실제 소방관의 목소리로, \"...", "밝은 톤으로:") 제거 (v7.2.2)
+        String voiceMetaStripped = s.replaceFirst(
+                "^(?:(?:실제|밝은|차분한|힘찬|따뜻한|생생한|친근한|당당한)\\s+)?[가-힣A-Za-z0-9\\s]{1,14}(?:의\\s*목소리|톤|말투|어조)로\\s*[,:\\-]?\\s*",
+                ""
+        ).trim();
+        if (voiceMetaStripped.length() >= 4 && !voiceMetaStripped.equals(s)) {
+            s = stripSurroundingQuotes(voiceMetaStripped);
+        }
         for (int pass = 0; pass < 2; pass++) {
             String next = SPEAKER_ROLE_PREFIX_PATTERN.matcher(s).replaceFirst("").trim();
             if (next.equals(s) || next.length() < 4) {
                 break;
             }
-            s = next;
+            s = stripSurroundingQuotes(next);
         }
         // 반말 감탄사("응, 지원해보세요!")가 존댓말 어미와 섞이지 않도록 공식 입시 톤("네, ...")으로 통일 (v2.3.2)
         if (s.matches("^(?:응|어)[,\\s]+.+(?:요|세요|니다|까요)[.!?]?$")) {
@@ -2267,6 +2276,14 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             }
         }
         if (totalNonSpace <= maxNonSpaceChars && trimmed.length() <= maxTotalChars) {
+            return polishDanglingNarrationEnding(trimmed);
+        }
+        // v7.2: 이미 자연스럽게 완결된 문장(종결 부호/어미로 끝남)이 상한보다 1~8자 이내로 살짝 길면
+        // 어미를 잘라 '걱정했!'·'사실에 정말' 같은 비문을 만들지 않고 온전한 1문장을 그대로 보존합니다!
+        char endCh = trimmed.isEmpty() ? 0 : trimmed.charAt(trimmed.length() - 1);
+        boolean alreadyCompleteSentence = FINISHED_SENTENCE_ENDINGS.indexOf(endCh) >= 0
+                && !DANGLING_PARTICLE_END_PATTERN.matcher(trimmed.replaceAll("[.!?~…]+$", "").trim()).find();
+        if (alreadyCompleteSentence && totalNonSpace <= maxNonSpaceChars + 8 && trimmed.length() <= maxTotalChars + 10) {
             return polishDanglingNarrationEnding(trimmed);
         }
         int nonSpace = 0;

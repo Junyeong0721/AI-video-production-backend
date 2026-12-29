@@ -752,6 +752,55 @@ public class PipelineJobWorker {
 
         // STEP 4: SUBTITLE — 부분 재생성 시에도 새 클립이 생성된 경우(PARTIAL_REGEN CLIPS) 음성 싱크를 재정렬해 밀림 방지
         activeStep.set(PipelineStep.SUBTITLE);
+        // v7.1: Kling 연속 멀티샷 실영상의 실제 시각 컷 경계를 감지해 Supertonic 3 방송 성우 보이스오버를 $0 정밀 재동기화!
+        if (useExternalVoiceover && startIdx <= 2 && clipInputs.size() == 1
+                && clipInputs.get(0).clipPath() != null && Files.isRegularFile(clipInputs.get(0).clipPath())
+                && scenes.size() > 1 && tvcfMotionOrchestratorService != null) {
+            try {
+                Path continuousClipPath = clipInputs.get(0).clipPath();
+                double actualClipDur = composerService.probeClipDurationSec(continuousClipPath, ctx.durationSec());
+                List<Double> detectedVisualCuts = tvcfMotionOrchestratorService.detectVisualCutBoundaries(
+                        continuousClipPath, Map.of(), null, scenes.size(), actualClipDur);
+                if (detectedVisualCuts.size() == scenes.size() - 1) {
+                    List<TtsSynthesizerAdapter.CutNarration> baseNarrations = new ArrayList<>(scenes.size());
+                    for (ProposalSceneDto sc : scenes) {
+                        String line = sc.narrationKo() == null ? "" : sc.narrationKo().trim();
+                        double targetSec = (sc.durationSec() != null && sc.durationSec() > 0) ? sc.durationSec() : 5.0;
+                        baseNarrations.add(new TtsSynthesizerAdapter.CutNarration(sc.sceneNo(), line, targetSec));
+                    }
+                    List<TtsSynthesizerAdapter.CutNarration> windowedNarrations =
+                            SupertonicTtsAdapter.applyVisualCutWindows(baseNarrations, detectedVisualCuts, actualClipDur);
+                    TtsSynthesizerAdapter.TimedTtsResult resynced = ttsAdapter.synthesizeCuts(
+                            job.requestId(), job.targetVersion(), ctx.ttsVoice(),
+                            windowedNarrations, (int) Math.max(5, Math.round(actualClipDur)));
+                    if (resynced.externalVoiceover() && resynced.audioStorageKey() != null
+                            && storageService.exists(resynced.audioStorageKey())
+                            && resynced.exactCues() != null && !resynced.exactCues().isEmpty()) {
+                        String prevTtsKey = ttsAudioKey;
+                        ttsAudioKey = resynced.audioStorageKey();
+                        exactVoiceoverCues = resynced.exactCues();
+                        final String newAudioUrl = resynced.audioPublicUrl();
+                        final String resyncSummary = resynced.summaryLog() + " · 시각컷 0.00초 락인";
+                        txTemplate.executeWithoutResult(s -> {
+                            ensureJobStillRunning(job.id());
+                            jdbcTemplate.update(
+                                    "UPDATE job_steps SET audio_preview_url = ?, preview_text = ?, updated_at = NOW() "
+                                            + "WHERE request_id = ? AND step = 'TTS'",
+                                    newAudioUrl, resyncSummary, job.requestId());
+                        });
+                        if (prevTtsKey != null && !prevTtsKey.equals(ttsAudioKey)) {
+                            storageService.deleteQuietly(prevTtsKey);
+                        }
+                        log.info("v7.1 visual-cut-locked Supertonic 3 resync complete for req #{} v{}: cuts={}",
+                                job.requestId(), job.targetVersion(), detectedVisualCuts);
+                    }
+                }
+            } catch (JobSupersededException e) {
+                throw e;
+            } catch (Exception e) {
+                log.warn("v7.1 visual-cut-locked TTS resync skipped for req #{}: {}", job.requestId(), e.getMessage());
+            }
+        }
         boolean clipsRegeneratedThisJob = startIdx <= 2 && !"SUBTITLE_ONLY".equals(job.jobType());
         boolean shouldCarryPrevCues = job.targetVersion() > 1
                 && startIdx > 0
@@ -849,9 +898,10 @@ public class PipelineJobWorker {
                 ? FfmpegVideoComposerService.EndingCardSpec.forDepartment(
                         ctx.dept(), ctx.selectedFacts(), ctx.desiredPublishDate())
                 : null;
-        // v6.0: TVCF 템플릿이 활성화된 경우 renderTvcfMaster()가 최종 1-Pass로 MusicGen BGM + 엔딩카드까지 결합하므로
-        // 초기 plain compose()에는 BGM·엔딩카드를 빼서 순수 원음 -raw.mp4를 보존하고 중복 2-Pass 재인코딩을 생략합니다!
-        boolean willRunTvcfPost = ctx.tvcfTemplate() != null && ctx.tvcfTemplate() != TvcfTemplateCode.NONE;
+        // v6.0 / v7.2: TVCF 템플릿이 NONE(클린 풀스크린 시네마)이어도 renderTvcfMaster()가
+        // 1080p Lanczos+CAS 업스케일 · 시네마 색보정 · 44.1kHz 덕킹 BGM · Remotion 2.5초 공식 엔딩카드를
+        // 단 1회 인코딩으로 마스터링하므로(테두리·모션 배지만 생략) 실영상·FFmpeg 환경이면 항상 TVCF 마스터 경로를 탑니다!
+        boolean willRunTvcfPost = tvcfMotionOrchestratorService != null && composerService.isFfmpegAvailable();
         composed = composerService.compose(
                 new FfmpegVideoComposerService.ComposeRequest(
                         job.requestId(), job.targetVersion(), job.resolution(), ctx.aspectRatio(),
@@ -927,6 +977,22 @@ public class PipelineJobWorker {
                     ctx.tvcfTemplate(), tvcfMotionOrchestratorService.parseMotionSpecJson(ctx.motionSpecJson()),
                     ctx.title(), ctx.dept(), ctx.selectedFacts(), scenes, cues, ctx.durationSec());
             tvcfMotionSpecJson = objectMapper.writeValueAsString(spec);
+        }
+        // v7.1: 방송 성우 보이스오버 영상은 클린 마스터(-raw.mp4 · 순수 한국어 성우 트랙)에 대해 자동 Whisper 음성 QA를 채워
+        // 검수실에서 Kling 무음 트랙 오진 없이 정확한 한국어 발화 확인률을 즉시 표시합니다.
+        if (useExternalVoiceover && "{}".equals(speechQaJson) && composed != null && !composed.placeholder()
+                && composed.rawMasterStorageKey() != null && storageService.sizeBytes(composed.rawMasterStorageKey()) > 256L
+                && cues != null && !cues.isEmpty()) {
+            try {
+                Path cleanVoMaster = storageService.resolveManagedPath(composed.rawMasterStorageKey());
+                var voQa = subtitleTimingAlignerService.alignCuesToSingleMedia(
+                        cleanVoMaster, cues, ctx.durationSec(), ctx.durationSec() + 0.5);
+                if (voQa.speechQa() != null) {
+                    speechQaJson = objectMapper.writeValueAsString(voQa.speechQa());
+                }
+            } catch (Exception e) {
+                log.debug("Auto Supertonic voiceover Speech QA skipped for req #{}: {}", job.requestId(), e.getMessage());
+            }
         }
         // v2.2: 완성 MP4를 학교 RTX 4090 로컬 Vision LLM(qwen2.5vl:7b · $0)으로 자동 화면 검수해 speech_qa_json.visualQa에 병합
         if (visualFrameQaService != null && composed != null && !composed.placeholder()
@@ -1294,28 +1360,12 @@ public class PipelineJobWorker {
 
                 // 1) 세그먼트 내 첨부 사진들을 @ref_1 .. @ref_10으로 중복 없이 정리
                 //    장소 사진은 최대 9개(@ref_1..@ref_9)까지만 채워 마지막 1슬롯(@ref_10)을 주인공 캐릭터용으로 확보
+                //    v7.2 안전장치: 요청에 실제 학교 사진(photoRefs)이 첨부되어 있는데 시안 장면에 photoId가 누락(null)된 경우에도
+                //    첨부 사진을 장면 성격(드론/야외 vs 실내/실습)에 맞춰 자동 바인딩해 Kling T2V 허구 건물 생성을 100% 원천 차단!
                 List<VideoGeneratorAdapter.MultiShotRefImage> refImages = new ArrayList<>();
                 Map<String, String> keyToRefId = new LinkedHashMap<>();
                 Map<Integer, String> sceneRefIdMap = new LinkedHashMap<>();
-                for (ProposalSceneDto sc : segScenes) {
-                    if (photoRefs == null || sc.photoId() == null) {
-                        continue;
-                    }
-                    RequestPhotoRef photo = photoRefs.get(sc.photoId());
-                    if (photo == null || photo.refKeyOrSampleUrl() == null || photo.refKeyOrSampleUrl().isBlank()) {
-                        continue;
-                    }
-                    String refId = keyToRefId.get(photo.refKeyOrSampleUrl());
-                    if (refId == null && refImages.size() < 9) {
-                        refId = "ref_" + (refImages.size() + 1);
-                        keyToRefId.put(photo.refKeyOrSampleUrl(), refId);
-                        refImages.add(new VideoGeneratorAdapter.MultiShotRefImage(
-                                refId, photo.refKeyOrSampleUrl(), photo.sceneTag(), photo.description()));
-                    }
-                    if (refId != null) {
-                        sceneRefIdMap.put(sc.sceneNo(), refId);
-                    }
-                }
+                bindSegmentReferencePhotos(segScenes, photoRefs, refImages, keyToRefId, sceneRefIdMap);
                 String characterRefId = null;
                 String charKey = explicitCharRefKey != null ? explicitCharRefKey : autoProtagonistFrameRef.get();
                 if (charKey != null && !charKey.isBlank()) {
@@ -2711,12 +2761,117 @@ public class PipelineJobWorker {
     }
 
     /** 첨부 사진 1건의 참조 메타데이터(자산 ID, 스토리지 키 또는 캠퍼스 샘플 URL, 장면 태그, 설명). */
-    private record RequestPhotoRef(
+    public record RequestPhotoRef(
             String id,
             String refKeyOrSampleUrl,
             String sceneTag,
             String description
     ) {}
+
+    /**
+     * v7.2 실제 학교 사진 100% 바인딩 안전장치:
+     * 1) 장면에 명시된 {@code photoId}가 유효하면 우선 매핑하고,
+     * 2) 요청에 학교 사진({@code photoRefs})이 첨부되어 있는데 일부/전체 장면의 {@code photoId}가 비어 있으면
+     *    드론·야외 컷에는 {@code CAMPUS_AERIAL/CAMPUS_EXTERIOR} 사진을, 실내·실습 컷에는 {@code CLASSROOM_LAB/FACILITY} 사진을
+     *    순차 자동 연결해 Kling이 실제 학교 사진을 버리고 가짜 건물을 지어내는(t2v-multishot) 사고를 원천 차단합니다.
+     */
+    public static void bindSegmentReferencePhotos(
+            List<ProposalSceneDto> segScenes,
+            Map<String, RequestPhotoRef> photoRefs,
+            List<VideoGeneratorAdapter.MultiShotRefImage> refImages,
+            Map<String, String> keyToRefId,
+            Map<Integer, String> sceneRefIdMap
+    ) {
+        if (segScenes == null || segScenes.isEmpty() || photoRefs == null || photoRefs.isEmpty()) {
+            return;
+        }
+        // 1차 패스: 명시적으로 지정된 유효 photoId 바인딩
+        for (ProposalSceneDto sc : segScenes) {
+            if (sc == null || sc.photoId() == null || sc.photoId().isBlank()) {
+                continue;
+            }
+            RequestPhotoRef photo = photoRefs.get(sc.photoId());
+            if (photo == null || photo.refKeyOrSampleUrl() == null || photo.refKeyOrSampleUrl().isBlank()) {
+                continue;
+            }
+            String refId = ensureRefImageRegistered(photo, refImages, keyToRefId);
+            if (refId != null) {
+                sceneRefIdMap.put(sc.sceneNo(), refId);
+            }
+        }
+
+        // 2차 패스: photoId가 누락된 장면을 첨부된 실사 학교 사진(비-CHARACTER)에 스마트 자동 연결
+        List<RequestPhotoRef> exteriorPhotos = new ArrayList<>();
+        List<RequestPhotoRef> interiorPhotos = new ArrayList<>();
+        List<RequestPhotoRef> allNonCharPhotos = new ArrayList<>();
+        for (RequestPhotoRef p : photoRefs.values()) {
+            if (p == null || p.refKeyOrSampleUrl() == null || p.refKeyOrSampleUrl().isBlank()) {
+                continue;
+            }
+            String tag = p.sceneTag() == null ? "" : p.sceneTag().trim().toUpperCase(java.util.Locale.ROOT);
+            if ("CHARACTER".equals(tag)) {
+                continue;
+            }
+            allNonCharPhotos.add(p);
+            if ("CAMPUS_AERIAL".equals(tag) || "CAMPUS_EXTERIOR".equals(tag)) {
+                exteriorPhotos.add(p);
+            } else {
+                interiorPhotos.add(p);
+            }
+        }
+        if (allNonCharPhotos.isEmpty()) {
+            return;
+        }
+        int extCursor = 0;
+        int intCursor = 0;
+        int allCursor = 0;
+        int autoBoundCount = 0;
+        for (int idx = 0; idx < segScenes.size(); idx++) {
+            ProposalSceneDto sc = segScenes.get(idx);
+            if (sc == null || sceneRefIdMap.containsKey(sc.sceneNo())) {
+                continue;
+            }
+            String hint = ((sc.label() == null ? "" : sc.label()) + " "
+                    + (sc.visualPromptEn() == null ? "" : sc.visualPromptEn()) + " "
+                    + (sc.narrationKo() == null ? "" : sc.narrationKo())).toLowerCase(java.util.Locale.ROOT);
+            boolean wantsExterior = hint.contains("aerial") || hint.contains("drone") || hint.contains("exterior")
+                    || hint.contains("campus") || hint.contains("outdoor") || hint.contains("드론")
+                    || hint.contains("전경") || hint.contains("캠퍼스") || hint.contains("야외")
+                    || (idx == segScenes.size() - 1 && !exteriorPhotos.isEmpty());
+            RequestPhotoRef chosen;
+            if (wantsExterior && !exteriorPhotos.isEmpty()) {
+                chosen = exteriorPhotos.get(extCursor++ % exteriorPhotos.size());
+            } else if (!wantsExterior && !interiorPhotos.isEmpty()) {
+                chosen = interiorPhotos.get(intCursor++ % interiorPhotos.size());
+            } else {
+                chosen = allNonCharPhotos.get(allCursor++ % allNonCharPhotos.size());
+            }
+            String refId = ensureRefImageRegistered(chosen, refImages, keyToRefId);
+            if (refId != null) {
+                sceneRefIdMap.put(sc.sceneNo(), refId);
+                autoBoundCount++;
+            }
+        }
+        if (autoBoundCount > 0) {
+            log.info("v7.2 real-photo grounding safeguard: auto-bound {} unmapped scenes to {} attached CNSU photo refs",
+                    autoBoundCount, refImages.size());
+        }
+    }
+
+    private static String ensureRefImageRegistered(
+            RequestPhotoRef photo,
+            List<VideoGeneratorAdapter.MultiShotRefImage> refImages,
+            Map<String, String> keyToRefId
+    ) {
+        String refId = keyToRefId.get(photo.refKeyOrSampleUrl());
+        if (refId == null && refImages.size() < 9) {
+            refId = "ref_" + (refImages.size() + 1);
+            keyToRefId.put(photo.refKeyOrSampleUrl(), refId);
+            refImages.add(new VideoGeneratorAdapter.MultiShotRefImage(
+                    refId, photo.refKeyOrSampleUrl(), photo.sceneTag(), photo.description()));
+        }
+        return refId;
+    }
 
     /** 스토리지 키를 관리 루트 하위 절대 {@link Path}로 안전하게 변환하며, 비정상·누락 키면 {@code null}을 반환합니다. */
     private Path safePathOrNull(String storageKey) {

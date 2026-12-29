@@ -164,9 +164,9 @@ export const StudioFrame: React.FC<TvcfOverlayProps> = ({
           left: sideInset,
           right: sideInset,
           bottom: bottomInset,
-          borderRadius: Math.round(26 * s),
-          border: `${Math.max(2, Math.round(2.5 * s))}px solid rgba(255, 255, 255, 0.62)`,
-          boxShadow: `inset 0 0 0 1px ${accent}66, 0 0 ${Math.round((8 + energy * 14) * s)}px ${accent}22`,
+          borderRadius: Math.round(24 * s),
+          border: `1.5px solid rgba(255, 255, 255, 0.22)`,
+          boxShadow: `inset 0 0 0 1px ${accent}33`,
           overflow: "hidden",
           opacity: enter,
         }}

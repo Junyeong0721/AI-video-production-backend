@@ -510,19 +510,20 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 String descNote = sanitizeRefDescription(ref.description());
                 roles.append("@").append(ref.refId()).append("=");
                 switch (tag) {
-                    case "CAMPUS_AERIAL" -> roles.append("CNSU Cheongyang red-brick campus aerial(use architecture & hillside scenery only, clean text-free sky/ground");
+                    case "CAMPUS_AERIAL", "CAMPUS_EXTERIOR" -> roles.append("REAL Chungnam State University (Cheongyang, Korea) campus exterior & hillside scenery — STRICTLY preserve the EXACT red-brick building facade, roof color, ivy walls, mountain ridgeline, and authentic layout from @").append(ref.refId()).append("; NEVER invent fictional foreign universities, fake city skylines, non-existent buildings, or garbled English/Latin letters above building entrances (clean text-free building facades, sky, and ground");
                     case "CLASSROOM_LAB" -> {
                         boolean techLab = isTechMonitorLabContext(descNote, command.scenes());
-                        roles.append("CNSU room/lab architecture & furniture layout ONLY — COMPLETELY IGNORE AND REMOVE ALL REAL PEOPLE, STUDENTS, FACES, AND CLOTHING/SHIRTS SHOWN IN THIS PHOTO; place ONLY our locked protagonist inside this relit room(")
+                        roles.append("REAL Chungnam State University room/lab architecture & authentic equipment shown in @").append(ref.refId())
+                                .append(" — STRICTLY preserve the exact room walls, real department apparatus/pipes/furniture, and authentic scale (NEVER invent fictional fantasy props or imaginary machinery); replace background bystanders cleanly with our locked protagonist inside this relit real room(")
                                 .append(techLab
                                         ? "desktop monitors powered ON glowing with vibrant abstract 3D/code graphics and zero readable text — NEVER blank black screens, "
                                         : "clean authentic department practice environment with zero random computer monitors unless pictured, ")
                                 .append("pristine clutter-free desks with ZERO drink bottles/cans/cups/bags/cables/banners, slow dolly-in, shallow 85mm DoF");
                     }
                     case "CHARACTER" -> roles.append("Korean university student character reference(keep exact face & hair; keep exact same outfit unless uniform arc specified");
-                    case "FACILITY" -> roles.append("CNSU facility architecture ONLY — COMPLETELY IGNORE AND REMOVE ALL REAL BYSTANDERS, FACES, AND CLOTHING SHOWN IN THIS PHOTO; place ONLY our locked protagonist(pristine clutter-free interior, blank unprinted walls, zero bottles/bags/banners/signs, soft cinematic natural light");
-                    case "EVENT" -> roles.append("CNSU campus space atmosphere ONLY — IGNORE AND REMOVE ALL REAL BYSTANDERS' FACES AND CLOTHING SHOWN IN THIS PHOTO(clean background, zero hanging banners/placards/signs, shallow cinematic DoF");
-                    default -> roles.append("CNSU campus environment ONLY — IGNORE REAL BYSTANDERS' CLOTHING(clean clutter-free surfaces, cinematic lighting");
+                    case "FACILITY" -> roles.append("REAL CNSU facility architecture shown in @").append(ref.refId()).append(" — STRICTLY preserve the exact real interior layout and authentic fixtures; place ONLY our locked protagonist(pristine clutter-free interior, blank unprinted walls, zero bottles/bags/banners/signs, soft cinematic natural light");
+                    case "EVENT" -> roles.append("REAL CNSU campus space atmosphere from @").append(ref.refId()).append("(preserve real architecture, clean background, zero hanging banners/placards/signs, shallow cinematic DoF");
+                    default -> roles.append("REAL CNSU campus environment from @").append(ref.refId()).append(" — strictly preserve exact real buildings and authentic fixtures(clean clutter-free surfaces, cinematic lighting");
                 }
                 if (!descNote.isEmpty()) {
                     roles.append("; context: ").append(descNote);

@@ -247,7 +247,7 @@ public class ContentRequestService {
             "template", "deptBadge", "brandTitle", "accentColor", "sfxEnabled",
             "colorLook", "upscaleTo1080p", "foleyEnabled", "endingCard",
             "beats", "aspectRatio", "reframedFromVersion", "subjectCenterX",
-            "cutPointsSec", "audioEnvelope", "visualCutsRawKey"
+            "cutPointsSec", "audioEnvelope", "visualCutsRawKey", "voiceoverMode"
     );
     /** 고정 크기 256-스트라이프 자막 재합성 락 (무제한 requestId 힙 고갈 DoS 원천 차단 — QA13 P1-5) */
     private final Object[] subtitleEditLockStripes = createLockStripes();
@@ -1648,8 +1648,16 @@ public class ContentRequestService {
                                 + "WHERE proposal_id = ? AND scene_no = ?",
                         scene.narrationKo().trim(), safeVisualPrompt, safePhotoId, syncedImageUrl,
                         proposalId, scene.sceneNo());
+            } else if (scene.photoId() != null && !scene.photoId().isBlank()) {
+                // v7.2: 클라이언트가 구/임시 photoId를 보냈더라도 기존에 유효하게 매핑된 실사 학교 사진 참조가 있으면 덮어쓰지 않고 보존!
+                updated = jdbcTemplate.update(
+                        "UPDATE proposal_scenes SET narration_ko = ?, "
+                                + "visual_prompt_en = COALESCE(CAST(? AS text), visual_prompt_en) "
+                                + "WHERE proposal_id = ? AND scene_no = ?",
+                        scene.narrationKo().trim(), safeVisualPrompt,
+                        proposalId, scene.sceneNo());
             } else {
-                // 사진 매핑 해제 시: 원래 내장 캠퍼스 샘플(/samples/...)이었던 컷만 보존하고 사용자 업로드 사진 URL은 초기화
+                // 사진 매핑 명시 해제(photoId=null) 시: 원래 내장 캠퍼스 샘플(/samples/...)이었던 컷만 보존하고 사용자 업로드 사진 URL은 초기화
                 updated = jdbcTemplate.update(
                         "UPDATE proposal_scenes SET narration_ko = ?, "
                                 + "visual_prompt_en = COALESCE(CAST(? AS text), visual_prompt_en), "
@@ -1836,7 +1844,8 @@ public class ContentRequestService {
                 jdbcTemplate.update(
                         "UPDATE proposal_scenes SET label = ?, narration_ko = ?, "
                                 + "visual_prompt_en = COALESCE(CAST(? AS text), visual_prompt_en), "
-                                + "photo_id = ?, image_url = COALESCE(CAST(? AS text), image_url), "
+                                + "photo_id = COALESCE(CAST(? AS text), photo_id), "
+                                + "image_url = COALESCE(CAST(? AS text), image_url), "
                                 + "speaker = COALESCE(CAST(? AS text), speaker), speaker_label = ? "
                                 + "WHERE proposal_id = ? AND scene_no = ?",
                         safeLabel,
@@ -2289,6 +2298,17 @@ public class ContentRequestService {
             if (reRecordVoiceoverRequested && !SupertonicTtsAdapter.isExternalVoiceoverVoice(requestedVoice)) {
                 requestedVoice = "supertonic_f1";
             }
+            // v7.1: 방송 성우 보이스오버 영상은 무음 Kling source_video_key 대신 -raw.mp4(한국어 성우 트랙)로 정렬·검수
+            boolean isExternalVo = reRecordVoiceoverRequested
+                    || SupertonicTtsAdapter.isExternalVoiceoverVoice(row.ttsVoice())
+                    || Boolean.TRUE.equals(mergedSpec.get("voiceoverMode"));
+            if (isExternalVo) {
+                sourceAudioKey = null;
+                mergedSpec.put("voiceoverMode", true);
+            }
+            if (reRecordVoiceoverRequested && (dto.motionSpec() == null || !dto.motionSpec().containsKey("beats"))) {
+                mergedSpec.remove("beats");
+            }
 
             return new MotionPrecheck(
                     actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
@@ -2320,8 +2340,24 @@ public class ContentRequestService {
                 double span = Math.max(1.0, c.endSec() - c.startSec());
                 cutNarrations.add(new TtsSynthesizerAdapter.CutNarration(c.index(), c.text(), span));
             }
+            // v7.1: 실제 영상(-raw.mp4)의 FFmpeg scdet 시각 컷 전환 경계에 맞춰 컷별 방송 성우 녹음 구간을 0.00초 정밀 잠금!
+            double effectiveVoDur = pre.durationSec();
+            List<TtsSynthesizerAdapter.CutNarration> effectiveCutNarrations = cutNarrations;
+            if (sourceKey != null && storageService.sizeBytes(sourceKey) > 256L && composerService.isFfmpegAvailable()) {
+                Path sourcePath = storageService.resolveManagedPath(sourceKey);
+                effectiveVoDur = composerService.probeClipDurationSec(sourcePath, pre.durationSec());
+                List<Double> detectedVisualCuts = tvcfMotionOrchestratorService.detectVisualCutBoundaries(
+                        sourcePath, pre.mergedMotionSpec(), sourceKey, finalCues.size(), effectiveVoDur);
+                if (detectedVisualCuts.size() == finalCues.size() - 1) {
+                    effectiveCutNarrations = SupertonicTtsAdapter.applyVisualCutWindows(
+                            cutNarrations, detectedVisualCuts, effectiveVoDur);
+                    log.info("v7.1 recompose-motion visual-cut-locked redub for req #{} v{}: cuts={}",
+                            requestId, version, detectedVisualCuts);
+                }
+            }
             TtsSynthesizerAdapter.TimedTtsResult redub = ttsSynthesizerAdapter.synthesizeCuts(
-                    requestId, version, pre.targetTtsVoice(), cutNarrations, pre.durationSec());
+                    requestId, version, pre.targetTtsVoice(), effectiveCutNarrations,
+                    (int) Math.max(5, Math.round(effectiveVoDur)));
             if (!redub.externalVoiceover() || redub.audioStorageKey() == null
                     || !storageService.exists(redub.audioStorageKey())) {
                 throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "TTS_WORKER_UNAVAILABLE",
@@ -2810,7 +2846,8 @@ public class ContentRequestService {
             enforceCanView(actor, row);
             requirePostProductionAccess(actor, row, true);
             List<Map<String, Object>> verRows = jdbcTemplate.queryForList(
-                    "SELECT video_s3_key, cues_json::text AS cues_json, speech_qa_json::text AS speech_qa_json "
+                    "SELECT video_s3_key, cues_json::text AS cues_json, speech_qa_json::text AS speech_qa_json, "
+                            + "motion_spec_json::text AS motion_spec_json, note "
                             + "FROM video_versions WHERE request_id = ? AND version = ?",
                     requestId, version);
             if (verRows.isEmpty()) {
@@ -2820,14 +2857,25 @@ public class ContentRequestService {
             Map<String, Object> vr = verRows.get(0);
             String videoKey = (String) vr.get("video_s3_key");
             String existingQa = (String) vr.get("speech_qa_json");
+            String verNote = (String) vr.get("note");
+            Map<String, Object> verSpec = tvcfMotionOrchestratorService.parseMotionSpecJson(
+                    (String) vr.get("motion_spec_json"));
             List<SubtitleCueDto> cues = parseCueList((String) vr.get("cues_json"));
-            List<String> srcKeys = jdbcTemplate.queryForList(
-                    "SELECT source_video_key FROM pipeline_jobs "
-                            + "WHERE request_id = ? AND target_version = ? AND status = 'DONE' "
-                            + "AND source_video_key IS NOT NULL AND source_video_key <> '' "
-                            + "ORDER BY id DESC LIMIT 1",
-                    String.class, requestId, version);
-            String srcAudioKey = srcKeys.isEmpty() ? null : srcKeys.get(0);
+            boolean usesExternalVo = SupertonicTtsAdapter.isExternalVoiceoverVoice(row.ttsVoice())
+                    || Boolean.TRUE.equals(verSpec.get("voiceoverMode"))
+                    || (verNote != null && verNote.contains("성우"));
+            String srcAudioKey = null;
+            // v7.1 버그 수정: 방송 성우(Supertonic 3) 보이스오버 영상은 무음 Kling 원본(source_video_key) 대신
+            // 순수 한국어 성우 오디오가 담긴 클린 마스터(-raw.mp4)로 Whisper 음성 검수를 수행합니다!
+            if (!usesExternalVo) {
+                List<String> srcKeys = jdbcTemplate.queryForList(
+                        "SELECT source_video_key FROM pipeline_jobs "
+                                + "WHERE request_id = ? AND target_version = ? AND status = 'DONE' "
+                                + "AND source_video_key IS NOT NULL AND source_video_key <> '' "
+                                + "ORDER BY id DESC LIMIT 1",
+                        String.class, requestId, version);
+                srcAudioKey = srcKeys.isEmpty() ? null : srcKeys.get(0);
+            }
             return new QaPrecheck(
                     actor.getId(), actor.getName(), row.title(), row.dept(), row.durationSec(),
                     videoKey, srcAudioKey, existingQa, cues);
@@ -2949,14 +2997,19 @@ public class ContentRequestService {
             Map<String, Object> mergedSpec = mergeMotionSpec(row.motionSpecJson(), existingVerSpecJson, null, null, null);
             Map<String, String> endingOverrides = extractEndingCardMap(mergedSpec);
             AspectRatioCode versionAspect = resolveVersionAspectRatio(mergedSpec, row.aspectRatio());
-            // V7 연속 마스터(무자막·무BGM 원본 음성 트랙)가 있으면 음성 싱크 정렬 1순위로 사용
-            List<String> sourceKeys = jdbcTemplate.queryForList(
-                    "SELECT source_video_key FROM pipeline_jobs "
-                            + "WHERE request_id = ? AND target_version = ? AND status = 'DONE' "
-                            + "AND source_video_key IS NOT NULL AND source_video_key <> '' "
-                            + "ORDER BY id DESC LIMIT 1",
-                    String.class, requestId, version);
-            String sourceAudioKey = sourceKeys.isEmpty() ? null : sourceKeys.get(0);
+            // V7 연속 마스터(무자막·무BGM 원본 음성 트랙)가 있으면 음성 싱크 정렬 1순위로 사용 (단, 방송 성우 보이스오버 영상은 -raw.mp4 우선)
+            boolean isExternalVo = SupertonicTtsAdapter.isExternalVoiceoverVoice(row.ttsVoice())
+                    || Boolean.TRUE.equals(mergedSpec.get("voiceoverMode"));
+            String sourceAudioKey = null;
+            if (!isExternalVo) {
+                List<String> sourceKeys = jdbcTemplate.queryForList(
+                        "SELECT source_video_key FROM pipeline_jobs "
+                                + "WHERE request_id = ? AND target_version = ? AND status = 'DONE' "
+                                + "AND source_video_key IS NOT NULL AND source_video_key <> '' "
+                                + "ORDER BY id DESC LIMIT 1",
+                        String.class, requestId, version);
+                sourceAudioKey = sourceKeys.isEmpty() ? null : sourceKeys.get(0);
+            }
 
             SubtitleStyleCode effectiveStyle = dto.subtitleStyle() != null ? dto.subtitleStyle() : row.subtitleStyle();
             boolean styleChanged = dto.subtitleStyle() != null && dto.subtitleStyle() != row.subtitleStyle();
@@ -3557,7 +3610,8 @@ public class ContentRequestService {
                             ? sc.photoId() : null;
                     jdbcTemplate.update(
                             "UPDATE proposal_scenes ps SET label = ?, narration_ko = ?, visual_prompt_en = ?, "
-                                    + "photo_id = ?, image_url = COALESCE(?, ps.image_url) "
+                                    + "photo_id = COALESCE(CAST(? AS text), ps.photo_id), "
+                                    + "image_url = COALESCE(?, ps.image_url) "
                                     + "FROM request_proposals rp "
                                     + "WHERE ps.proposal_id = rp.id AND rp.request_id = ? "
                                     + "AND ps.proposal_id = ? AND ps.scene_no = ?",

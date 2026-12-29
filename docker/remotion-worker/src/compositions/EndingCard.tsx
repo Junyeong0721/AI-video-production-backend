@@ -48,7 +48,10 @@ export const EndingCard: React.FC<EndingCardProps> = ({
   const badgeSize = portrait
     ? Math.max(Math.round(14 * s), Math.min(Math.round(19 * s), badgeMaxFit))
     : Math.round(24 * s);
-  const subSize = Math.round((portrait ? 27 : 26) * s);
+  const subLen = (subline || "").trim().length;
+  const subSize = Math.round(
+    (portrait ? (subLen > 34 ? 23 : 27) : (subLen > 38 ? 22 : 26)) * s
+  );
   const ctaSize = Math.round((portrait ? 24 : 22) * s);
 
   return (

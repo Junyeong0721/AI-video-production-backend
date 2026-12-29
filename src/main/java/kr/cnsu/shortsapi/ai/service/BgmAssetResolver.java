@@ -151,16 +151,15 @@ public class BgmAssetResolver {
                         + Integer.toHexString(seed) + ".wav"
                 : null;
 
-        if (perVideoKey != null && storageService.exists(perVideoKey) && storageService.sizeBytes(perVideoKey) > 1024L) {
-            Path cachedPath = storageService.resolveManagedPath(perVideoKey);
-            if (Files.isRegularFile(cachedPath)) {
-                log.info("Reused cached BGM WAV (0ms HIT) -> {}", perVideoKey);
-                return cachedPath;
-            }
-        }
-
-        // Tier 1: 사내 GPU MusicGen 사이드카로 프롬프트 맞춤 연주곡 WAV 생성 ($0)
+        // Tier 1: 사내 GPU MusicGen 사이드카로 프롬프트 맞춤 연주곡 WAV 생성 ($0 · 동일 요청 캐시 HIT)
         if (perVideoKey != null && isMusicGenConfigured()) {
+            if (storageService.exists(perVideoKey) && storageService.sizeBytes(perVideoKey) > 1024L) {
+                Path cachedPath = storageService.resolveManagedPath(perVideoKey);
+                if (Files.isRegularFile(cachedPath)) {
+                    log.info("Reused cached MusicGen BGM WAV (0ms HIT) -> {}", perVideoKey);
+                    return cachedPath;
+                }
+            }
             String musicPrompt = enhanceMusicPromptWithOllama(req, deterministicPrompt);
             Path generated = tryGenerateWithMusicGen(perVideoKey, req, musicPrompt, seed);
             if (generated != null) {
@@ -174,17 +173,24 @@ public class BgmAssetResolver {
             return customFile;
         }
 
-        // Tier 3: 오프라인/CPU 환경에서도 프롬프트별로 달라지는 6-변주 앰비언트 WAV 합성
+        // Tier 3: 오프라인/CPU 환경에서도 방송 TVCF급 44.1kHz 스테레오 로즈 피아노 + 웜 베이스 + 그루브 WAV 합성 (v7.1)
         if (perVideoKey != null) {
+            String procKey = perVideoKey.replaceFirst("\\.wav$", "-p2.wav");
+            if (storageService.exists(procKey) && storageService.sizeBytes(procKey) > 4096L) {
+                Path cachedProc = storageService.resolveManagedPath(procKey);
+                if (Files.isRegularFile(cachedProc)) {
+                    return cachedProc;
+                }
+            }
             int variantIdx = Math.floorMod(seed, 6);
-            Object lock = lockForKey(perVideoKey);
+            Object lock = lockForKey(procKey);
             synchronized (lock) {
                 try {
                     byte[] wav = synthesizeAmbientLoopWav(req.preset(), variantIdx);
-                    storageService.storeBytes(perVideoKey, wav);
-                    return storageService.resolveManagedPath(perVideoKey);
+                    storageService.storeBytes(procKey, wav);
+                    return storageService.resolveManagedPath(procKey);
                 } catch (Exception e) {
-                    log.warn("Prompt-varied procedural BGM failed for {}: {}", perVideoKey, e.getMessage());
+                    log.warn("Prompt-varied procedural BGM failed for {}: {}", procKey, e.getMessage());
                 }
             }
         }
@@ -203,7 +209,7 @@ public class BgmAssetResolver {
             return customFile;
         }
         String code = preset.getCode();
-        String storageKey = "bgm/" + code + ".wav";
+        String storageKey = "bgm/" + code + "-p2.wav";
         Object lock = lockForKey(code);
         synchronized (lock) {
             try {
@@ -644,51 +650,74 @@ public class BgmAssetResolver {
     }
 
     /**
-     * 외부/GPU 음원이 없을 때 사용할 8초 22.05kHz 스테레오 16-bit PCM 앰비언트 루프 WAV를 합성합니다.
+     * 외부/GPU 음원이 없을 때 사용할 16초 44.1kHz 리얼 스테레오 방송 TVCF급 프로시저럴 BGM 루프 WAV를 합성합니다 (v7.1).
      *
-     * <p>분위기별로 6가지 서로 다른 조성·코드 진행·아르페지오 패턴(총 18변주)을 제공해
-     * GPU 사이드카가 없는 환경에서도 서로 다른 프롬프트가 같은 음원만 반복하지 않도록 합니다.</p>
+     * <p>기존 단조로운 22kHz 모노 사인파에서 탈피해 <b>(1) 웜 로즈 일렉트릭 피아노 7th 코드 보이싱</b>,
+     * <b>(2) 좌/우 미세 디튠 스테레오 펠트 패드</b>(중앙 대사 대역 비움), <b>(3) 옥타브 아래 탄탄한 웜 베이스라인</b>,
+     * <b>(4) 소프트 킥/브러시 리듬 그루브 및 벨 아르페지오</b>, <b>(5) 소프트 테이프 새추레이션(tanh)</b>을
+     * 100% 순수 자바 무의존($0)으로 렌더링합니다.</p>
      */
     static byte[] synthesizeAmbientLoopWav(BgmPresetCode preset, int variantIdx) {
-        final int sampleRate = 22050;
+        final int sampleRate = 44100;
         final int channels = 2;
         final int bitsPerSample = 16;
-        final int durationSec = 8;
-        final int numSamples = sampleRate * durationSec;
+        final double bpm = switch (preset) {
+            case ACOUSTIC_CALM -> 92.0;
+            case TRENDY_BEAT -> 118.0;
+            default -> 112.0;
+        };
+        final double beatSec = 60.0 / bpm;
+        final double barSec = beatSec * 4.0;
+        final int bars = 8;
+        final double durationSec = barSec * bars;
+        final int numSamples = (int) Math.round(sampleRate * durationSec);
         final int dataBytes = numSamples * channels * (bitsPerSample / 8);
 
         int v = Math.floorMod(variantIdx, 6);
         double transpose = switch (v) {
-            case 1 -> Math.pow(2.0, 2.0 / 12.0);  // +2 반음 (D/Em 등)
-            case 2 -> Math.pow(2.0, 5.0 / 12.0);  // +5 반음 (F/Gm 등)
-            case 3 -> Math.pow(2.0, -3.0 / 12.0); // -3 반음 (A/Bm 등)
-            case 4 -> Math.pow(2.0, 4.0 / 12.0);  // +4 반음 (E)
-            case 5 -> Math.pow(2.0, 7.0 / 12.0);  // +7 반음 (G)
-            default -> 1.0;                       // 원키
+            case 1 -> Math.pow(2.0, 2.0 / 12.0);  // D major
+            case 2 -> Math.pow(2.0, 5.0 / 12.0);  // F major
+            case 3 -> Math.pow(2.0, -3.0 / 12.0); // A major
+            case 4 -> Math.pow(2.0, -5.0 / 12.0); // G major
+            case 5 -> Math.pow(2.0, 4.0 / 12.0);  // E major
+            default -> 1.0;                       // C major
         };
 
-        double[][] baseChords = switch (preset) {
+        // 4성부 상업 광고 감성 7th/9th 코드 보이싱 (4마디 1주기 × 2회전 = 8마디, 후반부 하이 멜로디 리프트)
+        double[][] prog = switch (preset) {
             case ACOUSTIC_CALM -> (v % 2 == 0)
                     ? new double[][]{
-                            {220.00, 261.63, 329.63}, {174.61, 220.00, 261.63},
-                            {261.63, 329.63, 392.00}, {196.00, 246.94, 293.66}}
+                            {220.00, 261.63, 329.63, 392.00}, // Am7
+                            {174.61, 220.00, 261.63, 329.63}, // Fmaj7
+                            {261.63, 329.63, 392.00, 493.88}, // Cmaj7
+                            {196.00, 246.94, 293.66, 392.00}} // G6
                     : new double[][]{
-                            {261.63, 329.63, 392.00}, {220.00, 261.63, 329.63},
-                            {174.61, 220.00, 261.63}, {196.00, 246.94, 293.66}};
+                            {261.63, 329.63, 392.00, 493.88}, // Cmaj7
+                            {220.00, 261.63, 329.63, 392.00}, // Am7
+                            {174.61, 220.00, 261.63, 329.63}, // Fmaj7
+                            {196.00, 246.94, 293.66, 329.63}}; // G6
             case TRENDY_BEAT -> (v % 2 == 0)
                     ? new double[][]{
-                            {293.66, 349.23, 440.00}, {233.08, 293.66, 349.23},
-                            {261.63, 329.63, 392.00}, {220.00, 261.63, 329.63}}
+                            {220.00, 261.63, 329.63, 392.00}, // Am7
+                            {174.61, 220.00, 261.63, 329.63}, // Fmaj7
+                            {261.63, 329.63, 392.00, 440.00}, // C6
+                            {196.00, 246.94, 293.66, 349.23}} // G7
                     : new double[][]{
-                            {220.00, 261.63, 329.63}, {261.63, 329.63, 392.00},
-                            {293.66, 349.23, 440.00}, {196.00, 246.94, 293.66}};
-            default -> (v % 2 == 0)
+                            {174.61, 220.00, 261.63, 329.63}, // Fmaj7
+                            {196.00, 246.94, 293.66, 392.00}, // G6
+                            {220.00, 261.63, 329.63, 392.00}, // Am7
+                            {261.63, 329.63, 392.00, 493.88}}; // Cmaj7
+            default -> (v % 2 == 0) // CAMPUS_BRIGHT: 밝고 세련된 K-TVCF 상업 팝 진행 (Cmaj7 - G6 - Am7 - Fmaj7)
                     ? new double[][]{
-                            {261.63, 329.63, 392.00}, {196.00, 246.94, 293.66},
-                            {220.00, 261.63, 329.63}, {174.61, 220.00, 261.63}}
+                            {261.63, 329.63, 392.00, 493.88}, // Cmaj7
+                            {196.00, 246.94, 293.66, 392.00}, // G6
+                            {220.00, 261.63, 329.63, 392.00}, // Am7
+                            {174.61, 220.00, 261.63, 329.63}} // Fmaj7
                     : new double[][]{
-                            {261.63, 329.63, 392.00}, {174.61, 220.00, 261.63},
-                            {196.00, 246.94, 293.66}, {220.00, 261.63, 329.63}};
+                            {174.61, 220.00, 261.63, 329.63}, // Fmaj7
+                            {196.00, 246.94, 293.66, 392.00}, // G6
+                            {261.63, 329.63, 392.00, 493.88}, // Cmaj7
+                            {220.00, 261.63, 329.63, 392.00}}; // Am7
         };
 
         ByteArrayOutputStream out = new ByteArrayOutputStream(44 + dataBytes);
@@ -708,47 +737,121 @@ public class BgmAssetResolver {
         header.putInt(dataBytes);
         out.writeBytes(header.array());
 
-        int samplesPerBar = numSamples / baseChords.length;
-        int fadeSamples = sampleRate / 4;
+        int fadeSamples = sampleRate / 5; // 200ms 루프 경계 스무딩
         ByteBuffer pcm = ByteBuffer.allocate(dataBytes).order(ByteOrder.LITTLE_ENDIAN);
-
-        double pulseHz = preset == BgmPresetCode.TRENDY_BEAT
-                ? (1.75 + 0.25 * (v % 3))
-                : (0.5 + 0.25 * (v % 3));
+        boolean hasBeat = preset != BgmPresetCode.ACOUSTIC_CALM;
+        double lpL = 0.0;
+        double lpR = 0.0;
+        double lpAlpha = preset == BgmPresetCode.ACOUSTIC_CALM ? 0.24 : 0.34;
+        long noiseState = 0x5DEECE66DL ^ (v * 9973L);
 
         for (int i = 0; i < numSamples; i++) {
             double t = (double) i / sampleRate;
-            int barIdx = Math.min(baseChords.length - 1, i / samplesPerBar);
-            int barPos = i % samplesPerBar;
-            double barPhase = (double) barPos / samplesPerBar;
-            double barEnv = Math.sin(Math.PI * barPhase);
+            int barNum = Math.min(bars - 1, (int) (t / barSec));
+            int chordIdx = barNum % prog.length;
+            double barElapsed = t - barNum * barSec;
+            double beatPos = barElapsed / beatSec; // 0.0 .. 4.0
+            int beatIdx = Math.min(3, (int) beatPos);
+            double beatFrac = beatPos - beatIdx;   // 0.0 .. 1.0
+            double eighthPos = beatPos * 2.0;
+            int eighthIdx = (int) eighthPos;
+            double eighthFrac = eighthPos - eighthIdx;
+
+            double[] chord = prog[chordIdx];
+            // 마디 전환 시 부드러운 45ms 어택/릴리즈(기존 0으로 푹 꺼지던 사인파 스웰 완전 제거)
+            double barSmooth = Math.min(1.0, barElapsed / 0.045)
+                    * Math.min(1.0, Math.max(0.0, (barSec - barElapsed) / 0.055));
             double loopEnv = 1.0;
             if (i < fadeSamples) {
                 loopEnv = (double) i / fadeSamples;
             } else if (i > numSamples - fadeSamples) {
                 loopEnv = (double) (numSamples - i) / fadeSamples;
             }
-            double pulse = preset == BgmPresetCode.TRENDY_BEAT
-                    ? 0.72 + 0.28 * Math.sin(2.0 * Math.PI * pulseHz * t)
-                    : 0.85 + 0.15 * Math.sin(2.0 * Math.PI * pulseHz * t);
 
-            double[] notes = baseChords[barIdx];
-            double sample = 0.0;
-            for (int n = 0; n < notes.length; n++) {
-                double freq = notes[n] * transpose;
-                sample += Math.sin(2.0 * Math.PI * freq * t) * 0.20;
-                sample += Math.sin(2.0 * Math.PI * (freq * 2.0) * t) * 0.045;
+            // (1) 웜 로즈 일렉트릭 피아노 코드 스트럼 (박자 1 & 2.5 싱코페이션) + 좌/우 와이드 스테레오 패드
+            double chordHitT = (beatPos < 1.5) ? barElapsed : (barElapsed - 1.5 * beatSec);
+            double epEnv = Math.min(1.0, chordHitT / 0.012) * Math.exp(-chordHitT * 1.45);
+            double epL = 0.0;
+            double epR = 0.0;
+            double padL = 0.0;
+            double padR = 0.0;
+            for (int n = 0; n < chord.length; n++) {
+                double f = chord[n] * transpose;
+                // Rhodes tone: 기본파 + 따뜻한 2배음 + 타인(tine) 어택 벨(초반 120ms만 반짝임)
+                double tine = Math.exp(-chordHitT * 14.0) * 0.14 * Math.sin(2.0 * Math.PI * (f * 3.0) * t);
+                double voice = (Math.sin(2.0 * Math.PI * f * t) * 0.68
+                        + Math.sin(2.0 * Math.PI * (f * 2.0) * t) * 0.18 + tine) * epEnv;
+                double pan = 0.25 + 0.50 * ((double) n / Math.max(1, chord.length - 1));
+                epL += voice * (1.0 - pan) * 0.22;
+                epR += voice * pan * 0.22;
+
+                // 좌/우 ±0.45Hz 코러스 디튠 펠트 패드 (목소리 대역을 방해하지 않는 부드러운 배경감)
+                padL += Math.sin(2.0 * Math.PI * (f * 0.5 - 0.35) * t) * 0.055 * barSmooth;
+                padR += Math.sin(2.0 * Math.PI * (f * 0.5 + 0.35) * t) * 0.055 * barSmooth;
             }
-            // 변주 인덱스에 따라 잔잔한 플럭/아르페지오 멜로디 레이어 추가
-            int arpStep = (int) (barPhase * 4.0) % notes.length;
-            double arpFreq = notes[(arpStep + v) % notes.length] * transpose * 2.0;
-            double arpEnv = Math.exp(-((barPhase * 4.0) % 1.0) * 4.5);
-            sample += Math.sin(2.0 * Math.PI * arpFreq * t) * 0.11 * arpEnv;
 
-            double scaled = Math.max(-1.0, Math.min(1.0, sample * barEnv * loopEnv * pulse));
-            short s16 = (short) Math.round(scaled * 22000.0);
-            pcm.putShort(s16);
-            pcm.putShort(s16);
+            // (2) 탄탄한 웜 서브/어쿠스틱 베이스 (루트 음 1옥타브 아래 · 1박/3박 플럭 + 4박 경과음)
+            double bassRoot = chord[0] * transpose * 0.5;
+            while (bassRoot > 135.0) {
+                bassRoot *= 0.5;
+            }
+            while (bassRoot < 58.0) {
+                bassRoot *= 2.0;
+            }
+            double bassFreq = (beatIdx == 3 && beatFrac >= 0.5) ? bassRoot * 1.12246 : bassRoot;
+            double bassGateT = (beatIdx == 0 || beatIdx == 2) ? beatFrac * beatSec
+                    : (beatIdx == 3 && beatFrac >= 0.5 ? (beatFrac - 0.5) * beatSec : 9.0);
+            double bassEnv = bassGateT < 2.0 ? Math.min(1.0, bassGateT / 0.015) * Math.exp(-bassGateT * 3.2) : 0.0;
+            double bassSig = (Math.sin(2.0 * Math.PI * bassFreq * t) * 0.80
+                    + Math.sin(2.0 * Math.PI * (bassFreq * 2.0) * t) * 0.20) * bassEnv * 0.28;
+
+            // (3) 경쾌한 상업용 플럭/벨 아르페지오 (후반 4마디는 옥타브 하모닉으로 은은한 에너지 상승!)
+            int arpIdx = (eighthIdx + v) % chord.length;
+            double arpMult = (barNum >= 4 && (eighthIdx % 2 == 1)) ? 2.0 : 1.0;
+            double arpFreq = chord[arpIdx] * transpose * arpMult;
+            double arpTime = eighthFrac * (beatSec * 0.5);
+            double arpEnv = Math.min(1.0, arpTime / 0.008) * Math.exp(-arpTime * 8.5);
+            double arpSig = (Math.sin(2.0 * Math.PI * arpFreq * t) * 0.78
+                    + Math.sin(2.0 * Math.PI * (arpFreq * 2.0) * t) * 0.22) * arpEnv * 0.11;
+            double arpPan = 0.5 + 0.30 * Math.sin(2.0 * Math.PI * 0.25 * t);
+
+            // (4) 절제된 소프트 퍼커션 (CAMPUS_BRIGHT / TRENDY_BEAT: 1·3박 부드러운 킥 + 2·4박 핑거스냅/브러시)
+            double percL = 0.0;
+            double percR = 0.0;
+            if (hasBeat) {
+                if (beatIdx == 0 || beatIdx == 2 || (preset == BgmPresetCode.TRENDY_BEAT && beatIdx == 3 && beatFrac >= 0.5)) {
+                    double kT = (beatIdx == 3 && beatFrac >= 0.5) ? (beatFrac - 0.5) * beatSec : beatFrac * beatSec;
+                    if (kT < 0.18) {
+                        double kickPitch = 44.0 + 68.0 * Math.exp(-kT * 36.0);
+                        double kickEnv = Math.exp(-kT * 22.0);
+                        double kick = Math.sin(2.0 * Math.PI * kickPitch * kT) * kickEnv * (preset == BgmPresetCode.TRENDY_BEAT ? 0.24 : 0.17);
+                        percL += kick;
+                        percR += kick;
+                    }
+                }
+                // 경량 결정적 PRNG 화이트 노이즈 기반 하이햇/브러시 (8분음표 약박)
+                noiseState = (noiseState * 0x5DEECE66DL + 0xBL) & ((1L << 48) - 1);
+                double white = ((double) (noiseState >>> 24) / (double) (1L << 23)) - 1.0;
+                double hatT = eighthFrac * (beatSec * 0.5);
+                if (hatT < 0.055) {
+                    double hatAmp = (eighthIdx % 2 == 1) ? 0.042 : 0.018;
+                    double hat = white * Math.exp(-hatT * 65.0) * hatAmp;
+                    percL += hat * 0.85;
+                    percR += hat * 1.15;
+                }
+            }
+
+            double rawL = (epL + padL + bassSig + arpSig * (1.0 - arpPan) + percL) * loopEnv;
+            double rawR = (epR + padR + bassSig + arpSig * arpPan + percR) * loopEnv;
+
+            // 부드러운 원폴 로우패스 + 아날로그 테이프 소프트 클리핑(tanh)으로 귀가 편안한 방송 톤 완성
+            lpL += lpAlpha * (rawL - lpL);
+            lpR += lpAlpha * (rawR - lpR);
+            double outL = Math.tanh(lpL * 1.45) * 0.86;
+            double outR = Math.tanh(lpR * 1.45) * 0.86;
+
+            pcm.putShort((short) Math.round(Math.max(-1.0, Math.min(1.0, outL)) * 27000.0));
+            pcm.putShort((short) Math.round(Math.max(-1.0, Math.min(1.0, outR)) * 27000.0));
         }
         out.writeBytes(pcm.array());
         return out.toByteArray();

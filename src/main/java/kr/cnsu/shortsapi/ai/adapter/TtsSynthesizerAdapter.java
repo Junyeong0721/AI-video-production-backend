@@ -51,8 +51,12 @@ public interface TtsSynthesizerAdapter {
         );
     }
 
-    /** v7.0 컷별 보이스오버 합성 입력 항목. */
-    record CutNarration(int index, String text, double targetSec) {}
+    /** v7.0 컷별 보이스오버 합성 입력 항목 (v7.1 시각 컷 경계 windowStartSec/windowEndSec 지원). */
+    record CutNarration(int index, String text, double targetSec, Double windowStartSec, Double windowEndSec) {
+        public CutNarration(int index, String text, double targetSec) {
+            this(index, text, targetSec, null, null);
+        }
+    }
 
     /** v7.0 샘플 정밀도로 계산된 컷별 음성·자막 동기화 타임코드. */
     record TimedCutCue(int index, double startSec, double endSec, String text) {}

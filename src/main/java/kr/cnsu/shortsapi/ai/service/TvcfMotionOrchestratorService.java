@@ -245,22 +245,29 @@ public class TvcfMotionOrchestratorService {
                 mattePath = storageService.resolveManagedPath(generatedMatteKey);
             }
         }
-        // v3.1.3 RVM 아트디렉터 자동 배치: 매트의 상단 중앙(y=7..25%)에 인물 머리가 >=13% 걸치는 클로즈업/미디엄 컷은
-        // 머리카락에 글자가 1픽셀도 먹히지 않도록 자동으로 우상단 에디토리얼 플로팅 카드(front_side)로 전환!
-        if (template != TvcfTemplateCode.NONE && template.usesBehindSubjectLayer() && mattePath != null && spec.get("beats") instanceof List<?> rawBeatList) {
+        // v3.1.3 / v7.1 RVM 아트디렉터 자동 배치:
+        // - 매트가 있으면 상단 중앙(y=7..25%)에 인물 머리가 >=13% 걸치는 컷만 우상단 에디토리얼 플로팅 카드(front_side)로 전환
+        // - 매트가 없는 환경(RVM 워커 오프라인 등)에서는 인물 분리 없이 중앙 상단 거대 타이포가 인물 얼굴/이마를 덮지 않도록
+        //   StudioFrame/NeonPop의 기본 비트를 깔끔한 우상단 플로팅 카드(front_side)로 자동 안전 배치하고 빈 behind 패스 생략!
+        if (template != TvcfTemplateCode.NONE && template.usesBehindSubjectLayer() && spec.get("beats") instanceof List<?> rawBeatList) {
             for (int bi = 0; bi < rawBeatList.size(); bi++) {
                 if (rawBeatList.get(bi) instanceof Map<?, ?> bm) {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> beatMap = (Map<String, Object>) bm;
-                    double bStart = toDouble(beatMap.get("startSec"), bi * 3.0);
-                    double bEnd = toDouble(beatMap.get("endSec"), Math.min(actualDur, bStart + 4.0));
-                    double probeAt = Math.min(Math.max(0.2, actualDur - 0.3), bStart + Math.min(1.1, Math.max(0.3, (bEnd - bStart) * 0.35)));
-                    double cover = composerService.probeMatteTopCenterCoverage(mattePath, probeAt);
-                    String placement = cover >= 0.13 ? "front_side" : "behind_top";
-                    beatMap.put("placement", placement);
-                    if ("front_side".equals(placement)) {
-                        log.info("RVM art-director: beat #{} top-center subject occlusion={}% at {}s -> adaptive front_side card",
-                                bi + 1, Math.round(cover * 100), String.format(Locale.US, "%.2f", probeAt));
+                    if (mattePath != null) {
+                        double bStart = toDouble(beatMap.get("startSec"), bi * 3.0);
+                        double bEnd = toDouble(beatMap.get("endSec"), Math.min(actualDur, bStart + 4.0));
+                        double probeAt = Math.min(Math.max(0.2, actualDur - 0.3), bStart + Math.min(1.1, Math.max(0.3, (bEnd - bStart) * 0.35)));
+                        double cover = composerService.probeMatteTopCenterCoverage(mattePath, probeAt);
+                        String placement = cover >= 0.13 ? "front_side" : "behind_top";
+                        beatMap.put("placement", placement);
+                        if ("front_side".equals(placement)) {
+                            log.info("RVM art-director: beat #{} top-center subject occlusion={}% at {}s -> adaptive front_side card",
+                                    bi + 1, Math.round(cover * 100), String.format(Locale.US, "%.2f", probeAt));
+                        }
+                    } else if ((template == TvcfTemplateCode.STUDIO_FRAME || template == TvcfTemplateCode.NEON_POP)
+                            && (beatMap.get("placement") == null || String.valueOf(beatMap.get("placement")).isBlank())) {
+                        beatMap.put("placement", "front_side");
                     }
                 }
             }
@@ -522,14 +529,14 @@ public class TvcfMotionOrchestratorService {
         if (cues != null && !cues.isEmpty()) {
             int count = Math.min(6, cues.size());
             boolean hasExactVisualCuts = visualCuts != null && visualCuts.size() == count - 1;
-            String prevHeadline = null;
+            java.util.Set<String> usedHeadlines = new java.util.HashSet<>();
             for (int i = 0; i < count; i++) {
                 SubtitleCueDto c = cues.get(i);
                 String headline = extractTvcfAdHeadline(c.text(), c.sceneLabel(), i == 0 ? title : cleanDept, i);
-                if (prevHeadline != null && prevHeadline.equals(headline)) {
-                    headline = deduplicateBeatHeadline(headline, cleanDept, i);
+                if (usedHeadlines.contains(headline)) {
+                    headline = deduplicateBeatHeadline(headline, cleanDept, i, usedHeadlines);
                 }
-                prevHeadline = headline;
+                usedHeadlines.add(headline);
                 String subline = buildComplementarySubline(headline, cleanDept, c.sceneLabel(), i);
                 // v2.1: FFmpeg scdet 시각 컷 전환 경계가 감지되면 타이포·Whoosh가 화면 전환 프레임에 정확히 꽂히도록 동기화!
                 double startSec = hasExactVisualCuts
@@ -552,10 +559,15 @@ public class TvcfMotionOrchestratorService {
             int count = Math.min(6, scenes.size());
             boolean hasExactVisualCuts = visualCuts != null && visualCuts.size() == count - 1;
             double cursor = 0.0;
+            java.util.Set<String> usedHeadlines = new java.util.HashSet<>();
             for (int i = 0; i < count; i++) {
                 ProposalSceneDto sc = scenes.get(i);
                 double dur = sc.durationSec() != null && sc.durationSec() > 0 ? sc.durationSec() : 5.0;
                 String headline = extractTvcfAdHeadline(sc.narrationKo(), sc.label(), i == 0 ? title : cleanDept, i);
+                if (usedHeadlines.contains(headline)) {
+                    headline = deduplicateBeatHeadline(headline, cleanDept, i, usedHeadlines);
+                }
+                usedHeadlines.add(headline);
                 String subline = buildComplementarySubline(headline, cleanDept, sc.label(), i);
                 double startSec = hasExactVisualCuts ? (i == 0 ? 0.15 : visualCuts.get(i - 1)) : cursor;
                 double endSec = hasExactVisualCuts ? (i == count - 1 ? safeDur : visualCuts.get(i)) : (cursor + dur);
@@ -956,6 +968,9 @@ public class TvcfMotionOrchestratorService {
                 clean.put("headline", headline.length() > 20 ? headline.substring(0, 20) : headline);
                 clean.put("subline", subline);
                 clean.put("accentWord", accentWord);
+                if (m.get("placement") instanceof String pl && ("front_side".equals(pl.trim()) || "behind_top".equals(pl.trim()))) {
+                    clean.put("placement", pl.trim());
+                }
                 out.add(clean);
             }
         }
@@ -992,19 +1007,44 @@ public class TvcfMotionOrchestratorService {
         if (text.contains("셰프")) {
             return "셰프 실전 수업";
         }
-        if (text.contains("키친") || text.contains("조리") || text.contains("제빵")) {
+        if (text.contains("바리스타") && (text.contains("베이커리") || text.contains("제빵") || text.contains("디저트"))) {
+            return "바리스타·베이커리";
+        }
+        if (text.contains("바리스타") || text.contains("에스프레소") || text.contains("라떼")) {
+            return "바리스타 실전";
+        }
+        if (text.contains("베이커리") || text.contains("디저트") || text.contains("파티시에")) {
+            return "베이커리·디저트";
+        }
+        if (text.contains("키친")) {
             return "호텔급 키친";
         }
-        if (text.contains("소방") || text.contains("방재")) {
-            return text.contains("지키") ? "내일을 지키다" : "소방 실전 훈련";
+        String textWithoutDeptName = text.replaceAll("[가-힣]{2,8}(?:학과|학부)", "");
+        if (textWithoutDeptName.contains("뷰티") && (textWithoutDeptName.contains("실습") || textWithoutDeptName.contains("메이크업") || textWithoutDeptName.contains("헤어") || textWithoutDeptName.contains("스타일"))) {
+            return "프로 뷰티 실전";
         }
-        if (text.contains("지키") || text.contains("히어로") || text.contains("구조")) {
+        if (textWithoutDeptName.contains("메이크업") || textWithoutDeptName.contains("헤어디자인") || textWithoutDeptName.contains("피부미용")) {
+            return "뷰티 아티스트";
+        }
+        if (textWithoutDeptName.contains("작업치료") || textWithoutDeptName.contains("재활")) {
+            return "재활·치료 전문가";
+        }
+        if (textWithoutDeptName.contains("스마트팜") || textWithoutDeptName.contains("스마트농")) {
+            return "스마트팜 혁신";
+        }
+        if (textWithoutDeptName.contains("경찰") && (textWithoutDeptName.contains("훈련") || textWithoutDeptName.contains("실무") || textWithoutDeptName.contains("체포") || textWithoutDeptName.contains("합격"))) {
+            return "경찰 공직 특화";
+        }
+        if (textWithoutDeptName.contains("소방") || textWithoutDeptName.contains("방재")) {
+            return textWithoutDeptName.contains("지키") ? "내일을 지키다" : "소방 실전 훈련";
+        }
+        if (textWithoutDeptName.contains("지키") || textWithoutDeptName.contains("히어로") || textWithoutDeptName.contains("구조")) {
             return isQuestion ? "지키는 히어로?" : "내일을 지키다";
         }
-        if (text.contains("훈련") && (text.contains("팀") || text.contains("함께") || text.contains("협업"))) {
+        if (textWithoutDeptName.contains("훈련") && (textWithoutDeptName.contains("팀") || textWithoutDeptName.contains("함께") || textWithoutDeptName.contains("협업"))) {
             return "팀워크 실전 훈련";
         }
-        if (text.contains("실전") || text.contains("훈련")) {
+        if (textWithoutDeptName.contains("실전") || textWithoutDeptName.contains("훈련")) {
             return "실전 현장 교육";
         }
         if (text.contains("등록금") && (text.contains("0원") || text.contains("무료") || text.contains("제로"))) {
@@ -1036,6 +1076,9 @@ public class TvcfMotionOrchestratorService {
         }
         if (text.contains("취업") || text.contains("현장")) {
             return "현장 밀착 취업";
+        }
+        if (textWithoutDeptName.contains("조리") || textWithoutDeptName.contains("제빵")) {
+            return "호텔급 키친";
         }
         // 학과명 직접 언급 시 조사("에서/의/과")를 제거한 깔끔한 학과명 우선 추출 ("컴퓨터공학과에서" -> "컴퓨터공학과")
         java.util.regex.Matcher deptMatcher = Pattern.compile("([가-힣]{2,7}(?:학과|학부))").matcher(text);
@@ -1134,16 +1177,40 @@ public class TvcfMotionOrchestratorService {
                 || w.endsWith("되며") || w.endsWith("과") || w.endsWith("와");
     }
 
-    /** 연속 두 컷에 동일한 헤드라인이 중복 배정되는 현상을 방지합니다 (v4.1.2). */
-    private static String deduplicateBeatHeadline(String dup, String cleanDept, int idx) {
-        if ("호텔급 키친".equals(dup)) return "셰프 실전 수업";
-        if ("셰프 실전 수업".equals(dup)) return "현장 밀착 실습";
-        if ("실전 현장 교육".equals(dup)) return "팀워크 실전 훈련";
-        if ("내일을 지키다".equals(dup)) return "소방 실전 훈련";
-        if ("등록금 0원".equals(dup)) return "전액장학금";
-        String[] alts = { "실무 중심 교육", "현장 밀착 성장", "2027 수시모집" };
-        String candidate = alts[idx % alts.length];
-        return candidate.equals(dup) ? cleanDept : candidate;
+    /** 동일 영상 내 여러 컷에 동일한 헤드라인이 중복 배정되는 현상을 방지합니다 (v7.1 전역 중복 차단). */
+    private static String deduplicateBeatHeadline(String dup, String cleanDept, int idx, java.util.Set<String> used) {
+        List<String> preferred = new ArrayList<>();
+        if ("호텔급 키친".equals(dup)) preferred.addAll(List.of("셰프 실전 수업", "현장 밀착 실습", "전액장학금"));
+        else if ("셰프 실전 수업".equals(dup)) preferred.addAll(List.of("현장 밀착 실습", "호텔급 키친", "전액장학금"));
+        else if ("실전 현장 교육".equals(dup)) preferred.addAll(List.of("팀워크 실전 훈련", "최신 실무실습", "현장 밀착 성장"));
+        else if ("내일을 지키다".equals(dup)) preferred.addAll(List.of("소방 실전 훈련", "팀워크 실전 훈련", "안전 전문가"));
+        else if ("등록금 0원".equals(dup)) preferred.addAll(List.of("전액장학금", "2027 수시모집"));
+        preferred.addAll(List.of("실무 중심 교육", "현장 밀착 성장", "2027 수시모집", "국공립 명문", cleanDept));
+        for (String cand : preferred) {
+            if (cand != null && !cand.isBlank() && !cand.equals(dup) && (used == null || !used.contains(cand))) {
+                return compactShort(cand, 9);
+            }
+        }
+        return compactShort(cleanDept, 9);
+    }
+
+    /** v7.1: Kling 연속 클립의 실제 시각 컷 전환 경계(초)를 캐시 우선으로 탐지해 보이스오버·자막 정밀 동기화에 제공합니다. */
+    public List<Double> detectVisualCutBoundaries(
+            Path videoPath,
+            Map<String, Object> cachedSpec,
+            String rawMasterKey,
+            int expectedCutCount,
+            double fallbackDurationSec
+    ) {
+        List<Double> cached = extractCachedVisualCuts(cachedSpec, rawMasterKey);
+        if (cached != null && cached.size() == Math.max(0, expectedCutCount - 1)) {
+            return cached;
+        }
+        if (sceneCutDetectorService == null || videoPath == null || !Files.isRegularFile(videoPath) || expectedCutCount <= 1) {
+            return List.of();
+        }
+        double actualDur = composerService.probeClipDurationSec(videoPath, (int) Math.max(5, Math.round(fallbackDurationSec)));
+        return sceneCutDetectorService.detectAlignedCutBoundaries(videoPath, actualDur, expectedCutCount);
     }
 
     /** 하단 자막과 문장이 겹치지 않는 간결한 브랜드 보조 태그(12~18자)를 생성합니다. */

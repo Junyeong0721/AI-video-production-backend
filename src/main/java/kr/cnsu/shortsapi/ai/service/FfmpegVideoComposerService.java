@@ -2854,29 +2854,102 @@ public class FfmpegVideoComposerService {
             String subline,
             String ctaLine
     ) {
-        /** 학과명·핵심 강점(최대 3개)·게시일 정보를 바탕으로 기본 충남도립대학교 엔딩카드 문구를 자동 조합합니다. */
+        /** 학과명·핵심 강점(최대 3개)·게시일 정보를 바탕으로 2.5초 내 1줄 완독 가능한 방송급 엔딩카드 문구를 자동 조합합니다 (v7.1). */
         public static EndingCardSpec forDepartment(String dept, List<String> keyStrengths, String publishDate) {
             String safeDept = (dept == null || dept.isBlank()) ? "2027학년도 신입생 모집" : dept.trim() + "  ·  2027 수시모집";
-            String sub = (keyStrengths != null && !keyStrengths.isEmpty())
-                    ? String.join("  ·  ", keyStrengths.stream().filter(s -> s != null && !s.isBlank()).limit(3).toList())
-                    : "전액장학금(등록금 0원)  ·  신축 기숙사  ·  실무 중심 교육";
+            String sub = condenseEndingCardTagline(keyStrengths);
             String cta = (publishDate != null && !publishDate.isBlank())
                     ? "입학 안내  ipsi.cnsu.ac.kr  |  충남도립대학교"
                     : "입학 안내  ipsi.cnsu.ac.kr";
             return new EndingCardSpec(true, "충남도립대학교  ·  CHUNGNAM STATE UNIVERSITY", safeDept, sub, cta);
         }
 
-        /** 사용자 커스텀 문구(badgeLine/headline/subline/ctaLine)를 안전하게 덮어씌운 엔딩카드 스펙을 반환합니다 (v5.0). */
+        /** 긴 설명 문장형 팩트를 2.5초 엔딩카드에 한눈에 들어오는 3개 이내 핵심 키워드 필(총 <=38자)로 정제합니다. */
+        static String condenseEndingCardTagline(List<String> keyStrengths) {
+            if (keyStrengths == null || keyStrengths.isEmpty()) {
+                return "등록금 0원 전액장학금  ·  신축 기숙사  ·  실무 중심 교육";
+            }
+            java.util.LinkedHashSet<String> pills = new java.util.LinkedHashSet<>();
+            for (String raw : keyStrengths) {
+                if (raw == null || raw.isBlank()) {
+                    continue;
+                }
+                String s = raw.replaceAll("[\\r\\n]+", " ").replaceAll("\\s+", " ").trim();
+                String pill = summarizeFactPill(s);
+                if (!pill.isBlank()) {
+                    pills.add(pill);
+                }
+                if (pills.size() >= 3) {
+                    break;
+                }
+            }
+            if (pills.isEmpty()) {
+                return "등록금 0원 전액장학금  ·  신축 기숙사  ·  실무 중심 교육";
+            }
+            StringBuilder out = new StringBuilder();
+            for (String pill : pills) {
+                if (!out.isEmpty()) {
+                    if (out.length() + 5 + pill.length() > 40) {
+                        break;
+                    }
+                    out.append("  ·  ");
+                }
+                out.append(pill);
+            }
+            return out.toString();
+        }
+
+        private static String summarizeFactPill(String fact) {
+            if (fact.length() <= 13) {
+                return fact;
+            }
+            if (fact.contains("등록금 0원") || (fact.contains("전액") && fact.contains("장학"))) {
+                return "전액장학금(등록금 0원)";
+            }
+            if (fact.contains("기숙사") || fact.contains("생활관")) {
+                return "신축 기숙사 지원";
+            }
+            if (fact.contains("공무원") || fact.contains("공직")) {
+                return "공직 진출 명문";
+            }
+            if (fact.contains("자격증") && fact.contains("취업")) {
+                return "자격증·취업 연계";
+            }
+            if (fact.contains("자격증")) {
+                return "국가자격증 특화";
+            }
+            if (fact.contains("실습") || fact.contains("실무") || fact.contains("키친") || fact.contains("장비")) {
+                return "100% 실무 실습";
+            }
+            if (fact.contains("취업")) {
+                return "맞춤 취업 연계";
+            }
+            if (fact.contains("면접")) {
+                return "면접 중심 선발";
+            }
+            if (fact.contains("장학")) {
+                return "든든한 장학 혜택";
+            }
+            String head = fact.split("[·(,:/—\\-]")[0].trim();
+            if (head.length() >= 4 && head.length() <= 13) {
+                return head;
+            }
+            return fact.substring(0, 12).trim();
+        }
+
+        /** 사용자 커스텀 문구(badge/badgeLine, headline, subline, cta/ctaLine)를 안전하게 덮어씌운 엔딩카드 스펙을 반환합니다 (v7.1). */
         public EndingCardSpec withOverrides(Map<String, String> overrides) {
             if (overrides == null || overrides.isEmpty()) {
                 return this;
             }
+            String badgeOv = overrides.containsKey("badgeLine") ? overrides.get("badgeLine") : overrides.get("badge");
+            String ctaOv = overrides.containsKey("ctaLine") ? overrides.get("ctaLine") : overrides.get("cta");
             return new EndingCardSpec(
                     this.enabled,
-                    pickClean(overrides.get("badgeLine"), this.badgeLine, 64),
+                    pickClean(badgeOv, this.badgeLine, 64),
                     pickClean(overrides.get("headline"), this.headline, 64),
                     pickClean(overrides.get("subline"), this.subline, 96),
-                    pickClean(overrides.get("ctaLine"), this.ctaLine, 80)
+                    pickClean(ctaOv, this.ctaLine, 80)
             );
         }
 

@@ -548,7 +548,12 @@ public class SubtitleAssGeneratorService {
                 .trim();
     }
 
-    /** 화면비별 권장 글자 수(16:9 22자 / 9:16 13자)를 기준으로 어절 경계에서 균등 2줄 분할합니다. */
+    /**
+     * 화면비별 권장 글자 수(16:9 22자 / 9:16 11자)를 기준으로 한국어 구두점·의미 어절 경계를 존중해 균등 2줄 분할합니다 (v7.1).
+     *
+     * <p>단순 중앙 거리만 보던 기존 분할에서 발생하던 {@code "한 / 번에!"}, {@code "2027 / 수시"} 같은 어색한 분절을
+     * 구두점 우선 가산점 + 1글자 관형사/부사 고아 금지 + 연도·숫자·핵심 고유명사 결합 페널티로 차단합니다.</p>
+     */
     public static List<String> wrapKoreanLines(String cleanText, int maxLineChars) {
         if (cleanText == null || cleanText.isBlank()) {
             return List.of();
@@ -557,26 +562,119 @@ public class SubtitleAssGeneratorService {
         if (s.length() <= maxLineChars) {
             return List.of(s);
         }
-        int mid = s.length() / 2;
-        int splitAt = -1;
-        int bestDist = Integer.MAX_VALUE;
-        for (int i = 0; i < s.length(); i++) {
-            if (s.charAt(i) == ' ') {
-                int dist = Math.abs(i - mid);
-                if (dist < bestDist) {
-                    bestDist = dist;
-                    splitAt = i;
-                }
+        int len = s.length();
+        double mid = len / 2.0;
+        int bestSplit = -1;
+        double bestScore = Double.POSITIVE_INFINITY;
+
+        for (int i = 1; i < len - 1; i++) {
+            if (s.charAt(i) != ' ') {
+                continue;
+            }
+            String l1 = s.substring(0, i).trim();
+            String l2 = s.substring(i + 1).trim();
+            if (l1.isEmpty() || l2.isEmpty()) {
+                continue;
+            }
+
+            double score = Math.abs(i - mid);
+
+            // 1) 구두점(, ! ? · :) 직후 분할 강력 우대 (자연스러운 호흡 지점)
+            char prevCh = l1.charAt(l1.length() - 1);
+            boolean afterPunct = prevCh == ',' || prevCh == '!' || prevCh == '?' || prevCh == '·' || prevCh == ':';
+            double ratio = (double) l1.length() / len;
+            if (afterPunct && ratio >= 0.28 && ratio <= 0.72) {
+                score -= 11.0;
+            }
+
+            // 2) 너무 짧은 고아 줄(1~3자) 방지 및 권장 폭 과도 초과 억제
+            int minLine = Math.min(l1.length(), l2.length());
+            if (minLine < 4) {
+                score += (4 - minLine) * 9.0;
+            }
+            int softMax = maxLineChars + (maxLineChars >= 18 ? 4 : 2);
+            if (l1.length() > softMax) {
+                score += (l1.length() - softMax) * 6.0;
+            }
+            if (l2.length() > softMax) {
+                score += (l2.length() - softMax) * 6.0;
+            }
+
+            // 3) 1글자 관형사/부사 고아("... 한 / 번에", "... 더 / 빠르게") 및 밀착 한국어 구절 분리 강력 금지
+            String prevWord = lastToken(l1);
+            String nextWord = firstToken(l2);
+            if (isKoreanOrphanModifier(prevWord)) {
+                score += 20.0;
+            }
+            if (isTightKoreanPair(prevWord, nextWord)) {
+                score += 18.0;
+            }
+
+            if (score < bestScore) {
+                bestScore = score;
+                bestSplit = i;
             }
         }
-        if (splitAt > 0 && splitAt < s.length() - 1) {
-            String l1 = s.substring(0, splitAt).trim();
-            String l2 = s.substring(splitAt + 1).trim();
+        if (bestSplit > 0 && bestSplit < len - 1) {
+            String l1 = s.substring(0, bestSplit).trim();
+            String l2 = s.substring(bestSplit + 1).trim();
             if (!l1.isEmpty() && !l2.isEmpty()) {
                 return List.of(l1, l2);
             }
         }
-        return List.of(s.substring(0, mid).trim(), s.substring(mid).trim());
+        int midIdx = len / 2;
+        return List.of(s.substring(0, midIdx).trim(), s.substring(midIdx).trim());
+    }
+
+    private static String lastToken(String line) {
+        int idx = line.lastIndexOf(' ');
+        String tok = idx >= 0 ? line.substring(idx + 1) : line;
+        return tok.replaceAll("[,!?.·:;\"'()\\[\\]]+$", "");
+    }
+
+    private static String firstToken(String line) {
+        int idx = line.indexOf(' ');
+        String tok = idx >= 0 ? line.substring(0, idx) : line;
+        return tok.replaceAll("^[,!?.·:;\"'()\\[\\]]+", "");
+    }
+
+    private static boolean isKoreanOrphanModifier(String word) {
+        if (word == null || word.length() != 1) {
+            return false;
+        }
+        return "한두세더수못안잘새꼭다딱내이그저첫각온단".indexOf(word.charAt(0)) >= 0;
+    }
+
+    private static boolean isTightKoreanPair(String prevWord, String nextWord) {
+        if (prevWord == null || prevWord.isEmpty() || nextWord == null || nextWord.isEmpty()) {
+            return false;
+        }
+        // 연도 + 수시/정시/학년도/입시/신입 ("2027 / 수시" 방지)
+        if (prevWord.matches("^20\\d{2}년?$")
+                && (nextWord.startsWith("수시") || nextWord.startsWith("정시")
+                        || nextWord.startsWith("학년도") || nextWord.startsWith("입시") || nextWord.startsWith("신입"))) {
+            return true;
+        }
+        // 핵심 입시·혜택 고정 어구
+        if ("등록금".equals(prevWord) && (nextWord.startsWith("0원") || nextWord.startsWith("전액") || nextWord.startsWith("무료"))) {
+            return true;
+        }
+        if ("전액".equals(prevWord) && (nextWord.startsWith("장학") || nextWord.startsWith("무료") || nextWord.startsWith("지원"))) {
+            return true;
+        }
+        if (("한".equals(prevWord) || "두".equals(prevWord) || "세".equals(prevWord))
+                && (nextWord.startsWith("번") || nextWord.startsWith("곳") || nextWord.startsWith("눈") || nextWord.startsWith("걸음"))) {
+            return true;
+        }
+        if ("프로".equals(prevWord) && (nextWord.startsWith("셰프") || nextWord.startsWith("전문"))) {
+            return true;
+        }
+        if ("충남도립".equals(prevWord) && nextWord.startsWith("대학")) {
+            return true;
+        }
+        // 숫자 + 의존 단위 ("100 / %" 방지)
+        return prevWord.matches("^\\d+(?:[.,]\\d+)?$")
+                && nextWord.matches("^(?:원|만원|%|명|년|초|컷|개|위|차|호|관).*");
     }
 
     /** 초 단위 시각을 ASS 표준 센티초 타임스탬프({@code H:MM:SS.cc})로 변환합니다. */

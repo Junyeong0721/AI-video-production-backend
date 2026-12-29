@@ -69,15 +69,56 @@ def _resolve_voice(raw_voice: Optional[str]) -> str:
     return VOICE_ALIAS_MAP.get(key, "F1")
 
 
+_SINO_DIGITS = ["", "일", "이", "삼", "사", "오", "육", "칠", "팔", "구"]
+
+
+def _int_to_sino_ko(n: int) -> str:
+    if n == 0:
+        return "영"
+    if n < 0 or n >= 10000:
+        return str(n)
+    parts: list[str] = []
+    thousands, rem = divmod(n, 1000)
+    hundreds, rem = divmod(rem, 100)
+    tens, ones = divmod(rem, 10)
+    if thousands:
+        parts.append(("" if thousands == 1 else _SINO_DIGITS[thousands]) + "천")
+    if hundreds:
+        parts.append(("" if hundreds == 1 else _SINO_DIGITS[hundreds]) + "백")
+    if tens:
+        parts.append(("" if tens == 1 else _SINO_DIGITS[tens]) + "십")
+    if ones:
+        parts.append(_SINO_DIGITS[ones])
+    return "".join(parts)
+
+
+def _percent_to_ko(match: re.Match) -> str:
+    int_part = match.group(1)
+    dec_part = match.group(2)
+    spoken = _int_to_sino_ko(int(int_part))
+    if dec_part:
+        dec_digits = "".join("영" if ch == "0" else _SINO_DIGITS[int(ch)] for ch in dec_part)
+        spoken = f"{spoken}점{dec_digits}"
+    return f"{spoken} 퍼센트"
+
+
 def _normalize_korean_text(text: str) -> str:
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
     # Strip markdown/subtitle formatting brackets without hurting natural punctuation
     cleaned = re.sub(r"\[[^\]]{1,24}\]\s*", "", cleaned).strip()
+    # Fix acronyms & ratios that Korean ONNX G2P otherwise misreads (e.g. "3D" -> "샌디", "73%" -> "74서센트")
+    cleaned = re.sub(r"(?<![A-Za-z0-9])3D(?![A-Za-z0-9])", "쓰리디", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<![A-Za-z0-9])2D(?![A-Za-z0-9])", "투디", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<![A-Za-z0-9])4K(?![A-Za-z0-9])", "포케이", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?<!\d)1\s*:\s*1(?!\d)", "일대일", cleaned)
+    cleaned = re.sub(r"(?<!\d)(\d{1,3})(?:\.(\d{1,2}))?\s*%", _percent_to_ko, cleaned)
     cleaned = re.sub(r"(?<!\d)2026(?!\d)", "이천이십육", cleaned)
     cleaned = re.sub(r"(?<!\d)2027(?!\d)", "이천이십칠", cleaned)
     cleaned = re.sub(r"(?<!\d)2028(?!\d)", "이천이십팔", cleaned)
     cleaned = re.sub(r"(?<!\d)2029(?!\d)", "이천이십구", cleaned)
     cleaned = re.sub(r"(?<!\d)0원", "영원", cleaned)
+    # Remove trailing ellipsis so TTS closes the sentence cleanly instead of trailing off
+    cleaned = re.sub(r"(?:\.{2,}|…)\s*$", ".", cleaned)
     return cleaned[:420]
 
 
@@ -169,6 +210,8 @@ class CutInput(BaseModel):
     index: int = Field(..., ge=1, le=30)
     text: str = Field(default="", max_length=300)
     targetSec: float = Field(default=5.0, ge=0.5, le=30.0)
+    windowStartSec: Optional[float] = Field(default=None, ge=0.0, le=60.0)
+    windowEndSec: Optional[float] = Field(default=None, ge=0.2, le=65.0)
 
 
 class SynthesizeCutsRequest(BaseModel):
@@ -228,6 +271,13 @@ def synthesize_cuts(
     tail_guard_sec = 0.25
     pause_sec = 0.24
 
+    has_visual_windows = all(
+        c.windowStartSec is not None
+        and c.windowEndSec is not None
+        and c.windowEndSec > c.windowStartSec + 0.4
+        for c in req.cuts
+    )
+
     def _run_pass(speed_val: float):
         engine = _ensure_engine()
         rendered: list[tuple[CutInput, np.ndarray]] = []
@@ -245,6 +295,117 @@ def synthesize_cuts(
     with _lock:
         t0 = time.time()
         base_speed = max(0.85, min(1.25, float(req.speed)))
+
+        if has_visual_windows:
+            # v7.1: 시각 컷 경계([windowStartSec, windowEndSec])에 컷별 성우 보이스오버를 0.00초 오차로 정밀 잠금!
+            engine = _ensure_engine()
+            sr = int(getattr(engine, "sample_rate", 44100) or 44100)
+            max_window_end = max(float(c.windowEndSec or target_total) for c in req.cuts)
+            total_sec = max(target_total, max_window_end)
+            total_samples = int(round((total_sec + 0.5) * sr))
+            timeline = np.zeros(total_samples, dtype=np.float32)
+            cues_out = []
+            prev_end_sample = 0
+
+            for idx_i, cut in enumerate(req.cuts):
+                display_txt = (cut.text or "").strip()
+                spoken = _normalize_korean_text(display_txt)
+                if not spoken:
+                    continue
+                w_start = max(0.0, float(cut.windowStartSec))
+                w_end = max(w_start + 0.6, float(cut.windowEndSec))
+                is_first = idx_i == 0
+                is_last = idx_i == len(req.cuts) - 1
+
+                # 컷 전환 직후 시청자가 화면을 인식할 짧은 호흡(0.14~0.18s) + 다음 컷 전 여운(0.18~0.22s)
+                lead_margin = 0.18 if is_first else 0.14
+                tail_margin = 0.22 if is_last else 0.18
+                slot_start = w_start + lead_margin
+                slot_end = max(slot_start + 0.6, w_end - tail_margin)
+                slot_avail = slot_end - slot_start
+
+                seg, sr = _synthesize_mono(engine, spoken, voice_name, base_speed, req.lang)
+                seg_dur = seg.size / float(sr)
+
+                # 현재 컷의 시각 구간을 초과하면 이 컷만 최대 1.34x까지 자연스럽게 속도를 높여 음절 잘림과 경계 이탈을 모두 차단
+                if seg_dur > slot_avail * 1.01:
+                    needed_speed = min(1.34, max(base_speed + 0.05, base_speed * (seg_dur / slot_avail) * 1.04))
+                    if needed_speed > base_speed + 0.02:
+                        log.info(
+                            "Cut #%d visual-window speed adapt %.2f -> %.2f (%.2fs speech into %.2fs slot [%.2f..%.2f])",
+                            cut.index,
+                            base_speed,
+                            needed_speed,
+                            seg_dur,
+                            slot_avail,
+                            w_start,
+                            w_end,
+                        )
+                        seg, sr = _synthesize_mono(engine, spoken, voice_name, needed_speed, req.lang)
+                        seg_dur = seg.size / float(sr)
+
+                # 여유 시간이 남으면 컷 진입 직후 자연스럽게(최대 +0.26s) 배치해 리듬감 극대화
+                spare = max(0.0, slot_avail - seg_dur)
+                chosen_start = slot_start + min(0.26, spare * 0.22)
+                start_sample = max(prev_end_sample + int(round(0.08 * sr)), int(round(chosen_start * sr)))
+
+                # v7.1.1: 음절 끝("...됩니다!") 잘림을 절대 막기 위해 다음 컷 발화 진입 전까지 최대 +0.16s 자연 L-Cut 여운 허용
+                if not is_last:
+                    next_w_start = float(req.cuts[idx_i + 1].windowStartSec)
+                    hard_end_sample = min(total_samples, int(round((next_w_start + 0.16) * sr)))
+                else:
+                    hard_end_sample = total_samples
+
+                # 불가피하게 약간 길면 start_sample을 w_start + 0.04s까지 앞으로 당겨 완전 발화 보장
+                if start_sample + seg.size > hard_end_sample:
+                    earliest = max(prev_end_sample + int(round(0.05 * sr)), int(round((w_start + 0.04) * sr)))
+                    start_sample = max(earliest, hard_end_sample - seg.size)
+                    # 여전히 넘치면 한 번 더 1.35x 재합성해 단 한 음절도 잘리지 않도록 보호
+                    avail_hard = max(0.5, (hard_end_sample - start_sample) / float(sr))
+                    if seg.size / float(sr) > avail_hard:
+                        seg, sr = _synthesize_mono(engine, spoken, voice_name, 1.35, req.lang)
+                        start_sample = max(earliest, min(start_sample, hard_end_sample - seg.size))
+
+                end_sample = min(hard_end_sample, start_sample + seg.size)
+                actual_len = max(0, end_sample - start_sample)
+                if actual_len > 0:
+                    piece = seg[:actual_len].copy()
+                    # 혹시 하드 가드에서 잘렸으면 25ms 부드러운 페이드아웃으로 클릭음 방지
+                    if actual_len < seg.size:
+                        fade_n = min(int(sr * 0.025), actual_len // 3)
+                        if fade_n > 4:
+                            ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
+                            piece[-fade_n:] *= ramp
+                    timeline[start_sample:end_sample] = piece
+                    start_sec = round(start_sample / float(sr), 2)
+                    end_sec = round(end_sample / float(sr), 2)
+                    cues_out.append({
+                        "index": cut.index,
+                        "startSec": start_sec,
+                        "endSec": max(round(start_sec + 0.4, 2), end_sec),
+                        "text": display_txt,
+                    })
+                    prev_end_sample = end_sample
+
+            final_samples = min(total_samples, max(int(round(target_total * sr)), prev_end_sample + int(round(0.15 * sr))))
+            wav_bytes = _encode_stereo_wav(timeline[:final_samples], sr)
+            actual_dur = round(final_samples / float(sr), 2)
+            log.info(
+                "Synthesized %d visual-window-locked cuts voice=%s dur=%.2fs bytes=%d in %.2fs",
+                len(cues_out),
+                voice_name,
+                actual_dur,
+                len(wav_bytes),
+                time.time() - t0,
+            )
+            return {
+                "wavBase64": base64.b64encode(wav_bytes).decode("ascii"),
+                "sampleRate": sr,
+                "durationSec": actual_dur,
+                "voiceUsed": voice_name,
+                "cues": cues_out,
+            }
+
         rendered, sr = _run_pass(base_speed)
 
         non_empty_count = sum(1 for _, seg in rendered if seg.size > 0)

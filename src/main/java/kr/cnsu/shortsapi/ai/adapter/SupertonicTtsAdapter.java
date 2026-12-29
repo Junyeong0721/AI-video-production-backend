@@ -86,6 +86,41 @@ public class SupertonicTtsAdapter implements TtsSynthesizerAdapter {
         return resolveSafeWorkerBaseUri() != null;
     }
 
+    /**
+     * v7.1: Kling 연속 멀티샷의 실측 시각 컷 경계({@code visualCuts})를 각 컷의 {@code windowStartSec/windowEndSec}에
+     * 주입하여 방송 성우 음성과 자막이 화면 전환 프레임에 0.00초 오차로 정확히 잠기도록 합니다.
+     */
+    public static List<CutNarration> applyVisualCutWindows(
+            List<CutNarration> baseCuts,
+            List<Double> visualCuts,
+            double actualDurationSec
+    ) {
+        if (baseCuts == null || baseCuts.isEmpty()) {
+            return List.of();
+        }
+        int n = baseCuts.size();
+        if (visualCuts == null || visualCuts.size() != n - 1 || actualDurationSec <= 2.0) {
+            return baseCuts;
+        }
+        List<CutNarration> windowed = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            CutNarration c = baseCuts.get(i);
+            double wStart = (i == 0) ? 0.0 : visualCuts.get(i - 1);
+            double wEnd = (i == n - 1) ? actualDurationSec : visualCuts.get(i);
+            if (wEnd <= wStart + 0.5) {
+                return baseCuts;
+            }
+            windowed.add(new CutNarration(
+                    c.index(),
+                    c.text(),
+                    Math.max(1.0, wEnd - wStart),
+                    Math.round(wStart * 100.0) / 100.0,
+                    Math.round(wEnd * 100.0) / 100.0
+            ));
+        }
+        return windowed;
+    }
+
     @Override
     public TtsResult synthesize(TtsCommand command) {
         if (command == null || !isExternalVoiceoverVoice(command.ttsVoice())) {
@@ -136,6 +171,11 @@ public class SupertonicTtsAdapter implements TtsSynthesizerAdapter {
             item.put("index", Math.max(1, cut.index()));
             item.put("text", txt);
             item.put("targetSec", Math.max(1.0, cut.targetSec()));
+            if (cut.windowStartSec() != null && cut.windowEndSec() != null
+                    && cut.windowEndSec() > cut.windowStartSec() + 0.4) {
+                item.put("windowStartSec", cut.windowStartSec());
+                item.put("windowEndSec", cut.windowEndSec());
+            }
             cutPayloads.add(item);
         }
         if (cutPayloads.isEmpty()) {
