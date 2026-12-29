@@ -201,5 +201,7 @@ class V71QualityUpgradeTests {
                 "첫 학기부터 3D 게임 실전 경험 쌓아보자!", 24)).isEqualTo("첫 학기부터 3D 게임 실전 경험 쌓아봐요!");
         assertThat(kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.clampKoreanNarration(
                 "게임·AI 개발자, IT 대기업, 전산직 공무원...", 24)).isEqualTo("게임·AI 개발자, IT 대기업, 전산직 공무원!");
+        assertThat(kr.cnsu.shortsapi.ai.adapter.LiveScriptPlannerAdapter.clampKoreanNarration(
+                "뜨거운 선택이 필요해?", 24)).isEqualTo("뜨거운 선택이 필요해요?");
     }
 }

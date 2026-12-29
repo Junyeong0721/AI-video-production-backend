@@ -1279,8 +1279,8 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                    - 정면 카메라를 보며 설명하는 '아나운서 낭독병'을 원천 차단하기 위해, **2컷부터 마지막 직전 컷까지 전부를 `speaker="NARRATOR"`**로 고정하세요!
                    - 각 중반 컷의 `visualPromptEn`에는 **대상 학과(%s)만의 구체적 시그니처 액션과 소품·손동작·동료 협업**을 생생한 40~55단어 영문으로 직접 묘사하세요(필수 반영 시그니처: %s). 절대로 "hands-on department practice" 같은 추상어나 타 학과(예: 요리과에 study room/공직자) 내용을 넣지 마세요!
                 4) **의상 일관성 100%% 잠금**: 모든 컷의 `visualPromptEn`에 동일한 무지 의상 1벌(%s)을 명시하세요(실습복 특화 학과는 1컷 사복 → 2·3컷 무지 실습복 매치컷 전환 명시).
-                5) **구체 혜택 숫자 + 대상 학과명 + 2027 수시 초대**: 등록금 0원 및 이 학과(%s) 고유의 검증된 팩트(%s) 중 최소 2개를 자연스러운 구어체 대사에 녹이고, 마지막 컷(`speaker="A"`)은 진로 선망과 함께 "2027 수시, 충남도립대 %s에서 시작해요!"처럼 여운 있게 마무리하세요.
-                6) 각 컷 `narrationKo`는 공백 제외 12~24자(1컷은 10~18자), 반드시 "~요", "~죠", "?", "!"로 끝나는 자연스러운 구어체 문장으로 작성하세요.
+                5) **구체 혜택 숫자 + 대상 학과명 + 2027 수시 초대**: 원문에 있는 등록금 0원·전액장학금·취업률·자격증·K-뷰티 등 구체 키워드와 이 학과(%s) 고유의 검증된 팩트(%s) 중 최소 2개를 절대 추상화하거나 빼먹지 말고 자연스러운 구어체 대사에 녹이며, 마지막 컷(`speaker="A"`)은 진로 선망과 함께 "2027 수시, 충남도립대 %s에서 시작해요!"처럼 여운 있게 마무리하세요.
+                6) 각 컷 `narrationKo`는 공백 제외 12~24자(1컷은 10~18자), 반드시 "~요", "~죠", "?", "!"로 끝나는 자연스러운 구어체 문장으로 작성하고, **연속된 컷에서 '완성해요! / 완성해요!'처럼 동일한 서술어 어미를 반복하지 마세요**.
                 7) 반드시 {"scenes":[{"sceneNo":1,"label":"...","speaker":"A"|"NARRATOR","speakerLabel":null,"narrationKo":"...","visualPromptEn":"...","photoId":"..."}]} 형식의 순수 JSON만 출력하고 정확히 %d개 컷을 채우세요.
                 """.formatted(
                         dna.deptName(), dna.signatureActionShotEn(), dna.authenticWardrobeEn(),
@@ -2359,7 +2359,10 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
             if (noPunct.endsWith("만나자") || noPunct.endsWith("가자") || noPunct.endsWith("떠나자")) {
                 return noPunct.substring(0, noPunct.length() - 1) + "요!";
             }
-            if (noPunct.endsWith("해") || noPunct.endsWith("봐")) return noPunct + "요!";
+            if (noPunct.endsWith("해") || noPunct.endsWith("봐")) return noPunct + (hadQuestion ? "요?" : "요!");
+        }
+        if (hadQuestion && noPunct.endsWith("해") && noPunct.length() >= 3) {
+            return noPunct + "요?";
         }
         if (hadEllipsis) {
             char lastChar = s.charAt(s.length() - 1);

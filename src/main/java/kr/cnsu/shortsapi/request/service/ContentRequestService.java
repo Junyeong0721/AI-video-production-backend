@@ -1784,24 +1784,58 @@ public class ContentRequestService {
         VisualFrameQaService.PreFlightProposalAudit beforeAudit = visualFrameQaService.evaluateProposalPreFlight(
                 ctx.row().dept(), ctx.row().title(), ctx.row().durationSec(), ctx.proposal().scenes());
 
-        // 2) 트랜잭션 밖 $0 LLM 대상급 스토리 자동 리라이트
-        List<ProposalSceneDto> boostedScenes = scriptPlannerAdapter.boostProposalStory(
-                new ScriptPlannerAdapter.StoryBoostCommand(
-                        requestId,
-                        ctx.row().title(),
-                        ctx.row().dept(),
-                        ctx.row().purpose(),
-                        ctx.row().durationSec(),
-                        ctx.row().aspectRatio(),
-                        ctx.proposal().code().name(),
-                        ctx.proposal().scenes(),
-                        ctx.selectedFacts(),
-                        ctx.clarifyAnswers(),
-                        ctx.photos(),
-                        beforeAudit.appealScore(),
-                        beforeAudit.teenReaction(),
-                        beforeAudit.topImprovements()
-                ));
+        // 2) 트랜잭션 밖 $0 LLM 대상급 스토리 자동 리라이트 + v7.4 단조 비퇴보(Monotonic Non-Regression) 가드:
+        //    강화 결과 점수가 강화 전보다 낮아지면 1회 자동 재강화를 시도하고, 끝내 기존 시안보다 낮으면 기존 고득점 시안을 보존합니다!
+        List<ProposalSceneDto> bestScenes = ctx.proposal().scenes();
+        VisualFrameQaService.PreFlightProposalAudit bestAudit = beforeAudit;
+        boolean acceptedBoost = false;
+
+        VisualFrameQaService.PreFlightProposalAudit refAudit = beforeAudit;
+        List<ProposalSceneDto> refScenes = ctx.proposal().scenes();
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            List<ProposalSceneDto> candidateScenes = scriptPlannerAdapter.boostProposalStory(
+                    new ScriptPlannerAdapter.StoryBoostCommand(
+                            requestId,
+                            ctx.row().title(),
+                            ctx.row().dept(),
+                            ctx.row().purpose(),
+                            ctx.row().durationSec(),
+                            ctx.row().aspectRatio(),
+                            ctx.proposal().code().name(),
+                            refScenes,
+                            ctx.selectedFacts(),
+                            ctx.clarifyAnswers(),
+                            ctx.photos(),
+                            refAudit.appealScore(),
+                            refAudit.teenReaction(),
+                            refAudit.topImprovements()
+                    ));
+            VisualFrameQaService.PreFlightProposalAudit candidateAudit = visualFrameQaService.evaluateProposalPreFlight(
+                    ctx.row().dept(), ctx.row().title(), ctx.row().durationSec(), candidateScenes);
+            if (candidateAudit.appealScore() > bestAudit.appealScore()
+                    || (attempt == 1 && candidateAudit.appealScore() == bestAudit.appealScore())) {
+                bestScenes = candidateScenes;
+                bestAudit = candidateAudit;
+                acceptedBoost = true;
+            }
+            if (bestAudit.appealScore() >= Math.max(beforeAudit.appealScore() + 3, 82)) {
+                break;
+            }
+            refAudit = candidateAudit;
+            refScenes = candidateScenes;
+        }
+
+        if (!acceptedBoost) {
+            // 기존 시안이 이미 더 높은 점수이므로 원안을 보존해 점수 하락 원천 차단
+            return new ProposalStoryBoostResponseDto(
+                    ctx.proposal(),
+                    toProposalAuditDto(proposalId, beforeAudit),
+                    toProposalAuditDto(proposalId, beforeAudit)
+            );
+        }
+
+        final List<ProposalSceneDto> boostedScenes = bestScenes;
+        final VisualFrameQaService.PreFlightProposalAudit afterAudit = bestAudit;
 
         // 3) 짧은 쓰기 TX로 강화된 컷 대본·영문 연출·L-Cut·사진 매칭 영속화 (낙관적 버전 확인 + 서명 쿼리 제거)
         TransactionTemplate writeTx = new TransactionTemplate(transactionManager);
@@ -1860,7 +1894,8 @@ public class ContentRequestService {
             }
             jdbcTemplate.update("UPDATE content_requests SET updated_at = NOW() WHERE id = ?", requestId);
             auditLogService.record(actor.getId(), actor.getName(), "AI 스토리 사전 강화 ($0)",
-                    "#" + requestId + " " + ctx.proposal().code() + "안 (" + beforeAudit.appealScore() + "점 → 강화 적용)");
+                    "#" + requestId + " " + ctx.proposal().code() + "안 ("
+                            + beforeAudit.appealScore() + "점 → " + afterAudit.appealScore() + "점 강화 적용)");
             return loadProposals(requestId).stream()
                     .filter(p -> p.id().equals(proposalId))
                     .findFirst()
@@ -1868,9 +1903,7 @@ public class ContentRequestService {
                             "시안을 찾을 수 없습니다."));
         });
 
-        // 4) 강화 후 재심사 ($0)로 전/후 점수 비교 반환
-        VisualFrameQaService.PreFlightProposalAudit afterAudit = visualFrameQaService.evaluateProposalPreFlight(
-                ctx.row().dept(), ctx.row().title(), ctx.row().durationSec(), savedProposal.scenes());
+        // 4) 강화 전/후 검증 점수 비교 반환
         return new ProposalStoryBoostResponseDto(
                 savedProposal,
                 toProposalAuditDto(proposalId, beforeAudit),
