@@ -414,16 +414,11 @@ public class FfmpegVideoComposerService {
                             .append(nativeFps).append(",format=yuv420p[v")
                             .append(i).append("];");
                 }
-                // 이전 컷 끝에서 0.3초 겹치도록 오프셋을 누적하며 페이드 전환(최소 0.5초 간격 보장)
-                double offset = Math.max(0.5, clipDurations[0] - 0.3);
-                String prev = "[v0]";
-                for (int i = 1; i < clips.size(); i++) {
-                    String outLabel = (i == clips.size() - 1) ? "[vbase]" : "[vx" + i + "]";
-                    filter.append(prev).append("[v").append(i).append("]xfade=transition=fade:duration=0.3:offset=")
-                            .append(String.format(java.util.Locale.US, "%.2f", offset)).append(outLabel).append(";");
-                    prev = outLabel;
-                    offset += Math.max(0.5, clipDurations[i] - 0.3);
+                // 컷 경계에서 앞 대사 끝과 다음 대사 시작(또는 접촉 프레임)이 겹치지 않도록 순차 concat 연결
+                for (int i = 0; i < clips.size(); i++) {
+                    filter.append("[v").append(i).append("]");
                 }
+                filter.append("concat=n=").append(clips.size()).append(":v=1:a=0[vbase];");
             }
 
             boolean burnSubtitles = includeOverlays && srtPath != null && req.subtitleStyle() != SubtitleStyleCode.NONE;
@@ -472,21 +467,22 @@ public class FfmpegVideoComposerService {
             if (clips.size() == 1) {
                 filter.append("[a0]").append(voiceMasterChain).append("[avoice]");
             } else {
+                // 앞 대사 끝과 다음 대사 시작이 겹쳐 들리지 않도록 오디오도 순차 concat 연결
                 String prevAudio = "[a0]";
                 for (int i = 1; i < clips.size(); i++) {
                     String outAudio = (i == clips.size() - 1) ? "[avoice_raw]" : "[ax" + i + "]";
                     filter.append(prevAudio).append("[a").append(i)
-                            .append("]acrossfade=d=0.3:c1=tri:c2=tri").append(outAudio).append(";");
+                            .append("]concat=n=2:v=0:a=1").append(outAudio).append(";");
                     prevAudio = outAudio;
                 }
                 filter.append("[avoice_raw]").append(voiceMasterChain).append("[avoice]");
             }
-            // TTS/BGM 믹싱 (v2.3 방송용 sidechaincompress 자동 덕킹 + 0.85초 자연 페이드아웃):
+            // TTS/BGM 믹싱 (v1.0.5 부드러운 방송용 sidechaincompress 자동 덕킹 + 0.85초 자연 페이드아웃):
             // - 대사/음성이 없는 오프닝·컷 전환에서는 BGM이 자연스럽게(volume=0.30) 살아나고,
-            // - 인물이 말하면 25ms 어택 / 320ms 릴리스로 부드럽게 숙여지며, 엔딩카드 직전 0.85초에 부드럽게 페이드아웃되어 뚝 끊김을 방지합니다.
+            // - 인물이 말하면 40ms 어택 / 550ms 릴리스로 부드럽게 숙여지며, 엔딩카드 직전 0.85초에 자연 페이드아웃됩니다.
             double bgmTotalDur = 0.0;
             for (int i = 0; i < clipDurations.length; i++) {
-                bgmTotalDur += (i == 0) ? clipDurations[i] : Math.max(0.5, clipDurations[i] - 0.3);
+                bgmTotalDur += clipDurations[i];
             }
             double bgmFadeOutStart = Math.max(1.0, bgmTotalDur - 0.85);
             String bgmFadeOutExpr = String.format(Locale.US, ",afade=t=out:st=%.2f:d=0.85:curve=qsin", bgmFadeOutStart);

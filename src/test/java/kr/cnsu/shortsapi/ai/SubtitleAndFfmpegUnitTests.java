@@ -92,11 +92,11 @@ class SubtitleAndFfmpegUnitTests {
 
         String joined = String.join(" ", cmd);
         assertThat(joined).contains("scale=1080:1920");
-        assertThat(joined).contains("xfade=transition=fade:duration=0.3");
-        // 2번 노션 오디오 분리 규칙: 1컷(전경 무음)=0.0, 2컷(대사)=1.0, 포맷 정규화(44.1kHz stereo) + apad/atrim 드리프트 보정, acrossfade 0.3s 동기화, BGM 덕킹=0.22 + normalize=0
+        assertThat(joined).contains("concat=n=2:v=1:a=0[vbase]");
+        // 오디오 분리 규칙: 1컷(전경 무음)=0.0, 2컷(대사)=1.0, 포맷 정규화(44.1kHz stereo) + apad/atrim 드리프트 보정, 대사 비겹침 순차 concat, BGM 덕킹 + normalize=0
         assertThat(joined).contains("[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.0,apad=whole_dur=5,atrim=0:5,asetpts=PTS-STARTPTS[a0]");
         assertThat(joined).contains("[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0,apad=whole_dur=5,atrim=0:5,asetpts=PTS-STARTPTS[a1]");
-        assertThat(joined).contains("acrossfade=d=0.3:c1=tri:c2=tri");
+        assertThat(joined).contains("concat=n=2:v=0:a=1");
         assertThat(joined).contains("volume=0.30,afade=t=in:st=0:d=0.35,afade=t=out:");
         assertThat(joined).contains("curve=qsin[abgm_pre]");
         assertThat(joined).contains("sidechaincompress=threshold=0.035:ratio=2.6:attack=40:release=550:makeup=1[abgm]");

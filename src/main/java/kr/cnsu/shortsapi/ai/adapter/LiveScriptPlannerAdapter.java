@@ -818,6 +818,11 @@ public class LiveScriptPlannerAdapter implements ScriptPlannerAdapter {
                                         command.title(), command.purpose(), command.scriptText()),
                                 command.title(), command.purpose(), command.scriptText(), ctaAns, factsJoined),
                         MAX_NARRATION_NON_SPACE);
+                // 1컷 재작성 실패 시에도 장황한 인사말·자기소개 접두를 정제해 3초 훅 길이(≤21자)를 보존합니다.
+                if (sceneNo == 1 && narration.replaceAll("\\s+", "").length() > 21) {
+                    narration = narration.replaceFirst("^(?:안녕하세요|반갑습니다)[,!. ]+", "")
+                            .replaceFirst("^저는\\s+(?=충남도립)", "");
+                }
                 String rawVisual = (sc != null && !sc.path("visualPromptEn").asText("").isBlank())
                         ? sc.path("visualPromptEn").asText().trim()
                         : "Cinematic shot of Korean university campus in golden hour";

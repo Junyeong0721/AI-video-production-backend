@@ -227,8 +227,11 @@ class MediaAndFfmpegPipelineTests {
                 ),
                 tempDir.resolve("out-partial-raw.mp4")
         );
+        // bgmPreset=NONE 다중 클립(5초 부분 재생성) 합성 시 비발화 컷도 Kling 네이티브 오디오를 음소거하지 않고
+        // 대사 비겹침 concat + dynaudnorm으로 컷 경계 음량 편차를 평탄화하는지 검증
         String partialFilter = partialRegenNativeCmd.get(partialRegenNativeCmd.indexOf("-filter_complex") + 1);
-        assertThat(partialFilter).contains("acrossfade=d=0.3:c1=tri:c2=tri");
+        assertThat(partialFilter).contains("concat=n=2:v=1:a=0[vbase]");
+        assertThat(partialFilter).contains("concat=n=2:v=0:a=1");
         assertThat(partialFilter).contains("dynaudnorm=f=150:g=15:m=4:p=0.9[amixed]");
         assertThat(partialFilter).contains("[amixed]loudnorm=I=-16:TP=-2.0:LRA=11,alimiter=limit=0.82:level=disabled:attack=5:release=50[aout]");
         assertThat(partialFilter).doesNotContain("volume=0.0");

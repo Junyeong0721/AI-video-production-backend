@@ -252,9 +252,36 @@ public interface VideoGeneratorAdapter {
             String refPhotoDescription,
             boolean allowNativeBgm,
             boolean partialRegenCut,
-            String videoModel
+            String videoModel,
+            String speaker
     ) {
-        /** 기존 16-인자 호환 생성자 (기본값: 서버 설정 모델 사용). */
+        /** 기존 17-인자 호환 생성자 (화자 정보 생략 시 null). */
+        public CutGenerationCommand(
+                Long requestId,
+                int version,
+                int sceneNo,
+                int durationSec,
+                VideoResolution resolution,
+                AspectRatioCode aspectRatio,
+                String visualPromptEn,
+                String narrationKo,
+                String refPhotoStorageKey,
+                String lipsyncMode,
+                boolean talkingScene,
+                String secondaryRefPhotoStorageKey,
+                String refSceneTag,
+                String refPhotoDescription,
+                boolean allowNativeBgm,
+                boolean partialRegenCut,
+                String videoModel
+        ) {
+            this(requestId, version, sceneNo, durationSec, resolution, aspectRatio,
+                    visualPromptEn, narrationKo, refPhotoStorageKey, lipsyncMode, talkingScene,
+                    secondaryRefPhotoStorageKey, refSceneTag, refPhotoDescription,
+                    allowNativeBgm, partialRegenCut, videoModel, null);
+        }
+
+        /** 기존 16-인자 호환 생성자 (기본값: 서버 설정 모델 사용, 화자 미지정). */
         public CutGenerationCommand(
                 Long requestId,
                 int version,
@@ -276,7 +303,7 @@ public interface VideoGeneratorAdapter {
             this(requestId, version, sceneNo, durationSec, resolution, aspectRatio,
                     visualPromptEn, narrationKo, refPhotoStorageKey, lipsyncMode, talkingScene,
                     secondaryRefPhotoStorageKey, refSceneTag, refPhotoDescription,
-                    allowNativeBgm, partialRegenCut, null);
+                    allowNativeBgm, partialRegenCut, null, null);
         }
 
         /** 기존 14-인자 호환 생성자 (기본값: Kling 네이티브 BGM 허용 = true, 부분 재생성 여부 = false). */
@@ -298,7 +325,7 @@ public interface VideoGeneratorAdapter {
         ) {
             this(requestId, version, sceneNo, durationSec, resolution, aspectRatio,
                     visualPromptEn, narrationKo, refPhotoStorageKey, lipsyncMode, talkingScene,
-                    secondaryRefPhotoStorageKey, refSceneTag, refPhotoDescription, true, false, null);
+                    secondaryRefPhotoStorageKey, refSceneTag, refPhotoDescription, true, false, null, null);
         }
 
         /** 기존 11-인자 호환 생성자 (2차 인물 참조·태그·설명 생략 시 null로 초기화). */
@@ -317,7 +344,7 @@ public interface VideoGeneratorAdapter {
         ) {
             this(requestId, version, sceneNo, durationSec, resolution, aspectRatio,
                     visualPromptEn, narrationKo, refPhotoStorageKey, lipsyncMode, talkingScene,
-                    null, null, null, true, false, null);
+                    null, null, null, true, false, null, null);
         }
     }
 

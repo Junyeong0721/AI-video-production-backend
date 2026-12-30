@@ -547,8 +547,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             String spk = sc.speaker() == null ? "" : sc.speaker().trim().toUpperCase(Locale.ROOT);
             String rv = sc.visualPromptEn() == null ? "" : sc.visualPromptEn();
             String lv = rv.toLowerCase(Locale.ROOT);
-            if ("B".equals(spk) || lv.contains("two korean university students") || lv.contains("speaker a")
-                    || lv.contains("speaker b") || lv.contains("listens silently") || lv.contains("over-the-shoulder")) {
+            if ("B".equals(spk) || (spk.isBlank() && (lv.contains("two korean university students")
+                    || lv.contains("speaker b") || lv.contains("listens silently") || lv.contains("over-the-shoulder")))) {
                 anyTwoPerson = true;
             }
             Matcher vm = VOICE_PROFILE_PATTERN.matcher(rv);
@@ -577,13 +577,13 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String lockedWardrobeEn = resolveLockedProtagonistWardrobe(scenes);
         boolean fastCutCinemaMode = !command.anyTalkingScene();
         String protagonistContract = fastCutCinemaMode
-                ? "[Visual Cinema Cast Lock] Expressive Korean university student(s) with consistent face, hairstyle, AND LOCKED IDENTICAL OUTFIT (" + lockedWardrobeEn + ") absorbed naturally in hands-on campus & lab action — NEVER stare blankly at camera, NEVER move lips to speak, ZERO news-anchor posing; NEVER copy bystander clothing from any @ref photo"
+                ? "[Visual Cinema Cast Lock] Expressive Korean university student(s) with consistent face, hairstyle, AND LOCKED IDENTICAL OUTFIT (" + lockedWardrobeEn + ") absorbed naturally in hands-on campus & lab action — NEVER stare blankly at camera, NEVER move lips to speak, ZERO news-anchor posing; carry hand position, props, and light across cuts; NEVER copy bystander clothing from any @ref photo"
                 : (anyTwoPerson
-                        ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, locked outfits across all cuts, and shot-reverse-shot over-the-shoulder framing; NEVER copy bystander clothing from any @ref photo; NEVER let both speak at once, natural micro-acting with organic blinks/head tilts, crisp 0.35s reaction beat between turns)"
-                        : "[Protagonist Continuity Lock] ONE identical Korean university protagonist with exact same face, hairstyle, AND LOCKED IDENTICAL OUTFIT (" + lockedWardrobeEn + ") from first appearance to final shot — NEVER copy or drift into shirt/jacket colors of any real people visible inside background @ref photos; change outfit ONLY when an explicit department uniform/practice attire match-cut is directed; natural cinematic micro-acting, NEVER a frozen static news anchor");
+                        ? "consistent dual Korean university students (Speaker A & Speaker B with distinct faces, locked outfits, preserved screen sides and natural eyelines across all cuts, and shot-reverse-shot over-the-shoulder framing; carry hand position, props, and light smoothly across cuts; NEVER copy bystander clothing from any @ref photo; NEVER let both speak at once, natural micro-acting with organic blinks/head tilts, crisp 0.35s reaction beat between turns)"
+                        : "[Protagonist Continuity Lock] ONE identical Korean university protagonist with exact same face, hairstyle, AND LOCKED IDENTICAL OUTFIT (" + lockedWardrobeEn + ") from first appearance to final shot — carry hand position, props, posture, and light smoothly across cuts; NEVER copy or drift into shirt/jacket colors of any real people visible inside background @ref photos; change outfit ONLY when an explicit department uniform/practice attire match-cut is directed; natural cinematic micro-acting, NEVER a frozen static news anchor");
         String cinemaGrammar = fastCutCinemaMode
-                ? "Cinematography rule (v7.0 Fast-Cut Commercial Master): award-winning K-TVCF high-energy visual rhythm — pack crisp 2-3 second micro-beats inside each scene via dynamic camera moves (snappy whip-pan, low-angle gimbal push-in, macro hands/equipment detail pull-back, sunlit rack-focus reveal), optical match-cuts linking motion across shots, unified warm golden-hour key light, authentic 35mm/50mm optical bokeh, pure visual storytelling with zero talking-head stiffness"
-                : "Cinematography rule: award-winning K-commercial short film craft — 1 shot = 1 deliberate camera move (slow dolly-in, smooth gimbal glide, macro detail push, or gentle rack-focus), optical match-cuts linking motion and light across shots, unified warm directional key light, authentic 35mm/50mm optical bokeh, zero jittery hyper-zoom, fluid L-cut audio bridges";
+                ? "Cinematography rule (v7.0 Fast-Cut Commercial Master): award-winning K-TVCF high-energy visual rhythm — pack crisp 2-3 second micro-beats inside each scene via dynamic camera moves (snappy whip-pan, low-angle gimbal push-in, macro hands/equipment detail pull-back, sunlit rack-focus reveal), optical match-cuts linking motion, props, and light across shots, unified warm golden-hour key light, authentic 35mm/50mm optical bokeh, pure visual storytelling with zero talking-head stiffness"
+                : "Cinematography rule: award-winning K-commercial short film craft — 1 shot = 1 deliberate camera move (slow dolly-in, smooth gimbal glide, macro detail push, or gentle rack-focus), keep plausible timing for gaze -> contact -> physical response -> reaction, optical match-cuts linking motion, hand position, props, and light across shots, unified warm directional key light, authentic 35mm/50mm optical bokeh, zero jittery hyper-zoom, fluid L-cut audio bridges";
         String intro = fastCutCinemaMode
                 ? "[Single Continuous Fast-Cut Cinema Film — " + clampedDurationSec + "s, 24fps, 35mm TVCF grade] Direct as ONE seamless high-energy silent commercial reel with punchy 2-3s fast-cut visual beats (thumb-stopping macro/action opening hook -> rapid vivid hands-on proof -> triumphant sunlit campus hero reveal; NOT slow static slides); " + cinemaGrammar + ", " + protagonistContract + ". "
                 : (command.storyScenarioMode()
@@ -677,7 +677,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                                 : ", punchy 3s kinetic cinema opening hook): ");
             } else if (anyTwoPerson && prevSpeakerKey != null && spkKey != null && !prevSpeakerKey.equals(spkKey) && !"VO".equals(spkKey)) {
                 prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
-                        .append(", smooth reverse OTS cut, natural eye contact and micro-acting from frame 1, crisp 0.35s beat then speak immediately): ");
+                        .append(", smooth reverse OTS cut maintaining eyeline and screen sides across turns, natural eye contact and micro-acting from frame 1, crisp 0.35s beat then speak immediately): ");
             } else if ("VO".equals(spkKey)) {
                 // v4.1 Show-Don't-Tell L-Cut Action-VO + 즉각 발화 리듬: 2~3초 무음 공백(LRA 폭증) 없이 +0.3초에 부드럽게 보이스오버 진입!
                 prefix.append("-> Shot ").append(idx + 1).append(" (").append(rangeLabel)
@@ -863,8 +863,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         String resCode = isKling45Draft ? "480p" : (isFlash ? "720p" : (isKling45 || resolution == VideoResolution.P1080 ? "1080p" : "720p"));
         String effectiveTag = promotedCharToRef1 ? "CHARACTER" : command.refSceneTag();
         String promptText = buildKling4Prompt(
-                syncSpeechDirective(enforceOpeningCampusOnly(command.visualPromptEn(), command.sceneNo()),
-                        command.narrationKo(), command.talkingScene(), command.sceneNo(), command.lipsyncMode()),
+                singleShotDirection(command),
                 primaryRefBase64 != null,
                 secondaryRefBase64 != null,
                 effectiveTag,
@@ -925,8 +924,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
     ) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("model_name", effectiveModel);
-        payload.put("prompt", syncSpeechDirective(enforceOpeningCampusOnly(command.visualPromptEn(), command.sceneNo()),
-                command.narrationKo(), command.talkingScene(), command.sceneNo(), command.lipsyncMode()));
+        payload.put("prompt", singleShotDirection(command));
         payload.put("negative_prompt", NEGATIVE_PROMPT);
         payload.put("duration", String.valueOf(Math.max(5, command.durationSec())));
         payload.put("aspect_ratio", command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode());
@@ -951,8 +949,41 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
      *   화면에서 대사를 고쳐도 영문 지시 속 옛 대사가 남아 목소리와 자막이 달라지는 문제도 함께 막습니다.
      * - 1컷(드론 오프닝 등 말하는 인물이 없는 장면)은 화면 밖 내레이션으로 말하게 합니다.
      */
+    /** 개별 컷/부분 재촬영 시에도 동작·소품·조명·시선 연속성을 유지하기 위한 기본 디렉팅 문구. */
+    private static final String NATURAL_MOTION_CONTINUITY =
+            "Keep plausible timing for gaze, contact, physical response, then reaction in that order. "
+            + "Hold the contact point and result in one view. Carry hand position, props, outfit, and light across cuts. ";
+
+    /**
+     * 개별 컷 생성·부분 재촬영(PARTIAL_REGEN) 시 명시 화자(A/B/NARRATOR)·오프닝 전경 가드·동작 연속성을 일관 조합합니다.
+     * - 외부 성우 또는 무음 컷({@code !talkingScene})에서는 기존 대사 구절을 지우고 입을 움직이지 않도록 명시합니다.
+     * - 1컷이라도 명시적 화자(A/B)가 지정된 오프닝 인물 훅·재촬영이면 인물 묘사를 지우지 않고 보존합니다.
+     */
+    static String singleShotDirection(CutGenerationCommand cmd) {
+        String spk = cmd.speaker() == null ? "" : cmd.speaker().trim().toUpperCase(Locale.ROOT);
+        boolean explicitOnCameraSpeaker = "A".equals(spk) || "B".equals(spk);
+        String visual = explicitOnCameraSpeaker
+                ? (cmd.visualPromptEn() == null ? "" : cmd.visualPromptEn())
+                : enforceOpeningCampusOnly(cmd.visualPromptEn(), cmd.sceneNo());
+        if (!cmd.talkingScene()) {
+            String stripped = SPEECH_CLAUSE_PATTERN.matcher(visual == null ? "" : visual).replaceAll("$1")
+                    .replaceAll("\\s*([,.;])(\\s*[,.;])+", "$1")
+                    .replaceAll("^[\\s,.;]+", "")
+                    .replaceAll("[\\s,.;]+$", "");
+            return NATURAL_MOTION_CONTINUITY + "Nobody speaks or mouths words. " + stripped;
+        }
+        String prompt = syncSpeechDirective(visual, cmd.narrationKo(), cmd.talkingScene(),
+                cmd.sceneNo(), cmd.lipsyncMode(), cmd.speaker());
+        return NATURAL_MOTION_CONTINUITY + prompt;
+    }
+
     static String syncSpeechDirective(
             String visualPrompt, String narrationKo, boolean talkingScene, int sceneNo, String lipsyncMode) {
+        return syncSpeechDirective(visualPrompt, narrationKo, talkingScene, sceneNo, lipsyncMode, null);
+    }
+
+    private static String syncSpeechDirective(
+            String visualPrompt, String narrationKo, boolean talkingScene, int sceneNo, String lipsyncMode, String speaker) {
         if (!talkingScene || narrationKo == null || narrationKo.isBlank()
                 || !"kling-native".equalsIgnoreCase(lipsyncMode)) {
             return visualPrompt;
@@ -966,11 +997,14 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 .replaceAll("[\\s,.;]+$", "");
         String line = narrationKo.trim().replaceAll("\\s+", " ").replace("\"", "'");
         String lowerBase = base.toLowerCase(Locale.ROOT);
-        boolean offScreenVo = sceneNo <= 1
+        boolean direct = "A".equalsIgnoreCase(speaker) || "B".equalsIgnoreCase(speaker);
+        boolean offScreenVo = !direct && ("NARRATOR".equalsIgnoreCase(speaker)
+                || sceneNo <= 1
                 || lowerBase.contains("off-screen narrator")
                 || lowerBase.contains("without speaking")
-                || lowerBase.contains("nobody on screen talks");
-        boolean twoPerson = lowerBase.contains("two korean university students")
+                || lowerBase.contains("nobody on screen talks"));
+        boolean twoPerson = "B".equalsIgnoreCase(speaker)
+                || lowerBase.contains("two korean university students")
                 || lowerBase.contains("speaker a")
                 || lowerBase.contains("speaker b")
                 || lowerBase.contains("over-the-shoulder")
@@ -980,8 +1014,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             directive = "An off-screen narrator (" + voice + ") speaks in Korean from the very first second: \""
                     + line + "\", while nobody on screen talks.";
         } else if (twoPerson) {
-            // BUG-5 수정: 2인 대화 부분 재생성 시 1인 정면 독백으로 덮어쓰지 않고 OTS·상대 침묵 구도 보존
-            directive = "One continuous over-the-shoulder dialogue shot: only the active speaker speaks naturally in Korean ("
+            // BUG-5 수정: 2인 대화 부분 재생성 시 1인 정면 독백으로 덮어쓰지 않고 OTS·상대 침묵·시선 구도 보존
+            directive = "One continuous over-the-shoulder dialogue shot preserving screen sides and eyeline: only "
+                    + (direct ? "Speaker " + speaker.trim().toUpperCase(Locale.ROOT) : "the active speaker")
+                    + " speaks naturally in Korean ("
                     + voice + "): \"" + line + "\", while the other student listens silently with closed lips and nods gently, leaving a brief silent pause after finishing.";
         } else {
             directive = "One continuous shot with no cutaways or scene changes: from the very first second the student speaks naturally in Korean ("
@@ -2025,6 +2061,11 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
      * 구조화 {@code proposal_scenes.speaker} 우선 판별(BUG-3 수정) + 레거시 영문 문자열 폴백.
      */
     private static String resolveStructuredSpeakerKey(ProposalSceneDto sc, String rawVisual, boolean anyTwoPerson) {
+        // 명시적으로 지정된 화자(A/B)는 영문 지시문 내 일반 행동 표현보다 최우선으로 존중합니다.
+        String spk = sc.speaker() == null ? "" : sc.speaker().trim().toUpperCase(Locale.ROOT);
+        if ("A".equals(spk) || "B".equals(spk)) {
+            return spk;
+        }
         String lowerRaw = rawVisual == null ? "" : rawVisual.toLowerCase(Locale.ROOT);
         if (sc.sceneNo() <= 1
                 || lowerRaw.contains("off-screen narrator")
@@ -2035,12 +2076,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 || lowerRaw.contains("nobody on screen talks")) {
             return "VO";
         }
-        String spk = sc.speaker() == null ? "" : sc.speaker().trim().toUpperCase(Locale.ROOT);
         if ("NARRATOR".equals(spk) || "VO".equals(spk) || "ACTION_VO".equals(spk)) {
             return "VO";
-        }
-        if ("A".equals(spk) || "B".equals(spk)) {
-            return spk;
         }
         if (!anyTwoPerson) {
             return "A";

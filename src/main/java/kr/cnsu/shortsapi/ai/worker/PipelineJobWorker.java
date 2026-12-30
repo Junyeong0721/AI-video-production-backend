@@ -1455,13 +1455,30 @@ public class PipelineJobWorker {
                 double durationScale = (totalNominalBeat > 0 && actualSegDur > 0.5 && actualSegDur < totalNominalBeat - 0.1)
                         ? actualSegDur / totalNominalBeat
                         : 1.0;
+                // 실제 화면 전환점을 먼저 탐지해 유효하면 그 지점으로 자르고, 실패 시 계획 길이 비율로 안전 폴백
+                List<Double> visualCutBoundaries = List.of();
+                if (realSegmentClip && segScenes.size() > 1 && tvcfMotionOrchestratorService != null) {
+                    try {
+                        List<Double> detected = tvcfMotionOrchestratorService.detectVisualCutBoundaries(
+                                segmentClipPath, Map.of(), null, segScenes.size(), actualSegDur);
+                        if (validCuts(detected, segScenes.size(), actualSegDur)) {
+                            visualCutBoundaries = detected;
+                        }
+                    } catch (RuntimeException failure) {
+                        log.warn("Visual cut boundary detection unavailable, falling back to nominal split", failure);
+                    }
+                }
                 double offsetSec = 0.0;
                 for (int idx = 0; idx < segScenes.size(); idx++) {
                     ProposalSceneDto sc = segScenes.get(idx);
                     int beatDur = (sc.durationSec() != null && sc.durationSec() > 0) ? Math.min(sc.durationSec(), 5) : 5;
                     double scaledDur = Math.max(0.5, beatDur * durationScale);
-                    if (idx == segScenes.size() - 1 && actualSegDur > offsetSec + 0.5) {
-                        scaledDur = Math.min(scaledDur, actualSegDur - offsetSec);
+                    if (!visualCutBoundaries.isEmpty() && idx < visualCutBoundaries.size()) {
+                        scaledDur = visualCutBoundaries.get(idx) - offsetSec;
+                    } else if (idx == segScenes.size() - 1 && actualSegDur > offsetSec + 0.5) {
+                        scaledDur = !visualCutBoundaries.isEmpty()
+                                ? actualSegDur - offsetSec
+                                : Math.min(scaledDur, actualSegDur - offsetSec);
                     }
                     String candidateSliceKey = "videos/" + FfmpegVideoComposerService.newPhysicalMediaToken() + ".mp4";
                     String actualSliceKey = composerService.sliceClipSegment(segmentClipPath, offsetSec, scaledDur, candidateSliceKey);
@@ -2081,7 +2098,7 @@ public class PipelineJobWorker {
                         sc.narrationKo() == null ? "" : sc.narrationKo(),
                         refPhotoKey, aiProperties.getLipsyncMode(), talking,
                         secondaryRefKey, refSceneTag, refDesc,
-                        allowNativeBgm, partialRegenCut, ctx.videoModel()
+                        allowNativeBgm, partialRegenCut, ctx.videoModel(), sc.speaker()
                 ), cutTracker);
         BigDecimal cutCost = generated.costUsd() == null
                 ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);
@@ -2322,8 +2339,11 @@ public class PipelineJobWorker {
                     String scriptMode = rs.getString("script_mode");
                     String scriptText = rs.getString("script_text");
                     String qaRaw = rs.getString("qa");
+                    boolean offScreenNarrationOnly = kr.cnsu.shortsapi.ai.adapter.PromptChecklistSupport
+                            .isOffScreenVoiceoverOnly(qaRaw, purpose, scriptText);
                     boolean talking = isTalkingVideoFromClarifyJson(qaRaw);
-                    boolean twoPerson = isTwoPersonFromClarifyJson(qaRaw, title, purpose, scriptText);
+                    boolean twoPerson = !offScreenNarrationOnly
+                            && isTwoPersonFromClarifyJson(qaRaw, title, purpose, scriptText);
                     boolean storyMode = isStoryScenarioText(title, purpose, scriptText, qaRaw);
                     boolean keepProtagonist = readClarifyTopLevelFlag(qaRaw, "_keepProtagonist", true);
                     boolean includeEndingCard = readClarifyTopLevelFlag(qaRaw, "_endingCard", false);
@@ -2411,6 +2431,21 @@ public class PipelineJobWorker {
             }
         }
         return false;
+    }
+
+    /** 탐지된 시각 컷 전환점 목록의 개수·단조 증가 순서·최소 0.5초 간격·총 길이 범위를 검증합니다. */
+    static boolean validCuts(List<Double> cuts, int count, double duration) {
+        if (cuts == null || cuts.size() != count - 1 || !Double.isFinite(duration)) {
+            return false;
+        }
+        double previous = 0.0;
+        for (Double end : cuts) {
+            if (end == null || !Double.isFinite(end) || end - previous < 0.5) {
+                return false;
+            }
+            previous = end;
+        }
+        return duration - previous >= 0.5;
     }
 
     /** {@code clarify_answers_json} 문자열을 파싱해 주인공이 직접 말하는 영상(음성/립싱크 활성)인지 판별합니다. */

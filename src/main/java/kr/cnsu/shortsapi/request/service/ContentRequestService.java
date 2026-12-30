@@ -3650,6 +3650,7 @@ public class ContentRequestService {
                             ? sc.photoId() : null;
                     jdbcTemplate.update(
                             "UPDATE proposal_scenes ps SET label = ?, narration_ko = ?, visual_prompt_en = ?, "
+                                    + "speaker = COALESCE(CAST(? AS text), ps.speaker), speaker_label = ?, "
                                     + "photo_id = COALESCE(CAST(? AS text), ps.photo_id), "
                                     + "image_url = COALESCE(?, ps.image_url) "
                                     + "FROM request_proposals rp "
@@ -3658,6 +3659,8 @@ public class ContentRequestService {
                             truncate(sc.label(), 80),
                             truncate(sc.narrationKo(), 200),
                             safeVis,
+                            sc.speaker(),
+                            sc.speakerLabel() == null ? null : truncate(sc.speakerLabel(), 40),
                             safePhotoId,
                             rawImg,
                             requestId, row.selectedProposalId(), sc.sceneNo());
