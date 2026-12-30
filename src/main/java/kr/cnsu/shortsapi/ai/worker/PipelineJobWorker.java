@@ -606,7 +606,7 @@ public class PipelineJobWorker {
             boolean isPartialCutRegen = "PARTIAL_REGEN".equals(job.jobType())
                     && !regenTargetScenes.isEmpty() && prevCuts != null && !prevCuts.isEmpty();
 
-            int maxSingleClipSec = aiProperties.getKling().resolveMaxSingleClipSec(job.resolution());
+            int maxSingleClipSec = aiProperties.getKling().resolveMaxSingleClipSec(job.resolution(), ctx.videoModel());
             List<List<ProposalSceneDto>> continuousSegments = partitionScenesIntoContinuousSegments(scenes, maxSingleClipSec);
             // 연속 멀티샷 모드 진입 조건: 설정 활성 + 1회 10초 이상 지원 + PARTIAL_REGEN 아님 + 2컷 이상 + 직전 부분 실패 컷과 세그먼트 경계가 엇갈리지 않음
             boolean canUseContinuousMode = aiProperties.getKling().isContinuousMode()
@@ -616,9 +616,10 @@ public class PipelineJobWorker {
                     && hasCleanSegmentResumeBoundary(continuousSegments, targetVersionDoneCuts);
 
             if (canUseContinuousMode) {
+                String modelBadge = describeVideoModelLabel(aiProperties.getKling().resolveEffectiveModel(job.resolution(), ctx.videoModel()));
                 String startMsg = continuousSegments.size() == 1
-                        ? "Kling 4.0 연속 멀티샷(" + ctx.durationSec() + "초 1편 · 5초 끊김 방지)을 생성 중입니다."
-                        : "Kling 4.0 연속 멀티샷(" + continuousSegments.size() + "막 · 총 " + ctx.durationSec() + "초)을 생성 중입니다.";
+                        ? modelBadge + " 연속 멀티샷(" + ctx.durationSec() + "초 1편 · 5초 끊김 방지)을 생성 중입니다."
+                        : modelBadge + " 연속 멀티샷(" + continuousSegments.size() + "막 · 총 " + ctx.durationSec() + "초)을 생성 중입니다.";
                 txTemplate.executeWithoutResult(s -> markStepRunning(
                         job.requestId(), job.id(), PipelineStep.CLIPS, startMsg));
                 ContinuousBatchOutcome outcome = executeContinuousSegments(
@@ -1429,7 +1430,8 @@ public class PipelineJobWorker {
                                 aiProperties.getLipsyncMode(),
                                 anyTalking,
                                 ctx.storyScenarioMode(),
-                                allowNativeBgm
+                                allowNativeBgm,
+                                ctx.videoModel()
                         ),
                         tracker
                 );
@@ -2079,7 +2081,7 @@ public class PipelineJobWorker {
                         sc.narrationKo() == null ? "" : sc.narrationKo(),
                         refPhotoKey, aiProperties.getLipsyncMode(), talking,
                         secondaryRefKey, refSceneTag, refDesc,
-                        allowNativeBgm, partialRegenCut
+                        allowNativeBgm, partialRegenCut, ctx.videoModel()
                 ), cutTracker);
         BigDecimal cutCost = generated.costUsd() == null
                 ? BigDecimal.ZERO : generated.costUsd().setScale(4, RoundingMode.HALF_UP);
@@ -2310,7 +2312,7 @@ public class PipelineJobWorker {
     private RequestContext loadRequestContext(Long requestId) {
         List<RequestContext> list = jdbcTemplate.query(
                 "SELECT id, title, dept, purpose, script_mode, script_text, requester_id, duration_sec, aspect_ratio, bgm_preset, tts_voice, "
-                        + "subtitle_style, tvcf_template, motion_spec_json::text AS motion_spec, "
+                        + "subtitle_style, tvcf_template, motion_spec_json::text AS motion_spec, video_model, "
                         + "show_ai_watermark, selected_proposal_id, desired_publish_date, "
                         + "clarify_answers_json::text AS qa, selected_facts_json::text AS facts "
                         + "FROM content_requests WHERE id = ?",
@@ -2343,6 +2345,7 @@ public class PipelineJobWorker {
                             SubtitleStyleCode.fromDbWithClarifyJson(rs.getString("subtitle_style"), qaRaw),
                             TvcfTemplateCode.from(rs.getString("tvcf_template")),
                             rs.getString("motion_spec"),
+                            rs.getString("video_model"),
                             rs.getBoolean("show_ai_watermark"),
                             rs.getString("selected_proposal_id"),
                             talking,
@@ -2951,6 +2954,18 @@ public class PipelineJobWorker {
             VideoResolution resolution
     ) {}
 
+    private static String describeVideoModelLabel(String modelCode) {
+        if (modelCode == null || modelCode.isBlank()) {
+            return "Kling 4.0";
+        }
+        return switch (modelCode.trim().toLowerCase(java.util.Locale.ROOT)) {
+            case "kling-4.5-preview-draft" -> "Kling 4.5 초안(480p)";
+            case "kling-4.5-preview" -> "Kling 4.5 Preview(1080p)";
+            case "kling-4.0-flash" -> "Kling 4.0 Flash(720p)";
+            default -> "Kling 4.0";
+        };
+    }
+
     /** {@code content_requests}와 코칭 답변에서 조합한 파이프라인 실행 컨텍스트(불변 값 객체). */
     private record RequestContext(
             Long id,
@@ -2967,6 +2982,7 @@ public class PipelineJobWorker {
             SubtitleStyleCode subtitleStyle,
             TvcfTemplateCode tvcfTemplate,
             String motionSpecJson,
+            String videoModel,
             boolean showAiWatermark,
             String selectedProposalId,
             boolean talkingVideo,

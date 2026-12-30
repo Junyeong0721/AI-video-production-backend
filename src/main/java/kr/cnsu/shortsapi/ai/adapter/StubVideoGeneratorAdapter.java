@@ -39,10 +39,10 @@ public class StubVideoGeneratorAdapter implements VideoGeneratorAdapter {
      */
     @Override
     public CutGenerationResult generateCut(CutGenerationCommand command) {
-        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(command.resolution());
+        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(command.resolution(), command.videoModel());
         BigDecimal cost = ratePerSec.multiply(BigDecimal.valueOf(command.durationSec()))
                 .setScale(4, RoundingMode.HALF_UP);
-        String model = aiProperties.getKling().resolveEffectiveModel(command.resolution());
+        String model = aiProperties.getKling().resolveEffectiveModel(command.resolution(), command.videoModel());
         String token = UUID.randomUUID().toString().replace("-", "");
         String interactionId = "stub-kling-" + command.requestId() + "-v" + command.version()
                 + "-c" + command.sceneNo() + "-" + token.substring(0, 8);
@@ -65,10 +65,10 @@ public class StubVideoGeneratorAdapter implements VideoGeneratorAdapter {
     @Override
     public CutGenerationResult generateContinuous(ContinuousGenerationCommand command, CutTaskTracker tracker) {
         CutTaskTracker safeTracker = tracker == null ? CutTaskTracker.NONE : tracker;
-        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(command.resolution());
+        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(command.resolution(), command.videoModel());
         BigDecimal cost = ratePerSec.multiply(BigDecimal.valueOf(command.totalDurationSec()))
                 .setScale(4, RoundingMode.HALF_UP);
-        String model = aiProperties.getKling().resolveEffectiveModel(command.resolution());
+        String model = aiProperties.getKling().resolveEffectiveModel(command.resolution(), command.videoModel());
         String token = UUID.randomUUID().toString().replace("-", "");
         // 재시도 시 기존 작업 ID를 이어받는 흐름을 스텁 모드에서도 동일하게 검증
         String resumable = safeTracker.resumableTaskId();

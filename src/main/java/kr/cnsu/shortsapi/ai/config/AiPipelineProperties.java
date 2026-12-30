@@ -139,7 +139,12 @@ public class AiPipelineProperties {
 
         /** 요청 해상도·실효 모델 기준 1회 Kling API 호출로 생성 가능한 최대 연속 초수 (Kling 4.5=45초, Kling 4.0=30초, Flash=20초, 레거시=5초) */
         public int resolveMaxSingleClipSec(VideoResolution resolution) {
-            String effective = resolveEffectiveModel(resolution);
+            return resolveMaxSingleClipSec(resolution, null);
+        }
+
+        /** 요청별 선택 모델({@code requestedModel})을 반영한 1회 Kling API 호출 최대 연속 초수를 반환합니다. */
+        public int resolveMaxSingleClipSec(VideoResolution resolution, String requestedModel) {
+            String effective = resolveEffectiveModel(resolution, requestedModel);
             if (!isPathBasedModel(effective)) {
                 return 5;
             }
@@ -161,12 +166,40 @@ public class AiPipelineProperties {
         }
 
         /**
-         * Kling 4.5 계열({@code kling-4.5-preview} 등) 여부 판별.
+         * Kling 4.5 계열({@code kling-4.5-preview}, {@code kling-4.5-preview-draft}) 여부 판별.
          * Kling 4.5 Preview는 참조 이미지 요청 시 {@code /image-to-video/kling-4.5-preview} 경로를 사용하고,
          * 480p(Draft 0.42 Units/s) · 1080p(1.57 Units/s) 해상도와 최대 45초 단일 패스를 지원합니다.
          */
         public static boolean isKling45Model(String modelName) {
             return modelName != null && modelName.trim().toLowerCase(Locale.ROOT).startsWith("kling-4.5");
+        }
+
+        /** Kling 4.5 480p 저비용 초안 모드({@code kling-4.5-preview-draft}) 여부 판별. */
+        public static boolean isKling45DraftModel(String modelName) {
+            return modelName != null && "kling-4.5-preview-draft".equalsIgnoreCase(modelName.trim());
+        }
+
+        /** 내부 선택 코드({@code kling-4.5-preview-draft})를 실제 Kling API 경로 모델명({@code kling-4.5-preview})으로 변환합니다. */
+        public static String toApiModelName(String modelName) {
+            if (modelName == null || modelName.isBlank()) {
+                return "kling-4.0";
+            }
+            if (isKling45DraftModel(modelName)) {
+                return "kling-4.5-preview";
+            }
+            return modelName.trim();
+        }
+
+        /** 사용자 요청으로 허용되는 화이트리스트 모델 코드만 통과시켜 정규화합니다 (미지원·공란이면 null 반환). */
+        public static String normalizeRequestedModel(String requestedModel) {
+            if (requestedModel == null || requestedModel.isBlank()) {
+                return null;
+            }
+            String m = requestedModel.trim().toLowerCase(Locale.ROOT);
+            return switch (m) {
+                case "kling-4.0", "kling-4.0-flash", "kling-4.5-preview", "kling-4.5-preview-draft" -> m;
+                default -> null;
+            };
         }
 
         /**
@@ -182,8 +215,16 @@ public class AiPipelineProperties {
          * - kling-4.0-flash는 720p 전용이므로 1080p 요청 시 자동으로 kling-4.0으로 승격해 400 오류를 방지합니다.
          */
         public String resolveEffectiveModel(VideoResolution resolution) {
-            String raw = (model == null || model.isBlank()) ? "kling-4.0" : model.trim();
-            if (isFlashModel(raw) && resolution == VideoResolution.P1080) {
+            return resolveEffectiveModel(resolution, null);
+        }
+
+        /** 요청별 선택 모델({@code requestedModel})과 해상도를 반영한 실효 모델 코드를 결정합니다. */
+        public String resolveEffectiveModel(VideoResolution resolution, String requestedModel) {
+            String normalizedReq = normalizeRequestedModel(requestedModel);
+            String raw = normalizedReq != null
+                    ? normalizedReq
+                    : ((model == null || model.isBlank()) ? "kling-4.0" : model.trim());
+            if (isFlashModel(raw) && resolution == VideoResolution.P1080 && normalizedReq == null) {
                 return "kling-4.0";
             }
             return raw;
@@ -191,17 +232,26 @@ public class AiPipelineProperties {
 
         /**
          * Kling 공식 API 단가표(2026-12 실측) 기준 초당 USD 단가를 반환합니다.
-         * - kling-4.5-preview (1080p): 1.57 Units/s ($0.246/s) | (480p draft: 0.42 Units/s)
-         * - kling-4.0-flash (720p): 0.6 Units/s ($0.094/s)
-         * - kling-4.0 (720p): 1.0 Unit/s ($0.157/s) | (1080p): 1.5 Units/s ($0.235/s)
+         * - kling-4.5-preview-draft (480p): 0.42 Units/s ($0.066/s)
+         * - kling-4.0-flash (720p): 0.60 Units/s ($0.094/s)
+         * - kling-4.0 (720p): 1.00 Unit/s ($0.157/s) | (1080p): 1.50 Units/s ($0.235/s)
+         * - kling-4.5-preview (1080p): 1.57 Units/s ($0.246/s)
          * - 레거시 kling-v*: 720p $0.084/s | 1080p $0.118/s
          */
         public BigDecimal ratePerSecUsd(VideoResolution resolution) {
-            String effective = resolveEffectiveModel(resolution);
+            return ratePerSecUsd(resolution, null);
+        }
+
+        /** 요청별 선택 모델({@code requestedModel})과 해상도를 반영한 초당 USD 단가를 반환합니다. */
+        public BigDecimal ratePerSecUsd(VideoResolution resolution, String requestedModel) {
+            String effective = resolveEffectiveModel(resolution, requestedModel);
             if (!isPathBasedModel(effective)) {
                 return resolution == VideoResolution.P1080
                         ? new BigDecimal("0.118")
                         : new BigDecimal("0.084");
+            }
+            if (isKling45DraftModel(effective)) {
+                return new BigDecimal("0.066");
             }
             if (isKling45Model(effective)) {
                 return new BigDecimal("0.246");

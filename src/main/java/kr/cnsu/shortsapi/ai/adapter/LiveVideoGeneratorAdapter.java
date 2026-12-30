@@ -183,8 +183,9 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
         baseUrl = baseUrl.trim().replaceAll("/+$", "");
 
-        String configuredModel = aiProperties.getKling().getModel();
-        String effectiveModel = aiProperties.getKling().resolveEffectiveModel(resolution);
+        String configuredModel = command.videoModel() != null && !command.videoModel().isBlank()
+                ? command.videoModel() : aiProperties.getKling().getModel();
+        String effectiveModel = aiProperties.getKling().resolveEffectiveModel(resolution, command.videoModel());
         if (configuredModel != null && !configuredModel.trim().equalsIgnoreCase(effectiveModel)) {
             log.info("Kling model auto-promoted from {} to {} for {} request (req={} cut={})",
                     configuredModel.trim(), effectiveModel, resolution.getCode(), command.requestId(), command.sceneNo());
@@ -192,6 +193,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         boolean pathBased = AiPipelineProperties.KlingProperties.isPathBasedModel(effectiveModel);
         boolean isFlash = AiPipelineProperties.KlingProperties.isFlashModel(effectiveModel);
         boolean isKling45 = AiPipelineProperties.KlingProperties.isKling45Model(effectiveModel);
+        String apiModel = AiPipelineProperties.KlingProperties.toApiModelName(effectiveModel);
 
         String authHeader = resolveAuthHeader(pathBased);
         String primaryRefBase64 = prepareReferenceImageBase64(command.refPhotoStorageKey(), pathBased);
@@ -220,8 +222,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                     command, effectiveModel, isFlash, resolution,
                     primaryRefBase64, secondaryRefBase64, promotedCharToRef1);
             submitPath = effectiveRefImage
-                    ? (isKling45 ? "/image-to-video/" : "/omni-video/") + effectiveModel
-                    : "/text-to-video/" + effectiveModel;
+                    ? (isKling45 ? "/image-to-video/" : "/omni-video/") + apiModel
+                    : "/text-to-video/" + apiModel;
         } else {
             payload = buildLegacyV1Payload(command, effectiveModel, resolution, primaryRefBase64);
             submitPath = effectiveRefImage ? "/v1/videos/image2video" : "/v1/videos/text2video";
@@ -264,7 +266,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 modeLabel, clipKey, originalApiFileName, pollResult.billingSummary());
 
         int billedDuration = clampDurationSec(command.durationSec(), pathBased, isFlash, isKling45);
-        BigDecimal fallbackCost = aiProperties.getKling().ratePerSecUsd(resolution)
+        BigDecimal fallbackCost = aiProperties.getKling().ratePerSecUsd(resolution, command.videoModel())
                 .multiply(BigDecimal.valueOf(billedDuration))
                 .setScale(4, RoundingMode.HALF_UP);
         BigDecimal finalCost = pollResult.actualCostUsd() != null
@@ -316,10 +318,11 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         }
         baseUrl = baseUrl.trim().replaceAll("/+$", "");
 
-        String effectiveModel = aiProperties.getKling().resolveEffectiveModel(resolution);
+        String effectiveModel = aiProperties.getKling().resolveEffectiveModel(resolution, command.videoModel());
         boolean pathBased = AiPipelineProperties.KlingProperties.isPathBasedModel(effectiveModel);
         boolean isFlash = AiPipelineProperties.KlingProperties.isFlashModel(effectiveModel);
         boolean isKling45 = AiPipelineProperties.KlingProperties.isKling45Model(effectiveModel);
+        String apiModel = AiPipelineProperties.KlingProperties.toApiModelName(effectiveModel);
         if (!pathBased) {
             return VideoGeneratorAdapter.super.generateContinuous(command, safeTracker);
         }
@@ -357,8 +360,8 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
         Map<String, Object> payload = buildKling4ContinuousPayload(
                 command, effectiveModel, isFlash, resolution, preparedRefs);
         String submitPath = effectiveRefImage
-                ? (isKling45 ? "/image-to-video/" : "/omni-video/") + effectiveModel
-                : "/text-to-video/" + effectiveModel;
+                ? (isKling45 ? "/image-to-video/" : "/omni-video/") + apiModel
+                : "/text-to-video/" + apiModel;
 
         String taskId = null;
         PollResult pollResult = null;
@@ -397,7 +400,7 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
                 command.requestId(), command.version(), command.segmentIndex(), billedDuration,
                 effectiveModel, modeLabel, clipKey, originalApiFileName, pollResult.billingSummary());
 
-        BigDecimal fallbackCost = aiProperties.getKling().ratePerSecUsd(resolution)
+        BigDecimal fallbackCost = aiProperties.getKling().ratePerSecUsd(resolution, command.videoModel())
                 .multiply(BigDecimal.valueOf(billedDuration))
                 .setScale(4, RoundingMode.HALF_UP);
         BigDecimal finalCost = pollResult.actualCostUsd() != null
@@ -448,9 +451,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             List<PreparedRefImage> preparedRefs
     ) {
         boolean isKling45 = AiPipelineProperties.KlingProperties.isKling45Model(effectiveModel);
+        boolean isKling45Draft = AiPipelineProperties.KlingProperties.isKling45DraftModel(effectiveModel);
         int duration = clampDurationSec(command.totalDurationSec(), true, isFlash, isKling45);
         String ratio = command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode();
-        String resCode = isFlash ? "720p" : (isKling45 || resolution == VideoResolution.P1080 ? "1080p" : "720p");
+        String resCode = isKling45Draft ? "480p" : (isFlash ? "720p" : (isKling45 || resolution == VideoResolution.P1080 ? "1080p" : "720p"));
         String promptText = buildKling4ContinuousPrompt(command, preparedRefs, duration);
 
         Map<String, Object> settings = new LinkedHashMap<>();
@@ -853,9 +857,10 @@ public class LiveVideoGeneratorAdapter implements VideoGeneratorAdapter {
             boolean promotedCharToRef1
     ) {
         boolean isKling45 = AiPipelineProperties.KlingProperties.isKling45Model(effectiveModel);
+        boolean isKling45Draft = AiPipelineProperties.KlingProperties.isKling45DraftModel(effectiveModel);
         int duration = clampDurationSec(command.durationSec(), true, isFlash, isKling45);
         String ratio = command.aspectRatio() == null ? "16:9" : command.aspectRatio().getCode();
-        String resCode = isFlash ? "720p" : (isKling45 || resolution == VideoResolution.P1080 ? "1080p" : "720p");
+        String resCode = isKling45Draft ? "480p" : (isFlash ? "720p" : (isKling45 || resolution == VideoResolution.P1080 ? "1080p" : "720p"));
         String effectiveTag = promotedCharToRef1 ? "CHARACTER" : command.refSceneTag();
         String promptText = buildKling4Prompt(
                 syncSpeechDirective(enforceOpeningCampusOnly(command.visualPromptEn(), command.sceneNo()),

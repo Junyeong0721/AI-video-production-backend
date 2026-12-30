@@ -262,6 +262,40 @@ class V70VoiceoverAndFastCutTests {
             assertThat(hitPath.get()).isEqualTo("/image-to-video/kling-4.5-preview");
             assertThat(submitBody.get()).contains("\"resolution\":\"1080p\"").contains("\"refer_image\"");
             assertThat(result.interactionId()).isEqualTo("k45-task-1");
+
+            // v1.1.0: 요청별 모델 오버라이드 (kling-4.5-preview-draft -> 480p 초안 $0.066/s, kling-4.0-flash -> 720p $0.094/s)
+            AiPipelineProperties defaultProps = new AiPipelineProperties();
+            defaultProps.getKling().setModel("kling-4.0");
+            assertThat(defaultProps.getKling().ratePerSecUsd(VideoResolution.P720, "kling-4.5-preview-draft"))
+                    .isEqualByComparingTo("0.066");
+            assertThat(defaultProps.getKling().ratePerSecUsd(VideoResolution.P720, "kling-4.0-flash"))
+                    .isEqualByComparingTo("0.094");
+            assertThat(defaultProps.getKling().ratePerSecUsd(VideoResolution.P720, "kling-4.0"))
+                    .isEqualByComparingTo("0.157");
+            assertThat(defaultProps.getKling().ratePerSecUsd(VideoResolution.P1080, "kling-4.5-preview"))
+                    .isEqualByComparingTo("0.246");
+            assertThat(defaultProps.getKling().resolveMaxSingleClipSec(VideoResolution.P720, "kling-4.5-preview-draft"))
+                    .isEqualTo(45);
+            assertThat(defaultProps.getKling().resolveMaxSingleClipSec(VideoResolution.P720, "kling-4.0-flash"))
+                    .isEqualTo(20);
+            assertThat(AiPipelineProperties.KlingProperties.normalizeRequestedModel("evil-model")).isNull();
+            assertThat(AiPipelineProperties.KlingProperties.toApiModelName("kling-4.5-preview-draft"))
+                    .isEqualTo("kling-4.5-preview");
+
+            props.getKling().setModel("kling-4.0");
+            var draftResult = adapter.generateContinuous(
+                    new VideoGeneratorAdapter.ContinuousGenerationCommand(
+                            46L, 1, 1, 20, VideoResolution.P720, AspectRatioCode.LANDSCAPE_16_9,
+                            scenes,
+                            List.of(new VideoGeneratorAdapter.MultiShotRefImage("ref_1", "photos/campus.png", "CAMPUS_EXTERIOR", "캠퍼스")),
+                            Map.of(1, "ref_1"),
+                            null, "kling-native", true, true, false, "kling-4.5-preview-draft"
+                    ),
+                    VideoGeneratorAdapter.CutTaskTracker.NONE
+            );
+            assertThat(hitPath.get()).isEqualTo("/image-to-video/kling-4.5-preview");
+            assertThat(submitBody.get()).contains("\"resolution\":\"480p\"");
+            assertThat(draftResult.interactionId()).isEqualTo("k45-task-1");
         } finally {
             server.stop(0);
         }

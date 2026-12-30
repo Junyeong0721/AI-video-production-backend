@@ -457,7 +457,7 @@ public class ContentRequestService {
 
         RequestStatus initialStatus = normalizeCreateStatus(dto.status());
         if (initialStatus == RequestStatus.QUEUED) {
-            enforceBudgetBeforeEnqueue(BigDecimal.ZERO, valid.resolution(), valid.durationSec(), policy);
+            enforceBudgetBeforeEnqueue(BigDecimal.ZERO, valid.resolution(), valid.videoModel(), valid.durationSec(), policy);
         }
 
         // 동시 요청·삭제 간 AB-BA 데드락 방지를 위해 uploaded_media 행 잠금을 오름차순으로 통합 선획득 (v2.25)
@@ -478,8 +478,8 @@ public class ContentRequestService {
                             + "tts_voice, subtitle_style, show_ai_watermark, desired_publish_date, "
                             + "status, current_version, total_cost_usd, thumb_color, thumb_image_url, "
                             + "selected_proposal_id, clarify_answers_json, selected_facts_json, "
-                            + "tvcf_template, motion_spec_json"
-                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0.0000, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?::jsonb)",
+                            + "tvcf_template, motion_spec_json, video_model"
+                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0.0000, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?::jsonb, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, valid.title());
             ps.setString(2, valid.dept());
@@ -504,6 +504,7 @@ public class ContentRequestService {
             ps.setString(21, factsJson);
             ps.setString(22, valid.tvcfTemplate().getCode());
             ps.setString(23, motionSpecJson);
+            ps.setString(24, valid.videoModel());
             return ps;
         }, keyHolder);
 
@@ -561,9 +562,11 @@ public class ContentRequestService {
 
         RequestStatus nextStatus = resolveUpdateStatus(row.status(), dto.status());
         boolean transitioningToQueued = nextStatus == RequestStatus.QUEUED && row.status() != RequestStatus.QUEUED;
+        String effectiveVideoModel = dto.videoModel() != null && !dto.videoModel().isBlank()
+                ? valid.videoModel() : row.videoModel();
         if (transitioningToQueued) {
             ensureNoActivePipelineJob(requestId);
-            enforceBudgetBeforeEnqueue(row.totalCostUsd(), valid.resolution(), valid.durationSec(), policy);
+            enforceBudgetBeforeEnqueue(row.totalCostUsd(), valid.resolution(), effectiveVideoModel, valid.durationSec(), policy);
         }
 
         // 교차 단계 AB-BA 데드락 차단: dto.photos(), 기존 request_assets, dto.proposals()의 모든 photos/* 키를 단일 오름차순으로 선잠금 (v2.24)
@@ -681,14 +684,14 @@ public class ContentRequestService {
                         + "desired_publish_date = ?, status = ?, current_version = ?, thumb_image_url = ?, "
                         + "selected_proposal_id = ?, clarify_answers_json = ?::jsonb, "
                         + "selected_facts_json = ?::jsonb, tvcf_template = ?, motion_spec_json = ?::jsonb, "
-                        + "updated_at = NOW() WHERE id = ?",
+                        + "video_model = ?, updated_at = NOW() WHERE id = ?",
                 valid.title(), valid.dept(), valid.purpose(), (short) valid.durationSec(),
                 valid.resolution().getCode(), valid.aspectRatio().getCode(), valid.bgmPreset().getCode(),
                 valid.scriptMode().name(), valid.scriptText(), valid.ttsVoice(),
                 valid.subtitleStyle().toDbColumnCode(), effectiveWatermark,
                 Date.valueOf(valid.desiredPublishDate()), nextStatus.name(), targetVersion, thumbImageUrl,
                 mappedSelectedProposalId, clarifyJson, factsJson,
-                effectiveTemplate.getCode(), effectiveMotionSpecJson, requestId);
+                effectiveTemplate.getCode(), effectiveMotionSpecJson, effectiveVideoModel, requestId);
 
         if (transitioningToQueued) {
             initializeSteps(requestId, RequestStatus.QUEUED);
@@ -763,8 +766,8 @@ public class ContentRequestService {
                             + "resolution, aspect_ratio, bgm_preset, script_mode, script_text, "
                             + "tts_voice, subtitle_style, show_ai_watermark, desired_publish_date, "
                             + "status, current_version, total_cost_usd, thumb_color, thumb_image_url, "
-                            + "clarify_answers_json, selected_facts_json, tvcf_template, motion_spec_json"
-                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 1, 0.0000, ?, ?, ?::jsonb, ?::jsonb, ?, ?::jsonb)",
+                            + "clarify_answers_json, selected_facts_json, tvcf_template, motion_spec_json, video_model"
+                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 1, 0.0000, ?, ?, ?::jsonb, ?::jsonb, ?, ?::jsonb, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, copyTitle);
             ps.setString(2, src.dept());
@@ -787,6 +790,7 @@ public class ContentRequestService {
             ps.setString(19, srcFactsJson);
             ps.setString(20, src.tvcfTemplate().getCode());
             ps.setString(21, srcMotionSpecJson);
+            ps.setString(22, src.videoModel());
             return ps;
         }, keyHolder);
 
@@ -912,8 +916,8 @@ public class ContentRequestService {
                             + "resolution, aspect_ratio, bgm_preset, script_mode, script_text, "
                             + "tts_voice, subtitle_style, show_ai_watermark, desired_publish_date, "
                             + "status, current_version, total_cost_usd, thumb_color, thumb_image_url, "
-                            + "clarify_answers_json, selected_facts_json, tvcf_template, motion_spec_json"
-                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 1, 0.0000, ?, ?, '{}'::jsonb, '[]'::jsonb, ?, ?::jsonb)",
+                            + "clarify_answers_json, selected_facts_json, tvcf_template, motion_spec_json, video_model"
+                            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 1, 0.0000, ?, ?, '{}'::jsonb, '[]'::jsonb, ?, ?::jsonb, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             ps.setString(1, newTitle);
             ps.setString(2, targetDept);
@@ -934,6 +938,7 @@ public class ContentRequestService {
             ps.setString(17, newThumbUrl);
             ps.setString(18, src.tvcfTemplate().getCode());
             ps.setString(19, newMotionSpecJson);
+            ps.setString(20, src.videoModel());
             return ps;
         }, keyHolder);
 
@@ -1954,9 +1959,11 @@ public class ContentRequestService {
         VideoResolution resolution = dto != null && dto.resolution() != null ? dto.resolution() : row.resolution();
         AspectRatioCode aspectRatio = dto != null && dto.aspectRatio() != null ? dto.aspectRatio() : row.aspectRatio();
         BgmPresetCode bgmPreset = dto != null && dto.bgmPreset() != null ? dto.bgmPreset() : row.bgmPreset();
+        String requestedVideoModel = dto != null ? AiPipelineProperties.KlingProperties.normalizeRequestedModel(dto.videoModel()) : null;
+        String videoModel = requestedVideoModel != null ? requestedVideoModel : row.videoModel();
 
         SystemPolicyDto policy = policyService.get();
-        enforceBudgetBeforeEnqueue(row.totalCostUsd(), resolution, row.durationSec(), policy);
+        enforceBudgetBeforeEnqueue(row.totalCostUsd(), resolution, videoModel, row.durationSec(), policy);
 
         int targetVersion = (row.status() == RequestStatus.REJECTED || hasExistingVideoVersion(requestId, row.currentVersion()))
                 ? row.currentVersion() + 1
@@ -1964,8 +1971,8 @@ public class ContentRequestService {
 
         jdbcTemplate.update(
                 "UPDATE content_requests SET selected_proposal_id = ?, resolution = ?, aspect_ratio = ?, "
-                        + "bgm_preset = ?, status = 'QUEUED', current_version = ?, updated_at = NOW() WHERE id = ?",
-                proposalId, resolution.getCode(), aspectRatio.getCode(), bgmPreset.getCode(), targetVersion, requestId);
+                        + "bgm_preset = ?, video_model = ?, status = 'QUEUED', current_version = ?, updated_at = NOW() WHERE id = ?",
+                proposalId, resolution.getCode(), aspectRatio.getCode(), bgmPreset.getCode(), videoModel, targetVersion, requestId);
         if (aspectRatio != row.aspectRatio()) {
             resyncProposalSceneAspectRatio(requestId, aspectRatio);
         }
@@ -2156,7 +2163,7 @@ public class ContentRequestService {
                     }
                 }
             }
-            BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(retryRes);
+            BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(retryRes, row.videoModel());
             BigDecimal clipCost = ratePerSec.multiply(BigDecimal.valueOf(remainingCuts * 5L))
                     .setScale(2, RoundingMode.HALF_UP);
             projectedRetryCost = retryTargetStep == PipelineStep.SCRIPT
@@ -3480,7 +3487,7 @@ public class ContentRequestService {
 
             SystemPolicyDto policy = policyService.get();
             BigDecimal projectedAddCost = calculatePartialRegenCost(
-                    targetStep, row.durationSec(), generatedCuts, targetScenes, targetRes);
+                    targetStep, row.durationSec(), generatedCuts, targetScenes, targetRes, row.videoModel());
             if (projectedAddCost.compareTo(BigDecimal.ZERO) > 0) {
                 precheckBudgetDelta(row.totalCostUsd(), projectedAddCost, policy);
             }
@@ -3627,7 +3634,7 @@ public class ContentRequestService {
 
             SystemPolicyDto policy = policyService.get();
             BigDecimal finalProjectedAddCost = calculatePartialRegenCost(
-                    pre.targetStep(), row.durationSec(), pre.generatedCuts(), pre.targetScenes(), pre.targetRes());
+                    pre.targetStep(), row.durationSec(), pre.generatedCuts(), pre.targetScenes(), pre.targetRes(), row.videoModel());
             if (finalProjectedAddCost.compareTo(BigDecimal.ZERO) > 0) {
                 enforceBudgetDelta(row.totalCostUsd(), finalProjectedAddCost, policy);
             }
@@ -3743,12 +3750,13 @@ public class ContentRequestService {
             int totalDurationSec,
             int generatedCuts,
             List<Integer> targetScenes,
-            VideoResolution resolution
+            VideoResolution resolution,
+            String videoModel
     ) {
         if (targetStep == PipelineStep.SUBTITLE || targetStep == PipelineStep.COMPOSE) {
             return BigDecimal.ZERO;
         }
-        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(resolution);
+        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(resolution, videoModel);
         int regenSec = generatedCuts > 0
                 ? generatedCuts * 5
                 : (targetStep == PipelineStep.CLIPS && !targetScenes.isEmpty() ? targetScenes.size() * 5 : totalDurationSec);
@@ -4146,6 +4154,8 @@ public class ContentRequestService {
         TvcfTemplateCode tvcfTemplate = dto.tvcfTemplate() == null
                 ? TvcfTemplateCode.NONE : dto.tvcfTemplate();
         Map<String, Object> motionSpec = dto.motionSpec() == null ? Map.of() : dto.motionSpec();
+        String normalizedModel = AiPipelineProperties.KlingProperties.normalizeRequestedModel(dto.videoModel());
+        String videoModel = normalizedModel != null ? normalizedModel : "kling-4.0";
 
         if (dto.photos() != null && dto.photos().size() > 6) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "TOO_MANY_PHOTOS",
@@ -4154,7 +4164,7 @@ public class ContentRequestService {
 
         return new ValidatedUpsert(
                 title, dept, purpose, durationSec, resolution, aspectRatio, bgmPreset,
-                scriptMode, scriptText, ttsVoice, subtitleStyle, desiredDate, tvcfTemplate, motionSpec);
+                scriptMode, scriptText, ttsVoice, subtitleStyle, desiredDate, tvcfTemplate, motionSpec, videoModel);
     }
 
     /** 생성 시 요청 상태를 정규화합니다. 클라이언트가 {@code GENERATING}을 보내도 워커 큐 진입 규칙에 따라 {@code QUEUED}로 강제 변환합니다. */
@@ -4198,10 +4208,11 @@ public class ContentRequestService {
     private void enforceBudgetBeforeEnqueue(
             BigDecimal currentRequestCost,
             VideoResolution resolution,
+            String videoModel,
             int durationSec,
             SystemPolicyDto policy
     ) {
-        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(resolution);
+        BigDecimal ratePerSec = aiProperties.getKling().ratePerSecUsd(resolution, videoModel);
         BigDecimal estClipCost = ratePerSec.multiply(BigDecimal.valueOf(durationSec))
                 .setScale(2, RoundingMode.HALF_UP);
         enforceBudgetDelta(currentRequestCost, estClipCost, policy);
@@ -4317,7 +4328,7 @@ public class ContentRequestService {
                         + "  ) AS monthly_spent_usd"
                         + "), active_jobs AS ("
                         + "  SELECT j.id, j.request_id, j.target_version, j.job_type, j.target_step, "
-                        + "         j.target_scene_nos_json::text AS scene_nos, j.resolution, r.duration_sec, "
+                        + "         j.target_scene_nos_json::text AS scene_nos, j.resolution, r.duration_sec, r.video_model, "
                         + "         COALESCE((SELECT COUNT(DISTINCT jct2.scene_no) FROM job_cut_tasks jct2 "
                         + "           WHERE jct2.request_id = j.request_id AND jct2.version < j.target_version "
                         + "           AND jct2.status = 'DONE' "
@@ -4330,7 +4341,7 @@ public class ContentRequestService {
                         + "  WHERE j.status IN ('QUEUED', 'RUNNING')"
                         + ") "
                         + "SELECT s.monthly_spent_usd, a.id AS job_id, a.job_type, a.target_step, "
-                        + "       a.scene_nos, a.resolution, a.duration_sec, a.prior_done_cuts, a.version_billed_usd "
+                        + "       a.scene_nos, a.resolution, a.duration_sec, a.video_model, a.prior_done_cuts, a.version_billed_usd "
                         + "FROM spent s LEFT JOIN active_jobs a ON TRUE",
                 monthStart, monthStart, monthStart, monthStart);
 
@@ -4350,6 +4361,7 @@ public class ContentRequestService {
             int cutCount = cutCountForDuration(durationSec);
             int priorDoneCuts = job.get("prior_done_cuts") instanceof Number n ? n.intValue() : 0;
             VideoResolution res = VideoResolution.from(String.valueOf(job.get("resolution")));
+            String jobVideoModel = job.get("video_model") == null ? null : String.valueOf(job.get("video_model"));
             List<Integer> sceneNos = parseIntList((String) job.get("scene_nos"));
             BigDecimal alreadyBilled = job.get("version_billed_usd") instanceof BigDecimal bd
                     ? bd : BigDecimal.ZERO;
@@ -4366,12 +4378,12 @@ public class ContentRequestService {
                     case CLIPS -> sceneNos.isEmpty() ? cutCount : Math.min(cutCount, sceneNos.size() + missingPrior);
                     case SCRIPT -> cutCount;
                 };
-                estimated = calculatePartialRegenCost(step, durationSec, estGeneratedCuts, sceneNos, res);
+                estimated = calculatePartialRegenCost(step, durationSec, estGeneratedCuts, sceneNos, res, jobVideoModel);
             } else if (targetStepRaw != null && (PipelineStep.SUBTITLE.name().equals(targetStepRaw)
                     || PipelineStep.COMPOSE.name().equals(targetStepRaw))) {
                 estimated = BigDecimal.ZERO;
             } else {
-                BigDecimal rate = aiProperties.getKling().ratePerSecUsd(res);
+                BigDecimal rate = aiProperties.getKling().ratePerSecUsd(res, jobVideoModel);
                 estimated = rate.multiply(BigDecimal.valueOf(durationSec)).setScale(2, RoundingMode.HALF_UP);
             }
             BigDecimal remaining = estimated.subtract(alreadyBilled);
@@ -5407,7 +5419,8 @@ public class ContentRequestService {
                     reviewsByReq.getOrDefault(row.id(), List.of()),
                     extractIncludeEndingCard(row.clarifyAnswersJson()),
                     row.tvcfTemplate(),
-                    parseGenericJsonObject(row.motionSpecJson())
+                    parseGenericJsonObject(row.motionSpecJson()),
+                    row.videoModel()
             ));
         }
         return result;
@@ -5450,7 +5463,8 @@ public class ContentRequestService {
                 loadReviews(row.id()),
                 extractIncludeEndingCard(row.clarifyAnswersJson()),
                 row.tvcfTemplate(),
-                parseGenericJsonObject(row.motionSpecJson())
+                parseGenericJsonObject(row.motionSpecJson()),
+                row.videoModel()
         );
     }
 
@@ -5696,7 +5710,9 @@ public class ContentRequestService {
                 rs.getTimestamp("created_at").toInstant(),
                 rs.getTimestamp("updated_at").toInstant(),
                 TvcfTemplateCode.from(rs.getString("tvcf_template")),
-                rs.getString("motion_spec_json")
+                rs.getString("motion_spec_json"),
+                rs.getString("video_model") == null || rs.getString("video_model").isBlank()
+                        ? "kling-4.0" : rs.getString("video_model").trim()
         );
     }
 
@@ -6124,7 +6140,8 @@ public class ContentRequestService {
             SubtitleStyleCode subtitleStyle,
             LocalDate desiredPublishDate,
             TvcfTemplateCode tvcfTemplate,
-            Map<String, Object> motionSpec
+            Map<String, Object> motionSpec,
+            String videoModel
     ) {}
 
     /** {@code content_requests} 테이블 1행 매핑 내부 레코드 */
@@ -6156,6 +6173,7 @@ public class ContentRequestService {
             Instant createdAt,
             Instant updatedAt,
             TvcfTemplateCode tvcfTemplate,
-            String motionSpecJson
+            String motionSpecJson,
+            String videoModel
     ) {}
 }

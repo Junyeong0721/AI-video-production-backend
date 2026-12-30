@@ -61,7 +61,7 @@ public class AdminSystemStatusController {
     // 1. 상수 및 의존성
     // ==========================================================================
 
-    private static final String APP_VERSION = "v1.0.5";
+    private static final String APP_VERSION = "v1.1.0";
     private static final Pattern STRICT_IPV4_RE = Pattern.compile(
             "^(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}$");
     private static final DateTimeFormatter KST_DATETIME =

@@ -10,7 +10,11 @@
 
 ## 정식 릴리즈 및 패치 이력
 
-### `v1.0.5` (2026-12-29) — 현재 운영 버전
+### `v1.1.0` (2026-12-29) — 현재 운영 버전 (기능 확장 · 2자리 마이너 업그레이드)
+- **요청별 영상 AI 모델 선택 UI & 백엔드 동적 라우팅 (`V18`)**: 스튜디오(`S03`)에서 용도·예산에 맞춰 **`Kling 4.0 표준(1.0U/초 · 추천)`**, **`Kling 4.0 Flash(0.6U/초 · -40%)`**, **`Kling 4.5 초안(480p · 0.42U/초 · -58%)`**, **`Kling 4.5 Preview(1080p · 1.57U/초 · 최대 45초)`** 4종 중 직접 선택 가능
+- **실시간 유닛·비용 산정 및 예산 가드 연동**: 프론트엔드 예상 제작비·유닛 실시간 계산과 백엔드 예산 상한(`enforceBudgetBeforeEnqueue`)·부분 재생성 단가 계산이 요청별 선택 모델 단가로 정확히 동기화
+
+### `v1.0.5` (2026-12-29)
 - **방송 성우 TTS 엔진 RTX 4090 GPU `Qwen3-TTS 1.7B` 업그레이드**: 기존 CPU ONNX(`Supertonic 3`) 기계음·뚝뚝 끊김 문제를 해소하기 위해 교내 RTX 4090 GPU 기반 `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`(`Sohee`/`Ryan` 한국어 감정 연출 `instruct` + 유휴 150초 후 `0 MiB` VRAM 자동 해제 + CPU 환경 Supertonic 3 무중단 폴백 + FFmpeg 피치보존 `atempo` 컷 싱크) 적용
 - **BGM 사이드체인 덕킹·보이스 EQ 자연화**: 과도한 펌핑(`ratio=4.5, release=320ms`)을 부드러운 방송형 덕킹(`threshold=0.035, ratio=2.6, attack=40ms, release=550ms`)으로 개선하고, 보이스 컴프레서(`ratio=2.0`)를 완화해 성우 호흡·온기 보존
 - **Kling 4.5 Preview(`kling-4.5-preview`) 프로토콜 정식 지원**: 다중 참조 사진 `/image-to-video/kling-4.5-preview` 라우팅, 480p/1080p 해상도 가드, 3~45초 단일 패스 연속 생성 및 `1.57 Units/s` 단가 정산 지원(`KLING_MODEL=kling-4.5-preview` 전환 즉시 동작)

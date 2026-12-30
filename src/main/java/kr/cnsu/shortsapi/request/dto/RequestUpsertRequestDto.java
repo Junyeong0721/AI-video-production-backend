@@ -34,9 +34,28 @@ public record RequestUpsertRequestDto(
         RequestStatus status,
         Boolean includeEndingCard,
         TvcfTemplateCode tvcfTemplate,
-        Map<String, Object> motionSpec
+        Map<String, Object> motionSpec,
+        @Size(max = 40) String videoModel
 ) {
-    /** 하위 호환용 21-인자 생성자 (TVCF 템플릿 미지정) */
+    /** 하위 호환용 23-인자 생성자 (영상 모델 미지정) */
+    public RequestUpsertRequestDto(
+            String title, String dept, String purpose, Integer durationSec,
+            VideoResolution resolution, AspectRatioCode aspectRatio, BgmPresetCode bgmPreset,
+            ScriptMode scriptMode, String scriptText, String ttsVoice,
+            SubtitleStyleCode subtitleStyle, boolean showAiWatermark, String desiredPublishDate,
+            List<RequestDocumentDto> documents, List<RequestPhotoDto> photos,
+            List<ProposalVariantDto> proposals, String selectedProposalId,
+            Map<String, List<String>> clarifyAnswers, List<String> selectedFacts,
+            RequestStatus status, Boolean includeEndingCard,
+            TvcfTemplateCode tvcfTemplate, Map<String, Object> motionSpec
+    ) {
+        this(title, dept, purpose, durationSec, resolution, aspectRatio, bgmPreset,
+                scriptMode, scriptText, ttsVoice, subtitleStyle, showAiWatermark, desiredPublishDate,
+                documents, photos, proposals, selectedProposalId, clarifyAnswers, selectedFacts,
+                status, includeEndingCard, tvcfTemplate, motionSpec, null);
+    }
+
+    /** 하위 호환용 21-인자 생성자 (TVCF 템플릿·영상 모델 미지정) */
     public RequestUpsertRequestDto(
             String title, String dept, String purpose, Integer durationSec,
             VideoResolution resolution, AspectRatioCode aspectRatio, BgmPresetCode bgmPreset,
@@ -50,6 +69,6 @@ public record RequestUpsertRequestDto(
         this(title, dept, purpose, durationSec, resolution, aspectRatio, bgmPreset,
                 scriptMode, scriptText, ttsVoice, subtitleStyle, showAiWatermark, desiredPublishDate,
                 documents, photos, proposals, selectedProposalId, clarifyAnswers, selectedFacts,
-                status, includeEndingCard, TvcfTemplateCode.NONE, null);
+                status, includeEndingCard, TvcfTemplateCode.NONE, null, null);
     }
 }
